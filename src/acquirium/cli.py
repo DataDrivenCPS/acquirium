@@ -387,6 +387,7 @@ def migrate(
     destination: Annotated[Path, typer.Option("--to", exists=True, dir_okay=False,
                                              help="Configuration for the running Escapement server.")],
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Check and count readings without writing.")] = False,
+    workers: Annotated[int, typer.Option("--workers", min=1, help="Maximum streams to process concurrently.")] = 1,
 ) -> None:
     """Copy registered raw readings from an older Acquirium server."""
     from requests import RequestException
@@ -398,7 +399,7 @@ def migrate(
         target_client = AcquiriumClient(*_config_server_address(load_config(destination).data))
         migrate_readings(
             source_client, target_client, dry_run=dry_run, report=typer.echo,
-            progress=lambda message: typer.echo(message, err=True),
+            progress=lambda message: typer.echo(message, err=True), workers=workers,
         )
     except (OSError, RequestException, RuntimeError, ValueError) as error:
         typer.echo(f"Migration failed: {error}", err=True)

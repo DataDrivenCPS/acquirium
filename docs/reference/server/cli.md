@@ -24,12 +24,13 @@ Every command accepts `--help`.
 ## `acquirium migrate`
 
 ```sh
-acquirium migrate --from legacy.toml --to escapement.toml [--dry-run]
+acquirium migrate --from legacy.toml --to escapement.toml [--dry-run] [--workers N]
 ```
 
 Connects to the two running servers identified by the configuration files.
 Use `--dry-run` to check the endpoints and count the source streams and
-readings without writing. See [copy legacy readings](storage-migrations.md#copy-legacy-readings)
+readings without writing. `--workers N` processes up to N streams at once
+and defaults to one. See [copy legacy readings](storage-migrations.md#copy-legacy-readings)
 for setup, verification, and retry steps.
 
 ## Choosing the server

@@ -62,6 +62,14 @@ acquirium migrate --from legacy.toml --to escapement.toml --dry-run
 acquirium migrate --from legacy.toml --to escapement.toml
 ```
 
+Use `--workers 4` to process up to four streams at once. The default is one
+worker. The command completes all stream comparisons in preflight before
+registering streams or writing readings. It then copies and verifies
+independent streams concurrently. If a copy fails, active streams can
+finish before the command exits. Rerunning the migration checks what was
+published and fills any remaining gaps. Each worker opens its own HTTP
+sessions, so higher worker counts increase concurrent load on both servers.
+
 A small test copy produced this output.
 
 ```text

@@ -5,10 +5,13 @@ writes. The later copy and verification passes can use the preflight's gap
 ranges to avoid rereading history that already matches.
 """
 
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from itertools import islice
+from threading import Lock, local
 from time import monotonic
 
 import polars as pl
@@ -44,6 +47,45 @@ _UTC_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 def _quiet(_message: str) -> None:
     pass
+
+
+@contextmanager
+def _stream_pool(source: AcquiriumClient, target: AcquiriumClient, workers: int):
+    """Run stream tasks with one source and destination session per worker.
+
+    Keep at most one outstanding task per worker. If a task fails, the pool
+    stops submitting work and waits for its active tasks before closing their
+    connections.
+    """
+    if workers == 1:
+        yield lambda items, task: (task(source, target, item) for item in items)
+        return
+
+    connections = local()
+    setup_lock = Lock()
+    with ExitStack() as sessions:
+        def connect():
+            with setup_lock:
+                clients = []
+                for client in (source, target):
+                    connection = client._new_connection()
+                    sessions.callback(connection._http.close)
+                    clients.append(connection)
+                connections.clients = clients
+
+        with ThreadPoolExecutor(max_workers=workers, initializer=connect) as pool:
+            def run(items: Iterable, task: Callable):
+                def work(item):
+                    return task(*connections.clients, item)
+
+                remaining = iter(items)
+                pending = {pool.submit(work, item) for item in islice(remaining, workers)}
+                while pending:
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    results = [future.result() for future in done]
+                    yield from results
+                    pending.update(pool.submit(work, item) for item in islice(remaining, len(done)))
+            yield run
 
 
 @contextmanager
@@ -309,6 +351,55 @@ def _check_valueless_rows(
     return valueless
 
 
+def _copy_stream(
+    source: AcquiriumClient, target: AcquiriumClient, uri: str, registration: dict[str, str],
+    checked: _Inspection | None, legacy_count: int, label: str, progress: Callable[[str], None],
+) -> tuple[int, int]:
+    """Copy and verify one physical stream after the global preflight passes."""
+    if checked is not None and checked.total == checked.matched:
+        # The preflight already verified this entire stream.
+        copyable = actual = checked.total
+    else:
+        windows = None if checked is None else checked.windows
+        verified_in_preflight = 0
+        if checked is not None:
+            if windows is not None:
+                verified_in_preflight = checked.total - sum(window.rows for window in windows)
+            scope = "whole-stream scan"
+            if windows is not None:
+                unit = "window" if len(windows) == 1 else "windows"
+                scope = f"{len(windows)} gap {unit}"
+            with _progress(progress, f"Copying {label} ({scope})") as update:
+                copyable = _copy_missing(source, target, uri, registration, windows, update)
+                if checked.total != copyable + verified_in_preflight:
+                    raise RuntimeError(f"Legacy reading count changed during migration for {uri}")
+        else:
+            # An empty destination can take the original Arrow batches.
+            copyable = 0
+            with _progress(progress, f"Copying {label} (empty destination)") as update:
+                for mode in _VALUE_MODES:
+                    with closing(_typed_batches(source, uri, mode)) as batches:
+                        for batch in batches:
+                            _write_batch(target, registration, batch)
+                            copyable += len(batch)
+                            update(copyable)
+        with _progress(progress, f"Verifying {label}") as update:
+            total, actual = _count_matches(source, target, uri, windows, update)
+            if total != copyable:
+                raise RuntimeError(f"Legacy reading count changed during migration for {uri}")
+            if actual != copyable:
+                raise RuntimeError(
+                    f"Verification failed for {uri}: expected {copyable} readings, matched {actual}"
+                )
+        copyable += verified_in_preflight
+        actual += verified_in_preflight
+    valueless = 0
+    if legacy_count != copyable:
+        with _progress(progress, f"Checking legacy rows with no value for {label}") as update:
+            valueless = _check_valueless_rows(source, uri, legacy_count, copyable, update)
+    return actual, valueless
+
+
 def migrate_readings(
     source: AcquiriumClient,
     target: AcquiriumClient,
@@ -316,14 +407,18 @@ def migrate_readings(
     dry_run: bool,
     report: Callable[[str], None],
     progress: Callable[[str], None] = _quiet,
+    workers: int = 1,
 ) -> None:
     """Plan or copy missing raw readings using the server APIs.
 
     Dry runs stop after preflight. A copy preserves destination-only
     readings and verifies imported readings against the source. Keep
     ingestion paused on both servers so their readings stay stable across
-    passes. The callbacks receive summary lines and optional live progress.
+    passes. ``workers`` limits the number of streams processed at once.
+    The callbacks receive summary lines and optional live progress.
     """
+    if workers < 1:
+        raise ValueError("Migration workers must be at least 1")
     if source.address == target.address:
         raise ValueError("Source and destination must be different servers")
 
@@ -359,86 +454,61 @@ def migrate_readings(
     if legacy_streams.keys() - source_info.keys():
         raise ValueError("The legacy server did not report counts for all registered streams")
     populated = target.timeseries_exists_batch(list(target_streams), view="stored") if target_streams else set()
-    inspected: dict[str, _Inspection] = {}
     for uri, registration in legacy_streams.items():
         prior = target_streams.get(uri, {})
         for key in ("property_uri", "value_kind", "unit", "quantity_kind"):
             if key in prior and prior[key] != registration.get(key):
                 raise ValueError(f"Destination {key} differs for stream {uri}")
-        if uri in populated:
-            stream = f"{registration['source_id']}/{registration['stream_name']}"
-            label = f"Preflight ({len(inspected) + 1}/{len(populated)}) {stream}"
-            with _progress(progress, label) as update:
-                inspected[uri] = _inspect(source, target, uri, update)
 
-    legacy_rows = sum(source_info[uri].row_count for uri in legacy_streams)
-    report(f"Found {len(legacy_streams)} raw streams and {legacy_rows} legacy rows.")
-    if inspected:
-        report(f"Verified {sum(check.matched for check in inspected.values())} already copied readings.")
-    if dry_run:
-        progress(f"Dry run finished ({monotonic() - started:.1f}s).")
-        return
+    output_lock = Lock()
 
-    # Register even empty streams. Plant topology and source-owned graphs can
-    # be imported separately through the existing graph API.
-    registrations = [stream for uri, stream in legacy_streams.items() if target_streams.get(uri) != stream]
-    if registrations:
-        progress(f"Registering destination streams ({len(registrations):,})...")
-        target.register_streams(registrations)
-    verified = skipped = 0
-    for index, (uri, registration) in enumerate(legacy_streams.items(), start=1):
+    def notify(message: str) -> None:
+        with output_lock:
+            progress(message)
+
+    def inspect_stream(source_client, target_client, item):
+        index, uri = item
+        registration = legacy_streams[uri]
+        stream = f"{registration['source_id']}/{registration['stream_name']}"
+        label = f"Preflight ({index}/{len(populated)}) {stream}"
+        with _progress(notify, label) as update:
+            return uri, _inspect(source_client, target_client, uri, update)
+
+    def copy_stream(source_client, target_client, item):
+        index, (uri, registration) = item
         stream = f"{registration['source_id']}/{registration['stream_name']}"
         label = f"({index}/{len(legacy_streams)}) {stream}"
-        checked = inspected.get(uri)
-        if checked is not None and checked.total == checked.matched:
-            # The preflight already verified this entire stream.
-            copyable = actual = checked.total
-        else:
-            windows = None if checked is None else checked.windows
-            verified_in_preflight = 0
-            if checked is not None:
-                if windows is not None:
-                    verified_in_preflight = checked.total - sum(window.rows for window in windows)
-                scope = "whole-stream scan"
-                if windows is not None:
-                    unit = "window" if len(windows) == 1 else "windows"
-                    scope = f"{len(windows)} gap {unit}"
-                with _progress(progress, f"Copying {label} ({scope})") as update:
-                    copyable = _copy_missing(source, target, uri, registration, windows, update)
-                    if checked.total != copyable + verified_in_preflight:
-                        raise RuntimeError(f"Legacy reading count changed during migration for {uri}")
-            else:
-                # An empty destination can take the original Arrow batches.
-                copyable = 0
-                with _progress(progress, f"Copying {label} (empty destination)") as update:
-                    for mode in _VALUE_MODES:
-                        with closing(_typed_batches(source, uri, mode)) as batches:
-                            for batch in batches:
-                                _write_batch(target, registration, batch)
-                                copyable += len(batch)
-                                update(copyable)
-            with _progress(progress, f"Verifying {label}") as update:
-                total, actual = _count_matches(source, target, uri, windows, update)
-                if total != copyable:
-                    raise RuntimeError(f"Legacy reading count changed during migration for {uri}")
-                if actual != copyable:
-                    raise RuntimeError(
-                        f"Verification failed for {uri}: expected {copyable} readings, matched {actual}"
-                    )
-            copyable += verified_in_preflight
-            actual += verified_in_preflight
-        legacy_count = source_info[uri].row_count
-        valueless = 0
-        if legacy_count != copyable:
-            with _progress(progress, f"Checking legacy rows with no value for {label}") as update:
-                valueless = _check_valueless_rows(source, uri, legacy_count, copyable, update)
-        verified += actual
-        skipped += valueless
-        if valueless:
-            report(
-                f"Skipped {valueless} legacy rows with no value for "
-                f"{registration['source_id']}/{registration['stream_name']}."
-            )
+        actual, valueless = _copy_stream(
+            source_client, target_client, uri, registration,
+            inspected.get(uri), source_info[uri].row_count, label, notify,
+        )
+        return stream, actual, valueless
+
+    with _stream_pool(source, target, min(workers, len(legacy_streams) or 1)) as run:
+        # Finish every inspection before mutating destination registrations or data.
+        candidates = (uri for uri in legacy_streams if uri in populated)
+        inspected = dict(run(enumerate(candidates, start=1), inspect_stream))
+
+        legacy_rows = sum(source_info[uri].row_count for uri in legacy_streams)
+        report(f"Found {len(legacy_streams)} raw streams and {legacy_rows} legacy rows.")
+        if inspected:
+            report(f"Verified {sum(check.matched for check in inspected.values())} already copied readings.")
+        if dry_run:
+            progress(f"Dry run finished ({monotonic() - started:.1f}s).")
+            return
+
+        # Register even empty streams before workers start writing readings.
+        registrations = [stream for uri, stream in legacy_streams.items() if target_streams.get(uri) != stream]
+        if registrations:
+            progress(f"Registering destination streams ({len(registrations):,})...")
+            target.register_streams(registrations)
+        verified = skipped = 0
+        for stream, actual, valueless in run(enumerate(legacy_streams.items(), start=1), copy_stream):
+            verified += actual
+            skipped += valueless
+            if valueless:
+                with output_lock:
+                    report(f"Skipped {valueless} legacy rows with no value for {stream}.")
 
     report(f"Verified {verified} readings in {len(legacy_streams)} destination streams.")
     if skipped:
