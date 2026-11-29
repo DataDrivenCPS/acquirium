@@ -142,6 +142,11 @@ change in any release.
   read it. Requires the Escapement rolling-window release.
 
 ### Changed
+- **Breaking:** Timestamp text must be ISO 8601: a date, optionally a time
+  after `T` or a space, and optionally an offset. Text without an offset is
+  still UTC. Other forms that were inferred before, such as `2026/01/01` or
+  `01/02/2026`, are rejected. The client converts timestamps to nanoseconds
+  before sending, so an invalid one fails the call before any request.
 - Acquirium requires Escapement 0.2.0 and uses its catalog publication,
   snapshot pinning, module attachment, and grouped writes. The engine
   requires [layout 6 storage](docs/reference/server/storage-migrations.md).

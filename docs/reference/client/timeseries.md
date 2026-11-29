@@ -13,6 +13,7 @@ These methods insert values into streams. A stream must be registered with [`reg
 The three methods share these rules:
 
 - A stream holds one value per timestamp. Inserting a value at a timestamp that already has one overwrites it, so sending the same rows twice is safe.
+- A timestamp is a `datetime`, an integer of UTC nanoseconds, or an ISO 8601 date such as `2026-01-01`, optionally followed by `T` or a space and a time to minutes, seconds, or up to nine fractional digits, and optionally an offset such as `Z`, `+02:00` or `-0530`. Other text, such as `2026/01/01`, is rejected before any request is sent.
 - A timestamp without a time zone is taken as UTC.
 - A value is a number, a string or `None`. Numeric-looking strings become numbers in a numeric stream. Other text is preserved and available through `value_mode="text"` or `"coalesce"`. A text stream stores numbers as text.
 - A stream registered without a `value_kind` becomes numeric when it receives its first number. Booleans count as numbers and travel as `1.0` or `0.0` on numeric streams, and as `"True"` or `"False"` on text streams.

@@ -257,7 +257,7 @@ up to the graph. The Python client uses this endpoint for ordinary queries
 that create a `DataObject`.
 
 JSON values contain timestamp/value pairs. Integer timestamps are UTC nanoseconds;
-ISO datetime strings are also accepted. A timestamp without a time zone is interpreted as UTC. Values are numbers or text,
+strings must be an ISO 8601 date such as `2026-01-01`, optionally followed by `T` or a space and a time to minutes, seconds, or up to nine fractional digits, and optionally an offset such as `Z`, `+02:00` or `-0530`. A timestamp without an offset is interpreted as UTC. A request with any other string is rejected with HTTP 400 and nothing is written. Values are numbers or text,
 each stored as its stream's `value_kind` ([values](../../explanation/values.md));
 null, blank and non-finite values are dropped. Arrow timestamps must be timezone-aware. Duplicate keys keep the last
 row before submission to the engine; source/request IDs and normalized payloads identify

@@ -1526,6 +1526,12 @@ class AcquiriumClient:
             raise ValueError(f"replace names streams not in the insert: {sorted(replace - streams.keys())}")
         if not 0 < batch_rows <= MAX_REQUEST_ROWS:
             raise ValueError(f"batch_rows must be between 1 and {MAX_REQUEST_ROWS}")
+        from acquirium.core import times_ns
+        # Convert every timestamp to UTC nanoseconds before splitting, so an
+        # invalid one fails the call before any request is sent, and naive
+        # and aware datetimes never reach the server as differing text.
+        streams = {name: list(zip(times_ns(timestamp for timestamp, _ in rows), (value for _, value in rows)))
+                   for name, rows in streams.items()}
         chunks = list(_insert_chunks(streams, replace, size=batch_rows))
 
         def send(chunk, request_id, wait):

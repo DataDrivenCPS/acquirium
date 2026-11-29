@@ -11,7 +11,7 @@ import pyarrow as pa
 import pytest
 from escapement import Closed, Refused
 
-from acquirium.core import Core, SCHEMA, time_ns
+from acquirium.core import Core, SCHEMA, time_ns, times_ns
 from tests.epoch_helpers import plan, readings, value
 
 
@@ -382,3 +382,31 @@ def test_timestamp_inputs_assume_utc_and_preserve_nanoseconds():
     for timestamp in ("1677-09-21T00:12:43.145224191Z", "2262-04-11T23:47:16.854775808Z", "2500-01-01"):
         with pytest.raises(ValueError, match="signed UTC nanoseconds"):
             time_ns(timestamp)
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("2026-01-01 10:00", "2026-01-01T10:00:00Z"),
+    ("2026-01-01T10:00:05.25", "2026-01-01T10:00:05.25Z"),
+    ("2026-01-01T10:00z", "2026-01-01T10:00:00Z"),
+    ("2026-01-01 10:00:05+0200", "2026-01-01T08:00:05Z"),
+])
+def test_timestamp_text_accepts_iso_8601_variants(text, expected):
+    assert time_ns(text) == time_ns(datetime.fromisoformat(expected))
+
+
+@pytest.mark.parametrize("text", [
+    "2026/01/01", "01/02/2026 00:00:00", "2026-1-1", " 2026-01-01", "2026-01-01T10",
+    "2026-01-01Z", "2026-13-01", "2026-01-01T25:00", "2026-01-01T10:00:05.1234567891", "",
+])
+def test_timestamp_text_outside_iso_8601_is_rejected(text):
+    with pytest.raises(ValueError, match="invalid timestamp"):
+        time_ns(text)
+
+
+def test_batch_timestamps_are_each_valid_on_their_own():
+    # Mixed forms parse together, and one bad value rejects the whole batch.
+    mixed = ["2026-01-01", "2026-01-01 10:00", "2026-01-01T10:00:05.5-05:30", 7, None,
+             datetime(2026, 1, 1), datetime(2026, 1, 1, tzinfo=timezone.utc)]
+    assert times_ns(mixed) == [time_ns(value) for value in mixed]
+    with pytest.raises(ValueError, match="invalid timestamp '2026/01/02'"):
+        times_ns(["2026-01-01", "2026/01/02"])

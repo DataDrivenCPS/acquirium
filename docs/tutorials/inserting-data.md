@@ -73,7 +73,7 @@ acq.insert_timeseries("lab-import", "effluent-tds", rows)["rows_inserted"]
 2
 ```
 
-A timestamp is a text such as "2026-08-08 10:00", or a Python `datetime`.
+A timestamp is a Python `datetime`, or an ISO 8601 text such as "2026-08-08 10:00", "2026-08-08T10:00:05.25" or "2026-08-08T10:00Z".
 Timestamps without a timezone are taken as UTC.
 
 To insert into several streams at once, use `insert_timeseries_batch()` with a dictionary of `stream_name` to rows:
