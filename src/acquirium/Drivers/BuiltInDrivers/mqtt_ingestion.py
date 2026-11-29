@@ -27,6 +27,7 @@ from paho.mqtt.properties import Properties
 
 from acquirium.Drivers.Driver import DriverBufferFull, EventIngestDriver
 from acquirium.Storage.values import normalize_value_kind
+from acquirium.internals.atomic_file import sync_directory, write_atomic
 from acquirium.internals.internals_namespaces import (
     ACQUIRIUM_REF_NAME,
     ACQUIRIUM_VALUE_KIND,
@@ -180,16 +181,19 @@ class _Window:
 def _deployment_id(data_dir: Path) -> str:
     """Load the data directory's MQTT identity, creating it before any client connects."""
     path = data_dir / "drivers" / "mqtt-deployment.id"
-    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.parent.mkdir(parents=True)
+    except FileExistsError:
+        pass
+    else:
+        sync_directory(data_dir)
     # Drivers can start in different processes. Use one identity for all of
     # them, and replace the file only once its contents are complete.
     with FileLock(f"{path}.lock"):
         if path.exists():
             return path.read_text(encoding="ascii").strip()
         identity = uuid4().hex
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(identity, encoding="ascii")
-        temporary.replace(path)
+        write_atomic(path, identity.encode("ascii"))
         return identity
 
 
