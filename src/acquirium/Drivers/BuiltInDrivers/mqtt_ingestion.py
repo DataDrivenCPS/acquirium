@@ -10,14 +10,17 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from threading import Lock
 from typing import Any, Callable
+from uuid import uuid4
 import ast
 import hashlib
 import json
 import logging
 import time
 
+from filelock import FileLock
 import paho.mqtt.client as mqtt
 from paho.mqtt.packettypes import PacketTypes
 from paho.mqtt.properties import Properties
@@ -113,6 +116,22 @@ class _Window:
         return elapsed, (full / elapsed if elapsed > 0 else 0.0)
 
 
+def _deployment_id(data_dir: Path) -> str:
+    """Load the data directory's MQTT identity, creating it before any client connects."""
+    path = data_dir / "drivers" / "mqtt-deployment.id"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Drivers can start in different processes. Use one identity for all of
+    # them, and replace the file only once its contents are complete.
+    with FileLock(f"{path}.lock"):
+        if path.exists():
+            return path.read_text(encoding="ascii").strip()
+        identity = uuid4().hex
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(identity, encoding="ascii")
+        temporary.replace(path)
+        return identity
+
+
 class MQTTIngestDriver(EventIngestDriver):
     """Subscribes to MQTT topics declared in the knowledge graph and ingests
     samples via the standard Acquirium timeseries API.
@@ -142,6 +161,7 @@ class MQTTIngestDriver(EventIngestDriver):
         # it is acknowledged, which happens only once the server accepts it.
         self.qos: int = int(driver_cfg.get("mqtt_qos", 1))
         self.client_id: str | None = driver_cfg.get("mqtt_client_id")
+        self._deployment_id = _deployment_id(self.data_dir()) if not self.client_id else None
         # Unacknowledged messages the broker may send at once (MQTT 5 Receive
         # Maximum, at most 65535). Each round trip to the server acknowledges
         # up to this many, so it bounds throughput, and the client sets it, so
@@ -373,11 +393,10 @@ class MQTTIngestDriver(EventIngestDriver):
         return f"{broker}|{port}"
 
     def _session_id(self, client_key: str) -> str:
-        """A broker keeps one session per client ID, so the ID must be the same
-        on every start and differ from other drivers' on the same broker."""
+        """Return the same ID across starts, scoped to this deployment and broker."""
         if self.client_id:
             return str(self.client_id)
-        digest = hashlib.sha256(f"{self.source_id}|{client_key}".encode()).hexdigest()
+        digest = hashlib.sha256(f"{self._deployment_id}|{self.source_id}|{client_key}".encode()).hexdigest()
         return f"acquirium-{digest[:12]}"
 
     def _spec_key(self, spec: MQTTStreamSpec) -> str:

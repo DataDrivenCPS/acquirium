@@ -232,8 +232,13 @@ Subscribes to MQTT topics and inserts the messages. The topics are not listed in
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `source_id` | `str` | required | The `source_id` of the streams |
-| `mqtt_qos` | `int` | `0` | Quality-of-service level of the subscriptions |
+| `mqtt_qos` | `int` | `1` | Quality-of-service level of the subscriptions |
+| `mqtt_client_id` | `str` | Generated from the deployment, source, and broker | Explicit MQTT session identity |
 | `mqtt_value_kind` | `str` | `"text"` | Value kind of streams whose graph node does not state one: `"numeric"` or `"text"` |
+
+The generated client ID stays stable across restarts of the same data directory.
+When upgrading from a version that generated the ID from the source and broker
+alone, set `mqtt_client_id` to the previous ID to resume its queued deliveries.
 
 **Graph statements**
 
