@@ -54,16 +54,12 @@ replacement stages, units, and value kinds. For example, if a stream becomes
 numeric after publishing a text reading, a read at the earlier cataloged epoch
 still defaults to text.
 
-Epochs from before the first catalog can use the current graph for point links
-and value kinds. To read a known physical stream at one of those epochs, pass
-its stream URI with `view="stored"` and an explicit `value_mode`. Use `"text"`
-for text readings or `"coalesce"` to get every reading as text.
+The initial epoch has an empty catalog. Point links, units, replacement stages,
+and value kinds become available when their catalog publishes.
 
-On Escapement 0.1.3, Acquirium records each catalog's accepted request sequence
-in `stream-catalogs/history.sqlite3`. On restart it replays any interrupted
-catalog request under its original ID before serving reads. An open Arrow
-response keeps its epoch readable until it closes. A lazy `DataObject` can
-outlive the retention window, so materialize it while its epoch is available.
+An open Arrow response keeps its epoch readable until it closes. A lazy
+`DataObject` can outlive the retention window, so materialize it while its
+epoch is available.
 
 ## Apps
 

@@ -150,7 +150,7 @@ def test_graph_delivery_serializes_reads_and_lifecycle_writes(experiment_ledger,
                 reader.result(timeout=.1)
             with pytest.raises(TimeoutError):
                 transition.result(timeout=.1)
-            store.samples.write("site", sample_frame("urn:site:sensor", [(WHEN, 1.0)]))
+            store.samples.core.ingest("site", "sample", sample_frame("urn:site:sensor", [(WHEN, 1.0)]))
         finally:
             release.set()
         assert delivery.result(timeout=5)["metadata"] == {"scenario": "baseline"}

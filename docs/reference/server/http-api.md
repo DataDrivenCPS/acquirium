@@ -253,9 +253,8 @@ an explicit epoch, `/timeseries` captures the current one after waiting for
 `true`), and `stream_columns`, the SPARQL result columns containing stream
 URIs. It returns `query` with `columns` and `rows`, and `views` with `epoch`,
 `streams`, and `raw_units`. HTTP 409 means the published plan has yet to catch
-up to the graph. HTTP 404 means a cataloged semantic snapshot is unavailable.
-The Python client uses this endpoint for ordinary queries that create a
-`DataObject`.
+up to the graph. The Python client uses this endpoint for ordinary queries
+that create a `DataObject`.
 
 JSON values contain timestamp/value pairs. Integer timestamps are UTC nanoseconds;
 ISO datetime strings are also accepted. A timestamp without a time zone is interpreted as UTC. Values are numbers or text,
@@ -586,10 +585,9 @@ Acquirium validates the batch before admitting samples. The ledger commits
 observations, artifact ownership, and graph update intent together. Sample
 receipts may precede publication.
 
-With grouped writes, send `X-Acquirium-Recording-Id` to retry the recording
-under the same idempotency key. On Escapement 0.1.3, each recording can admit up
-to 10,000 distinct sample keys in one request. See
-[recording values](../experiments/recording.md) for the version-specific behavior.
+Send `X-Acquirium-Recording-Id` to retry the recording under the same
+idempotency key. The samples in the batch share one engine receipt and publish
+together. See [recording values](../experiments/recording.md).
 
 `POST /experiments/metadata/sync` takes `{}` and returns
 `{"ok": true, "unpublished": []}` after delivering the durable outbox and

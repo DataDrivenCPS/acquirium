@@ -14,11 +14,9 @@ from time import perf_counter
 from rdflib import Graph, Literal, RDF, URIRef
 from rdflib.namespace import NamespaceManager
 from acquirium.Storage.graph_store import OxigraphGraphStore
-import sys
-from escapement import Engine
 
 from acquirium.core import Core, IngestResult
-from acquirium.apps import MODULE_DIRECTORY, Apps, output_value_kind
+from acquirium.apps import MODULE_DIRECTORY, Apps
 from acquirium.Storage.graph_store import select_values
 from acquirium.Storage.graph_registry import DERIVED_SOURCE_PREFIX, METADATA_SOURCE_ID
 from acquirium.Storage.ledger import is_postgres, open_ledger
@@ -31,7 +29,7 @@ from acquirium.Experiments import ExperimentStore
 from acquirium.ExperimentSamples import EscapementSamples
 from acquirium.internals.qudt_units import QUDTUnitConverter
 from acquirium.Server.config import OntologySource
-from acquirium.Server.stream_catalog import CatalogHistory, StreamCatalogs
+from acquirium.Server.stream_catalog import StreamCatalogs
 from acquirium.internals.models import LogEntry, TimeIntervalModel, compute_stream_uri
 from acquirium.internals.internals_namespaces import *
 
@@ -161,11 +159,6 @@ class Manager:
             with phase("Opening the readings store and starting Escapement"):
                 artifacts = base / MODULE_DIRECTORY
                 artifacts.mkdir(exist_ok=True)
-                history_path = self._catalogs.directory / "history.sqlite3"
-                history = None
-                if not hasattr(Engine, "publish_catalog") or history_path.exists():
-                    self._catalogs.create_directory()
-                    history = CatalogHistory(history_path)
                 target = engine_path or base / "escapement-epoch.duckdb"
                 if is_postgres(target) and engine_schema is None:
                     options = parse_qs(urlsplit(str(target)).query).get("options", ())
@@ -178,9 +171,6 @@ class Manager:
                     epoch_requests=epoch_requests,
                     max_pending=max_pending_requests,
                     history_epochs=history_epochs,
-                    catalog_history=history,
-                    module_paths=(sys.path if hasattr(Engine, "activate_modules") and history is None
-                                  else [*sys.path, str(artifacts.resolve())]),
                 )
             # App deployment and experiment metadata delivery share one lock:
             # delivery may reconcile apps, while deployment may edit metadata.
@@ -373,18 +363,12 @@ class Manager:
         self._refs_revision = revision
         return len(stream_refs)
 
-    def _published_catalog(self, snapshot):
-        """The immutable catalog selected by an epoch, if the epoch has one."""
-        revision = self.core.catalog_revision(snapshot)
-        return self._catalogs.load(revision) if revision is not None else None
-
     def _catalog_candidate(self, plan, *, inferred=()):
         """Capture raw registrations and the candidate plan's derived points."""
         from acquirium.replacements import resolve, units
 
         self._current_refs()
-        previous = self._published_catalog(self.core.engine.snapshot())
-        old_kinds = previous["kinds"] if previous else {}
+        old_kinds = self._catalogs.at(self.core.engine.snapshot())["kinds"]
         kinds = {
             ref: ("numeric" if (
                 ref in inferred or (attrs["value_kind"] == UNDECLARED_VALUE_KIND
@@ -663,7 +647,6 @@ class Manager:
     # App changes write derived stream metadata to the graph, which the next
     # _current_refs() call picks up.
     def recover_apps(self) -> None:
-        self.core.recover_catalog()
         self.apps.recover()
         try:
             self.experiments.recover_recordings()
@@ -700,30 +683,27 @@ class Manager:
             self._sync_stream_refs_from_graph()
 
     def resolve_storage_keys(self, uris, *, view="current", epoch=None):
-        """Resolve points and stream references against one published plan."""
+        """Resolve points and stream references against one published catalog."""
         with self.core.pinned_snapshot(epoch) as snapshot:
-            return self._resolve_at(uris, view, snapshot, self._published_catalog(snapshot))
+            return self._resolve_at(uris, view, self._catalogs.at(snapshot))
 
-    def _resolve_at(self, uris, view, snapshot, catalog):
-        """Resolve keys with the catalog and data epoch acquired by the caller."""
-        from acquirium.replacements import resolve
+    @staticmethod
+    def _resolve_at(uris, view, catalog):
+        """Resolve each point and replacement chain using the caller's catalog."""
+        from acquirium.replacements import VIEWS
 
-        if catalog is None:
-            self._current_refs()
-        points = self._point_refs if catalog is None else catalog["points"]
+        if view not in VIEWS:
+            raise ValueError("view must be 'current', 'raw', or 'stored'")
+        points = catalog["points"]
+        replacements = {} if view == "stored" else catalog[view]
         result = {}
         for uri in uris:
             refs = points.get(uri, (uri,))
             if len(refs) != 1:
                 raise ValueError(f"point {uri!r} has multiple references; select an explicit stream_uri")
-            result[uri] = next(iter(refs))
-        if catalog is not None and view in ("current", "raw"):
-            return {uri: catalog[view].get(ref, ref) for uri, ref in result.items()}
-        if view == "stored":
-            return result
-        plan = self.apps.plan_at(snapshot.epoch)
-        resolved = resolve(plan, result.values(), view=view)
-        return {uri: resolved[ref] for uri, ref in result.items()}
+            ref = next(iter(refs))
+            result[uri] = replacements.get(ref, ref)
+        return result
 
     def timeseries_batch(self, uri, start=None, end=None, limit=None, order="asc",
                          batch_size=10_000, value_mode="default", epoch=None, after=None,
@@ -735,13 +715,11 @@ class Manager:
                 raise ValueError("epoch precedes the after receipt")
         def pinned_batches():
             with self.core.pinned_snapshot(epoch) as snapshot:
-                catalog = self._published_catalog(snapshot)
-                stream = self._resolve_at([uri], view, snapshot, catalog)[uri]
+                catalog = self._catalogs.at(snapshot)
+                stream = self._resolve_at([uri], view, catalog)[uri]
                 mode = normalize_value_mode(value_mode)
                 if mode == "default":
-                    kind = (catalog["kinds"].get(stream, "numeric") if catalog is not None
-                            else self._reading_value_kind(stream, snapshot.epoch))
-                    mode = normalize_value_kind(kind)
+                    mode = normalize_value_kind(catalog["kinds"].get(stream, "numeric"))
                 batches = self.core.batches(stream, start=start, end=end, limit=limit, order=order,
                                             batch_size=batch_size, snapshot=snapshot, mode=mode)
                 # Resolve and validate before HTTP sends its headers. The
@@ -753,44 +731,13 @@ class Manager:
         next(batches)
         return batches
 
-    def _reading_value_kind(self, stream: str, epoch: int) -> str:
-        """Recover a removed output's kind from the plan at the read epoch."""
-        from acquirium.replacements import resolve
-
-        if stream in self._stream_refs:
-            return self._stream_refs[stream]["value_kind"]
-        plan = self.apps.plan_at(epoch)
-        kind = output_value_kind(plan, stream)
-        if kind is not None:
-            return kind
-        # Removed replacement stages can inherit the kind from the raw stream.
-        raw = resolve(plan, [stream], view="raw")[stream]
-        if raw != stream:
-            if raw in self._stream_refs:
-                return self._stream_refs[raw]["value_kind"]
-            return output_value_kind(plan, raw) or "numeric"
-        return "numeric"
-
     def stream_views(self, uris, *, epoch=None):
         """Pin an epoch and resolve each stream's views at that snapshot."""
-        from acquirium.replacements import resolve, units
-
         if epoch is None:
             snapshot, _ = self.engine_snapshot()
             epoch = snapshot.epoch
         with self.core.pinned_snapshot(epoch) as snapshot:
-            catalog = self._published_catalog(snapshot)
-            if catalog is not None:
-                return self._catalog_stream_views(uris, snapshot, catalog)
-            plan = snapshot.plan()
-            heads = resolve(plan, uris, view="current")
-            bases = resolve(plan, uris, view="raw")
-            stage_units = units(plan)
-        streams = {
-            uri: {"current": heads[uri], "raw": bases[uri], "unit": stage_units.get(heads[uri])}
-            for uri in uris
-        }
-        return {"epoch": snapshot.epoch, "streams": streams}
+            return self._catalog_stream_views(uris, snapshot, self._catalogs.at(snapshot))
 
     @staticmethod
     def _catalog_stream_views(uris, snapshot, catalog):
@@ -812,9 +759,7 @@ class Manager:
         with self.graph_store.current_query_view() as revision, self.core.pinned_snapshot() as snapshot:
             if not self.apps.reflects_revision(revision):
                 return {"plan_current": False}
-            catalog = self._published_catalog(snapshot)
-            if catalog is None:
-                return None
+            catalog = self._catalogs.at(snapshot)
             result = self.graph_store.sparql_query(
                 query, include_dependencies=include_dependencies, wait_for_fresh=True,
             )
@@ -840,7 +785,7 @@ class Manager:
     def timeseries_info_batch(self, uris, *, view="current", epoch=None):
         """Resolve and count streams at the requested epoch or the latest snapshot."""
         with self.core.pinned_snapshot(epoch) as snapshot:
-            keys = self._resolve_at(uris, view, snapshot, self._published_catalog(snapshot))
+            keys = self._resolve_at(uris, view, self._catalogs.at(snapshot))
             info = self.core.info(set(keys.values()), snapshot=snapshot)
             return {uri: info[key] for uri, key in keys.items()}
 

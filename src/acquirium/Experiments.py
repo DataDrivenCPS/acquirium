@@ -330,10 +330,8 @@ class ExperimentStore:
             yield
 
     def record_batch(self, run_id: str, entries: list[dict], *, recording_id=None) -> list[dict]:
-        """Record a batch in order, replaying a stable recording ID when supported."""
+        """Record a batch in order, replaying the result for a stable recording ID."""
         with self._holding_run(run_id):
-            if not self.store.samples.supports_groups:
-                return self._write_recording(run_id, self._prepare_recording(run_id, entries))
             recording_id = uuid4().hex if recording_id is None else recording_id
             if not isinstance(recording_id, str) or not 1 <= len(recording_id) <= 200:
                 raise ValueError("recording_id must contain between 1 and 200 characters")
@@ -388,8 +386,6 @@ class ExperimentStore:
 
     def recover_recordings(self, run_id=None):
         """Resume admitted or ambiguous recordings and outstanding acknowledgments."""
-        if not self.store.samples.supports_groups:
-            return
         where = " AND run_id=?" if run_id is not None else ""
         with self.store._own_conn() as conn:
             pending = self._execute(conn, "SELECT run_id, recording_id, entries, group_sequence "
@@ -501,7 +497,7 @@ class ExperimentStore:
         batch.frame = pl.concat(frames) if frames else None
         return batch
 
-    def _write_recording(self, run_id, batch, *, recording_id=None):
+    def _write_recording(self, run_id, batch, *, recording_id):
         """Write samples, then commit the observations that point at them.
 
         1. Reserve the recording's streams in `experiment_streams`, so a run's
@@ -512,9 +508,9 @@ class ExperimentStore:
 
         Each time-series observation stores the sequence Escapement had
         accepted by step 2, which covers its samples and everything written
-        before it; readers wait for that sequence. With grouped writes, the
-        durable recording intent lets recovery repeat admission under the
-        same identity and finish the ledger transaction.
+        before it. Readers wait for that sequence. The durable recording
+        intent lets recovery repeat admission under the same identity and
+        finish the ledger transaction.
         """
         if batch.frame is not None:
             with self.store._lock, self.store._write_conn() as conn:
@@ -525,7 +521,7 @@ class ExperimentStore:
         if series:
             # A batch of references writes nothing and only notes the sequence.
             source = f"experiment/{run_id}"
-            if recording_id is not None and batch.frame is not None:
+            if batch.frame is not None:
                 try:
                     accepted = group_sequence = self.store.samples.write_group(source, recording_id, batch.frame)
                 except (Capacity, Refused):
@@ -536,7 +532,7 @@ class ExperimentStore:
                                       [run_id, recording_id])
                     raise
             else:
-                accepted = self.store.samples.write(source, batch.frame)
+                accepted = self.store.samples.accepted()
             for item in series:
                 item.accepted = accepted
         results = []
@@ -558,10 +554,9 @@ class ExperimentStore:
                 results.append(receipt)
             for update in batch.updates:
                 self.metadata.enqueue(conn, update)
-            if recording_id is not None:
-                self._execute(conn, "UPDATE experiment_recordings SET entries=NULL, receipts=?, group_sequence=? "
-                              "WHERE run_id=? AND recording_id=?",
-                              [_json(results), group_sequence, run_id, recording_id])
+            self._execute(conn, "UPDATE experiment_recordings SET entries=NULL, receipts=?, group_sequence=? "
+                          "WHERE run_id=? AND recording_id=?",
+                          [_json(results), group_sequence, run_id, recording_id])
         if group_sequence is not None:
             self._acknowledge_recording(run_id, recording_id, group_sequence)
         return results

@@ -2,12 +2,13 @@
 title: Storage upgrades and backups
 ---
 
-For this pre-1.0 rollout, start Acquirium with **fresh Escapement storage**.
-Use a new data directory and new database locations. Keep the old
-installation and its stores for historical access.
-
 (move-to-escapement)=
 ## Start with fresh storage
+
+Escapement 0.2.0 uses layout 6. Use fresh storage when moving from
+Escapement 0.1.3 (layout 5), 0.1.2 (layout 4), or a pre-Escapement backend.
+Keep the old installation and stores for access to historical epochs and
+experiment runs.
 
 For a new installation, begin at step 2.
 
@@ -130,7 +131,7 @@ backup_dir=$(mktemp -d "$backup_root/acquirium-backup.XXXXXX") &&
 ```
 
 This copies the default graph and DuckDB databases along with saved app
-functions, the stream catalogs and their receipt journal, and driver state.
+functions, stream catalogs, and driver state.
 Keep `stream-catalogs/` with its matching engine database even when the
 database is external or uses PostgreSQL. The `-L` option copies the targets
 of symbolic links. For any of the following paths configured outside

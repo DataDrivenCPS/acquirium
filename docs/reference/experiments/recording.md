@@ -5,16 +5,14 @@ title: Recording values
 Values are recorded through the variables of a study and go to the study's active run. Each call adds one observation to the run. Earlier observations are never changed. This page covers `record()`, the kind-specific methods behind it, and assignment through `run.output`.
 
 The lower-level `AcquiriumClient.record_experiment_batch(..., recording_id=...)`
-accepts a stable identifier for retries. With grouped writes available,
-retrying the same ID and payload returns the original observations. A
-different payload under that ID is refused. The samples in the batch share
-one engine receipt and publish together. Keep the ID when retrying after a
-network interruption.
+accepts a stable identifier for retries. Retrying the same ID and payload
+returns the original observations. A different payload under that ID is
+refused. The samples in the batch share one engine receipt and publish
+together. Keep the ID when retrying after a network interruption.
 
-On Escapement 0.1.3, a recording can write at most 10,000 distinct sample keys
-across all entries in its batch. Acquirium rejects an oversized recording
-before admitting any samples. Retry deduplication for the recording ID
-requires grouped writes.
+A recording can write up to 100,000 distinct sample keys, subject to the
+engine's request size limit. The engine rejects an oversized group before
+admitting any samples.
 
 | Item | Description |
 |---|---|

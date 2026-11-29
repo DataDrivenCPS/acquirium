@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 from rdflib import URIRef
 
 import pytest
@@ -21,21 +19,9 @@ class _StubGraphStore:
         return {"rows": self._rows}
 
 
-class _StubEngine:
-    """An engine with no published plan, so references have no replacements."""
-
-    def snapshot(self):
-        return SimpleNamespace(plan=None)
-
-    def plan_at(self, epoch):
-        return None
-
-
 def _bare_manager(rows):
     manager = Manager.__new__(Manager)
     manager.graph_store = _StubGraphStore(rows)
-    manager.core = SimpleNamespace(engine=_StubEngine())
-    manager.apps = SimpleNamespace(plan_at=lambda epoch=None: {"instances": []})
     return manager
 
 
@@ -45,7 +31,7 @@ def test_sync_stream_refs_accepts_canonical_reference_uri():
     stream_name = "cpu_percent"
     stream_uri = compute_stream_uri(source_id, stream_name)
 
-    mgr = _bare_manager([(property_uri, stream_uri, source_id, stream_name, "numeric")])
+    mgr = _bare_manager([(property_uri, stream_uri, source_id, stream_name, "numeric", None, None)])
 
     count = mgr._sync_stream_refs_from_graph()
 
@@ -59,7 +45,7 @@ def test_sync_stream_refs_accepts_standalone_reference_without_property_uri():
     stream_name = "cpu_percent"
     stream_uri = compute_stream_uri(source_id, stream_name)
 
-    mgr = _bare_manager([(None, stream_uri, source_id, stream_name, None)])
+    mgr = _bare_manager([(None, stream_uri, source_id, stream_name, None, None, None)])
 
     count = mgr._sync_stream_refs_from_graph()
 
@@ -74,21 +60,24 @@ def test_sync_stream_refs_rejects_noncanonical_reference_uri():
     stream_name = "cpu_percent"
     bad_stream_uri = URIRef("urn:acquirium#not-the-canonical-stream-uri")
 
-    mgr = _bare_manager([(property_uri, bad_stream_uri, source_id, stream_name, "numeric")])
+    mgr = _bare_manager([(property_uri, bad_stream_uri, source_id, stream_name, "numeric", None, None)])
 
     with pytest.raises(ValueError, match="Managed reference URI mismatch"):
         mgr._sync_stream_refs_from_graph()
 
 
-def test_reads_resync_references_after_a_graph_change():
+def test_reference_lookup_resyncs_after_a_graph_change():
     property_uri = "urn:test:point"
     old_ref, new_ref = compute_stream_uri("demo", "old"), compute_stream_uri("demo", "new")
-    mgr = _bare_manager([(property_uri, old_ref, "demo", "old", None)])
+    mgr = _bare_manager([(property_uri, old_ref, "demo", "old", None, None, None)])
     mgr._refs_revision = -1
-    assert mgr.resolve_storage_keys([property_uri]) == {property_uri: str(old_ref)}
+    mgr._current_refs()
+    assert mgr._point_refs == {property_uri: {str(old_ref)}}
 
     # The point now names another stream, in a newer graph revision.
-    mgr.graph_store._rows = [(property_uri, new_ref, "demo", "new", None)]
-    assert mgr.resolve_storage_keys([property_uri]) == {property_uri: str(old_ref)}
+    mgr.graph_store._rows = [(property_uri, new_ref, "demo", "new", None, None, None)]
+    mgr._current_refs()
+    assert mgr._point_refs == {property_uri: {str(old_ref)}}
     mgr.graph_store.graph_status = lambda: {"source_version": 2}
-    assert mgr.resolve_storage_keys([property_uri]) == {property_uri: str(new_ref)}
+    mgr._current_refs()
+    assert mgr._point_refs == {property_uri: {str(new_ref)}}

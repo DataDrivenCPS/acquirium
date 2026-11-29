@@ -59,7 +59,7 @@ Everything the server stores is in one folder, `.acquirium` by default:
   .ontoenv/            the catalog of the loaded ontologies
   escapement-epoch.duckdb  the time-series engine store
   experiments.duckdb     the experiment and logbook ledger
-  stream-catalogs/     stream metadata revisions and the 0.1.3 receipt journal
+  stream-catalogs/     stream metadata revisions
   app-functions/       saved Python calculation and helper source
   drivers/             the state files of the drivers
   embedding_cache/     the embeddings of the text matcher
@@ -137,7 +137,7 @@ The server does these in order:
 
 - It opens the graph, engine, and experiment ledger. On a new data directory it loads the bundled ontologies into the graph.
 - It builds the indexes of the text matcher.
-- It rebuilds the stream lookup from the graph, recovers any interrupted catalog publication, and adopts the engine's published app plan.
+- It rebuilds the stream lookup from the graph and adopts the engine's published app plan.
 - It starts answering requests.
 - It starts the drivers of `acquirium.toml`, and then deploys the apps of `acquirium.toml`.
 

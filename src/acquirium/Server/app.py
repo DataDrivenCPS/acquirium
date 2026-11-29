@@ -999,8 +999,6 @@ def sparql_snapshot(req: SemanticSnapshotRequest):
     result = app.state.manager.sparql_snapshot(
         req.query, req.include_dependencies, set(req.stream_columns),
     )
-    if result is None:
-        raise HTTPException(status_code=404, detail="semantic snapshots are unavailable")
     if result.get("plan_current") is False:
         raise HTTPException(status_code=409, detail="the published plan is behind the metadata graph")
     return result

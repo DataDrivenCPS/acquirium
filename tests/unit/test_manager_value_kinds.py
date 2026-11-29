@@ -69,6 +69,7 @@ def test_historical_reads_keep_the_catalog_that_published_their_samples(tmp_path
                 for value in batch.column("value").to_pylist()]
 
     with closing(Manager(data_dir=tmp_path, exact_only=True)) as manager:
+        empty_epoch = manager.core.engine.snapshot().epoch
         manager.recover_apps()
         register(manager, "first")
         before = manager.core.wait(manager.insert_timeseries(
@@ -86,6 +87,7 @@ def test_historical_reads_keep_the_catalog_that_published_their_samples(tmp_path
         assert selection["views"]["epoch"] >= inferred
 
         register(manager, "second")
+        assert manager.resolve_storage_keys([point], epoch=empty_epoch) == {point: point}
         assert manager.resolve_storage_keys([point], epoch=before) == {point: reference}
         with pytest.raises(ValueError, match="multiple references"):
             manager.resolve_storage_keys([point])

@@ -424,8 +424,7 @@ def test_python_apps_isolate_captured_helpers_and_can_redeploy_stale_runtime(tmp
         snapshot = write(manager, 1000, 10)
         assert (output(snapshot, "left", 1000), output(snapshot, "right", 1000)) == (20., 30.)
         del snapshot
-        if hasattr(manager.core.engine, "activate_modules"):
-            assert not list((data / "app-functions").glob("aq_app_*.py"))
+        assert not list((data / "app-functions").glob("aq_app_*.py"))
 
     # Changing a source on disk and restarting still uses each captured helper.
     helpers["left"].write_text("GAIN = 4\n")

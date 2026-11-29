@@ -9,6 +9,10 @@ streams current. Data lives in a local DuckDB file or PostgreSQL.
 
 ## Development setup
 
+Until Escapement 0.2.0 is on PyPI, the lockfile uses the local `escapement/`
+checkout. Place the matching Escapement 0.2.0 source at that path. Building
+Escapement from source requires a Rust toolchain.
+
 ```sh
 uv sync --locked --extra mqtt
 uv run acquirium server --config acquirium.toml

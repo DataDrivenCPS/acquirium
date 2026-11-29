@@ -1,19 +1,16 @@
 """One embedded Escapement owner and Arrow transport helpers.
 
-Durable readings and execution live in Escapement. Older engines use a
-caller-supplied receipt journal for catalog revisions.
+Durable readings, catalog publication, and execution live in Escapement.
 """
 
 from __future__ import annotations
 
-from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import json
 import logging
 from pathlib import Path
-from threading import Condition, Event, Lock, Thread
+from threading import Condition, Event, Thread
 
 import polars as pl
 import pyarrow as pa
@@ -141,14 +138,10 @@ def _iso(value):
 class Core:
     """Acquirium's Arrow transport for Escapement."""
 
-    def __init__(self, path: str | Path, *, history_epochs: int | None = None,
-                 catalog_history=None, **settings):
+    def __init__(self, path: str | Path, *, history_epochs: int | None = None, **settings):
         if history_epochs is not None and (type(history_epochs) is not int or history_epochs < 1):
             raise ValueError("history_epochs must be a positive integer")
         self.engine = Engine.open(path, **settings)
-        self._catalog_history = catalog_history
-        self._native_catalog = hasattr(self.engine, "publish_catalog")
-        self._catalog_exclusive = False
         self._stopping = None
         self._stop_failure = []
         self.pending_at_close = 0
@@ -158,9 +151,6 @@ class Core:
         self._submitting = 0
         self._closing = False
         self._retention_stop = Event()
-        self._native_snapshot = getattr(self.engine, "pinned_snapshot", None)
-        self._snapshot_lock = Lock()
-        self._snapshot_pins: Counter[int] = Counter()
         self._retention_thread = None
         if history_epochs is not None:
             self._retention_thread = Thread(
@@ -172,13 +162,10 @@ class Core:
         """Advance retention while preserving the oldest pinned snapshot."""
         while not self._retention_stop.wait(1):
             try:
-                with self._snapshot_lock:
-                    status = self.engine.status()
-                    before = status["published"] - history_epochs + 1
-                    if self._snapshot_pins:
-                        before = min(before, min(self._snapshot_pins))
-                    if before > status["retention"]:
-                        self.engine.prune(before)
+                status = self.engine.status()
+                before = status["published"] - history_epochs + 1
+                if before > status["retention"]:
+                    self.engine.prune(before)
             except Closed:
                 return
             except EscapementError:
@@ -187,20 +174,7 @@ class Core:
     @contextmanager
     def pinned_snapshot(self, epoch=None):
         """Keep a published epoch readable throughout a handler's work."""
-        if self._native_snapshot is not None:
-            yield self._native_snapshot(epoch)
-            return
-        with self._snapshot_lock:
-            snapshot = self.engine.snapshot(epoch)
-            epoch = snapshot.epoch
-            self._snapshot_pins[epoch] += 1
-        try:
-            yield snapshot
-        finally:
-            with self._snapshot_lock:
-                self._snapshot_pins[epoch] -= 1
-                if not self._snapshot_pins[epoch]:
-                    del self._snapshot_pins[epoch]
+        yield self.engine.pinned_snapshot(epoch)
 
     def ingest(self, source: str, request_id: str, frame: pl.DataFrame, *, replace=(),
                catalog_revision=None) -> IngestResult:
@@ -266,86 +240,32 @@ class Core:
             pl.col("stream_uri").alias("stream"), pl.col("ts").alias("time"), "number", "text"
         ).to_arrow()
         deletes = [(stream, None, None) for stream in replace]
-        if catalog_revision is not None and not self._native_catalog:
-            buffer = pa.BufferOutputStream()
-            with pa.ipc.new_stream(buffer, payload.schema) as writer:
-                writer.write_table(payload)
-            request = "write", source, request_id, buffer.getvalue().to_pybytes(), json.dumps(deletes)
-            receipt = self._submit(lambda: self._catalog_history.admit(
-                catalog_revision, request, self._replay_catalog,
-            ), catalog=True)
-        else:
-            options = {"catalog_revision": catalog_revision} if catalog_revision is not None else {}
-            receipt = self._submit(lambda: self.engine.write(
-                source, request_id, payload, deletes=deletes, **options,
-            ))
+        receipt = self._submit(lambda: self.engine.write(
+            source, request_id, payload, deletes=deletes, catalog_revision=catalog_revision,
+        ))
         return IngestResult(receipt, count)
 
-    def _submit(self, submit, *, catalog=False):
-        """Order close and compatibility catalog cuts against running submissions."""
+    def _submit(self, submit):
+        """Keep close from overtaking a running submission."""
         with self._state:
-            self._state.wait_for(lambda: self._closing or not self._catalog_exclusive)
             if self._closing:
                 raise Closed("engine is closed")
-            history = self._catalog_history
-            exclusive = catalog or (history is not None and history.pending)
-            self._catalog_exclusive = exclusive
             self._submitting += 1
-            if exclusive:
-                # Later user admissions could otherwise evict the request's
-                # native retry identity before an ambiguous cut is recovered.
-                self._state.wait_for(lambda: self._submitting == 1)
         try:
-            if exclusive and history.pending:
-                history.recover(self._replay_catalog)
             return submit()
         finally:
             with self._state:
                 self._submitting -= 1
-                if exclusive:
-                    self._catalog_exclusive = False
-                if not self._submitting or self._catalog_exclusive:
+                if not self._submitting:
                     self._state.notify_all()
 
     def activate(self, request_id: str, plan, *, modules=()):
-        if modules:
-            return self._submit(lambda: self.engine.activate_modules(request_id, plan, modules))
-        return self._submit(lambda: self.engine.activate(request_id, plan))
+        """Admit activation of a complete plan and any supplied modules."""
+        return self._submit(lambda: self.engine.activate_modules(request_id, plan, modules))
 
     def publish_catalog(self, request_id: str, revision: str, plan=None, *, modules=()):
         """Admit a durable semantic revision with the optional plan it prepared."""
-        if self._native_catalog:
-            options = {"modules": modules} if modules else {}
-            return self._submit(lambda: self.engine.publish_catalog(request_id, revision, plan, **options))
-
-        def admit():
-            # A same-plan activation gives a metadata-only cut a receipt
-            # without adding a private reading to the public change feed.
-            payload = json.dumps(self.engine.snapshot().plan() if plan is None else plan).encode()
-            request = "activate", None, request_id, payload, None
-            return self._catalog_history.admit(revision, request, self._replay_catalog)
-
-        return self._submit(admit, catalog=True)
-
-    def _replay_catalog(self, operation, source, request_id, payload, deletes):
-        """Replay compatibility catalog requests with their original typed payload."""
-        if operation == "activate":
-            return self.engine.activate(request_id, json.loads(payload))
-        with pa.ipc.open_stream(payload) as reader:
-            ranges = [tuple(item) for item in json.loads(deletes)]
-            return self.engine.write(source, request_id, reader.read_all(), deletes=ranges)
-
-    def recover_catalog(self):
-        """Resolve a receipt lost during an interrupted compatibility publication."""
-        if self._catalog_history is not None and self._catalog_history.pending:
-            self._submit(lambda: None, catalog=True)
-
-    def catalog_revision(self, snapshot):
-        """Select the native or compatibility revision at this published epoch."""
-        revision = snapshot.catalog_revision if self._native_catalog else None
-        if revision is None and self._catalog_history is not None:
-            revision = self._catalog_history.revision_at(snapshot.applied)
-        return revision
+        return self._submit(lambda: self.engine.publish_catalog(request_id, revision, plan, modules=modules))
 
     def write_group(self, source: str, request_id: str, rows):
         """Admit an already-normalized Arrow recording as one inbox request."""

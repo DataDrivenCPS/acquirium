@@ -15,7 +15,6 @@ import pytest
 from acquirium.ExperimentSamples import sample_frame
 from acquirium.Experiments import ExperimentStore
 from acquirium.Storage.metadata_outbox import execute
-from acquirium.internals.models import MAX_REQUEST_ROWS
 from tests.epoch_helpers import all_readings
 
 WHEN = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -222,8 +221,7 @@ def test_runs_record_without_waiting_on_each_other(ledger, monkeypatch):
     level = ledger.declare(study["template_id"], "level", "output", "timeseries", {})
     first, second = (ledger.start(study["template_id"], {})["run_id"] for _ in range(2))
     samples = ledger.store.samples
-    method = "write_group" if samples.supports_groups else "write"
-    write, other = getattr(samples, method), []
+    write, other = samples.write_group, []
 
     def record_other_meanwhile(source, *args):
         # The first run is mid-recording; the second records and finishes.
@@ -236,7 +234,7 @@ def test_runs_record_without_waiting_on_each_other(ledger, monkeypatch):
             other[0].join(5)
             assert not other[0].is_alive()
         return write(source, *args)
-    monkeypatch.setattr(samples, method, record_other_meanwhile)
+    monkeypatch.setattr(samples, "write_group", record_other_meanwhile)
     ledger.record_batch(first, [dict(form="samples", variable_id=level["variable_id"], samples=[[WHEN.isoformat(), 1.0]])])
     assert len(ledger.observations(study["template_id"])) == 2
 
@@ -246,8 +244,7 @@ def test_finishing_a_run_waits_for_a_recording_in_progress(ledger, monkeypatch):
     level = ledger.declare(study["template_id"], "level", "output", "timeseries", {})
     run = ledger.start(study["template_id"], {})["run_id"]
     samples = ledger.store.samples
-    method = "write_group" if samples.supports_groups else "write"
-    write, finishing = getattr(samples, method), []
+    write, finishing = samples.write_group, []
 
     def finish_meanwhile(source, *args):
         # The streams are reserved; a finish now must wait for the commit.
@@ -256,40 +253,32 @@ def test_finishing_a_run_waits_for_a_recording_in_progress(ledger, monkeypatch):
         finishing[0].join(0.2)
         assert finishing[0].is_alive()
         return write(source, *args)
-    monkeypatch.setattr(samples, method, finish_meanwhile)
+    monkeypatch.setattr(samples, "write_group", finish_meanwhile)
     ledger.record_batch(run, [dict(form="samples", variable_id=level["variable_id"], samples=[[WHEN.isoformat(), 1.0]])])
     finishing[0].join()
     assert [item["variable"] for item in ledger.observations(study["template_id"])] == ["level"]
     assert ledger.runs(study["template_id"])[0]["status"] == "succeeded"
 
 
-def test_recording_without_groups_rejects_oversized_batch_before_admission(ledger, monkeypatch):
+def test_oversized_recording_is_refused_before_admission(ledger):
+    from escapement import Refused
+
     samples = ledger.store.samples
-    monkeypatch.setattr(type(samples), "supports_groups", False)
     study = ledger.define("recording request limit")["template_id"]
     level = ledger.declare(study, "level", "output", "timeseries", {})["variable_id"]
     run = ledger.start(study, {})["run_id"]
-    rows = [(WHEN + timedelta(microseconds=i), float(i)) for i in range(MAX_REQUEST_ROWS + 1)]
-    accepted = samples.core.engine.status()["accepted"]
+    rows = [(WHEN + timedelta(microseconds=i), float(i)) for i in range(100_001)]
+    accepted = samples.accepted()
 
-    with pytest.raises(ValueError, match=f"at most {MAX_REQUEST_ROWS:,} rows"):
+    with pytest.raises(Refused):
         ledger.record_batch(run, [{"form": "samples", "variable_id": level, "samples": rows}])
 
-    assert samples.core.engine.status()["accepted"] == accepted
-    assert samples.settled().extent() == []
+    assert samples.accepted() == accepted
     assert ledger.observations(study) == []
-
-    # Repeated keys count once, so this batch fits in one request.
-    rows[-1] = rows[0][0], -1.0
-    [receipt] = ledger.record_batch(run, [{"form": "samples", "variable_id": level, "samples": rows}])
-    assert receipt["accepted"] == accepted + 1
-    assert samples.settled().extent()[0]["count"] == MAX_REQUEST_ROWS
+    assert _count(ledger.store, "experiment_recordings") == 0
 
 
-def test_missing_artifact_reference_does_not_leave_a_recording_intent(ledger, monkeypatch):
-    # Artifact-only recordings can exercise the grouped ledger path without
-    # calling the engine's optional grouped sample API.
-    monkeypatch.setattr(type(ledger.store.samples), "supports_groups", True)
+def test_missing_artifact_reference_does_not_leave_a_recording_intent(ledger):
     study = ledger.define("referenced file")["template_id"]
     report = ledger.declare(study, "report", "output", "file", {})["variable_id"]
     run = ledger.start(study, {})["run_id"]
@@ -310,7 +299,6 @@ def test_missing_artifact_reference_does_not_leave_a_recording_intent(ledger, mo
 
 
 def test_artifact_stays_available_until_a_pending_recording_finishes(ledger, monkeypatch):
-    monkeypatch.setattr(type(ledger.store.samples), "supports_groups", True)
     study = ledger.define("shared file")["template_id"]
     report = ledger.declare(study, "report", "output", "file", {})["variable_id"]
     source, target = (ledger.start(study, {})["run_id"] for _ in range(2))
@@ -342,8 +330,6 @@ def test_grouped_recording_recovers_after_its_samples_are_accepted(ledger, monke
     from escapement import Capacity, Refused
 
     samples = ledger.store.samples
-    if not samples.supports_groups:
-        pytest.skip("needs native write groups")
     study = ledger.define("recoverable recording")["template_id"]
     level = ledger.declare(study, "level", "output", "timeseries", {})["variable_id"]
     cost = ledger.declare(study, "cost", "output", "scalar", {})["variable_id"]

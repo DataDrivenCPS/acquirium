@@ -28,11 +28,6 @@ class EscapementSamples:
         self.core = core
         self.timeout = timeout
 
-    @property
-    def supports_groups(self) -> bool:
-        """Whether this Escapement can admit and acknowledge one whole recording."""
-        return hasattr(self.core.engine, "write_group")
-
     def write_group(self, source: str, recording_id: str, frame: pl.DataFrame) -> int:
         """Admit every normalized sample under one recoverable request identity."""
         rows = (
@@ -48,17 +43,9 @@ class EscapementSamples:
         """Release a group identity after the ledger commits its final result."""
         self.core.engine.acknowledge_group(source, recording_id, Receipt(sequence))
 
-    def write(self, source: str, frame: pl.DataFrame | None) -> int:
-        """Admit all samples in one request and return its sequence.
-
-        The core rejects a frame exceeding the request limit before sending
-        any samples. With no samples, return the current accepted sequence.
-        """
-        if frame is None or frame.is_empty():
-            return self.core.engine.status()["accepted"]
-        # The request limit applies to distinct reading keys.
-        frame = frame.unique(subset=["stream_uri", "ts"], keep="last", maintain_order=True)
-        return self.core.ingest(source, str(uuid.uuid4()), frame).receipt.sequence
+    def accepted(self) -> int:
+        """The sequence that a reference-only observation waits to read."""
+        return self.core.engine.status()["accepted"]
 
     def wait(self, sequence: int) -> None:
         """Wait until the request at ``sequence`` is published."""
@@ -74,7 +61,7 @@ class EscapementSamples:
 
     def settled(self):
         """A snapshot holding every sample whose write has returned."""
-        return self.core.wait_for(self.core.engine.status()["accepted"], timeout=self.timeout)
+        return self.core.wait_for(self.accepted(), timeout=self.timeout)
 
     def count(self, refs, snapshot) -> int:
         """Count the samples of ``refs`` at ``snapshot``."""

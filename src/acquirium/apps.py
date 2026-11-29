@@ -456,17 +456,6 @@ def output_reference(app: str, group: str, port: str) -> str:
     return str(compute_stream_uri(_source_id(app), _json([group, port])))
 
 
-def output_value_kind(plan, stream: str) -> str | None:
-    """Read an output's declared kind from its plan. Replacements inherit theirs."""
-    for instance in plan["instances"]:
-        for port, output in instance["outputs"].items():
-            if output == stream:
-                template = next(item for item in plan["templates"] if item["id"] == instance["template"])
-                declaration = (template["annotations"] or {}).get("app", {})
-                return declaration.get("outputs", {}).get(port, {}).get("value_kind")
-    return None
-
-
 # An app's operators are "<app>:<group digest>", one per selected group.
 def _operator_id(app: str, group: str) -> str:
     return f"{app}:{_digest(group)}"
@@ -506,7 +495,6 @@ def _plan_id(plan):
 
 
 # Keep original source bytes available when compiling a later declaration.
-# The released engine also discovers generated modules here.
 MODULE_DIRECTORY = "app-functions"
 
 
@@ -532,7 +520,7 @@ class Apps:
         # an activation is under way. Replaced whole, so reads need no lock.
         self._published = (None, 0, False)
 
-    def _artifact(self, code, *, prefix=""):
+    def _artifact(self, code):
         """Durably retain immutable module bytes under their content hash."""
         digest = sha256(code).hexdigest()
         directory = self.directory / MODULE_DIRECTORY
@@ -542,7 +530,7 @@ class Apps:
             pass
         else:
             sync_directory(directory.parent)
-        path = directory / f"{prefix}{digest}.py"
+        path = directory / f"{digest}.py"
         if not path.exists() or path.read_bytes() != code:
             write_atomic(path, code)
 
@@ -992,7 +980,7 @@ class Apps:
         if epoch is None or epoch > snapshot.epoch:
             return
         if self.catalog is not None:
-            self._catalog_revision = self.core.catalog_revision(snapshot)
+            self._catalog_revision = snapshot.catalog_revision
         self._adopt(snapshot.plan(), revision, epoch=epoch)
         self._pending = None
 
@@ -1005,7 +993,7 @@ class Apps:
             status = self.core.engine.status()
             snapshot = self.core.engine.snapshot()
             if self.catalog is not None:
-                self._catalog_revision = self.core.catalog_revision(snapshot)
+                self._catalog_revision = snapshot.catalog_revision
             self._adopt(snapshot.plan(), epoch=snapshot.epoch)
             if status["pending"]:
                 self._pending = Receipt(status["accepted"]), None
@@ -1020,22 +1008,20 @@ class Apps:
         catalog_revision = self.catalog(plan) if self.catalog is not None else None
         if changed or catalog_revision != self._catalog_revision:
             supplied = []
-            direct = hasattr(type(self.core.engine), "activate_modules")
             for prefix, code in modules:
-                if prefix and direct:
+                if prefix:
                     digest = sha256(code).hexdigest()
                     name = f"{prefix}{digest}"
                     file = str((self.directory / MODULE_DIRECTORY / f"{name}.py").absolute())
                     supplied.append((name, digest, file, False, code))
                 else:
-                    self._artifact(code, prefix=prefix)
-            options = {"modules": supplied} if supplied else {}
+                    self._artifact(code)
             self._published = (*self._published[:2], True)
             try:
                 receipt = (
-                    self.core.activate(uuid4().hex, plan, **options) if catalog_revision is None
+                    self.core.activate(uuid4().hex, plan, modules=supplied) if catalog_revision is None
                     else self.core.publish_catalog(uuid4().hex, catalog_revision, plan if changed else None,
-                                                   **options)
+                                                   modules=supplied)
                 )
                 self._pending = receipt, revision
             except BaseException:

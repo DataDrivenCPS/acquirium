@@ -40,13 +40,13 @@ change in any release.
   senders still share admission transactions.
 
 ### Fixed
-- Historical reads use the stream catalog saved at their epoch, including
-  on Escapement 0.1.3. Arrow responses keep their epoch readable while open.
+- Historical reads use the stream catalog saved at their epoch. Arrow
+  responses keep their epoch readable while open.
 - Migration preserves inferred numeric kinds and every property link, while
   copying each physical stream once.
 - Experiment ledger recreation clears recording intents. Recordings validate
-  artifact references before persisting an intent and reject batches that
-  exceed the engine's single-request limit before admitting any samples.
+  artifact references before persisting an intent and admit batches as a
+  single grouped write.
 - Deferred MQTT acknowledgments stay tied to their broker delivery across
   reconnects. Default client IDs distinguish deployments sharing a broker.
 - Calculation artifacts and stream catalogs persist on Windows.
@@ -143,10 +143,9 @@ change in any release.
   read it. Requires the Escapement rolling-window release.
 
 ### Changed
-- Escapement 0.1.3 stores pending reading writes as Arrow IPC to preserve
-  their Float64 bits. Upgrading from Escapement 0.1.2 requires a fresh
-  engine store. Use `acquirium migrate` to copy published raw readings
-  from the old server.
+- Acquirium requires Escapement 0.2.0 and uses its catalog publication,
+  snapshot pinning, module attachment, and grouped writes. The engine
+  requires [layout 6 storage](docs/reference/server/storage-migrations.md).
 - **Breaking:** app windows and as-of inputs take durations as
   `datetime.timedelta` values, such as `pd.Timedelta("5m")`, instead of
   integer nanoseconds. `FixedBucket(width, origin=0)`,
