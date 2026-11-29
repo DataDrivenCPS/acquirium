@@ -258,11 +258,15 @@ class AcquiriumClient:
         return self._experiment_get(f"/experiments/templates/{template_id}/runs", self._experiment_params(filters))
     def get_experiment(self, run_id: str) -> dict:
         return self._experiment_get(f"/experiments/runs/{run_id}")
-    def record_experiment_batch(self, run_id: str, entries: list[dict], *, timeout: float = CAPACITY_RETRY_S) -> list[dict]:
+    def record_experiment_batch(self, run_id: str, entries: list[dict], *,
+                                timeout: float = CAPACITY_RETRY_S, recording_id: str | None = None) -> list[dict]:
         """Record a batch, resending it for up to ``timeout`` seconds while the
         server answers 503."""
-        return self._post_admitted(f"/experiments/runs/{run_id}/record", retry_for=timeout,
-                                   json=entries).json()
+        recording_id = uuid.uuid4().hex if recording_id is None else recording_id
+        return self._post_admitted(
+            f"/experiments/runs/{run_id}/record", retry_for=timeout, json=entries,
+            headers={"X-Acquirium-Recording-Id": recording_id},
+        ).json()
 
     def observe_experiment(self, run_id: str, variable_id: str, **body: Any) -> dict: return self._experiment_post(f"/experiments/runs/{run_id}/variables/{quote(variable_id, safe='')}/observations", body)
     def observe_experiment_batch(self, run_id: str, observations: list[dict]) -> list[dict]:

@@ -654,6 +654,10 @@ class Manager:
     # _current_refs() call picks up.
     def recover_apps(self) -> None:
         self.apps.recover()
+        try:
+            self.experiments.recover_recordings()
+        except Exception:
+            logger.exception("experiment recording recovery will be retried on the next recording")
 
     def _refresh_experiment_apps(self) -> None:
         with self.apps.lock:

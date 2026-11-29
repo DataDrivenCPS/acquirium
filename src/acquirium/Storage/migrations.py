@@ -97,4 +97,11 @@ _BASELINE = (
 
 # Version 1 creates the whole schema. Ledgers from releases before it are not
 # upgraded. Keep these definitions unchanged; append future versions instead.
-EXPERIMENT_MIGRATIONS = (Migration(1, "baseline", _baseline),)
+EXPERIMENT_MIGRATIONS = (
+    Migration(1, "baseline", _baseline),
+    Migration(2, "recording_intents", (
+        "CREATE TABLE experiment_recordings (run_id VARCHAR NOT NULL, recording_id VARCHAR NOT NULL, "
+        "digest VARCHAR NOT NULL, entries VARCHAR, receipts VARCHAR, group_sequence BIGINT, "
+        "acknowledged BOOLEAN NOT NULL DEFAULT FALSE, PRIMARY KEY(run_id, recording_id))",
+    )),
+)

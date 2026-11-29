@@ -219,9 +219,11 @@ def test_runs_record_without_waiting_on_each_other(ledger, monkeypatch):
     study = ledger.define("concurrent")
     level = ledger.declare(study["template_id"], "level", "output", "timeseries", {})
     first, second = (ledger.start(study["template_id"], {})["run_id"] for _ in range(2))
-    write, other = ledger.store.samples.write, []
+    samples = ledger.store.samples
+    method = "write_group" if samples.supports_groups else "write"
+    write, other = getattr(samples, method), []
 
-    def record_other_meanwhile(source, frame):
+    def record_other_meanwhile(source, *args):
         # The first run is mid-recording; the second records and finishes.
         if source == f"experiment/{first}":
             other.append(threading.Thread(target=lambda: (
@@ -231,8 +233,8 @@ def test_runs_record_without_waiting_on_each_other(ledger, monkeypatch):
             other[0].start()
             other[0].join(5)
             assert not other[0].is_alive()
-        return write(source, frame)
-    monkeypatch.setattr(ledger.store.samples, "write", record_other_meanwhile)
+        return write(source, *args)
+    monkeypatch.setattr(samples, method, record_other_meanwhile)
     ledger.record_batch(first, [dict(form="samples", variable_id=level["variable_id"], samples=[[WHEN.isoformat(), 1.0]])])
     assert len(ledger.observations(study["template_id"])) == 2
 
@@ -241,17 +243,64 @@ def test_finishing_a_run_waits_for_a_recording_in_progress(ledger, monkeypatch):
     study = ledger.define("finish race")
     level = ledger.declare(study["template_id"], "level", "output", "timeseries", {})
     run = ledger.start(study["template_id"], {})["run_id"]
-    write, finishing = ledger.store.samples.write, []
+    samples = ledger.store.samples
+    method = "write_group" if samples.supports_groups else "write"
+    write, finishing = getattr(samples, method), []
 
-    def finish_meanwhile(source, frame):
+    def finish_meanwhile(source, *args):
         # The streams are reserved; a finish now must wait for the commit.
         finishing.append(threading.Thread(target=ledger.finish, args=(run, "succeeded")))
         finishing[0].start()
         finishing[0].join(0.2)
         assert finishing[0].is_alive()
-        return write(source, frame)
-    monkeypatch.setattr(ledger.store.samples, "write", finish_meanwhile)
+        return write(source, *args)
+    monkeypatch.setattr(samples, method, finish_meanwhile)
     ledger.record_batch(run, [dict(form="samples", variable_id=level["variable_id"], samples=[[WHEN.isoformat(), 1.0]])])
     finishing[0].join()
     assert [item["variable"] for item in ledger.observations(study["template_id"])] == ["level"]
     assert ledger.runs(study["template_id"])[0]["status"] == "succeeded"
+
+
+def test_grouped_recording_recovers_after_its_samples_are_accepted(ledger, monkeypatch):
+    from datetime import timedelta
+    from escapement import Capacity, Refused
+
+    samples = ledger.store.samples
+    if not samples.supports_groups:
+        pytest.skip("needs native write groups")
+    study = ledger.define("recoverable recording")["template_id"]
+    level = ledger.declare(study, "level", "output", "timeseries", {})["variable_id"]
+    cost = ledger.declare(study, "cost", "output", "scalar", {})["variable_id"]
+    run = ledger.start(study, {})["run_id"]
+    entries = [
+        {"form": "samples", "variable_id": level, "samples": [
+            (WHEN + timedelta(microseconds=i), float(i)) for i in range(10_001)
+        ]},
+        {"form": "value", "variable_id": cost, "value": 20},
+    ]
+    with monkeypatch.context() as patch:
+        def capacity(*args):
+            raise Capacity("inbox is full")
+
+        patch.setattr(samples, "write_group", capacity)
+        with pytest.raises(Capacity):
+            ledger.record_batch(run, entries, recording_id="measured")
+    assert ledger.observations(study) == []
+    assert samples.settled().extent() == []
+
+    with monkeypatch.context() as patch:
+        def fail_outbox(*args):
+            raise OSError("ledger commit interrupted")
+
+        patch.setattr(ledger.metadata, "enqueue", fail_outbox)
+        with pytest.raises(OSError, match="commit interrupted"):
+            ledger.record_batch(run, entries, recording_id="measured")
+    assert ledger.observations(study) == []
+    assert samples.settled().extent()[0]["count"] == 10_001
+
+    ledger.recover_recordings()
+    receipts = ledger.record_batch(run, entries, recording_id="measured")
+    assert len(ledger.observations(study)) == len(receipts) == 2
+    assert samples.settled().extent()[0]["count"] == 10_001
+    with pytest.raises(Refused, match="another payload"):
+        ledger.record_batch(run, entries[:1], recording_id="measured")

@@ -16,7 +16,7 @@ from typing import Annotated, Any, Iterator, Optional, Literal
 import pyoxigraph as ox
 
 from urllib.parse import quote, unquote
-from fastapi import Body, FastAPI, HTTPException, Query, Request
+from fastapi import Body, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse, Response
 from pydantic import BaseModel, Field
 from datetime import datetime
@@ -305,9 +305,13 @@ def observe_experiment_batch(run_id: str, request: list[ExperimentBatchObservati
 
 # A full inbox fails before the observations commit, so a retry is safe.
 @_engine_errors
-def record_experiment_batch(run_id: str, request: list[ExperimentRecordEntry]):
+def record_experiment_batch(
+    run_id: str, request: list[ExperimentRecordEntry],
+    recording_id: Annotated[str | None, Header(alias="X-Acquirium-Recording-Id")] = None,
+):
     try:
-        return app.state.manager.experiments.record_batch(run_id, [item.model_dump(exclude_unset=True) for item in request])
+        entries = [item.model_dump(exclude_unset=True) for item in request]
+        return app.state.manager.experiments.record_batch(run_id, entries, recording_id=recording_id)
     except KeyError:
         raise HTTPException(status_code=404, detail="unknown experiment run or variable")
     except TypeError as error:

@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 import polars as pl
+from escapement import Capacity, Refused
 from acquirium.internals.models import compute_stream_uri
 from acquirium.Storage.migrations import EXPERIMENT_MIGRATIONS, migrate
 from acquirium.Storage.metadata_outbox import enqueue, execute
@@ -328,10 +329,77 @@ class ExperimentStore:
         with lock:
             yield
 
-    def record_batch(self, run_id: str, entries: list[dict]) -> list[dict]:
-        """Validate and record a batch for an active run, returning receipts in order."""
+    def record_batch(self, run_id: str, entries: list[dict], *, recording_id=None) -> list[dict]:
+        """Record a batch in order, replaying a stable recording ID when supported."""
         with self._holding_run(run_id):
-            return self._write_recording(run_id, self._prepare_recording(run_id, entries))
+            if not self.store.samples.supports_groups:
+                return self._write_recording(run_id, self._prepare_recording(run_id, entries))
+            recording_id = uuid4().hex if recording_id is None else recording_id
+            if not isinstance(recording_id, str) or not 1 <= len(recording_id) <= 200:
+                raise ValueError("recording_id must contain between 1 and 200 characters")
+            return self._record_intent(run_id, recording_id, entries)
+
+    def _record_intent(self, run_id, recording_id, entries):
+        """Replay a durable intent until both sample admission and the ledger commit succeed."""
+        serialized = _json(entries)
+        digest = sha256(serialized.encode()).hexdigest()
+        with self.store._own_conn() as conn:
+            known = self._execute(conn, "SELECT digest, receipts, group_sequence, acknowledged "
+                                  "FROM experiment_recordings WHERE run_id=? AND recording_id=?",
+                                  [run_id, recording_id]).fetchone()
+        if known is not None:
+            if known[0] != digest:
+                raise Refused("recording ID was already used with another payload")
+            if known[1] is not None:
+                if known[2] is not None and not known[3]:
+                    self._acknowledge_recording(run_id, recording_id, known[2])
+                receipts = json.loads(known[1])
+                for receipt in receipts:
+                    receipt["recorded_at"] = timestamp(receipt["recorded_at"])
+                return receipts
+        else:
+            # A run's observation order also orders recovery after an
+            # ambiguous response to the previous recording.
+            self.recover_recordings(run_id)
+        normalized = json.loads(serialized)
+        batch = self._prepare_recording(run_id, normalized)
+        if known is None:
+            with self.store._lock, self.store._write_conn() as conn:
+                self._execute(conn, "INSERT INTO experiment_recordings "
+                              "(run_id, recording_id, digest, entries) VALUES (?, ?, ?, ?)",
+                              [run_id, recording_id, digest, serialized])
+        return self._write_recording(run_id, batch, recording_id=recording_id)
+
+    def _acknowledge_recording(self, run_id, recording_id, sequence):
+        """Release engine deduplication after the receipt is durable; retry after faults."""
+        try:
+            self.store.samples.acknowledge_group(f"experiment/{run_id}", recording_id, sequence)
+            with self.store._lock, self.store._write_conn() as conn:
+                self._execute(conn, "UPDATE experiment_recordings SET acknowledged=TRUE "
+                              "WHERE run_id=? AND recording_id=?", [run_id, recording_id])
+                self._execute(conn, "DELETE FROM experiment_recordings WHERE run_id=? AND recording_id=? "
+                              "AND NOT EXISTS (SELECT 1 FROM experiment_runs WHERE run_id=?)",
+                              [run_id, recording_id, run_id])
+        except Exception:
+            logger.exception("could not acknowledge experiment recording %s; will retry", recording_id)
+
+    def recover_recordings(self, run_id=None):
+        """Resume admitted or ambiguous recordings and outstanding acknowledgments."""
+        if not self.store.samples.supports_groups:
+            return
+        where = " AND run_id=?" if run_id is not None else ""
+        with self.store._own_conn() as conn:
+            pending = self._execute(conn, "SELECT run_id, recording_id, entries, group_sequence "
+                                    "FROM experiment_recordings WHERE "
+                                    "(entries IS NOT NULL OR (group_sequence IS NOT NULL AND NOT acknowledged))"
+                                    + where + " ORDER BY run_id, recording_id",
+                                    [run_id] if run_id is not None else []).fetchall()
+        for run, recording, entries, sequence in pending:
+            with self._holding_run(run):
+                if entries is not None:
+                    self._record_intent(run, recording, json.loads(entries))
+                else:
+                    self._acknowledge_recording(run, recording, sequence)
 
     def _prepare_recording(self, run_id, entries):
         """Validate inputs and prepare samples/graph intent before taking the writer lock."""
@@ -430,7 +498,7 @@ class ExperimentStore:
         batch.frame = pl.concat(frames) if frames else None
         return batch
 
-    def _write_recording(self, run_id, batch):
+    def _write_recording(self, run_id, batch, *, recording_id=None):
         """Write samples, then commit the observations that point at them.
 
         1. Reserve the recording's streams in `experiment_streams`, so a run's
@@ -441,19 +509,31 @@ class ExperimentStore:
 
         Each time-series observation stores the sequence Escapement had
         accepted by step 2, which covers its samples and everything written
-        before it; readers wait for that sequence, so an observation never
-        reads as missing its samples. A failure after step 2 leaves samples
-        no observation names; a retry rewrites the same keys, and deleting
-        the run clears them.
+        before it; readers wait for that sequence. With grouped writes, the
+        durable recording intent lets recovery repeat admission under the
+        same identity and finish the ledger transaction.
         """
         if batch.frame is not None:
             with self.store._lock, self.store._write_conn() as conn:
                 self._check_recording(conn, run_id, batch)
                 self._own_streams(conn, run_id, batch.registrations)
         series = [item for item in batch.observations if item.stream_uri is not None]
+        group_sequence = None
         if series:
             # A batch of references writes nothing and only notes the sequence.
-            accepted = self.store.samples.write(f"experiment/{run_id}", batch.frame)
+            source = f"experiment/{run_id}"
+            if recording_id is not None and batch.frame is not None:
+                try:
+                    accepted = group_sequence = self.store.samples.write_group(source, recording_id, batch.frame)
+                except (Capacity, Refused):
+                    # Definite refusal admitted no samples. A caller can
+                    # retry this ID from scratch after capacity returns.
+                    with self.store._lock, self.store._write_conn() as conn:
+                        self._execute(conn, "DELETE FROM experiment_recordings WHERE run_id=? AND recording_id=?",
+                                      [run_id, recording_id])
+                    raise
+            else:
+                accepted = self.store.samples.write(source, batch.frame)
             for item in series:
                 item.accepted = accepted
         results = []
@@ -475,6 +555,12 @@ class ExperimentStore:
                 results.append(receipt)
             for update in batch.updates:
                 self.metadata.enqueue(conn, update)
+            if recording_id is not None:
+                self._execute(conn, "UPDATE experiment_recordings SET entries=NULL, receipts=?, group_sequence=? "
+                              "WHERE run_id=? AND recording_id=?",
+                              [_json(results), group_sequence, run_id, recording_id])
+        if group_sequence is not None:
+            self._acknowledge_recording(run_id, recording_id, group_sequence)
         return results
 
     def _check_recording(self, conn, run_id, batch):
@@ -519,6 +605,7 @@ class ExperimentStore:
 
     def finish(self, run_id: str, status: str, error: Any = None) -> dict[str, Any]:
         with self._holding_run(run_id):
+            self.recover_recordings(run_id)
             result = self._finish(run_id, status, error)
         with self._run_locks_guard:
             self._run_locks.pop(run_id, None)
@@ -910,6 +997,9 @@ class ExperimentStore:
                 WHERE run_id IN ({marks}) AND artifact_digest IS NOT NULL""", run_ids).fetchall()]
             self._execute(conn, f"DELETE FROM experiment_observation_accepted WHERE run_id IN ({marks})", run_ids)
             self._execute(conn, f"DELETE FROM experiment_observations WHERE run_id IN ({marks})", run_ids)
+            # Keep failed acknowledgments recoverable after run deletion.
+            self._execute(conn, f"DELETE FROM experiment_recordings WHERE run_id IN ({marks}) "
+                          "AND (group_sequence IS NULL OR acknowledged)", run_ids)
             self._execute(conn, f"DELETE FROM experiment_runs WHERE run_id IN ({marks})", run_ids)
         sweep_sources = []
         if sweep:

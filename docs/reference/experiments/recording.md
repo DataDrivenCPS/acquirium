@@ -4,6 +4,13 @@ title: Recording values
 
 Values are recorded through the variables of a study and go to the study's active run. Each call adds one observation to the run. Earlier observations are never changed. This page covers `record()`, the kind-specific methods behind it, and assignment through `run.output`.
 
+The lower-level `AcquiriumClient.record_experiment_batch(..., recording_id=...)`
+accepts a stable identifier for retries. With grouped writes available,
+retrying the same ID and payload returns the original observations. A
+different payload under that ID is refused. The samples in the batch share
+one engine receipt and publish together. Keep the ID when retrying after a
+network interruption.
+
 | Item | Description |
 |---|---|
 | [`ExperimentVariable.record`](#experimentvariablerecord) | Record a value of any kind |

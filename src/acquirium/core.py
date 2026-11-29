@@ -288,6 +288,10 @@ class Core:
         """Admit a durable semantic revision with the optional plan it prepared."""
         return self._submit(lambda: self.engine.publish_catalog(request_id, revision, plan))
 
+    def write_group(self, source: str, request_id: str, rows):
+        """Admit an already-normalized Arrow recording as one inbox request."""
+        return self._submit(lambda: self.engine.write_group(source, request_id, rows))
+
 
     def clear(self, source: str, request_id: str, streams):
         """Delete every reading of ``streams`` in one request."""

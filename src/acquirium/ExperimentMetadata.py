@@ -313,13 +313,13 @@ class ExperimentMetadata:
             execute(conn, f"DELETE FROM experiment_metadata_outbox WHERE version IN ({marks})", versions)
             execute(conn, "UPDATE experiment_metadata_state SET published_version=greatest(published_version, ?)", [max(versions)])
 
-    def sync(self):
+    def sync(self, *, reconcile=True):
         """Drain committed metadata updates and reconcile apps under the same lock."""
         with self.lock:
             self._publish_pending()
             # Retry reconciliation even when an earlier delivery was acknowledged
             # before app compilation failed. No SQL transaction is open here.
-            if self._on_publish is not None:
+            if reconcile and self._on_publish is not None:
                 self._on_publish()
             return {"ok": True, "unpublished": []}
 
@@ -349,7 +349,7 @@ class ExperimentMetadata:
         if not subjects:
             return {}
         with self.lock:
-            self.sync()
+            self.sync(reconcile=False)
             documents = read_documents(self.writer.graph_store, subjects.values())
             missing = [identifier for (kind, identifier), uri in subjects.items()
                        if self._ID_FIELDS[kind] not in documents[uri]]
