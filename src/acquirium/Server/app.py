@@ -1093,6 +1093,20 @@ def delete_timeseries(request: DeleteObservations, wait: float = Query(30, ge=0)
 
 
 #### TIMESERIES API ENDPOINTS ####
+class _ArrowResponse(StreamingResponse):
+    """Close the pinned batch iterator when the response ends or disconnects."""
+
+    def __init__(self, stream, close_batches):
+        super().__init__(stream, media_type="application/vnd.apache.arrow.stream")
+        self._close_batches = close_batches
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._close_batches()
+
+
 @app.get("/timeseries")
 @_engine_errors
 def get_timeseries(
@@ -1113,7 +1127,7 @@ def get_timeseries(
         raise ValueError("order must be 'asc' or 'desc'")
 
     normalize_value_mode(value_mode)
-    batches: Iterator[pa.RecordBatch] = app.state.manager.timeseries_batch(
+    batches = app.state.manager.timeseries_batch(
         uri=uri,
         start=start_ns if start_ns is not None else start,
         end=end_ns if end_ns is not None else end,
@@ -1148,10 +1162,7 @@ def get_timeseries(
         if data:
             yield data
 
-    return StreamingResponse(
-        arrow_stream(),
-        media_type="application/vnd.apache.arrow.stream",
-    )
+    return _ArrowResponse(arrow_stream(), batches.close)
 
 
 

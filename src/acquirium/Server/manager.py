@@ -730,16 +730,25 @@ class Manager:
             self.core.wait_for(after)
             if epoch is not None and epoch < self.core.epochs_of([after])[0]:
                 raise ValueError("epoch precedes the after receipt")
-        with self.core.pinned_snapshot(epoch) as snapshot:
-            catalog = self._published_catalog(snapshot)
-            stream = self._resolve_at([uri], view, snapshot, catalog)[uri]
-            mode = normalize_value_mode(value_mode)
-            if mode == "default":
-                kind = (catalog["kinds"].get(stream, "numeric") if catalog is not None
-                        else self._reading_value_kind(stream, snapshot.epoch))
-                mode = normalize_value_kind(kind)
-            return self.core.batches(stream, start=start, end=end, limit=limit, order=order,
-                                     batch_size=batch_size, snapshot=snapshot, mode=mode)
+        def pinned_batches():
+            with self.core.pinned_snapshot(epoch) as snapshot:
+                catalog = self._published_catalog(snapshot)
+                stream = self._resolve_at([uri], view, snapshot, catalog)[uri]
+                mode = normalize_value_mode(value_mode)
+                if mode == "default":
+                    kind = (catalog["kinds"].get(stream, "numeric") if catalog is not None
+                            else self._reading_value_kind(stream, snapshot.epoch))
+                    mode = normalize_value_kind(kind)
+                batches = self.core.batches(stream, start=start, end=end, limit=limit, order=order,
+                                            batch_size=batch_size, snapshot=snapshot, mode=mode)
+                # Resolve and validate before HTTP sends its headers. The
+                # pin then belongs to the iterator until exhaustion or close.
+                yield
+                yield from batches
+
+        batches = pinned_batches()
+        next(batches)
+        return batches
 
     def _reading_value_kind(self, stream: str, epoch: int) -> str:
         """Recover a removed output's kind from the plan at the read epoch."""

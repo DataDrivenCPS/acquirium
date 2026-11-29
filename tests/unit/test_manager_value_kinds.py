@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+import time
 
 from escapement import Engine
 import pyarrow as pa
@@ -13,6 +14,41 @@ from acquirium.Storage import graph_store
 from acquirium.StreamMetadata import _build_stream_triples
 from acquirium.internals.models import compute_stream_uri
 from tests.epoch_helpers import epoch_server
+
+
+def test_arrow_batches_pin_the_epoch_before_iteration_until_close(tmp_path, monkeypatch):
+    monkeypatch.setattr(graph_store, "BUNDLED_FILES", ())
+    monkeypatch.setattr(Manager, "_build_embedding_indexes", lambda self: None)
+    source, name = "retention", "reading"
+    ref = str(compute_stream_uri(source, name))
+
+    with closing(Manager(data_dir=tmp_path, exact_only=True, history_epochs=1)) as manager:
+        manager.recover_apps()
+        graph = Graph()
+        _build_stream_triples(graph, dict(source_id=source, stream_name=name, value_kind="numeric"),
+                              {}, {}, lambda *_: True)
+        manager.insert_graph(graph.serialize(format="nt"), format="nt", source_id=source)
+        original = manager.core.wait(manager.insert_timeseries(
+            source_id=source, stream_name=name, rows=[(1_000, 1), (2_000, 2)],
+        ).receipt).epoch
+
+        # Leave the response unstarted while another write supersedes the old epoch.
+        with closing(manager.timeseries_batch(ref, epoch=original, batch_size=1)) as batches:
+            latest = manager.core.wait(manager.insert_timeseries(
+                source_id=source, stream_name=name, rows=[(1_000, 3)],
+            ).receipt).epoch
+            deadline = time.monotonic() + 5
+            while manager.core.engine.status()["retention"] < original:
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            assert manager.core.engine.status()["retention"] == original
+            assert next(batches).column("value").to_pylist() == [1.0]
+
+        # Closing an unfinished response releases the retention lease.
+        deadline = time.monotonic() + 5
+        while manager.core.engine.status()["retention"] < latest:
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
 
 
 @pytest.mark.skipif(not hasattr(Engine, "publish_catalog"), reason="needs native catalog publication")
