@@ -1016,6 +1016,15 @@ class ExperimentStore:
                   AND NOT EXISTS (SELECT 1 FROM experiment_observations AS o WHERE o.artifact_digest=experiment_artifacts.digest)
                 """, digests).fetchall()]
             if unused:
+                # An intent has validated its references, but its observations
+                # can still be missing after a crash. Keep those artifacts
+                # available for replay until their new owner commits.
+                removing = set(unused)
+                pending = self._execute(conn, "SELECT entries FROM experiment_recordings "
+                                        "WHERE entries IS NOT NULL").fetchall()
+                if any(entry.get("form") == "artifact_reference" and entry["artifact_digest"] in removing
+                       for (entries,) in pending for entry in json.loads(entries)):
+                    raise ValueError("a pending experiment recording references an artifact these runs own")
                 self._execute(conn, f"DELETE FROM experiment_artifact_chunks WHERE digest IN ({self._marks(unused)})", unused)
                 self._execute(conn, f"DELETE FROM experiment_artifacts WHERE digest IN ({self._marks(unused)})", unused)
             removed["files"] = len(unused)

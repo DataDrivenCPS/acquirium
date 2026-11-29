@@ -309,6 +309,35 @@ def test_missing_artifact_reference_does_not_leave_a_recording_intent(ledger, mo
     ledger.finish(run, "succeeded")
 
 
+def test_artifact_stays_available_until_a_pending_recording_finishes(ledger, monkeypatch):
+    monkeypatch.setattr(type(ledger.store.samples), "supports_groups", True)
+    study = ledger.define("shared file")["template_id"]
+    report = ledger.declare(study, "report", "output", "file", {})["variable_id"]
+    source, target = (ledger.start(study, {})["run_id"] for _ in range(2))
+    data = b"experiment results"
+    digest = ledger.attach_file(source, report, "results.txt", "text/plain", data)["digest"]
+    ledger.finish(source, "succeeded")
+    entries = [{"form": "artifact_reference", "variable_id": report, "artifact_digest": digest}]
+
+    with monkeypatch.context() as patch:
+        def interrupted(*args, **kwargs):
+            raise OSError("interrupted before observing artifact")
+
+        patch.setattr(ledger, "_write_recording", interrupted)
+        with pytest.raises(OSError, match="interrupted before observing artifact"):
+            ledger.record_batch(target, entries, recording_id="shared-report")
+
+    # Deleting the only committed reference would leave recovery without the bytes.
+    with pytest.raises(ValueError, match="pending experiment recording"):
+        ledger.delete_runs([source])
+
+    ledger.recover_recordings()
+    ledger.delete_runs([source])
+    [observation] = ledger.observations(study, run_id=target)
+    assert observation["artifact_digest"] == digest
+    assert ledger.artifact(digest)["data"] == data
+
+
 def test_grouped_recording_recovers_after_its_samples_are_accepted(ledger, monkeypatch):
     from escapement import Capacity, Refused
 
