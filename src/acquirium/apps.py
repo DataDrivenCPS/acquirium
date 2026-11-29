@@ -79,9 +79,9 @@ class Selection:
     # window, its latest reading at or before the window's timestamp and no
     # older, instead of the readings in the window. Such an input creates no windows.
     as_of: timedelta | None = None
-    # Which replacement stage each selected identity binds: "current" (the
-    # chain's final stage), "raw" (its original input), or "stored" (exactly
-    # the stream selected). Unset means "current", or "stored" for outputs_of.
+    # Which replacement stage each selected identity binds: "canonical" (the
+    # chain's final stage) or "raw" (its original input). Unset means
+    # "canonical", or exactly the stream selected for outputs_of.
     view: str | None = None
     # The apps whose candidate output metadata the selection sees beside the
     # plant graph. outputs_of links its upstream port directly instead.
@@ -293,7 +293,7 @@ class App:
             if ages.setdefault(name, selection.as_of) != selection.as_of:
                 raise ValueError(f"input {name!r} is read as of different ages")
             if selection.view is not None and selection.view not in replacements.VIEWS:
-                raise ValueError("selection view must be 'current', 'raw', or 'stored'")
+                raise ValueError("selection view must be 'canonical' or 'raw'")
             for values in (selection.parameters or {}).values():
                 if not isinstance(values, Mapping) or any(
                     not isinstance(key, str) or not key for key in values

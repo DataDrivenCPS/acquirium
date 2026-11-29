@@ -1767,8 +1767,8 @@ class Query:
     ) -> "DataObject":
         """Return a lazy DataObject for the matched measurements.
 
-        ``view`` selects "current", "raw", or "stored". By default normal
-        discovery reads the final replacement; app/ref filters read that stage.
+        ``view`` selects "canonical" or "raw". By default normal discovery
+        reads the final replacement; app/ref filters read that stage.
         """
         from acquirium.Client.data_object import DataObject
         return DataObject._from_query(

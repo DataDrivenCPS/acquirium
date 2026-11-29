@@ -142,6 +142,9 @@ change in any release.
   read it. Requires the Escapement rolling-window release.
 
 ### Changed
+- **Breaking:** The `current` read view is now `canonical`, the default. Readers
+  choose `canonical` or `raw`; a query that names an app or a stream reads that
+  stage. `stored` is no longer a public view.
 - **Breaking:** Timestamp text must be ISO 8601: a date, optionally a time
   after `T` or a space, and optionally an offset. Text without an offset is
   still UTC. Other forms that were inferred before, such as `2026/01/01` or

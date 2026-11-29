@@ -285,7 +285,7 @@ Reads the values of the stream.
 - `order` (`str`, default `"asc"`): `"asc"` for oldest first, `"desc"` for newest first.
 - `timeout` (`float`, default `60.0`): seconds to wait for the server.
 - `epoch` (`int`, optional): read at a published epoch. See [historical stream metadata](../../explanation/escapement-core.md#historical-stream-metadata) for epochs from before catalog history.
-- `view` (`str`, default `"current"`): `"current"` reads the last replacement, `"raw"` the original input, and `"stored"` the requested physical stream.
+- `view` (`str`, default `"canonical"`): `"canonical"` reads the last replacement and `"raw"` the original input.
 - `value_mode` (`str`, default `"default"`): which values are returned.
   - `"default"`: only values of the stream's effective kind at the selected epoch.
   - `"numeric"`: only the numeric values.

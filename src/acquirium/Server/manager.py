@@ -400,7 +400,7 @@ class Manager:
                 kinds[ref] = kinds[source]
         return self._catalogs.stage({
             "points": point_refs, "kinds": kinds, "raw_units": raw_units,
-            "current": resolve(plan, kinds, view="current"), "raw": raw,
+            "canonical": resolve(plan, kinds, view="canonical"), "raw": raw,
             "units": units(plan),
         })
 
@@ -690,7 +690,7 @@ class Manager:
                 if self._refs_revision < revision:
                     self._sync_stream_refs_from_graph()
 
-    def resolve_storage_keys(self, uris, *, view="current", epoch=None):
+    def resolve_storage_keys(self, uris, *, view="canonical", epoch=None):
         """Resolve points and stream references against one published catalog."""
         with self.core.pinned_snapshot(epoch) as snapshot:
             return self._resolve_at(uris, view, self._catalogs.at(snapshot))
@@ -698,10 +698,10 @@ class Manager:
     @staticmethod
     def _resolve_at(uris, view, catalog):
         """Resolve each point and replacement chain using the caller's catalog."""
-        from acquirium.replacements import VIEWS
+        from acquirium.replacements import STORAGE_VIEWS
 
-        if view not in VIEWS:
-            raise ValueError("view must be 'current', 'raw', or 'stored'")
+        if view not in STORAGE_VIEWS:
+            raise ValueError("view must be 'canonical' or 'raw'")
         points = catalog["points"]
         replacements = {} if view == "stored" else catalog[view]
         result = {}
@@ -715,7 +715,7 @@ class Manager:
 
     def timeseries_batch(self, uri, start=None, end=None, limit=None, order="asc",
                          batch_size=10_000, value_mode="default", epoch=None, after=None,
-                         view="current"):
+                         view="canonical"):
         """Read one view at one epoch; ``after`` waits for a published request."""
         if after is not None:
             self.core.wait_for(after)
@@ -752,9 +752,9 @@ class Manager:
         """Look up replacement targets and raw units together."""
         streams, raw_units = {}, {}
         for uri in uris:
-            head = catalog["current"].get(uri, uri)
+            head = catalog["canonical"].get(uri, uri)
             raw = catalog["raw"].get(uri, uri)
-            streams[uri] = {"current": head, "raw": raw, "unit": catalog["units"].get(head)}
+            streams[uri] = {"canonical": head, "raw": raw, "unit": catalog["units"].get(head)}
             raw_units[raw] = catalog["raw_units"].get(raw, [])
         return {"epoch": snapshot.epoch, "streams": streams, "raw_units": raw_units}
 
@@ -790,14 +790,14 @@ class Manager:
             )
         return self.core.engine.snapshot(), current
 
-    def timeseries_info_batch(self, uris, *, view="current", epoch=None):
+    def timeseries_info_batch(self, uris, *, view="canonical", epoch=None):
         """Resolve and count streams at the requested epoch or the latest snapshot."""
         with self.core.pinned_snapshot(epoch) as snapshot:
             keys = self._resolve_at(uris, view, self._catalogs.at(snapshot))
             info = self.core.info(set(keys.values()), snapshot=snapshot)
             return {uri: info[key] for uri, key in keys.items()}
 
-    def timeseries_exists_batch(self, uris: list[str], *, view="current", epoch=None) -> list[str]:
+    def timeseries_exists_batch(self, uris: list[str], *, view="canonical", epoch=None) -> list[str]:
         """The stream or point URIs among ``uris`` that have any row."""
         info = self.timeseries_info_batch(uris, view=view, epoch=epoch)
         return sorted(uri for uri, stats in info.items() if stats["row_count"])

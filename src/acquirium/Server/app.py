@@ -48,7 +48,8 @@ from acquirium.Drivers.supervisor import DriverSupervisor
 
 log = logging.getLogger("acquirium.api")
 # A read view: the replacement chain head, its base, or the selected stage.
-View = Literal["current", "raw", "stored"]
+# "stored" reads one physical stage; acquirium migrate copies streams with it.
+View = Literal["canonical", "raw", "stored"]
 
 
 def _engine_http_error(error: Exception) -> HTTPException:
@@ -561,7 +562,7 @@ class InsertGraphRequest(BaseModel):
 
 class TimeseriesInfoRequest(BaseModel):
     uris: list[str]
-    view: View = "current"
+    view: View = "canonical"
     epoch: int | None = Field(default=None, ge=0)
 
 
@@ -1114,7 +1115,7 @@ def get_timeseries(
     start_ns: int | None = None,
     end_ns: int | None = None,
     after: int | None = None,
-    view: View = "current",
+    view: View = "canonical",
     ):
     if order not in ("asc", "desc"):
         raise ValueError("order must be 'asc' or 'desc'")

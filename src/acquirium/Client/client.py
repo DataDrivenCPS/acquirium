@@ -395,15 +395,16 @@ class AcquiriumClient:
         epoch: int | None = None,
         end_ns: int | None = None,
         after: int | None = None,
-        view: str = "current",
+        view: str = "canonical",
     ) -> pl.DataFrame:
         """
         Fetch the full timeseries payload and return a single Polars DataFrame.
         Best for small to medium responses. Bounds are half-open; ``end_ns``
         gives the end in UTC nanoseconds instead of ``end``. ``after`` is a
         request sequence the read waits for and includes.
-        ``view`` selects the final replacement ("current"), original input
-        ("raw"), or exact physical stream ("stored") at the read's epoch.
+        ``view`` selects the final replacement ("canonical") or original
+        input ("raw") at the read's epoch. ``acquirium migrate`` also reads
+        one exact physical stream with the internal "stored" view.
         """
         value_mode = normalize_value_mode(value_mode)
         url = f"{self.base_url}/timeseries"
@@ -455,7 +456,7 @@ class AcquiriumClient:
         epoch: int | None = None,
         timeout: float = 60.0,
         after: int | None = None,
-        view: str = "current",
+        view: str = "canonical",
     ) -> Iterator[pl.DataFrame]:
         """
         Stream an Arrow IPC response and yield Polars DataFrames per RecordBatch.
@@ -491,7 +492,7 @@ class AcquiriumClient:
             # Drain to EOF so the pooled connection is reused (see timeseries_df).
             r.raw.read()
 
-    def timeseries_info_batch(self, uris: list[str], *, view="current", epoch: int | None = None) -> dict:
+    def timeseries_info_batch(self, uris: list[str], *, view="canonical", epoch: int | None = None) -> dict:
         """Fetch counts and bounds for multiple URIs at one published epoch."""
         from acquirium.internals.models import TimeseriesInfo
         url = f"{self.base_url}/timeseries_info"
@@ -503,7 +504,7 @@ class AcquiriumClient:
         data = response.json()
         return {uri: TimeseriesInfo.model_validate(info) for uri, info in data.items()}
 
-    def timeseries_exists_batch(self, uris: list[str], *, view="current", epoch: int | None = None) -> set[str]:
+    def timeseries_exists_batch(self, uris: list[str], *, view="canonical", epoch: int | None = None) -> set[str]:
         """The URIs among ``uris`` that have at least one row, in one request.
 
         Cheaper than ``timeseries_info_batch``, which counts every row.
@@ -924,16 +925,17 @@ class AcquiriumClient:
         return response.json()
 
     def stream_views(self, uris: list[str], *, epoch: int | None = None) -> dict[str, Any]:
-        """The pinned epoch and each reference's current and raw views."""
+        """The pinned epoch and each reference's canonical and raw views."""
         response = self._http.post(f"{self.base_url}/stream_views", json={"uris": uris, "epoch": epoch})
         _raise_for_status(response)
         return response.json()
 
-    def resolve_storage_keys(self, uris: list[str], *, view="current", epoch=None) -> dict[str, str]:
+    def resolve_storage_keys(self, uris: list[str], *, view="canonical", epoch=None) -> dict[str, str]:
         """Resolve points and streams to the requested replacement view.
 
-        ``current`` selects the chain head, ``raw`` the base, and ``stored``
-        the requested stage. ``epoch`` selects a historical plan.
+        ``canonical`` selects the chain head and ``raw`` the base; the
+        internal ``stored`` keeps the requested stage. ``epoch`` selects a
+        historical plan.
         """
         if not uris:
             return {}

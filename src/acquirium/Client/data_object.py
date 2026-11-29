@@ -366,7 +366,7 @@ class BindingInfo:
     property_label: str | None = None      # rdfs:label on the property (display name)
     source_id: str | None = None        # acq:sourceId on the ext reference (the datasource)
     stream_name: str | None = None         # acq:refName on the ext reference (the driver's stream name)
-    view: str = "current"
+    view: str = "canonical"
 
 
 def _graph_data_aliases(qg: QueryGraph | None) -> list[str]:
@@ -520,7 +520,7 @@ class DataObject:
         qg = query.query_graph
         _validate_cast_value(cast_value)
         if view is not None and view not in VIEWS:
-            raise ValueError("view must be 'current', 'raw', or 'stored'")
+            raise ValueError("view must be 'canonical' or 'raw'")
 
         if not getattr(qg, "data_nodes", None):
             return cls._empty(qg, cast_value=cast_value, client=query.client)
@@ -575,7 +575,7 @@ class DataObject:
                     "app" in qg.data_nodes[nid].filters
                     or qg.data_nodes[nid].refs is not None
                     or any("app" in expr.attributes() for expr in qg.data_nodes[nid].exprs)
-                ) else "current"),
+                ) else "canonical"),
             ))
 
         resolved = (paired["views"] if paired is not None
@@ -600,8 +600,8 @@ class DataObject:
         for binding in sorted(bindings, key=lambda b: b.stream_uri != streams[b.stream_uri]["raw"]):
             stream = streams[binding.stream_uri]
             ref = binding.stream_uri if binding.view == "stored" else stream["raw"]
-            # A current read returns the final stage's values, in that stage's unit.
-            unit = stream["unit"] if binding.view == "current" else None
+            # A canonical read returns the final stage's values, in that stage's unit.
+            unit = stream["unit"] if binding.view == "canonical" else None
             units = dict(property_unit=unit, stream_unit=unit) if unit else {}
             if binding.view == "raw" and ref != binding.stream_uri:
                 property_unit, stream_unit = raw_units.get(ref, (None, None))

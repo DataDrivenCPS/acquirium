@@ -87,9 +87,9 @@ def test_selection_views_roundtrip_and_default_by_selection_kind():
     both = replace(reader, inputs={**reader.inputs, "stage": aq.Selection.outputs_of(app, "out")})
     declarations = {"clean": app.to_dict(), "reader": both.to_dict()}
     assert replacements.input_views(declarations) == {
-        ("clean", "raw"): "stored", ("reader", "turbidity"): "current", ("reader", "stage"): "stored",
+        ("clean", "raw"): "stored", ("reader", "turbidity"): "canonical", ("reader", "stage"): "stored",
     }
-    claimed = replace(app, inputs={"raw": replace(app.inputs["raw"], view="current")})
+    claimed = replace(app, inputs={"raw": replace(app.inputs["raw"], view="canonical")})
     with pytest.raises(ValueError, match="binds the stream it selects"):
         replacements.input_views({"clean": claimed.to_dict()})
     mixed = replace(reader, inputs={"turbidity": [
@@ -217,10 +217,10 @@ def test_replacement_views_and_consumers_follow_plan_changes(system):
     resolved = client.client.stream_views([ref, clean])
     assert resolved["epoch"] == manager.core.engine.snapshot().epoch
     assert resolved["streams"] == {
-        ref: {"current": head, "raw": ref, "unit": NTU},
-        clean: {"current": head, "raw": ref, "unit": NTU},
+        ref: {"canonical": head, "raw": ref, "unit": NTU},
+        clean: {"canonical": head, "raw": ref, "unit": NTU},
     }
-    assert client.client.stream_views([ref], epoch=first_epoch)["streams"][ref]["current"] == clean
+    assert client.client.stream_views([ref], epoch=first_epoch)["streams"][ref]["canonical"] == clean
     assert http.get("/timeseries", params={"uri": ref, "view": "typo"}).status_code == 422
 
     # One query can read the same registered measurement in two views.
@@ -228,16 +228,16 @@ def test_replacement_views_and_consumers_follow_plan_changes(system):
     client.insert_graph(f"<{tank}> <{S223.hasProperty}> <{point}> .", source_id="test-tank")
     data = (
         client.query().entity(uri=tank, alias="tank")
-        .measurement(frm="tank", alias="current", quantity_kind=TURBIDITY)
-        .measurement(frm="tank", alias="stored", stream=ref)
+        .measurement(frm="tank", alias="canonical", quantity_kind=TURBIDITY)
+        .measurement(frm="tank", alias="exact", stream=ref)
     ).data()
     assert {(binding.alias, binding.view) for binding in data.bindings} == {
-        ("current", "current"), ("stored", "stored"),
+        ("canonical", "canonical"), ("exact", "stored"),
     }
     assert data.total_rows == 4
     frame = data.dataframe(shape="narrow", compact=False).sort("time")
-    assert frame.filter(pl.col("data_alias") == "current")["value_numeric"].to_list() == [4., 8.]
-    assert frame.filter(pl.col("data_alias") == "stored")["value_numeric"].to_list() == [1., 2.]
+    assert frame.filter(pl.col("data_alias") == "canonical")["value_numeric"].to_list() == [4., 8.]
+    assert frame.filter(pl.col("data_alias") == "exact")["value_numeric"].to_list() == [1., 2.]
 
     # A calculation matching all three stages follows the identity once.
     follower = reader(ref, clean, head)
@@ -272,10 +272,8 @@ def test_replacement_views_and_consumers_follow_plan_changes(system):
     assert bound(manager, "reader") == [head]
     assert values(client, out) == [2., 4.]
 
-    # Explicit input views can still bind the original samples or exact stage.
+    # An explicit raw view binds the original samples.
     manager.deploy_app(reader(ref, head, view="raw"))
-    assert bound(manager, "reader") == [ref]
-    manager.deploy_app(reader(ref, view="stored"))
     assert bound(manager, "reader") == [ref]
     assert values(client, out) == [1., 2.]
     with pytest.raises(NotFound, match="not published"):

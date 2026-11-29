@@ -239,8 +239,9 @@ For migration, `POST /insert_timeseries_arrow?stored=true` accepts `number`
 exactly one of them. These writes preserve stored values, including empty
 text, and use the same registered-stream and receipt rules as live ingest.
 
-Timeseries reads accept `view="current"` (the last replacement), `"raw"`
-(the chain's original input), or `"stored"` (the requested physical stream).
+Timeseries reads accept `view="canonical"` (the last replacement) or `"raw"`
+(the chain's original input). `acquirium migrate` also uses the internal
+`"stored"` view, which reads the requested physical stream as is.
 `GET /timeseries` uses query parameters. `/resolve_storage_keys`,
 `/timeseries_info`, and `/timeseries_exists` accept `view` and `epoch` in their
 JSON bodies. Resolution, counts, and readings use the selected epoch. Without

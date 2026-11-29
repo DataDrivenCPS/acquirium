@@ -9,7 +9,7 @@ from pathlib import Path
 from acquirium.internals.atomic_file import ContentStore, canonical_json
 
 
-_EMPTY_CATALOG = {key: {} for key in ("points", "kinds", "raw_units", "current", "raw", "units")}
+_EMPTY_CATALOG = {key: {} for key in ("points", "kinds", "raw_units", "canonical", "raw", "units")}
 
 
 class StreamCatalogs:

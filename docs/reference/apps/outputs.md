@@ -95,31 +95,30 @@ ports retain their normal timestamp checks.
 
 Read methods accept `view`:
 
-- `current` follows the chain to its final stage. This is the default for normal
-  measurement queries and direct stream reads.
+- `canonical` follows the chain to its final stage. This is the default for
+  normal measurement queries and direct stream reads.
 - `raw` follows the chain to its original input.
-- `stored` reads the exact physical stream requested.
 
 ```python
 measurement.dataframe()                # Final replacement stage.
 measurement.dataframe(view="raw")      # Original samples.
-client.stream(clean_ref).dataframe(view="stored")  # This particular stage.
+client.query().measurement(app="clean").dataframe()  # This particular stage.
 ```
 
-Queries restricted by `app` or an explicit `ref` use `stored` by default.
+Queries restricted by `app` or an explicit `ref` read exactly that stage.
 Normal discovery collapses replacement stages into one logical measurement per
 query node and entity context. An explicit `view` overrides the query default.
 App input selections take the same `view`, as `Selection(..., view=...)` or
 `Selection.from_query(..., view=...)`. Unset, a query selection binds
-`current`: each matched identity binds the chain's final stage, once per
+`canonical`: each matched identity binds the chain's final stage, once per
 group, however many of its stages the query matched. `raw` binds the original
-input, and `stored` binds exactly the stream selected. `Selection.outputs_of`
-binds `stored`, because it names one stage. An input that a replacement
-replaces always binds the stream it selects, and rejects `view="current"` or
-`"raw"`; that is how chain stages are ordered. An input that would follow the
+input. `Selection.outputs_of` binds exactly the stream selected, because it
+names one stage. An input that a replacement replaces always binds the stream
+it selects, and rejects an explicit `view`; that is how chain stages are
+ordered. An input that would follow the
 chain to its own app's output is rejected.
 
-Adding a stage at the end of a chain rebinds every `current` selection of that
+Adding a stage at the end of a chain rebinds every `canonical` selection of that
 identity and recalculates its history, as any other input change does.
 Removing the last stage rebinds them to the stage before it.
 

@@ -1,14 +1,20 @@
 """Resolve replacement chains for reads and app inputs.
 
-Each replacement output claims one input stream. A current view follows
-those claims forward to the final stage, a raw view follows them backward
-to the base, and a stored view reads the physical reference itself. Compile
-the claims before rebinding consumers so they can see the whole chain.
+Each replacement output claims one input stream. The canonical view
+follows those claims forward to the final stage, and the raw view follows
+them backward to the base. Readers choose between those two. Internally, a
+stored view reads the physical reference itself: a replacement binds the
+exact stage it replaces, and a query naming an app or a stream reads that
+stage. Compile the claims before rebinding consumers so they can see the
+whole chain.
 """
 
 from acquirium.Storage.values import normalize_value_kind
 
-VIEWS = ("current", "raw", "stored")
+# The views a reader can ask for. The server and acquirium migrate also
+# resolve "stored", which is internal (see the module doc).
+VIEWS = ("canonical", "raw")
+STORAGE_VIEWS = (*VIEWS, "stored")
 
 
 def claimed_inputs(declaration):
@@ -40,14 +46,14 @@ def input_views(declarations):
         for item in declaration["inputs"]:
             role, view = item["input"], item.get("view")
             if role in claimed:
-                if view not in (None, "stored"):
+                if view is not None:
                     raise ValueError(
                         f"app {name!r} replacement input {role!r} binds the stream it selects; "
                         f"it cannot use view {view!r}"
                     )
                 view = "stored"
             elif view is None:
-                view = "stored" if item.get("upstream") else "current"
+                view = "stored" if item.get("upstream") else "canonical"
             if views.setdefault((name, role), view) != view:
                 raise ValueError(f"app {name!r} input {role!r} is read through different views")
     return views
@@ -155,14 +161,14 @@ def units(plan):
 
 
 def _follow(plan, bindings, views, removed, rebind, metadata):
-    """Bind ``current`` and ``raw`` inputs through the candidate plan's links.
+    """Bind ``canonical`` and ``raw`` inputs through the candidate plan's links.
 
     A query can match several stages of one identity, such as a source
     property and the replacement attached beside it; each resolves to the
     same stream and binds once. The compiler orders the final bindings.
     """
     refs = {item["stream"] for items in bindings.values() for item in items}
-    targets = {view: resolve(plan, refs, view=view) for view in ("current", "raw")}
+    targets = {view: resolve(plan, refs, view=view) for view in VIEWS}
     for instance in plan["instances"]:
         name, group = instance["template"], instance["key"]
         own = set(instance["outputs"].values())
@@ -179,7 +185,7 @@ def _follow(plan, bindings, views, removed, rebind, metadata):
             if target in own and target != item["stream"]:
                 raise ValueError(
                     f"app {name!r} input {item['role']!r} follows its own output {target!r}; "
-                    "select it with view='raw' or view='stored'"
+                    "select it with view='raw' or by its app"
                 )
             bound = item if target == item["stream"] else rebind(item, target, metadata.get(target, {}))
             key = (item["role"], target)
@@ -189,10 +195,10 @@ def _follow(plan, bindings, views, removed, rebind, metadata):
         bindings[name, group] = [*stored, *followed.values()]
 
 
-def resolve(plan, refs, *, view="current"):
+def resolve(plan, refs, *, view="canonical"):
     """Map physical references to the chain head, base, or exact stored stage."""
-    if view not in VIEWS:
-        raise ValueError("view must be 'current', 'raw', or 'stored'")
+    if view not in STORAGE_VIEWS:
+        raise ValueError("view must be 'canonical' or 'raw'")
     links = {}
     if view != "stored":
         for operator in _instances(plan):
@@ -200,7 +206,7 @@ def resolve(plan, refs, *, view="current"):
                 target = operator["outputs"][port]
                 # Each traversal has a single next stage. Reverse the links
                 # for raw reads without changing how the chain is walked.
-                key, value = (source, target) if view == "current" else (target, source)
+                key, value = (source, target) if view == "canonical" else (target, source)
                 if key in links and links[key] != value:
                     raise ValueError(f"conflicting replacement links for {key!r}")
                 links[key] = value

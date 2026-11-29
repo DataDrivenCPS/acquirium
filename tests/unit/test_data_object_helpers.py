@@ -369,7 +369,7 @@ class TestLazyStats:
             """No replacements: every stream reads as itself."""
             return {
                 "epoch": 1, "raw_units": {},
-                "streams": {uri: {"current": uri, "raw": uri, "unit": None} for uri in uris},
+                "streams": {uri: {"canonical": uri, "raw": uri, "unit": None} for uri in uris},
             }
 
         client.stream_views.side_effect = views
