@@ -1,39 +1,64 @@
 """The v0.4.0 kind contract on Escapement's ingestion and read paths."""
 
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
 from escapement import Engine
 import pyarrow as pa
 import pytest
+from rdflib import Graph
 
+from acquirium.Server.manager import Manager
+from acquirium.Storage import graph_store
+from acquirium.StreamMetadata import _build_stream_triples
 from acquirium.internals.models import compute_stream_uri
 from tests.epoch_helpers import epoch_server
 
 
 @pytest.mark.skipif(not hasattr(Engine, "publish_catalog"), reason="needs native catalog publication")
-def test_historical_reads_keep_the_catalog_that_published_their_samples(tmp_path):
+def test_historical_reads_keep_the_catalog_that_published_their_samples(tmp_path, monkeypatch):
+    monkeypatch.setattr(graph_store, "BUNDLED_FILES", ())
+    monkeypatch.setattr(Manager, "_build_embedding_indexes", lambda self: None)
     source = "historical-kind"
     point = "urn:catalog:point"
     reference = str(compute_stream_uri(source, "first"))
-    with epoch_server(tmp_path) as (manager, _, acq):
-        acq.register_streams([dict(source_id=source, stream_name="first", property_uri=point)])
+    def register(manager, name):
+        graph = Graph()
+        _build_stream_triples(
+            graph, dict(source_id=source, stream_name=name, property_uri=point),
+            {}, {}, lambda *_: True,
+        )
+        manager.insert_graph(graph.serialize(format="nt"), format="nt", replace=False, source_id=source)
+
+    def values(manager, epoch):
+        return [value for batch in manager.timeseries_batch(reference, epoch=epoch)
+                for value in batch.column("value").to_pylist()]
+
+    with closing(Manager(data_dir=tmp_path, exact_only=True)) as manager:
+        manager.recover_apps()
+        register(manager, "first")
         before = manager.core.wait(manager.insert_timeseries(
             source_id=source, stream_name="first", rows=[(1000, "Bad")],
         ).receipt).epoch
         inferred = manager.core.wait(manager.insert_timeseries(
             source_id=source, stream_name="first", rows=[(2000, 7)],
         ).receipt).epoch
-        assert acq.client.timeseries_df(reference, epoch=before)["value"].to_list() == ["Bad"]
-        assert acq.client.timeseries_df(reference, epoch=inferred)["value"].to_list() == [7.0]
+        assert values(manager, before) == ["Bad"]
+        assert values(manager, inferred) == [7.0]
+        selection = manager.sparql_snapshot(f"SELECT ?stream WHERE {{ BIND(<{reference}> AS ?stream) }}",
+                                            True, {"stream"})
+        assert [[str(value) for value in row] for row in selection["query"]["rows"]] == [[reference]]
+        assert selection["views"]["epoch"] >= inferred
 
-        acq.register_streams([dict(source_id=source, stream_name="second", property_uri=point)])
+        register(manager, "second")
         assert manager.resolve_storage_keys([point], epoch=before) == {point: reference}
         with pytest.raises(ValueError, match="multiple references"):
             manager.resolve_storage_keys([point])
 
-    with epoch_server(tmp_path) as (manager, _, acq):
+    with closing(Manager(data_dir=tmp_path, exact_only=True)) as manager:
+        manager.recover_apps()
         assert manager.resolve_storage_keys([point], epoch=before) == {point: reference}
-        assert acq.client.timeseries_df(reference, epoch=before)["value"].to_list() == ["Bad"]
+        assert values(manager, before) == ["Bad"]
 
 
 @pytest.mark.parametrize("transport", ["json", "arrow"])
