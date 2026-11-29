@@ -648,6 +648,38 @@ def test_outputs_of_chains_by_port_combines_groups_and_guards_dependencies(syste
     manager.remove_app(empty.name)
 
 
+def test_explicit_output_chain_compiles_when_its_first_source_appears(source_graph, tmp_path):
+    apps = Apps(Mock(), source_graph, tmp_path)
+    calculation = PythonFunction.from_file(app_calculations.__file__, "mean")
+    selection = Selection(
+        "SELECT ?stream WHERE { ?stream a <urn:chain:source> . }", group=None,
+    )
+    declarations = {}
+    # Reverse the names so compilation must follow the links, not name order.
+    for number in reversed(range(10)):
+        name = f"chain-{number}"
+        app = App(name, {"input": selection}, {"out": Output()}, calculation)
+        declarations[name] = app.to_dict()
+        selection = Selection.outputs_of(app, "out")
+
+    assert not apps._candidate(declarations)[0]["instances"]
+    source_graph.insert_graph(
+        "<urn:chain:raw> a <urn:chain:source> .", format="turtle",
+        graph_uri=source_graph.source_graph_uri("chain-test"),
+    )
+    plan, _, _ = apps._candidate(declarations)
+    assert [instance["template"] for instance in plan["instances"]] == sorted(declarations)
+    assert [binding["stream"] for binding in plan["bindings"]] == [
+        output_reference(f"chain-{number}", "chain-9", "out") for number in range(1, 10)
+    ] + ["urn:chain:raw"]
+
+    declarations["chain-9"] = App(
+        "chain-9", {"input": selection}, {"out": Output()}, calculation,
+    ).to_dict()
+    with pytest.raises(ValueError, match="app dependency cycle"):
+        apps._candidate(declarations)
+
+
 def test_selection_parameters_become_operator_parameters_for_listed_groups(system):
     manager, http, client = system
     ref = register(system, "parameters")

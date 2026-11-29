@@ -10,6 +10,7 @@ from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import timedelta
 import functools
+from graphlib import CycleError, TopologicalSorter
 from hashlib import sha256
 import json
 import logging
@@ -524,20 +525,30 @@ class Apps:
 
     def _compile(self, declarations, apps, graph):
         """Resolve declared inputs against the graph and build concrete instances and bindings."""
+        dependencies = {name: set() for name in sorted(declarations)}
         for name, declaration in declarations.items():
             for item in declaration["inputs"]:
                 upstream, port = item.get("upstream"), item.get("upstream_port")
-                if upstream and port not in declarations.get(upstream, {}).get("outputs", {}):
+                if upstream is None:
+                    continue
+                if port not in declarations.get(upstream, {}).get("outputs", {}):
                     raise ValueError(
                         f"app {name!r} input {item['input']!r} needs output {port!r} "
                         f"of app {upstream!r}, which is not deployed"
                     )
+                dependencies[name].add(upstream)
+        try:
+            order = tuple(TopologicalSorter(dependencies).static_order())
+        except CycleError as error:
+            raise ValueError(f"app dependency cycle: {' -> '.join(error.args[1])}") from error
+
         plan = {"templates": [], "instances": [], "bindings": []}
         bindings, matches, skipped = {}, {}, {}
+        outputs = {name: {} for name in apps}
         # The selection behind each bound input, so a rebound input can
         # describe the stream it ends up reading.
         selected = {}
-        for name, declaration in sorted(declarations.items()):
+        for name in order:
             app = apps[name]
             groups, parameters = {}, {}
             matches[name], skipped[name] = {}, {}
@@ -546,7 +557,17 @@ class Apps:
                     self._conversions(selection.target_unit) if selection.target_unit else None
                 )
                 matches[name].setdefault(role, 0)
-                result = graph.sparql_query(selection.query, wait_for_fresh=True)
+                if selection.upstream is None:
+                    result = graph.sparql_query(selection.query, wait_for_fresh=True)
+                else:
+                    # Match the context of the original outputs_of SPARQL so a
+                    # recovered plan still sees the same bindings and parameters.
+                    rows = []
+                    if selection.upstream != selection.exclude_app:
+                        for group, ports in outputs[selection.upstream].items():
+                            stream = ports[selection.upstream_port]
+                            rows.append((f"{stream}__point", group, stream))
+                    result = {"columns": ("point", "group", "stream"), "rows": rows}
                 columns = result.get("columns", [])
                 if selection.stream not in columns or (
                     selection.group and selection.group not in columns
@@ -555,7 +576,7 @@ class Apps:
                         "selection must return its declared stream and group columns"
                     )
                 excluded = set()
-                if selection.exclude_app:
+                if selection.exclude_app and selection.upstream is None:
                     excluded = {
                         str(subject)
                         for subject in graph.data_graph(
@@ -610,12 +631,15 @@ class Apps:
                     raise ValueError(
                         f"app {name!r} parameter 'group' is reserved for the group key {group!r}"
                     )
+                ports = {port: output_reference(name, group, port) for port in sorted(app.outputs)}
+                outputs[name][group] = ports
                 plan["instances"].append({
                     "template": name, "key": group,
-                    "outputs": {port: output_reference(name, group, port) for port in sorted(app.outputs)},
+                    "outputs": ports,
                     "parameters": group_parameters, "annotations": None,
                 })
 
+        plan["instances"].sort(key=lambda row: (row["template"], row["key"]))
         streams = {}
         if any(map(replacements.claimed_inputs, declarations.values())):
             streams = self._replacement_metadata(plan["instances"], bindings, declarations, graph)
