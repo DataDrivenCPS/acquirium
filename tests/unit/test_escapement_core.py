@@ -9,8 +9,9 @@ import pandas as pd
 import polars as pl
 import pyarrow as pa
 import pytest
-from escapement import Closed, Refused
+from escapement import Closed, Fault, Refused
 
+from acquirium.Server.stream_catalog import CatalogHistory
 from acquirium.core import Core, SCHEMA, time_ns
 from tests.epoch_helpers import plan, readings, value
 
@@ -150,6 +151,38 @@ def test_configured_retention_advances_and_drops_expired_history(tmp_path):
         assert core.changes(epoch=latest, ordinal=2**64 - 1)["changes"] == []
     finally:
         core.close()
+
+
+def test_catalog_receipt_is_recovered_after_admission(tmp_path, monkeypatch):
+    engine = tmp_path / "readings.duckdb"
+    history = tmp_path / "catalog.sqlite3"
+    rows = frame([1001], [7])
+
+    with closing(Core(engine, catalog_history=CatalogHistory(history))) as core:
+        monkeypatch.setattr(core, "_native_catalog", False)
+        baseline = core.engine.snapshot()
+        initial_epoch = baseline.epoch
+        del baseline
+        replay = core._replay_catalog
+
+        def lose_response(*request):
+            """Interrupt the handoff just after Escapement admits the write."""
+            replay(*request)
+            raise Fault("lost catalog receipt")
+
+        monkeypatch.setattr(core, "_replay_catalog", lose_response)
+        with pytest.raises(Fault, match="lost catalog receipt"):
+            core.ingest("probe", "first", rows, catalog_revision="numeric")
+        accepted = core.engine.status()["accepted"]
+
+    with closing(Core(engine, catalog_history=CatalogHistory(history))) as core:
+        monkeypatch.setattr(core, "_native_catalog", False)
+        core.recover_catalog()
+        assert core.engine.status()["accepted"] == accepted
+        published = core.wait_for(accepted)
+        assert core.catalog_revision(core.engine.snapshot(initial_epoch)) is None
+        assert core.catalog_revision(published) == "numeric"
+        assert value(published, "urn:sensor", 1001) == 7
 
 
 def test_concurrent_ingests_share_admission_commits(core):

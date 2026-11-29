@@ -31,7 +31,7 @@ from acquirium.Experiments import ExperimentStore
 from acquirium.ExperimentSamples import EscapementSamples
 from acquirium.internals.qudt_units import QUDTUnitConverter
 from acquirium.Server.config import OntologySource
-from acquirium.Server.stream_catalog import StreamCatalogs
+from acquirium.Server.stream_catalog import CatalogHistory, StreamCatalogs
 from acquirium.internals.models import LogEntry, TimeIntervalModel, compute_stream_uri
 from acquirium.internals.internals_namespaces import *
 
@@ -156,11 +156,16 @@ class Manager:
         self._stream_refs = {}
         self._point_refs = {}
         self._stream_units = {}
-        self._catalogs = None
+        self._catalogs = StreamCatalogs(base)
         try:
             with phase("Opening the readings store and starting Escapement"):
                 artifacts = base / MODULE_DIRECTORY
                 artifacts.mkdir(exist_ok=True)
+                history_path = self._catalogs.directory / "history.sqlite3"
+                history = None
+                if not hasattr(Engine, "publish_catalog") or history_path.exists():
+                    self._catalogs.create_directory()
+                    history = CatalogHistory(history_path)
                 target = engine_path or base / "escapement-epoch.duckdb"
                 if is_postgres(target) and engine_schema is None:
                     options = parse_qs(urlsplit(str(target)).query).get("options", ())
@@ -173,18 +178,17 @@ class Manager:
                     epoch_requests=epoch_requests,
                     max_pending=max_pending_requests,
                     history_epochs=history_epochs,
-                    module_paths=(sys.path if hasattr(Engine, "activate_modules")
+                    catalog_history=history,
+                    module_paths=(sys.path if hasattr(Engine, "activate_modules") and history is None
                                   else [*sys.path, str(artifacts.resolve())]),
                 )
-                if hasattr(self.core.engine, "publish_catalog"):
-                    self._catalogs = StreamCatalogs(base)
             # App deployment and experiment metadata delivery share one lock:
             # delivery may reconcile apps, while deployment may edit metadata.
             semantic_lock = RLock()
             self.apps = Apps(
                 self.core, graph, base, converter=self._ensure_qudt_converter,
                 lock=semantic_lock,
-                catalog=self._catalog_candidate if self._catalogs is not None else None,
+                catalog=self._catalog_candidate,
             )
             with phase("Opening the experiment and logbook ledger"):
                 # Experiment records stay in SQL, beside Escapement: the same
@@ -371,9 +375,7 @@ class Manager:
 
     def _published_catalog(self, snapshot):
         """The immutable catalog selected by an epoch, if the epoch has one."""
-        if self._catalogs is None:
-            return None
-        revision = snapshot.catalog_revision
+        revision = self.core.catalog_revision(snapshot)
         return self._catalogs.load(revision) if revision is not None else None
 
     def _catalog_candidate(self, plan, *, inferred=()):
@@ -661,6 +663,7 @@ class Manager:
     # App changes write derived stream metadata to the graph, which the next
     # _current_refs() call picks up.
     def recover_apps(self) -> None:
+        self.core.recover_catalog()
         self.apps.recover()
         try:
             self.experiments.recover_recordings()
@@ -803,8 +806,6 @@ class Manager:
     @semantic_operation
     def sparql_snapshot(self, query, include_dependencies, stream_columns):
         """Resolve a semantic query and capture its stream views at one epoch."""
-        if self._catalogs is None:
-            return None
         self.experiments.publish_queued_metadata()
         if not self.apps.catch_up():
             return {"plan_current": False}
@@ -818,7 +819,7 @@ class Manager:
                 query, include_dependencies=include_dependencies, wait_for_fresh=True,
             )
             columns = [i for i, name in enumerate(result["columns"]) if name in stream_columns]
-            refs = {row[i] for row in result["rows"] for i in columns if row[i] is not None}
+            refs = {str(row[i]) for row in result["rows"] for i in columns if row[i] is not None}
             return {"query": result, "views": self._catalog_stream_views(refs, snapshot, catalog)}
 
     def engine_snapshot(self, *, timeout: float = 30.0):
@@ -905,7 +906,7 @@ class Manager:
                     inferred = {uri for uri in inferred if kinds[uri] == UNDECLARED_VALUE_KIND}
                     kinds.update(dict.fromkeys(inferred, "numeric"))
                     revision = None
-                    if inferred and self._catalogs is not None:
+                    if inferred:
                         self.apps._settle()
                         revision = self._catalog_candidate(self.apps.plan_at(), inferred=inferred)
                     result = self._submit_readings(

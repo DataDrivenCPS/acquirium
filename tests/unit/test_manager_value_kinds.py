@@ -4,7 +4,6 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import time
 
-from escapement import Engine
 import pyarrow as pa
 import pytest
 from rdflib import Graph
@@ -51,7 +50,6 @@ def test_arrow_batches_pin_the_epoch_before_iteration_until_close(tmp_path, monk
             time.sleep(0.02)
 
 
-@pytest.mark.skipif(not hasattr(Engine, "publish_catalog"), reason="needs native catalog publication")
 def test_historical_reads_keep_the_catalog_that_published_their_samples(tmp_path, monkeypatch):
     monkeypatch.setattr(graph_store, "BUNDLED_FILES", ())
     monkeypatch.setattr(Manager, "_build_embedding_indexes", lambda self: None)

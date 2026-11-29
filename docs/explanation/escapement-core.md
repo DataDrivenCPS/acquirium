@@ -46,6 +46,13 @@ at one epoch. `after=<sequence>` waits for that receipt to publish first, so a
 writer can read its own data. Stream counts and time bounds come from the
 engine's statistics without reading rows.
 
+Point mappings and default value kinds come from the catalog published at the
+read's epoch. On Escapement 0.1.3, Acquirium journals the engine request and
+records its accepted sequence in `stream-catalogs/history.sqlite3`. On restart
+it replays an interrupted request under the same ID before serving reads.
+An epoch created before the first catalog still uses the legacy metadata
+lookup. An open Arrow response keeps its epoch readable until it closes.
+
 ## Apps
 
 A deploy compiles every app declaration into one complete plan. Selections

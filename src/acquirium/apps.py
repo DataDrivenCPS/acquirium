@@ -992,7 +992,7 @@ class Apps:
         if epoch is None or epoch > snapshot.epoch:
             return
         if self.catalog is not None:
-            self._catalog_revision = snapshot.catalog_revision
+            self._catalog_revision = self.core.catalog_revision(snapshot)
         self._adopt(snapshot.plan(), revision, epoch=epoch)
         self._pending = None
 
@@ -1005,7 +1005,7 @@ class Apps:
             status = self.core.engine.status()
             snapshot = self.core.engine.snapshot()
             if self.catalog is not None:
-                self._catalog_revision = snapshot.catalog_revision
+                self._catalog_revision = self.core.catalog_revision(snapshot)
             self._adopt(snapshot.plan(), epoch=snapshot.epoch)
             if status["pending"]:
                 self._pending = Receipt(status["accepted"]), None
