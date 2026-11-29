@@ -166,7 +166,8 @@ def test_migration_merges_with_live_readings_and_refuses_conflicts(tmp_path, mon
             with pytest.raises(ConnectionError, match="interrupted copy"):
                 migrate_readings(legacy, client.client, dry_run=False, report=report.append)
         assert not any("start" in call.kwargs for call in legacy.timeseries_batches.call_args_list)
-        assert client.engine_status()["applied"] == applied + 1
+        # Register the new catalog once and publish only the numeric gap.
+        assert client.engine_status()["applied"] == applied + 2
         assert numeric[1] in wave.dataframe(value_mode="numeric").rows()
         assert wave.dataframe(value_mode="text").rows() == live_text
 
