@@ -784,7 +784,6 @@ def test_stream_handles_name_a_stream_and_a_range():
     assert Acquirium.stream(ac, uri=by_name.stream_uri) == by_name
     assert Acquirium.stream(ac, "site-driver", "biogas-flow") == by_name
     assert Acquirium.stream(ac, by_name.stream_uri) == by_name
-    assert Acquirium.stream(ac, source_id_or_uri="site-driver", name="biogas-flow") == by_name
     with pytest.raises(TypeError, match="either uri or source and name"):
         Acquirium.stream(ac, source="site-driver", name="biogas-flow", uri=by_name.stream_uri)
     assert str(by_name) == by_name.stream_uri and repr(by_name) == f"<Stream {by_name.stream_uri}>"

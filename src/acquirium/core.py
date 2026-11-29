@@ -100,6 +100,58 @@ def time_ns(value: int | datetime | str | None) -> int | None:
     return value
 
 
+def times_ns(values) -> list[int | None]:
+    """Apply ``time_ns`` to each value, parsing the ISO strings in one pass.
+
+    JSON requests carry their timestamps as strings, so parsing them together
+    keeps ingest cost per request instead of per row. A batch the vectorized
+    parser rejects, such as one that mixes string formats, falls back to
+    ``time_ns`` row by row, which accepts the same inputs and raises the
+    same errors.
+    """
+    values = list(values)
+    positions = [index for index, value in enumerate(values) if isinstance(value, str)]
+    if len(positions) < 2:
+        return [time_ns(value) for value in values]
+    text = pl.Series([values[index] for index in positions], dtype=pl.String).str
+    try:
+        micros = text.to_datetime(time_unit="us", time_zone="UTC", strict=True).cast(pl.Int64)
+        nanos = text.to_datetime(time_unit="ns", time_zone="UTC", strict=True).cast(pl.Int64)
+    except pl.exceptions.PolarsError:
+        return [time_ns(value) for value in values]
+    # As in time_ns, the wider microsecond parse detects nanosecond overflow.
+    if (nanos // 1000 != micros).any():
+        return [time_ns(value) for value in values]
+    result = [None if isinstance(value, str) else time_ns(value) for value in values]
+    for index, value in zip(positions, nanos.to_list()):
+        result[index] = value
+    return result
+
+
+def read_stream(snapshot, stream: str, **options):
+    """Yield one stream's Arrow record batches from ``snapshot``.
+
+    ``options`` pass through to ``Snapshot.read``. Escapement raises
+    ``NotFound`` for a stream that has never been written, which readers
+    here treat as a stream with no readings yet.
+    """
+    try:
+        data = snapshot.read([stream], **options)
+    except NotFound:
+        return
+    with pa.RecordBatchReader.from_stream(data) as reader:
+        yield from reader
+
+
+def latest_per_key(rows: pl.DataFrame) -> pl.DataFrame:
+    """Keep the last row at each ``stream_uri`` and ``ts``, sorted by that key.
+
+    A request that names a key twice stores its final row, as Escapement
+    requires each key at most once per write.
+    """
+    return rows.unique(subset=["stream_uri", "ts"], keep="last").sort(["stream_uri", "ts"])
+
+
 def _stop(stop, drain, failure):
     try:
         stop(drain=drain)
@@ -173,7 +225,12 @@ class Core:
 
     @contextmanager
     def pinned_snapshot(self, epoch=None):
-        """Keep a published epoch readable throughout a handler's work."""
+        """Keep a published epoch readable throughout a handler's work.
+
+        Leaving the block does not release the pin: Escapement holds it for
+        as long as the snapshot object is referenced, so callers that must
+        release it promptly drop their reference (``del snapshot``).
+        """
         yield self.engine.pinned_snapshot(epoch)
 
     def ingest(self, source: str, request_id: str, frame: pl.DataFrame, *, replace=(),
@@ -229,12 +286,8 @@ class Core:
             raise ValueError("ts must be a timezone-aware datetime column")
 
     def _write_readings(self, source, request_id, rows, replace, catalog_revision=None):
-        # Keep the last surviving operation at each stream and time.
         # A row with neither a number nor text deletes the key.
-        rows = (
-            rows.unique(subset=["stream_uri", "ts"], keep="last")
-            .sort(["stream_uri", "ts"])
-        )
+        rows = latest_per_key(rows)
         count = rows.height - rows["operation"].eq("delete").sum()
         payload = rows.select(
             pl.col("stream_uri").alias("stream"), pl.col("ts").alias("time"), "number", "text"
@@ -332,12 +385,7 @@ class Core:
         newest = order == "desc"
 
         def read(start, end, count):
-            try:
-                data = snapshot.read([stream], start=start, end=end, limit=count, newest_first=newest)
-            except NotFound:
-                return
-            with pa.RecordBatchReader.from_stream(data) as reader:
-                yield from reader
+            return read_stream(snapshot, stream, start=start, end=end, limit=count, newest_first=newest)
 
         def raw_batches():
             # Try the indexed first/last readings for limited requests. If

@@ -5,17 +5,16 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-import re
 from typing import Generic, Literal, TypeVar
 
-from escapement import NotFound, Snapshot
+from escapement import Snapshot
 import polars as pl
 import pyarrow as pa
 
 from acquirium.Client.explore.core import Query
 from acquirium.Client.streams import Stream
-from acquirium.app_spec import duration_ns
-from acquirium.core import time_ns
+from acquirium.app_spec import duration_ns, is_simple_name
+from acquirium.core import read_stream, time_ns
 
 State = TypeVar("State")
 Timestamp = datetime | int | str
@@ -71,13 +70,10 @@ class InputSnapshot:
                       end: int | None) -> pl.DataFrame:
         frames = []
         for stream in streams:
-            try:
-                batches = self._snapshot.read([stream], start=start, end=end)
-            except NotFound:
-                # A graph binding can exist before its first reading.
-                continue
-            with pa.RecordBatchReader.from_stream(batches) as reader:
-                frames.append(pl.from_arrow(reader.read_all()).select(
+            # A graph binding can exist before its first reading.
+            batches = list(read_stream(self._snapshot, stream, start=start, end=end))
+            if batches:
+                frames.append(pl.from_arrow(pa.Table.from_batches(batches)).select(
                     pl.lit(stream).alias("stream_uri"), "time", pl.col("number").alias("value"), "text",
                 ))
         return pl.concat(frames) if frames else pl.DataFrame(schema=_STREAM_SCHEMA)
@@ -160,7 +156,7 @@ class Actor:
     timers: Mapping[str, timedelta]
 
     def __post_init__(self) -> None:
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+", self.name):
+        if not is_simple_name(self.name):
             raise ValueError("actor name must contain only letters, digits, _, ., or -")
         if not isinstance(self.handler, type) or any(
             not callable(getattr(self.handler, name, None)) for name in ("initial_state", "on_timer")

@@ -358,15 +358,23 @@ class TestLazyStats:
         client = MagicMock()
         # two points with one stream each, hosted by ``entities`` (one by
         # default, so by("a") yields a single sub-object)
-        client.sparql_query.return_value = {
+        rows = {
             "columns": ["v0", "v1", "ext1", "unit1"],
             "rows": [[entities[0], "urn:t#p1", self.R1, "urn:unit#m"],
                      [entities[1], "urn:t#p2", self.R2, "urn:unit#m"]],
         }
-        # No replacements: every stream reads as itself.
-        client.stream_views.side_effect = lambda uris: {
-            "epoch": 1,
-            "streams": {uri: {"current": uri, "raw": uri, "unit": None} for uri in uris},
+        client.sparql_query.return_value = rows
+
+        def views(uris):
+            """No replacements: every stream reads as itself."""
+            return {
+                "epoch": 1, "raw_units": {},
+                "streams": {uri: {"current": uri, "raw": uri, "unit": None} for uri in uris},
+            }
+
+        client.stream_views.side_effect = views
+        client.sparql_snapshot.side_effect = lambda query, **_: {
+            "query": rows, "views": views([self.R1, self.R2]),
         }
         client.timeseries_info_batch.return_value = {
             self.R1: SimpleNamespace(row_count=3, earliest=self.T0, latest=self.T1),

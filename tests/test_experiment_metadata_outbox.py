@@ -104,10 +104,9 @@ def test_committed_deletion_is_retried_after_restart(experiment_ledger, source_g
 
 
 def test_ledger_with_another_migration_history_is_refused(experiment_ledger, source_graph):
-    from acquirium.Storage.ledger import DuckDBLedger
     from acquirium.Storage.migrations import Migration, migrate
     with experiment_ledger._lock, experiment_ledger._write_conn() as conn:
-        migrate(conn, backend="duckdb" if isinstance(experiment_ledger, DuckDBLedger) else "postgres",
+        migrate(conn, backend=experiment_ledger.backend,
                 component="experiments", migrations=(Migration(1, "observation_keys", ()),))
     with pytest.raises(RuntimeError, match="fresh data directory"):
         ExperimentStore(experiment_ledger, graph_store=source_graph)

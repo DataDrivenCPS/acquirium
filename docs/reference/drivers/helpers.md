@@ -183,7 +183,7 @@ d.flush()
 ## `IngestDriver.insert_observations`
 
 ```python
-IngestDriver.insert_observations(observations, *, publication_id=None)
+IngestDriver.insert_observations(observations, *, request_id=None)
 ```
 
 Inserts a dataframe of values right away, without the buffer. Use it when the data is already a table. Pending declarations are sent first.
@@ -191,7 +191,7 @@ Inserts a dataframe of values right away, without the buffer. Use it when the da
 **Parameters**
 
 - `observations` (`polars.DataFrame` or `None`): rows with the columns `ts`, `stream_name` and `value`. A `source_id` column is optional; without it every row belongs to `self.source_id`. Other columns are ignored. `None` and an empty dataframe insert nothing.
-- `publication_id` (`str`, optional): an identifier attached to the insert request. `flush` sets it. Driver code can leave it out.
+- `request_id` (`str`, optional): identifies the insert request, so a resent request is deduplicated. `flush` sets it. Driver code can leave it out.
 
 **Returns**
 

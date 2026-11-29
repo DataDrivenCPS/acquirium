@@ -227,7 +227,6 @@ class Acquirium:
         stream_name: str,
         rows: list[tuple[datetime, Any]],
         *,
-        property_uri: str | None = None,
         request_id: str | None = None,
         replace: bool = False,
         wait: float = 30,
@@ -247,7 +246,6 @@ class Acquirium:
             source_id=source_id,
             stream_name=stream_name,
             rows=rows,
-            property_uri=property_uri,
             request_id=request_id,
             replace=replace,
             wait=wait, timeout=timeout, retry_for=retry_for,
@@ -340,7 +338,6 @@ class Acquirium:
         name: str | None = None,
         *,
         uri: str | URIRef | None = None,
-        source_id_or_uri: str | URIRef | None = None,
     ) -> Stream:
         """Return a handle for one stored stream.
 
@@ -348,10 +345,6 @@ class Acquirium:
         or ``client.stream(uri=stream_uri)`` for a stream URI. A single
         positional argument is also accepted as a URI.
         """
-        if source_id_or_uri is not None:
-            if source is not None:
-                raise TypeError("stream() received both source and source_id_or_uri")
-            source = source_id_or_uri
         if uri is not None:
             if source is not None or name is not None:
                 raise TypeError("stream() takes either uri or source and name")
@@ -414,19 +407,14 @@ class Acquirium:
         streams = [new_names(stream) for stream in streams]
         self.client.register_streams(streams)
 
-    def deploy_app(self, declaration: App, *, dry_run: bool = False,
-                   compare_dependencies: bool = False) -> dict[str, Any]:
+    def deploy_app(self, declaration: App, *, dry_run: bool = False) -> dict[str, Any]:
         """Compile semantic inputs and activate a complete native plan.
 
         With ``dry_run=True`` nothing is published or activated; the result
         reports, per app, the operators the plan would add, rebuild or rebind
         and the groups and input rows that re-evaluates.
-        With ``compare_dependencies=True`` the preview also shows how the
-        candidate would change if saved unscoped selections used the plant graph.
         """
-        return self.client.deploy_app(
-            declaration.to_dict(), dry_run=dry_run, compare_dependencies=compare_dependencies,
-        )
+        return self.client.deploy_app(declaration.to_dict(), dry_run=dry_run)
 
     def wait(self, receipt, *, timeout=30):
         return self.client.wait(receipt, timeout=timeout)

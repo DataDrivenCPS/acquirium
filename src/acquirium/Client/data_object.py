@@ -527,9 +527,8 @@ class DataObject:
 
         # Traversal programs and nearest-place selection still evaluate
         # several queries on the client. Plain queries can capture one cut.
-        remote_snapshot = getattr(type(query.client), "sparql_snapshot", None)
         paired = None
-        if remote_snapshot is not None and not any(
+        if not any(
             (getattr(edge, "patterns", None) and edge.value_pairs is None)
             or (edge.direction is not None and edge.nearest) for edge in qg.edges
         ):
@@ -587,15 +586,12 @@ class DataObject:
             if b.view == "raw" and streams[b.stream_uri]["raw"] != b.stream_uri
         }
         raw_units = {}
-        if "raw_units" in resolved:
-            for ref in redirected_raw:
-                matches = resolved["raw_units"].get(ref, ())
-                if len(matches) > 1:
-                    raise ValueError(f"raw stream {ref!r} has conflicting unit metadata")
-                if matches:
-                    raw_units[ref] = matches[0]
-        elif redirected_raw:
-            raw_units = query.client._stream_units(redirected_raw)
+        for ref in redirected_raw:
+            matches = resolved["raw_units"].get(ref, ())
+            if len(matches) > 1:
+                raise ValueError(f"raw stream {ref!r} has conflicting unit metadata")
+            if matches:
+                raw_units[ref] = matches[0]
 
         # Prefer the base stream when a chain contributes multiple stages to
         # a context. Each property linked to the chosen stage remains distinct.

@@ -148,7 +148,6 @@ must apply the factors; declaring a target unit does not convert the frame.
 keeps its groups. Use `combine=True` to feed all of those groups into one
 calculation.
 
-Saved selections created before `depends_on` still see all derived outputs.
 Use `outputs_of` for links to a specific output port and `depends_on` when a
-SPARQL query needs output metadata. See [audit saved app dependencies](../../how-to/check-deploy-apps.md#audit-saved-app-dependencies)
-for the dry-run comparison and migration steps.
+SPARQL query needs output metadata. A selection without `depends_on` sees
+only the plant graph.

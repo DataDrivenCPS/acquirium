@@ -115,7 +115,7 @@ def test_app_declaration_rejects_sub_microsecond_windows():
     origin = pd.Timestamp(AT) + pd.Timedelta(1, "ns")
     window = aq.FixedBucket(pd.Timedelta(1001, "ns"), origin=origin)
     outputs = {"mean": aq.Output()}
-    function = {"kind": "python", "path": "calculation.py", "entrypoint": "mean", "sha256": "unused"}
+    function = aq.PythonFunction("calculation.py", "unused", "mean")
     app = aq.App("precision", {}, outputs, function, window)
     with pytest.raises(ValueError, match="microsecond precision"):
         app.to_dict()

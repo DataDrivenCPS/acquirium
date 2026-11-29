@@ -30,9 +30,11 @@ from acquirium.internals._names import accepts_old_names, warn_deprecated
 
 logger = logging.getLogger("acquirium.driver")
 
-# How long a request refused with HTTP 503 (a full inbox, or the engine or its
-# database unavailable) is retried.
-CAPACITY_RETRY_S = 300
+# How long a driver keeps resending a request refused with HTTP 503 (a full
+# inbox, or the engine or its database unavailable). Longer than the client's
+# CAPACITY_RETRY_S: a driver has no caller to hand the failure to, and its
+# buffer keeps collecting while it waits.
+DRIVER_CAPACITY_RETRY_S = 300
 
 
 class UndeclaredStreamError(ValueError):
@@ -610,11 +612,11 @@ class IngestDriver(Driver):
                 request_id = source_request_id or str(uuid.uuid4())
                 if payload.schema["value"] == pl.Object:
                     result = self.aq.insert_timeseries_batch(
-                        source, _json_observations(payload), request_id=request_id, wait=0, retry_for=CAPACITY_RETRY_S,
+                        source, _json_observations(payload), request_id=request_id, wait=0, retry_for=DRIVER_CAPACITY_RETRY_S,
                     )
                 else:
                     result = self.aq.insert_timeseries_arrow(
-                        source, payload.to_arrow(), request_id=request_id, wait=0, retry_for=CAPACITY_RETRY_S,
+                        source, payload.to_arrow(), request_id=request_id, wait=0, retry_for=DRIVER_CAPACITY_RETRY_S,
                     )
             if not result.get("ok", True):
                 raise RuntimeError(f"observation insertion reported failure: {result!r}")

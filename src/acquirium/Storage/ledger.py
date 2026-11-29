@@ -7,7 +7,8 @@ Escapement like every other stream; ``samples`` is where a ledger sends them.
 A ledger exposes the connection protocol the experiment code uses: ``_lock``
 serializes writers, ``_write_conn()`` yields a connection inside a transaction
 (call it with ``_lock`` held), and ``_own_conn()`` yields an autocommit
-connection for reads and DDL.
+connection for reads and DDL. ``backend`` names its SQL dialect for
+``migrate``.
 """
 from __future__ import annotations
 
@@ -73,6 +74,8 @@ class _Ledger:
 
 
 class DuckDBLedger(_Ledger):
+    backend = "duckdb"
+
     def __init__(self, path: str | Path, *, samples: Any = None, recreate: bool = False) -> None:
         import duckdb
 
@@ -109,6 +112,8 @@ class DuckDBLedger(_Ledger):
 
 
 class PostgresLedger(_Ledger):
+    backend = "postgres"
+
     def __init__(self, dsn: str, *, samples: Any = None, recreate: bool = False) -> None:
         import psycopg
 

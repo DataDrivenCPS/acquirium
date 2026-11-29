@@ -602,7 +602,6 @@ automatically. See [storage upgrades and backups](storage-migrations.md).
 - `GET /apps` lists declarations and their status.
 - `GET /apps/{name}` inspects the declared app and its published operators.
 - `PUT /apps/{name}?dry_run=true` previews a declaration. Without `dry_run`, the request deploys it.
-- Add `compare_dependencies=true` to the preview to audit saved unscoped SPARQL selections.
 - `DELETE /apps/{name}` removes an app. Remove any dependants first.
 
 See the [app reference](../apps/_index.md) for declaration fields.

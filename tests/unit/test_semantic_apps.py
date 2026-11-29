@@ -105,8 +105,8 @@ def test_python_chain_repairs_history_and_recovers_without_source_files(tmp_path
         assert client.deploy_app(declaration, dry_run=True)["app"]["within_limits"]
         assert not list((data / "app-functions").iterdir())
 
-        # The upstream app is needed for a group to match. Compile the
-        # downstream SPARQL against the candidate output in the same deploy.
+        # A selection sees only the plant graph unless it names the apps
+        # whose candidate outputs it reads.
         chained = App(
             "double-celsius",
             {"celsius": replace(Selection.outputs_of(declaration, "celsius"), upstream=None, upstream_port=None)},
@@ -117,12 +117,9 @@ def test_python_chain_repairs_history_and_recovers_without_source_files(tmp_path
         assert client.deploy_app(chained)["app"]["matches"] == {"celsius": 0}
 
         assert client.deploy_app(declaration)["app"]["status"] == "active"
-        preview = client.deploy_app(chained, dry_run=True, compare_dependencies=True)["app"]
-        comparison = preview["dependency_comparison"]
-        assert comparison["groups"] == {"added": [], "removed": [{"app": chained.name, "group": ref}]}
-        assert [row["stream"] for row in comparison["bindings"]["removed"]] == [output]
+        assert client.deploy_app(chained, dry_run=True)["app"]["matches"] == {"celsius": 0}
 
-        # Naming the predecessor keeps the binding while using its candidate graph.
+        # Naming the predecessor binds its candidate output.
         chained = replace(chained, inputs={
             "celsius": replace(chained.inputs["celsius"], depends_on=(declaration.name,))
         })
@@ -976,7 +973,7 @@ def test_as_of_selections_read_the_latest_reading_of_a_slower_stream(system, tmp
             PythonFunction.from_file(module, "calibrated"),
         )
 
-    assert "as_of" not in declaration(None).to_dict()["inputs"][1]
+    assert declaration(None).to_dict()["inputs"][1]["as_of"] is None
     with pytest.raises(ValueError, match="positive"):
         declaration(pd.Timedelta(0)).to_dict()
     with pytest.raises(ValueError, match="different ages"):

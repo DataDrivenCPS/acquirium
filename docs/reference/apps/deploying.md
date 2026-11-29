@@ -18,12 +18,6 @@ rows, and stored output rows that may be replaced or retracted. `may_change`
 flags a dependency that could change the group's inputs. `within_limits`
 checks the counted work against engine limits.
 
-Pass `compare_dependencies=True` with `dry_run=True` to audit saved unscoped
-SPARQL selections. `dependency_comparison` reports added and removed groups
-and bindings if those selections used the plant graph. An `error` field
-means the proposed plan failed validation. Follow the [migration steps](../../how-to/check-deploy-apps.md#audit-saved-app-dependencies)
-to declare any derived inputs the comparison identifies.
-
 `client.remove_app(name)` removes an app after its dependants are removed. Its
 current outputs are retracted; historical versions remain. Output ownership
 stays reserved. For operating steps and failure recovery, see

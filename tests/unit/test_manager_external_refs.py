@@ -20,8 +20,11 @@ class _StubGraphStore:
 
 
 def _bare_manager(rows):
+    from threading import Lock
+
     manager = Manager.__new__(Manager)
     manager.graph_store = _StubGraphStore(rows)
+    manager._refs_lock = Lock()
     return manager
 
 

@@ -25,7 +25,6 @@ DEPRECATED = {
     "ref_uris": "stream_uris",
     "ref_name": "stream_name",
     "ref_names": "stream_names",
-    "publication_id": "request_id",
     "include_ref": "include_stream",
     "include_ref_uris": "include_stream_uris",
 }

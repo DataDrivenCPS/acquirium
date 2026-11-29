@@ -9,7 +9,7 @@ import polars as pl
 import pytest
 
 from acquirium.Drivers.Driver import (
-    CAPACITY_RETRY_S,
+    DRIVER_CAPACITY_RETRY_S,
     DriverBufferFull,
     EventIngestDriver,
     IngestDriver,
@@ -395,7 +395,7 @@ def test_insert_resends_requests_refused_at_capacity_for_the_driver_budget(tmp_p
 
     driver.insert_observations(observations)
     # The client resends a 503; a driver gives it longer than interactive calls.
-    assert driver.aq.insert_timeseries_arrow.call_args.kwargs["retry_for"] == CAPACITY_RETRY_S
+    assert driver.aq.insert_timeseries_arrow.call_args.kwargs["retry_for"] == DRIVER_CAPACITY_RETRY_S
 
 
 def test_insert_raises_other_http_errors(tmp_path):

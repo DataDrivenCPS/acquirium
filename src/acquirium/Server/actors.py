@@ -19,9 +19,8 @@ from time import monotonic, time_ns as clock_ns
 from types import MappingProxyType
 from uuid import uuid4
 
-from escapement import Capacity, Closed, NotFound, Refused, Timeout
+from escapement import Capacity, Closed, Refused, Timeout
 import polars as pl
-import pyarrow as pa
 
 from acquirium.actors import Actor, GraphChange, InputChange, InputSnapshot, TimerFired, Transition, _BoundInput
 from acquirium.Client.data_object import _parse_sparql_bindings
@@ -30,7 +29,7 @@ from acquirium.Client.explore.core import Query
 from acquirium.Client.explore.typed import result_datatypes
 from acquirium.Client.streams import Stream
 from acquirium.app_spec import duration_ns
-from acquirium.core import Core, time_ns
+from acquirium.core import Core, read_stream, time_ns
 from acquirium.internals.models import compute_stream_uri
 from acquirium.Server.config import load_app_target
 from acquirium.Storage.graph_store import OxigraphGraphStore, sparql_results_to_rows
@@ -354,13 +353,10 @@ def _checkpoint(state, timers):
 
 
 def _load_checkpoint(snapshot, stream):
-    try:
-        batches = snapshot.read([stream], limit=1)
-    except NotFound:
-        return None
-    with pa.RecordBatchReader.from_stream(batches) as reader:
-        values = reader.read_all()["text"]
-        return values[0].as_py() if len(values) else None
+    for batch in read_stream(snapshot, stream, limit=1):
+        if batch.num_rows:
+            return batch["text"][0].as_py()
+    return None
 
 
 def _prepare(actor, transition, timers, checkpoint):

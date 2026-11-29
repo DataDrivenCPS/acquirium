@@ -27,6 +27,7 @@ from acquirium.Storage.values import (
 )
 from acquirium.Experiments import ExperimentStore
 from acquirium.ExperimentSamples import EscapementSamples
+from acquirium.internals.atomic_file import ensure_directory
 from acquirium.internals.qudt_units import QUDTUnitConverter
 from acquirium.Server.config import OntologySource
 from acquirium.Server.stream_catalog import StreamCatalogs
@@ -151,14 +152,16 @@ class Manager:
         self.graph_store = graph
         self.qudt_converter = converter
         self._refs_revision = -1
+        # Single-flights the resync, so concurrent ingests that see the same
+        # stale revision run one registration query between them.
+        self._refs_lock = Lock()
         self._stream_refs = {}
         self._point_refs = {}
         self._stream_units = {}
         self._catalogs = StreamCatalogs(base)
         try:
             with phase("Opening the readings store and starting Escapement"):
-                artifacts = base / MODULE_DIRECTORY
-                artifacts.mkdir(exist_ok=True)
+                ensure_directory(base / MODULE_DIRECTORY)
                 target = engine_path or base / "escapement-epoch.duckdb"
                 if is_postgres(target) and engine_schema is None:
                     options = parse_qs(urlsplit(str(target)).query).get("options", ())
@@ -187,8 +190,7 @@ class Manager:
                     experiments_path = engine_path if engine_path is not None and is_postgres(engine_path) \
                         else base / "experiments.duckdb"
                 self.ledger = open_ledger(experiments_path, samples=EscapementSamples(self.core), recreate=recreate)
-                ledger_backend = "postgres" if is_postgres(experiments_path) else "duckdb"
-                self.logbook = Logbook(self.ledger, backend=ledger_backend)
+                self.logbook = Logbook(self.ledger)
                 self._logbook_lock = Lock()
                 self.experiments = ExperimentStore(
                     self.ledger, graph_store=graph, resolve=self._resolve_experiment_metadata,
@@ -679,8 +681,13 @@ class Manager:
         must not wait on that. The maps are replaced whole, never mutated, so
         a reader sees either the old or the new registrations.
         """
-        if self._refs_revision != self.graph_store.graph_status()["source_version"]:
-            self._sync_stream_refs_from_graph()
+        revision = self.graph_store.graph_status()["source_version"]
+        if self._refs_revision < revision:
+            with self._refs_lock:
+                # Source versions only grow. A sync that finished while this
+                # caller waited already covers the revision it observed.
+                if self._refs_revision < revision:
+                    self._sync_stream_refs_from_graph()
 
     def resolve_storage_keys(self, uris, *, view="current", epoch=None):
         """Resolve points and stream references against one published catalog."""
@@ -801,14 +808,15 @@ class Manager:
         """Upsert ``{stream_name: rows}`` in one request; each stream named in
         ``replace`` holds exactly its supplied rows afterwards."""
         import polars as pl
-        from acquirium.core import time_ns
+        from acquirium.core import times_ns
         refs, times, values = [], [], []
         for name, rows in streams.items():
             ref = str(compute_stream_uri(source_id, name))
             for timestamp, value in rows:
                 refs.append(ref)
-                times.append(time_ns(timestamp))
+                times.append(timestamp)
                 values.append(value)
+        times = times_ns(times)
         frame = pl.DataFrame({"stream_uri": pl.Series(refs, dtype=pl.String),
                               "ts": pl.Series(times, dtype=pl.Int64).cast(pl.Datetime("ns", "UTC")),
                               "value": typed_value_series(values)})
@@ -853,7 +861,7 @@ class Manager:
                     revision = None
                     if inferred:
                         self.apps._settle()
-                        revision = self._catalog_candidate(self.apps.plan_at(), inferred=inferred)
+                        revision = self._catalog_candidate(self.apps.state["plan"], inferred=inferred)
                     result = self._submit_readings(
                         source_id, frame, request_id, kinds, replace, catalog_revision=revision,
                     )

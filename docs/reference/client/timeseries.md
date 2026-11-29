@@ -31,8 +31,8 @@ t1 = datetime(2026, 1, 1, 1, 0, tzinfo=timezone.utc)
 ## `Acquirium.insert_timeseries`
 
 ```python
-Acquirium.insert_timeseries(source_id, stream_name, rows, *, property_uri=None,
-                            replace=False, request_id=None, wait=30, timeout=60, retry_for=60)
+Acquirium.insert_timeseries(source_id, stream_name, rows, *, replace=False,
+                            request_id=None, wait=30, timeout=60, retry_for=60)
 ```
 
 Inserts values into one stream.
@@ -42,7 +42,6 @@ Inserts values into one stream.
 - `source_id` (`str`): name of the source the stream belongs to.
 - `stream_name` (`str`): name of the stream within the source.
 - `rows` (`list` of `(datetime, value)` tuples): the values to insert. The timestamp can also be an ISO 8601 string.
-- `property_uri` (`str`, optional): kept for older code. It has no effect. Connect a stream to a property with [`register_streams`](streams.md#acquiriumregister_streams).
 - `replace` (`bool`, default `False`): when `True`, the stream holds exactly `rows` afterwards. Values at other timestamps are removed, and an empty `rows` clears the stream.
 
 **Returns**

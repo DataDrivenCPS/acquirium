@@ -566,13 +566,11 @@ class AcquiriumClient:
         return {"columns": columns, "rows": rows}
 
     def sparql_snapshot(self, query: str, *, include_dependencies: bool, stream_columns: list[str]):
-        """Resolve query rows and stream views at one epoch, if the server supports it."""
+        """Resolve query rows and stream views at one epoch."""
         response = self._http.post(f"{self.base_url}/sparql_snapshot", json={
             "query": query, "include_dependencies": include_dependencies,
             "stream_columns": stream_columns,
         })
-        if response.status_code == 404:
-            return None
         _raise_for_status(response)
         return response.json()
 
@@ -910,11 +908,8 @@ class AcquiriumClient:
         _raise_for_status(response)
         return response.json()
 
-    def deploy_app(self, definition: dict, *, dry_run: bool = False,
-                   compare_dependencies: bool = False) -> dict:
+    def deploy_app(self, definition: dict, *, dry_run: bool = False) -> dict:
         params = {"dry_run": "true"} if dry_run else {}
-        if compare_dependencies:
-            params["compare_dependencies"] = "true"
         response = self._http.put(
             f"{self.base_url}/apps/{definition['name']}",
             json=definition,
@@ -1021,23 +1016,6 @@ class AcquiriumClient:
                 f"({', '.join(properties)}); pass the URI of one of them"
             )
         return properties[0]
-
-    def _stream_units(self, stream_uris: Iterable[str]) -> dict[str, tuple[str | None, str | None]]:
-        """The property and external-reference units for redirected raw reads."""
-        uris = sorted(set(stream_uris))
-        found = {}
-        for i in range(0, len(uris), 500):
-            terms = " ".join(URIRef(uri).n3() for uri in uris[i:i + 500])
-            result = self.sparql_query(
-                f"SELECT DISTINCT ?s ?property_unit ?stream_unit WHERE {{ VALUES ?s {{ {terms} }} "
-                f"OPTIONAL {{ ?p <{HAS_EXTERNAL_REFERENCE}> ?s . ?p <{HAS_UNIT}> ?property_unit . }} "
-                f"OPTIONAL {{ ?s <{HAS_UNIT}> ?stream_unit . }} }}",
-            )
-            for stream_uri, property_unit, stream_unit in result.get("rows", []):
-                units = (property_unit, stream_unit)
-                if found.setdefault(stream_uri, units) != units:
-                    raise ValueError(f"raw stream {stream_uri!r} has conflicting unit metadata")
-        return found
 
     def _node_labels(self, node_uris: Iterable[str]) -> dict[str, list[str]]:
         """``{node_uri: [label, ...]}``, sorted; a node without a label is
@@ -1526,9 +1504,8 @@ class AcquiriumClient:
             logger.debug("%s refused (%s), resending in %.1f s", path, response.text[:200], delay)
             time.sleep(delay)
 
-    def insert_timeseries(self, *, source_id, stream_name, rows, property_uri=None, request_id=None, replace=False,
+    def insert_timeseries(self, *, source_id, stream_name, rows, request_id=None, replace=False,
                           wait=30, timeout=60, retry_for=CAPACITY_RETRY_S):
-        # property_uri is a compatibility argument. Registration owns the link.
         return self.insert_timeseries_batch(source_id, {stream_name: rows}, request_id=request_id,
                                             replace=[stream_name] if replace else (),
                                             wait=wait, timeout=timeout, retry_for=retry_for)

@@ -815,19 +815,14 @@ def inspect_app(name: str) -> dict[str, Any]:
 @app.put("/apps/{name}")
 def deploy_app(
     name: str, definition: Annotated[dict, Body()], dry_run: bool = False,
-    compare_dependencies: bool = False,
 ) -> dict[str, Any]:
     """Deploy an app, or with ``dry_run`` report what deploying it would do."""
     try:
-        if compare_dependencies and not dry_run:
-            raise ValueError("compare_dependencies requires dry_run")
         if definition.get("name") != name:
             raise ValueError("app name must match the route")
         declaration = App.from_dict(definition)
         if dry_run:
-            return {"ok": True, "app": app.state.manager.apps.preview(
-                declaration, compare_dependencies=compare_dependencies,
-            )}
+            return {"ok": True, "app": app.state.manager.apps.preview(declaration)}
         return {"ok": True, "app": app.state.manager.deploy_app(declaration)}
     except Exception as error:
         raise HTTPException(status_code=400, detail=str(error))

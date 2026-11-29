@@ -14,21 +14,21 @@ from graphlib import CycleError, TopologicalSorter
 from hashlib import sha256
 import json
 import logging
-import re
-import sys
 from uuid import uuid4
 from pathlib import Path
 from threading import RLock
 from typing import Any, Mapping, Sequence
 from typing import Literal as TypeLiteral
 
-from acquirium.app_spec import FixedBucket, Pointwise, PythonFunction, Rolling, duration, duration_ns
-from escapement import EscapementError, Receipt
+from acquirium.app_spec import (
+    FixedBucket, Pointwise, PythonFunction, Rolling, duration, duration_ns, is_simple_name,
+)
+from escapement import Receipt
 from rdflib import Graph, Literal, RDF, RDFS, URIRef
 
 from acquirium import replacements
 from acquirium.function_runtime import runtime_manifest
-from acquirium.internals.atomic_file import sync_directory, write_atomic
+from acquirium.internals.atomic_file import ContentStore, canonical_json, is_sha256
 from acquirium.internals.models import compute_stream_uri, looks_like_uri
 from acquirium.Storage.graph_registry import DERIVED_SOURCE_PREFIX
 from acquirium.Storage.values import normalize_value_kind
@@ -48,8 +48,7 @@ from acquirium.internals.internals_namespaces import (
 )
 
 
-def _json(value):
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+_json = canonical_json
 
 
 def _digest(value):
@@ -84,8 +83,9 @@ class Selection:
     # chain's final stage), "raw" (its original input), or "stored" (exactly
     # the stream selected). Unset means "current", or "stored" for outputs_of.
     view: str | None = None
-    # None identifies a saved selection that used the complete derived graph.
-    depends_on: tuple[str, ...] | None = ()
+    # The apps whose candidate output metadata the selection sees beside the
+    # plant graph. outputs_of links its upstream port directly instead.
+    depends_on: tuple[str, ...] = ()
 
     @classmethod
     def from_stream(cls, stream, *, as_of=None, view=None):
@@ -119,7 +119,6 @@ class Selection:
             upstream_port=port,
             parameters=parameters,
             as_of=as_of,
-            depends_on=None,
         )
 
     @classmethod
@@ -168,7 +167,7 @@ class Selection:
 
 
 def _output_query(app, port):
-    """The query serialized by outputs_of, retained for old declaration readers."""
+    """The query outputs_of records, which marks the selection as a direct port link."""
     return f"""
             SELECT * WHERE {{
                 ?point <{PRODUCED_BY}> {Literal(app).n3()} ;
@@ -186,15 +185,10 @@ def _direct_output(selection):
 
 
 def _selection_dict(selection):
-    # Omitted when unset, so declarations saved before as-of inputs keep their form.
     data = asdict(selection)
-    for key in ("as_of", "view", "depends_on"):
-        if data[key] is None:
-            del data[key]
-    if "as_of" in data:
+    if data["as_of"] is not None:
         data["as_of"] = duration_ns(data["as_of"], "as_of")
-    if "depends_on" in data:
-        data["depends_on"] = sorted(set(data["depends_on"]))
+    data["depends_on"] = sorted(set(data["depends_on"]))
     return data
 
 
@@ -246,16 +240,12 @@ class App:
     # feed the same input. The function's frame labels rows with the name.
     inputs: Mapping[str, Selection | Sequence[Selection]]
     outputs: Mapping[str, Output | ReplacementOutput]
-    function: PythonFunction | Mapping[str, Any]
+    function: PythonFunction
     window: Pointwise | FixedBucket | Rolling = field(default_factory=Pointwise)
     freshness: TypeLiteral["synchronous", "asynchronous"] = "synchronous"
 
     def to_dict(self):
-        if (
-            not isinstance(self.name, str)
-            or not re.fullmatch(r"[A-Za-z0-9_.-]+", self.name)
-            or not self.outputs
-        ):
+        if not is_simple_name(self.name) or not self.outputs:
             raise ValueError(
                 "apps require a simple name (letters, digits, _, ., -) and declared outputs"
             )
@@ -263,28 +253,9 @@ class App:
             raise ValueError("only pointwise, fixed-bucket and rolling windows are supported")
         if self.freshness not in ("synchronous", "asynchronous"):
             raise ValueError("app freshness must be 'synchronous' or 'asynchronous'")
-        function = self.function.to_dict() if isinstance(self.function, PythonFunction) else dict(self.function)
-        if function.get("kind") != "python":
-            raise ValueError(f"app {self.name!r} requires a PythonFunction. Redeploy built-in apps before upgrading.")
-        if function.get("batch") and function.get("sequential"):
-            raise ValueError("a Python function can be batch or sequential")
-        helpers = function.get("helpers", ())
-        if not isinstance(helpers, (list, tuple)) or any(
-            not isinstance(helper, dict) or set(helper) != {"name", "path", "sha256"}
-            or not isinstance(helper["name"], str) or not helper["name"].isidentifier()
-            or helper["name"] in sys.stdlib_module_names
-            or not isinstance(helper["path"], str)
-            or not isinstance(helper["sha256"], str)
-            for helper in helpers
-        ):
-            raise ValueError("helpers must name standalone Python module sources")
-        if len({helper["name"] for helper in helpers}) != len(helpers):
-            raise ValueError("a helper module name must be unique")
-        dependencies = function.get("dependencies", ())
-        if not isinstance(dependencies, (list, tuple)) or any(
-            not isinstance(name, str) or not name for name in dependencies
-        ):
-            raise ValueError("dependencies must be a sequence of distribution names")
+        if not isinstance(self.function, PythonFunction):
+            raise ValueError(f"app {self.name!r} requires a PythonFunction")
+        function = self.function.to_dict()
         items = _input_items(self.inputs)
         if any(not key for key in self.outputs):
             raise ValueError("output port names must be nonempty")
@@ -313,9 +284,8 @@ class App:
         ages = {}
         for name, selection in items:
             dependencies = selection.depends_on
-            if dependencies is not None and (
-                not isinstance(dependencies, (tuple, list))
-                or any(not isinstance(app, str) or not app for app in dependencies)
+            if not isinstance(dependencies, (tuple, list)) or any(
+                not isinstance(app, str) or not app for app in dependencies
             ):
                 raise ValueError("depends_on must be a sequence of app names")
             if selection.as_of is not None and duration_ns(selection.as_of, "as_of") <= 0:
@@ -345,17 +315,15 @@ class App:
             outputs=outputs,
             function=function,
             window=window,
+            freshness=self.freshness,
         )
-        # Keep existing synchronous declarations and plans in their stored form.
-        if self.freshness != "synchronous":
-            data["freshness"] = self.freshness
         return data
 
     @classmethod
     def from_dict(cls, data):
-        required = {"name", "inputs", "outputs", "function", "window"}
-        if not required <= set(data) <= (required | {"freshness"}):
-            raise ValueError(f"app fields must be {sorted(required)}, with optional 'freshness'")
+        required = {"name", "inputs", "outputs", "function", "window", "freshness"}
+        if set(data) != required:
+            raise ValueError(f"app fields must be {sorted(required)}")
         window = data["window"]
         if window["kind"] == "pointwise":
             value = Pointwise()
@@ -374,9 +342,7 @@ class App:
         for item in data["inputs"]:
             item = dict(item)
             name = item.pop("input")
-            item.setdefault("depends_on", None)
-            if isinstance(item["depends_on"], list):
-                item["depends_on"] = tuple(item["depends_on"])
+            item["depends_on"] = tuple(item["depends_on"])
             if item.get("as_of") is not None:
                 item["as_of"] = duration(item["as_of"])
             inputs.setdefault(name, []).append(Selection(**item))
@@ -384,9 +350,9 @@ class App:
             data["name"],
             {name: items[0] if len(items) == 1 else items for name, items in inputs.items()},
             {key: _output_from_dict(item) for key, item in data["outputs"].items()},
-            data["function"],
+            PythonFunction.from_dict(data["function"]),
             value,
-            freshness=data.get("freshness", "synchronous"),
+            freshness=data["freshness"],
         )
         app.to_dict()
         return app
@@ -507,6 +473,9 @@ class Apps:
         self.core, self.graph, self.converter = core, graph, converter
         self.lock = lock if lock is not None else RLock()
         self.directory = Path(directory)
+        # Captured calculation and helper sources. Escapement writes the
+        # generated wrapper modules beside them under their own names.
+        self._modules = ContentStore(self.directory / MODULE_DIRECTORY, ".py")
         self.catalog = catalog
         self._catalog_revision = None
         self._revision = -1
@@ -516,35 +485,19 @@ class Apps:
         self.report = {}
         self.state = {"apps": {}, "plan": None}
         self._pending = None
-        # The adopted plan, the epoch it is known published from, and whether
-        # an activation is under way. Replaced whole, so reads need no lock.
-        self._published = (None, 0, False)
 
     def _artifact(self, code):
         """Durably retain immutable module bytes under their content hash."""
-        digest = sha256(code).hexdigest()
-        directory = self.directory / MODULE_DIRECTORY
-        try:
-            directory.mkdir()
-        except FileExistsError:
-            pass
-        else:
-            sync_directory(directory.parent)
-        path = directory / f"{digest}.py"
-        if not path.exists() or path.read_bytes() != code:
-            write_atomic(path, code)
+        self._modules.put(code)
 
     def _source(self, function):
-        """Read the declared source at its content hash."""
+        """Read the declared source at its content hash, from the module
+        cache or else from the file the declaration was built from."""
         digest = function["sha256"]
-        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        if not is_sha256(digest):
             raise ValueError("Python functions require a SHA-256 content hash")
-        source = self.directory / MODULE_DIRECTORY / f"{digest}.py"
-        if source.exists():
-            code = source.read_bytes()
-            if sha256(code).hexdigest() != digest:
-                raise ValueError("cached Python calculation content hash mismatch")
-        else:
+        code = self._modules.get(digest)
+        if code is None:
             try:
                 code = Path(function["path"]).read_bytes()
             except OSError as error:
@@ -630,12 +583,10 @@ class Apps:
                             stream = ports[selection.upstream_port]
                             rows.append((f"{stream}__point", group, stream))
                     result = {"columns": ("point", "group", "stream"), "rows": rows}
-                elif selection.depends_on is not None:
+                else:
                     result = graph.scoped_query(
                         selection.query, candidate_sources(selection.depends_on),
                     )
-                else:
-                    result = graph.sparql_query(selection.query, wait_for_fresh=True)
                 columns = result.get("columns", [])
                 if selection.stream not in columns or (
                     selection.group and selection.group not in columns
@@ -645,18 +596,10 @@ class Apps:
                     )
                 excluded = set()
                 if selection.exclude_app and not direct:
-                    if selection.depends_on is not None:
-                        excluded = {
-                            ref for ports in outputs.get(selection.exclude_app, {}).values()
-                            for ref in ports.values()
-                        }
-                    else:
-                        excluded = {
-                            str(subject)
-                            for subject in graph.data_graph(
-                                _source_id(selection.exclude_app)
-                            ).subjects(ACQUIRIUM_SOURCE_ID, None)
-                        }
+                    excluded = {
+                        ref for ports in outputs.get(selection.exclude_app, {}).values()
+                        for ref in ports.values()
+                    }
                 for values in result.get("rows", []):
                     row = dict(zip(columns, values))
                     stream = row[selection.stream]
@@ -857,7 +800,7 @@ class Apps:
         runtime = None
         if previous is not None:
             old = previous["annotations"]["app"]
-            old_runtime = previous["annotations"].get("runtime")
+            old_runtime = previous["annotations"]["runtime"]
 
             def identity(spec):
                 result = {key: value for key, value in spec.items() if key not in ("path", "helpers")}
@@ -897,26 +840,9 @@ class Apps:
         apps = {name: App.from_dict(declaration) for name, declaration in declarations.items()}
         desired = {_source_id(name) for name in declarations}
         sources = self.graph.app_sources() | desired
-        exclusions = {
-            _source_id(item["exclude_app"])
-            for declaration in declarations.values()
-            for item in declaration["inputs"]
-            if item.get("exclude_app")
-        }
-        with self.graph.selection_snapshot(sources | exclusions) as view:
+        with self.graph.selection_snapshot(sources) as view:
             view.stage({source: Graph() for source in sources - desired})
-            legacy = any(selection.depends_on is None and not _direct_output(selection)
-                         for app in apps.values() for _, selection in app.input_items())
-            if legacy:
-                # Saved unscoped SPARQL can find outputs with no declared link.
-                for _ in range(8):
-                    plan, metadata, report = self._compile(declarations, apps, view)
-                    if not view.stage({_source_id(name): graph for name, graph in metadata.items()}):
-                        break
-                else:
-                    raise ValueError("derived semantic selections did not stabilize")
-            else:
-                plan, metadata, report = self._compile(declarations, apps, view)
+            plan, metadata, report = self._compile(declarations, apps, view)
 
         old = {row["id"]: row for row in (self.state["plan"] or {}).get("templates", [])}
         modules = []
@@ -945,12 +871,12 @@ class Apps:
                     "app": declaration,
                     "graph": sorted(metadata[name].serialize(format="nt").splitlines()),
                     "report": report[name],
-                    **({"runtime": runtime} if runtime is not None else {}),
+                    "runtime": runtime,
                 },
             })
         return plan, modules, view.revision
 
-    def _adopt(self, plan, revision=None, *, epoch=None):
+    def _adopt(self, plan, revision=None):
         """Project a published plan's declarations and metadata back into Acquirium."""
         declarations, sources, report = {}, {}, {}
         for template in plan["templates"]:
@@ -962,8 +888,6 @@ class Apps:
             report[name] = annotation["report"]
         before, after = self.graph.project_app_sources(sources)
         self.state = {"apps": declarations, "plan": plan}
-        if epoch is not None:
-            self._published = (plan, epoch, False)
         self.report = report
         self._revision = after if revision == before else -1
         self.error = None
@@ -981,7 +905,7 @@ class Apps:
             return
         if self.catalog is not None:
             self._catalog_revision = snapshot.catalog_revision
-        self._adopt(snapshot.plan(), revision, epoch=epoch)
+        self._adopt(snapshot.plan(), revision)
         self._pending = None
 
     def recover(self):
@@ -994,10 +918,9 @@ class Apps:
             snapshot = self.core.engine.snapshot()
             if self.catalog is not None:
                 self._catalog_revision = snapshot.catalog_revision
-            self._adopt(snapshot.plan(), epoch=snapshot.epoch)
+            self._adopt(snapshot.plan())
             if status["pending"]:
                 self._pending = Receipt(status["accepted"]), None
-                self._published = (*self._published[:2], True)
             else:
                 self.reconcile()
 
@@ -1016,31 +939,15 @@ class Apps:
                     supplied.append((name, digest, file, False, code))
                 else:
                     self._artifact(code)
-            self._published = (*self._published[:2], True)
-            try:
-                receipt = (
-                    self.core.activate(uuid4().hex, plan, modules=supplied) if catalog_revision is None
-                    else self.core.publish_catalog(uuid4().hex, catalog_revision, plan if changed else None,
-                                                   modules=supplied)
-                )
-                self._pending = receipt, revision
-            except BaseException:
-                self._published = (*self._published[:2], False)
-                raise
+            receipt = (
+                self.core.activate(uuid4().hex, plan, modules=supplied) if catalog_revision is None
+                else self.core.publish_catalog(uuid4().hex, catalog_revision, plan if changed else None,
+                                               modules=supplied)
+            )
+            self._pending = receipt, revision
             self._settle()
         else:
             self._adopt(plan, revision)
-
-    def plan_at(self, epoch=None):
-        """The plan published at ``epoch``, by default the latest. The adopted
-        plan covers each epoch from its publication while no activation is
-        under way; any other epoch loads its plan from the engine."""
-        plan, since, activating = self._published
-        if plan is not None and not activating and (
-            epoch is None or since <= epoch <= self.core.engine.status()["published"]
-        ):
-            return plan
-        return self.core.plan_at(epoch)
 
     def refresh(self):
         """Recompile the adopted declarations when the source graph has changed."""
@@ -1114,8 +1021,8 @@ class Apps:
             self._install(declarations)
             return {"name": name, "status": "removed", "active_plan": _plan_id(self.state["plan"])}
 
-    def preview(self, app, *, compare_dependencies=False):
-        """Preview an activation and optionally compare plant-only legacy bindings."""
+    def preview(self, app):
+        """Preview an activation without publishing it."""
         with self.lock:
             definition = _definition(app)
             name = definition["name"]
@@ -1135,38 +1042,7 @@ class Apps:
                     for (template, key), counts in preview["instances"].items()
                 ],
             }
-            if compare_dependencies:
-                result["dependency_comparison"] = self._compare_dependencies(declarations, plan)
             return result
-
-    def _compare_dependencies(self, declarations, legacy_plan):
-        """Report changes if unscoped selections used the plant graph."""
-        proposed = {}
-        for name, declaration in declarations.items():
-            inputs = []
-            for item in declaration["inputs"]:
-                upstream, port = item.get("upstream"), item.get("upstream_port")
-                direct = upstream is not None and item["query"] == _output_query(upstream, port)
-                inputs.append(item if direct or "depends_on" in item else dict(item, depends_on=[]))
-            proposed[name] = dict(declaration, inputs=inputs)
-        try:
-            plan, _, _ = self._candidate(proposed)
-            self.core.engine.preview(plan)
-        except (ValueError, EscapementError) as error:
-            return {"error": str(error)}
-
-        def changes(before, after):
-            before, after = {_json(row) for row in before}, {_json(row) for row in after}
-            return {"added": list(map(json.loads, sorted(after - before))),
-                    "removed": list(map(json.loads, sorted(before - after)))}
-
-        return {
-            "groups": changes(
-                ({"app": row["template"], "group": row["key"]} for row in legacy_plan["instances"]),
-                ({"app": row["template"], "group": row["key"]} for row in plan["instances"]),
-            ),
-            "bindings": changes(legacy_plan["bindings"], plan["bindings"]),
-        }
 
     def inspect(self, name):
         return self._inspect([name])[0]

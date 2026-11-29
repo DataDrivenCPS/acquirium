@@ -66,8 +66,7 @@ change in any release.
 
 ### Added
 - `Selection.outputs_of()` compiles named dependencies in order. New app
-  SPARQL selections can name derived sources through `depends_on`. A dry run
-  with `compare_dependencies=True` audits saved unscoped selections.
+  SPARQL selections can name derived sources through `depends_on`.
 - Python app declarations can capture standalone helper modules and check
   the worker runtime and declared dependency versions on load.
 - Per-window app functions can return numbers, strings, or `None` directly

@@ -6,11 +6,20 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
+import re
 import sys
 
 import pandas as pd
 
 from acquirium.core import time_ns
+
+
+def is_simple_name(value) -> bool:
+    """Whether an app or actor name uses only letters, digits, ``_``, ``.`` and ``-``.
+
+    Names become parts of source IDs, stream references and file names.
+    """
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", value) is not None
 
 
 def duration_ns(value: timedelta, name: str) -> int:
@@ -79,6 +88,46 @@ class PythonFunction:
     helpers: tuple[tuple[str, str, str], ...] = ()
     dependencies: tuple[str, ...] = ()
 
+    def __post_init__(self):
+        if self.batch and self.sequential:
+            raise ValueError("a Python function can be batch or sequential")
+        if not isinstance(self.helpers, tuple) or any(
+            not isinstance(helper, tuple) or len(helper) != 3
+            or not all(isinstance(part, str) for part in helper)
+            or not helper[0].isidentifier() or helper[0] in sys.stdlib_module_names
+            for helper in self.helpers
+        ):
+            raise ValueError("helpers must name standalone Python module sources")
+        if len({name for name, _, _ in self.helpers}) != len(self.helpers):
+            raise ValueError("a helper module name must be unique")
+        if not isinstance(self.dependencies, tuple) or any(
+            not isinstance(name, str) or not name for name in self.dependencies
+        ):
+            raise ValueError("dependencies must be a sequence of distribution names")
+
+    @classmethod
+    def from_dict(cls, data):
+        """Rebuild a function from its ``to_dict`` spec; other kinds are rejected."""
+        if not isinstance(data, dict) or data.get("kind") != "python":
+            raise ValueError("apps require a PythonFunction")
+        fields = {"kind", "path", "sha256", "entrypoint", "batch", "sequential", "helpers", "dependencies"}
+        if not {"path", "sha256", "entrypoint"} <= data.keys() <= fields:
+            raise ValueError(f"Python function fields must be among {sorted(fields)}")
+        helpers = data.get("helpers", ())
+        if not isinstance(helpers, (list, tuple)) or any(
+            not isinstance(helper, dict) or helper.keys() != {"name", "path", "sha256"} for helper in helpers
+        ):
+            raise ValueError("helpers must name standalone Python module sources")
+        dependencies = data.get("dependencies", ())
+        if not isinstance(dependencies, (list, tuple)):
+            raise ValueError("dependencies must be a sequence of distribution names")
+        return cls(
+            data["path"], data["sha256"], data["entrypoint"],
+            data.get("batch", False), data.get("sequential", False),
+            tuple((helper["name"], helper["path"], helper["sha256"]) for helper in helpers),
+            tuple(dependencies),
+        )
+
     @classmethod
     def from_file(cls, path, entrypoint, *, batch=False, sequential=False, helpers=None, dependencies=()):
         """Record the calculation and named helper sources at their current digests.
@@ -96,7 +145,7 @@ class PythonFunction:
         if isinstance(dependencies, str):
             raise ValueError("dependencies must be a sequence of distribution names")
         dependencies = tuple(dependencies)
-        if any(not isinstance(name, str) or not name for name in dependencies):
+        if any(not isinstance(name, str) for name in dependencies):
             raise ValueError("dependencies must be a sequence of distribution names")
         return cls(str(path), sha256(path.read_bytes()).hexdigest(), entrypoint, batch, sequential,
                    tuple(captured), tuple(sorted(set(dependencies))))

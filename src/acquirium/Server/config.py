@@ -38,6 +38,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from acquirium.Storage.ledger import is_postgres
+
 _logger = logging.getLogger("acquirium.config")
 
 
@@ -140,9 +142,7 @@ class LoadedConfig:
                 continue
             value = server[key]
             # A PostgreSQL URL names a database, not a file.
-            if key in {"data_dir", "engine_path", "experiments_path", "graph_path"} and not str(
-                value
-            ).startswith(("postgres://", "postgresql://")):
+            if key in {"data_dir", "engine_path", "experiments_path", "graph_path"} and not is_postgres(value):
                 path = Path(value)
                 value = (
                     str((self.directory / path).resolve())

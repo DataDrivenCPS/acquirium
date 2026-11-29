@@ -82,19 +82,17 @@ def test_query_logs_follow_the_current_node_or_requested_alias(pump_model):
 
 
 def test_logbook_persists_and_replaces_entries_in_sql(experiment_ledger):
-    from acquirium.Storage.ledger import DuckDBLedger
     from acquirium.Storage.logbook import Logbook
     from acquirium.internals.models import LogEntry, TimeIntervalModel
 
-    backend = "duckdb" if isinstance(experiment_ledger, DuckDBLedger) else "postgres"
-    logbook = Logbook(experiment_ledger, backend=backend)
+    logbook = Logbook(experiment_ledger)
     at = datetime(2026, 11, 1, tzinfo=timezone.utc)
     uri = "urn:property"
     entry = LogEntry(property_uri=uri, timestamp=at, period=TimeIntervalModel())
     logbook.insert(entry.model_copy(update={"message": "first"}))
     logbook.insert(entry.model_copy(update={"message": "corrected"}))
 
-    reopened = Logbook(experiment_ledger, backend=backend)
+    reopened = Logbook(experiment_ledger)
     assert [row.message for row in reopened.query(uri, None, None)] == ["corrected"]
     reopened.delete(uri)
     assert logbook.query(uri, None, None) == []

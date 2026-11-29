@@ -65,9 +65,7 @@ epoch is available.
 
 A deploy compiles every app declaration into one complete plan. Acquirium
 resolves `outputs_of()` links and SPARQL selections with declared dependencies
-in dependency order. Saved unscoped SPARQL selections still use repeated
-compilation against candidate output metadata until their bindings stabilize.
-Escapement validates the concrete plan and rejects cycles and outputs with two
+in dependency order. Escapement validates the concrete plan and rejects cycles and outputs with two
 owners. A dry run estimates the work an activation would trigger.
 [App inputs](../reference/apps/inputs.md#input-selections) describes the
 selection rules and how to preview a change in scope.

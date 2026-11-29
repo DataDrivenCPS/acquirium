@@ -77,7 +77,7 @@ def test_several_selections_feed_one_input_and_roundtrip():
 
 def test_selection_views_roundtrip_and_default_by_selection_kind():
     app = declaration("clean", "urn:raw", aq.PythonFunction.from_file(app_calculations.__file__, "mean"))
-    assert "view" not in app.to_dict()["inputs"][0]
+    assert app.to_dict()["inputs"][0]["view"] is None
     raw = replace(app, inputs={"raw": replace(app.inputs["raw"], view="raw")})
     assert aq.App.from_dict(raw.to_dict()).inputs["raw"].view == "raw"
     with pytest.raises(ValueError, match="view"):

@@ -21,7 +21,6 @@ from fnmatch import fnmatchcase
 import io
 import json
 import logging
-import re
 import reprlib
 import threading
 import warnings
@@ -30,6 +29,7 @@ from typing import Any
 from uuid import uuid4
 import polars as pl
 from escapement import Capacity, Refused
+from acquirium.internals.atomic_file import is_sha256
 from acquirium.internals.models import compute_stream_uri
 from acquirium.Storage.migrations import EXPERIMENT_MIGRATIONS, migrate
 from acquirium.Storage.metadata_outbox import enqueue, execute
@@ -141,8 +141,7 @@ class ExperimentStore:
         # The ledger stores provenance records and artifact bytes; time-series
         # samples are Escapement streams (``store.samples``).
         with store._lock, store._write_conn() as conn:
-            migrate(conn, backend="postgres" if conn.__class__.__module__.startswith("psycopg") else "duckdb", component="experiments",
-                    migrations=EXPERIMENT_MIGRATIONS)
+            migrate(conn, backend=store.backend, component="experiments", migrations=EXPERIMENT_MIGRATIONS)
         self._resolutions = {}
         # A recording holds its run's lock from reserving streams to
         # committing, so finishing the run waits for it; runs never wait on
@@ -626,7 +625,7 @@ class ExperimentStore:
 
     def artifact(self, digest: str) -> dict[str, Any]:
         """Return a stored file's bytes with the name and type it was saved under."""
-        if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+        if not is_sha256(digest):
             raise KeyError(digest)
         with self.store._own_conn() as conn:
             row = self._execute(conn, "SELECT filename, media_type, byte_length FROM experiment_artifacts WHERE digest=?", [digest]).fetchone()

@@ -9,7 +9,7 @@ import uuid
 
 import polars as pl
 from escapement import Receipt
-from acquirium.core import Core
+from acquirium.core import Core, latest_per_key
 from acquirium.internals.models import MAX_REQUEST_ROWS
 
 
@@ -31,8 +31,7 @@ class EscapementSamples:
     def write_group(self, source: str, recording_id: str, frame: pl.DataFrame) -> int:
         """Admit every normalized sample under one recoverable request identity."""
         rows = (
-            frame.unique(subset=["stream_uri", "ts"], keep="last")
-            .sort(["stream_uri", "ts"])
+            latest_per_key(frame)
             .select(pl.col("stream_uri").alias("stream"), pl.col("ts").alias("time"),
                     pl.col("value").alias("number"), pl.lit(None, pl.String).alias("text"))
             .to_arrow()

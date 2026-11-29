@@ -32,12 +32,12 @@ def _utc(value: datetime | None) -> datetime | None:
 
 
 class Logbook:
-    def __init__(self, ledger, *, backend: str):
+    def __init__(self, ledger):
         self.ledger = ledger
         with ledger._lock, ledger._write_conn() as conn:
             migrate(
                 conn,
-                backend=backend,
+                backend=ledger.backend,
                 component="logbook",
                 migrations=(Migration(1, "logbook", _create_logbook),),
             )
