@@ -6,17 +6,18 @@ runtime checks (server, drivers) are out of scope here.
 """
 
 from acquirium import (
+    ALL,
     Acquirium,
     App,
+    Canonical,
     DataObject,
     Driver,
     EventIngestDriver,
     IngestDriver,
     Output,
-    Selection,
     Pointwise,
     FixedBucket,
-    PythonFunction,
+    Rolling,
     PollingIngestDriver,
     Query,
     console,
@@ -25,17 +26,18 @@ from acquirium import (
 
 def main() -> None:
     exports = (
+        ALL,
         Acquirium,
         App,
+        Canonical,
         DataObject,
         Driver,
         EventIngestDriver,
         IngestDriver,
         Output,
-        Selection,
         Pointwise,
         FixedBucket,
-        PythonFunction,
+        Rolling,
         PollingIngestDriver,
         Query,
         console,

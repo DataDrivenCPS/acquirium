@@ -1,11 +1,15 @@
-"""Resolve semantic membership in Acquirium; execute calculations in Escapement."""
+"""Tank means, the hottest tank in the plant, and a high-temperature alarm.
+
+Each app finds its inputs with a query, and each output attaches to the
+entity it was grouped by, so the next app's query finds it there.
+"""
 
 import math
 from pathlib import Path
 
-import pandas as pd
-
 import acquirium as aq
+
+from . import transforms
 
 DIRECTORY = Path(__file__).resolve().parent
 SOURCE = "soft-sensor-probes"
@@ -15,17 +19,13 @@ ALARM = "high-tank-temperature"
 PLANT = "urn:soft-sensors:plant"
 TANK_A = "urn:soft-sensors:tank-a"
 TANK_B = "urn:soft-sensors:tank-b"
+TANK = "urn:soft-sensors:Tank"
+PLANT_CLASS = "urn:soft-sensors:Plant"
+PART_OF = "urn:soft-sensors:partOf"
 UNIT = "http://qudt.org/vocab/unit/DEG_C"
 QUANTITY = "http://qudt.org/vocab/quantitykind/Temperature"
-BUCKET = pd.Timedelta("10s")
-BUCKET_NS = BUCKET.value  # The streaming producer aligns integer timestamps to it.
-PREFIXES = """
-PREFIX ex: <urn:soft-sensors:>
-PREFIX s223: <http://data.ashrae.org/standard223#>
-PREFIX ref: <https://brickschema.org/schema/Brick/ref#>
-PREFIX acq: <urn:acquirium#>
-PREFIX qudt: <http://qudt.org/schema/qudt/>
-"""
+BUCKET = "10s"
+BUCKET_NS = 10_000_000_000  # The streaming producer aligns integer timestamps to it.
 
 
 def register(client):
@@ -38,6 +38,7 @@ def register(client):
                 "unit": UNIT,
                 "quantity_kind": QUANTITY,
                 "value_kind": "numeric",
+                "data_source": SOURCE,
             }
             for probe in ("a1", "a2", "b1")
         ]
@@ -45,70 +46,39 @@ def register(client):
     client.insert_graph_file(DIRECTORY / "metadata.ttl", source_id="soft-sensor-layout")
 
 
-def declarations(*, threshold=27.0, module=None):
+def declarations(client, *, threshold=27.0, functions=transforms):
+    """The three apps. ``functions`` is the module that defines their calculations."""
     if isinstance(threshold, bool) or not math.isfinite(threshold):
         raise ValueError("threshold must be a finite number in Celsius")
-    module = Path(module) if module is not None else DIRECTORY / "transforms.py"
-    output = aq.Output(unit=UNIT, quantity_kind=QUANTITY, on_group=True)
+    output = aq.Output(unit=UNIT, quantity_kind=QUANTITY)
+    # Every probe of each tank.
+    probes = (client.query().entity(TANK, alias="tank")
+              .measurement(alias="temperature", data_source=SOURCE))
+    # Each tank's mean, with the plant the tank is part of.
+    means = (client.query().entity(TANK, alias="tank")
+             .related(PLANT_CLASS, alias="plant", via=[PART_OF])
+             .measurement(frm="tank", alias="mean", app=MEAN, port="mean"))
+    hottest = (client.query().entity(PLANT_CLASS, alias="plant")
+               .measurement(alias="hottest", app=HOTTEST, port="hottest"))
     return [
         aq.App(
-            name=MEAN,
-            inputs={
-                "temperature": aq.Selection(
-                    PREFIXES
-                    + f"""
-                    SELECT ?stream ?group ?unit WHERE {{
-                        ?group a ex:Tank ; s223:hasProperty ?point .
-                        ?point ref:hasExternalReference ?stream ; qudt:hasUnit ?unit .
-                        ?stream acq:sourceId "{SOURCE}" .
-                    }}
-                    """,
-                    target_unit=UNIT,
-                )
-            },
-            outputs={"mean": output},
-            function=aq.PythonFunction.from_file(module, "tank_mean"),
-            window=aq.FixedBucket(BUCKET),
+            name=MEAN, group="tank", inputs={"temperature": probes}, outputs={"mean": output},
+            function=functions.tank_mean, window=aq.FixedBucket(BUCKET),
         ),
         aq.App(
-            name=HOTTEST,
-            inputs={
-                "mean": aq.Selection(
-                    PREFIXES
-                    + f"""
-                    SELECT ?stream ?group WHERE {{
-                        ?tank a ex:Tank ; ex:partOf ?group ; s223:hasProperty ?point .
-                        ?point acq:producedBy "{MEAN}" ; ref:hasExternalReference ?stream .
-                    }}
-                    """,
-                )
-            },
-            outputs={"hottest": output},
-            function=aq.PythonFunction.from_file(module, "hottest_tank"),
+            name=HOTTEST, group="plant", inputs={"mean": means}, outputs={"hottest": output},
+            function=functions.hottest_tank, window=aq.Pointwise(),
         ),
         aq.App(
-            name=ALARM,
-            inputs={
-                "hottest": aq.Selection(
-                    PREFIXES
-                    + f"""
-                    SELECT ?stream ?group WHERE {{
-                        ?group a ex:Plant ; s223:hasProperty ?point .
-                        ?point acq:producedBy "{HOTTEST}" ; ref:hasExternalReference ?stream .
-                    }}
-                    """,
-                    parameters={PLANT: {"threshold": float(threshold)}},
-                )
-            },
-            outputs={"alarm": output},
+            name=ALARM, group="plant", inputs={"hottest": hottest}, outputs={"alarm": output},
             # Passes the hottest temperature through while it is above the threshold.
-            function=aq.PythonFunction.from_file(module, "high_temperature"),
+            function=functions.high_temperature, window=aq.Pointwise(),
+            parameters={"threshold": float(threshold)},
         ),
     ]
 
 
-def deploy(client, *, threshold=27.0, module=None):
-    for declaration in declarations(threshold=threshold, module=module):
-        state = client.deploy_app(declaration)["app"]
+def deploy(client, *, threshold=27.0, functions=transforms):
+    for state in client.deploy(*declarations(client, threshold=threshold, functions=functions)):
         if state["status"] != "active" or state["error"]:
-            raise RuntimeError(f"{declaration.name}: {state}")
+            raise RuntimeError(f"{state['name']}: {state}")

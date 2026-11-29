@@ -7,10 +7,10 @@ from time import monotonic, sleep
 import polars as pl
 import pytest
 
-from acquirium import App, Output, PythonFunction, Selection
-from acquirium.apps import output_reference
+from acquirium.apps import Output, Selection, output_query, output_reference
 from acquirium.internals.internals_namespaces import OUTPUT_GROUP, PRODUCED_BY
 from tests import app_calculations
+from tests.app_helpers import captured, declaration as App
 from tests.epoch_helpers import epoch_server
 
 
@@ -24,7 +24,7 @@ def test_live_ingest_through_plan_changes_stays_coherent_across_restart(tmp_path
         "import time\n"
         "from pathlib import Path\n"
         "def calculate(frame, context):\n"
-        "    if context['parameters']['group'] == ('urn:test:new',):\n"
+        "    if context['group'] == 'urn:test:new':\n"
         f"        Path({str(started)!r}).touch()\n"
         "        deadline = time.monotonic() + 30\n"
         f"        while not Path({str(release)!r}).exists():\n"
@@ -38,13 +38,15 @@ def test_live_ingest_through_plan_changes_stays_coherent_across_restart(tmp_path
         "group-mean",
         {"input": Selection("SELECT ?stream ?group WHERE { ?stream <urn:test:group> ?group }")},
         {"mean": Output()},
-        PythonFunction.from_file(module, "calculate"),
+        captured(module, "calculate"),
     )
     total = App(
         "total",
-        {"input": Selection.outputs_of(mean, "mean", combine=True)},
+        # One group over every group's mean.
+        {"input": Selection(output_query(mean.name, "mean"), group=None, view="stored",
+                            depends_on=(mean.name,))},
         {"total": Output()},
-        PythonFunction.from_file(app_calculations.__file__, "total"),
+        captured(app_calculations.__file__, "total"),
     )
     old = output_reference(mean.name, "urn:test:old", "mean")
     new = output_reference(mean.name, "urn:test:new", "mean")
@@ -82,8 +84,7 @@ def test_live_ingest_through_plan_changes_stays_coherent_across_restart(tmp_path
         ])
         a, b = (str(client.stream("live", name)) for name in ("a", "b"))
         assign("old", "old")
-        client.deploy_app(mean)
-        client.deploy_app(total)
+        manager.deploy_apps([mean, total])
         receipt, = client.insert_timeseries_batch("live", {
             "a": [(first_time, 2), (next_day, 8)],
             "b": [(first_time, 6), (next_day, 12)],

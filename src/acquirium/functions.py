@@ -1,410 +1,240 @@
-"""Helpers for app calculation files.
+"""The calling convention between the epoch worker and an app's function.
 
-A Python function returns a mapping from output ports to values or frames.
-Per-window values use the window's output time. ``emit_windows`` builds frames
-for a batch function. A sequential function reads its earlier results with
-``previous_value`` and ``previous_outputs``, and ``same_period`` says whether
-a period boundary lies between the previous window and this one. ``SCHEMA`` gives the Polars output schema.
+An app function is ``f(frame, context)``, or ``f(frame, context, previous)``
+for a sequential app, which runs its windows in time order. The worker calls
+it once per window and group with:
 
-Annotate the first parameter with ``pandas.DataFrame`` for Arrow-backed pandas
-or ``polars.DataFrame`` for Polars. Unannotated functions receive Polars.
-Helpers follow the selected library while a calculation runs.
+``frame``
+    A Polars frame of the window's readings: ``time`` (UTC microseconds),
+    ``value`` (Float64) or ``text`` (String), ``input`` (the input's name),
+    ``stream`` (the reference read), and one String column per alias in the
+    input queries, holding the entity or point that row was matched through.
+    A row whose input query has no such alias holds null there.
 
-Frame timestamps use UTC microseconds. Context timestamps are
-timezone-aware Python datetimes, and durations are timedeltas. Batch frames
-also carry ``output_time`` to identify each row's result window.
+``context``
+    ``output_time``, ``window_start`` and ``window_end`` as timezone-aware
+    datetimes, ``group`` (the group's URI, or the app name for ``aq.ALL``)
+    and ``parameters`` (the app's constants merged with the group's own).
+
+``previous``
+    The group's earlier results: ``previous.output_time`` (None before the
+    first window) and ``previous.value(port, default=None)``.
+
+An ``aq.App`` returns ``{port: value}`` with every declared port, each value
+a number, a string, or None, all at ``output_time``; None clears that
+window's result. An ``aq.Canonical`` returns a frame with ``time`` and
+``value`` or ``text``; only the rows at the window's output time are kept,
+and a window without one has no canonical reading.
+
+This module is part of the worker's runtime identity (see
+``function_runtime.runtime_manifest``): changing it requires redeploying apps.
 """
 
-from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
-from functools import cache
-import inspect
 import json
 from numbers import Real
-from typing import get_type_hints
 
 import polars as pl
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _TIME = pl.Datetime("us", "UTC")
-_FRAME_LIBRARY = ContextVar("acquirium_frame_library", default="polars")
 SCHEMA = {
     "time": _TIME,
     "value": pl.Float64,
     "text": pl.String,
 }
+# Frame columns the worker sets; a query alias may not reuse one.
+RESERVED_COLUMNS = frozenset({"time", "value", "text", "input", "stream"})
 
 
-@cache
-def _pandas():
-    # Polars calculations do not need to import pandas into their worker.
-    import pandas as pd
-    return pd
+class Previous:
+    """A sequential group's results from its previous window."""
 
+    __slots__ = ("output_time", "_values")
 
-def _as_library(frame, library=None):
-    if (library or _FRAME_LIBRARY.get()) == "pandas":
-        # Keep Arrow buffers and nullable types; do not materialize NumPy arrays.
-        return frame.to_arrow().to_pandas(types_mapper=_pandas().ArrowDtype)
-    return frame
+    def __init__(self, output_time=None, values=None):
+        self.output_time = output_time
+        self._values = values or {}
 
+    def value(self, port, default=None):
+        """The previous window's value on ``port``, or ``default`` if it had none."""
+        value = self._values.get(port)
+        return default if value is None else value
 
-def _as_polars(frame):
-    if isinstance(frame, pl.DataFrame):
-        return frame
-    if isinstance(frame, _pandas().DataFrame):
-        return pl.from_pandas(frame, include_index=False)
-    raise TypeError("soft sensor outputs must be pandas or Polars DataFrames")
-
-
-def _frame_library(function):
-    """Resolve only the frame annotation, once when an entrypoint is loaded."""
-    target = inspect.unwrap(function)
-    parameters = list(inspect.signature(target).parameters.values())
-    annotation = parameters[0].annotation if parameters else inspect.Signature.empty
-    if annotation is inspect.Signature.empty:
-        return "polars"
-
-    # A small annotation holder resolves aliases and postponed annotations
-    # without evaluating unrelated context or return annotations.
-    def hint():
-        pass
-    hint.__annotations__ = {"frame": annotation}
-    try:
-        annotation = get_type_hints(hint, globalns=getattr(target, "__globals__", {}))["frame"]
-    except (NameError, TypeError, SyntaxError) as error:
-        raise TypeError(f"cannot resolve frame annotation for {function.__name__}: {error}") from error
-    if annotation is pl.DataFrame:
-        return "polars"
-    if annotation is _pandas().DataFrame:
-        return "pandas"
-    raise TypeError("annotate frame with pandas.DataFrame or polars.DataFrame, or leave it unannotated")
-
-
-def empty():
-    """An empty output frame; removes the previous result for this window.
-
-    >>> empty().shape
-    (0, 3)
-    """
-    return _as_library(pl.DataFrame(schema=SCHEMA))
-
-
-def emit(context, value):
-    """Construct a one-row dataframe at ``context['output_time']``.
-
-    A None value produces an empty dataframe. The function returns this frame
-    under its declared output name; Acquirium stores the returned results.
-    During a calculation the frame uses its selected library, with UTC
-    microsecond timestamps. pandas missing values also produce an empty frame.
-
-    >>> at = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    >>> result = emit({"output_time": at}, 12.0)
-    >>> result.shape
-    (1, 3)
-    >>> result["time"].item() == at
-    True
-    """
-    return _as_library(_scalar_output(context["output_time"], value))
-
-
-def _scalar_output(output_time, value):
-    if value is None or (_FRAME_LIBRARY.get() == "pandas" and _pandas().isna(value)):
-        return pl.DataFrame(schema=SCHEMA)
-    _check_datetime(output_time)
-    text = value if isinstance(value, str) else None
-    return pl.DataFrame({
-        "time": [output_time],
-        "value": [None if text is not None else float(value)],
-        "text": [text],
-    }, schema=SCHEMA)
-
-
-def emit_windows(frame):
-    """Batch results from ``output_time`` and ``value`` or ``text`` columns.
-
-    Each input row produces one output row, with ``output_time`` renamed to
-    ``time``.
-
-    >>> at = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    >>> rows = pl.DataFrame({"output_time": [at, at + timedelta(minutes=1)], "value": [2., 3.]})
-    >>> emit_windows(rows).select("time", "value").shape
-    (2, 2)
-    """
-    library = "polars" if isinstance(frame, pl.DataFrame) else "pandas"
-    frame = _as_polars(frame)
-    _check_time_column(frame["output_time"])
-    return _as_library(frame.select(
-        pl.col("output_time").alias("time"),
-        pl.col("value") if "value" in frame.columns else pl.lit(None).alias("value"),
-        pl.col("text") if "text" in frame.columns else pl.lit(None).alias("text"),
-    ).cast(SCHEMA), library)
-
-
-def previous_outputs(context, port):
-    """The previous window's output rows on ``port``, with the output schema."""
-    previous = context.get("previous")
-    rows = previous["outputs"].get(port, []) if previous else []
-    return _as_library(pl.DataFrame(rows, schema=SCHEMA)) if rows else empty()
-
-
-def previous_value(context, port, default=None):
-    """The previous window's last value on ``port``, or ``default``."""
-    previous = context.get("previous")
-    rows = previous["outputs"].get(port, []) if previous else []
-    if not rows:
-        return default
-    row = rows[-1]
-    return row["text"] if row["value"] is None else row["value"]
-
-
-def same_period(context, width: timedelta, origin: datetime = _EPOCH) -> bool:
-    """Whether this and the previous output fall in the same fixed period.
-
-    ``width`` is a positive timedelta. ``origin`` is a timezone-aware datetime,
-    defaulting to the Unix epoch. The first window returns False.
-    """
-    if not isinstance(width, timedelta) or width <= timedelta(0):
-        raise ValueError("width must be a positive timedelta")
-    _check_datetime(origin)
-    previous = context.get("previous")
-    return previous is not None and (
-        (previous["output_time"] - origin) // width
-        == (context["output_time"] - origin) // width
-    )
+    def __repr__(self):
+        return f"Previous(output_time={self.output_time!r}, values={self._values!r})"
 
 
 def _check_datetime(value):
     if not isinstance(value, datetime) or value.utcoffset() is None:
         raise TypeError("function timestamps must be timezone-aware datetimes")
     if getattr(value, "nanosecond", 0):
-        raise ValueError("soft sensor timestamps must have microsecond precision")
+        raise ValueError("app timestamps must have microsecond precision")
 
 
 def _check_time_column(series):
     if not isinstance(series.dtype, pl.Datetime) or series.dtype.time_zone is None:
         raise TypeError(f"{series.name!r} must be a timezone-aware datetime column")
     if series.dtype.time_unit == "ns" and (series.cast(pl.Int64) % 1000 != 0).any():
-        raise ValueError("soft sensor timestamps must have microsecond precision")
+        raise ValueError("app timestamps must have microsecond precision")
 
 
 def _datetime(ns, *, boundary=False):
     # Exclusive nanosecond bounds become exclusive microsecond bounds. With
     # microsecond-aligned readings, both select exactly the same samples.
     if not boundary and ns % 1000:
-        raise ValueError("soft sensor timestamps must have microsecond precision")
+        raise ValueError("app timestamps must have microsecond precision")
     us = -(-ns // 1000) if boundary else ns // 1000
     return _EPOCH + timedelta(microseconds=us)
 
 
-def _public_parameters(parameters):
-    """An instance's parameters, with its group key as a tuple."""
-    result = dict(parameters)
-    if "group" in result:
-        result["group"] = tuple(result["group"])
-    return result
+def _readings(frame, inputs):
+    """The public frame: readings joined to their binding's alias columns.
+
+    Each binding's context holds ``aliases`` (one entity or point URI per
+    query alias) and, for a canonical with ``unit=``, the ``conversion``
+    factors from that stream's unit. Of two bindings of one stream to one
+    input, the later wins, as the plan orders them.
+    """
+    aliases, rows = [], []
+    for bound in inputs:
+        context = json.loads(bound["context"])
+        names = context.get("aliases", {})
+        aliases.extend(name for name in names if name not in aliases)
+        conversion = context.get("conversion")
+        rows.append({
+            "role": bound["role"], "stream": bound["stream"], "aliases": names,
+            "scale": None if conversion is None else (
+                float(conversion["from_multiplier"]) / float(conversion["to_multiplier"])),
+            "shift": None if conversion is None else (
+                float(conversion["from_offset"]) * float(conversion["from_multiplier"])
+                / float(conversion["to_multiplier"]) - float(conversion["to_offset"])),
+        })
+    schema = {"role": pl.String, "stream": pl.String, "scale": pl.Float64, "shift": pl.Float64,
+              **{name: pl.String for name in aliases}}
+    bindings = pl.DataFrame(
+        [{"role": row["role"], "stream": row["stream"], "scale": row["scale"], "shift": row["shift"],
+          **{name: row["aliases"].get(name) for name in aliases}} for row in rows],
+        schema=schema,
+    ).unique(subset=["role", "stream"], keep="last", maintain_order=True)
+    public = frame.join(bindings, on=["role", "stream"], how="left", maintain_order="left")
+    # (value + from_offset) * from_multiplier / to_multiplier - to_offset
+    value = pl.col("value")
+    public = public.with_columns(
+        pl.when(pl.col("scale").is_null()).then(value)
+        .otherwise(value * pl.col("scale") + pl.col("shift")).alias("value"),
+        pl.col("time").cast(_TIME),
+    )
+    return public.select("time", "value", "text", pl.col("role").alias("input"), "stream", *aliases)
 
 
-def _public_window(window):
-    """A window spec, with datetimes and timedeltas for its nanosecond fields."""
-    result = {}
-    for name, value in window.items():
-        if not name.endswith("_ns"):
-            result[name] = value
-            continue
-        if value % 1000:
-            raise ValueError("soft sensor windows must have microsecond precision")
-        result[name[:-3]] = (_datetime(value) if name == "origin_ns"
-                             else timedelta(microseconds=value // 1000))
-    return result
+def _previous(rows, own_ports, window):
+    """The latest earlier window's values, keyed by port.
+
+    A fixed window's output can fall anywhere in its bucket, so rows are
+    collected under their bucket's anchor.
+    """
+    by_time = {}
+    for row in rows:
+        time = row["time"]
+        if window["kind"] == "fixed":
+            width = timedelta(microseconds=window["width_ns"] // 1000)
+            time -= (time - _datetime(window["origin_ns"])) % width
+        by_time.setdefault(time, {})[own_ports[row["stream"]]] = (
+            row["text"] if row["value"] is None else row["value"])
+    if not by_time:
+        return Previous()
+    latest = max(by_time)
+    return Previous(latest, by_time[latest])
 
 
-def _split_own_ports(frame, context):
-    """Split a window's rows into the instance's own earlier outputs, which
-    the worker binds to ports, and its input readings."""
+def _call_input(frame, context, window):
+    """Split the worker's call into the function's frame, context and previous results."""
     own = {bound["stream"]: bound["port"] for bound in context["inputs"] if "port" in bound}
     mine = pl.col("stream").is_in(list(own))
-    return own, frame.filter(mine), frame.filter(~mine)
-
-
-def _epoch_input(frame, context, window, ports):
-    """Build the calculation's public frame and context for a single window.
-
-    Inputs carry their binding context. Earlier outputs are grouped by
-    their window time and exposed through the previous-output helpers.
-    """
-    from acquirium.apps import _operator_id, output_reference
-
-    own_ports, state, frame = _split_own_ports(frame, context)
-    earlier = state.select("stream", "time", "value", "text").iter_rows(named=True)
+    earlier, frame = frame.filter(mine), frame.filter(~mine)
     _check_time_column(frame["time"])
-    inputs = []
-    for bound in context["inputs"]:
-        if "port" in bound:
-            continue
-        reading = {"input": bound["role"], "stream": bound["stream"], "context": bound["context"]}
-        for name, limit in zip(("span_start", "span_end"), bound["reads_ns"]):
-            if limit is not None:
-                reading[name] = _datetime(limit, boundary=True)
-        inputs.append(reading)
-    # Each row carries the context of the binding that selected it; of two
-    # bindings of one stream to one input, the later.
-    contexts = pl.DataFrame(
-        [{"role": item["input"], "stream": item["stream"], "context": item["context"]} for item in inputs],
-        schema={"role": pl.String, "stream": pl.String, "context": pl.String},
-    ).unique(subset=["role", "stream"], keep="last", maintain_order=True)
-    public = frame.join(contexts, on=["role", "stream"], how="left", maintain_order="left").with_columns(
-        pl.col("time").cast(_TIME)
-    ).rename({"role": "input"})
-    for item in inputs:
-        item["context"] = json.loads(item["context"])
-    name, group = context["template"], context["instance"]
+    public = _readings(frame, [bound for bound in context["inputs"] if "port" not in bound])
     start, end = context["body_ns"]
     if window["kind"] == "rolling":
         start = max(-(2**63), start - window["lookback_ns"])
         end = min(2**63 - 1, end + window.get("lookahead_ns", 0))
-    parameters = _public_parameters(context["parameters"])
     public_context = {
         "output_time": _datetime(context["anchor_ns"]),
         "window_start": _datetime(start, boundary=True),
         "window_end": _datetime(end, boundary=True),
-        "inputs": inputs,
-        "parameters": parameters,
-        "operator": {
-            "id": _operator_id(name, group),
-            "window": _public_window(window),
-            "inputs": [dict(item) for item in inputs],
-            "outputs": {port: output_reference(name, group, port) for port in ports},
-            "parameters": dict(parameters),
-        },
+        "group": context["instance"],
+        "parameters": dict(context["parameters"]),
     }
-    by_time = {}
-    for row in earlier:
-        port = own_ports[row.pop("stream")]
-        time = row["time"]
-        if window["kind"] == "fixed":
-            # An earlier output can fall anywhere in its bucket. Use the
-            # bucket anchor to collect ports from the same prior window.
-            width = timedelta(microseconds=window["width_ns"] // 1000)
-            origin = _datetime(window["origin_ns"])
-            time -= (time - origin) % width
-        by_time.setdefault(time, {})[port] = [row]
-    if by_time:
-        latest = max(by_time)
-        public_context["previous"] = {"output_time": latest, "outputs": by_time[latest]}
-    return public, public_context
+    rows = earlier.select("stream", pl.col("time").cast(_TIME), "value", "text").iter_rows(named=True)
+    return public, public_context, _previous(rows, own, window)
 
 
-def _epoch_outputs(outputs, ports, replaced, anchors, *, scalar_time=None):
-    """Validate calculation results and prepare one engine frame per port."""
-    results = {}
-    for port, output in outputs.items():
-        if scalar_time is not None and (output is None or isinstance(output, (Real, str)) or (
-            _FRAME_LIBRARY.get() == "pandas" and output is _pandas().NA
-        )):
-            out = _scalar_output(scalar_time, output)
-        else:
-            out = _as_polars(output)
-        if "time" not in out:
-            raise ValueError("return a 'time' column; use reset_index() on a pandas time index")
-        unexpected = set(out.columns) - SCHEMA.keys()
-        if unexpected:
-            raise ValueError(f"unexpected soft sensor output columns: {sorted(unexpected)}")
-        _check_time_column(out["time"])
-        us = out["time"].dt.epoch("us")
-        if ((us < -((2**63) // 1000)) | (us > (2**63 - 1) // 1000)).any():
-            raise ValueError("output timestamp is outside the engine's supported range")
-        out = out.with_columns(pl.col("time").cast(_TIME))
-        if port in replaced:
-            # Replacement ports update the input keys that triggered this run.
-            out = out.filter(pl.col("time").is_in(pl.Series(anchors, dtype=_TIME).implode()))
-        if "value" not in out:
-            out = out.with_columns(pl.lit(None, pl.Float64).alias("value"))
-        results[port] = out.with_columns(pl.col("value").cast(pl.Float64))
-    for port in ports:
-        # The worker expects a result for every declared port.
-        results.setdefault(port, pl.DataFrame(schema=SCHEMA))
-    return results
+def _scalar(port, kind, value, output_time):
+    """One App port's result row at the window's output time."""
+    if value is None:
+        return pl.DataFrame(schema=SCHEMA)
+    if kind == "text":
+        if not isinstance(value, str):
+            raise TypeError(f"text output {port!r} must be a string or None, not {type(value).__name__}")
+        row = {"time": [output_time], "value": [None], "text": [value]}
+    else:
+        if isinstance(value, bool) or not isinstance(value, Real):
+            raise TypeError(f"output {port!r} must be a number or None, not {type(value).__name__}")
+        row = {"time": [output_time], "value": [float(value)], "text": [None]}
+    return pl.DataFrame(row, schema=SCHEMA)
 
 
-def _epoch_function(function, window, ports, replaced):
-    """Present the Acquirium per-window interface to the epoch worker."""
-    library = _frame_library(function)
+def _app_outputs(outputs, ports, output_time):
+    """Validate an App's ``{port: value}`` result; every declared port is required."""
+    if not isinstance(outputs, dict):
+        raise TypeError(f"an app function returns a dict of its outputs, not {type(outputs).__name__}")
+    missing, unexpected = ports.keys() - outputs.keys(), outputs.keys() - ports.keys()
+    if missing or unexpected:
+        detail = "; ".join(part for part in (
+            f"missing {sorted(missing)}" if missing else "",
+            f"unexpected {sorted(map(str, unexpected))}" if unexpected else "",
+        ) if part)
+        raise ValueError(f"an app function returns every declared output: {detail}")
+    return {port: _scalar(port, ports[port], outputs[port], output_time) for port in ports}
 
+
+def _canonical_output(output, port, output_time):
+    """Validate a Canonical's frame and keep its row at the output time."""
+    if not isinstance(output, pl.DataFrame):
+        raise TypeError(f"a canonical function returns a Polars DataFrame, not {type(output).__name__}")
+    if "time" not in output.columns or not {"value", "text"} & set(output.columns):
+        raise ValueError("a canonical function returns 'time' and 'value' or 'text' columns")
+    unexpected = set(output.columns) - SCHEMA.keys()
+    if unexpected:
+        raise ValueError(f"unexpected canonical columns: {sorted(unexpected)}")
+    _check_time_column(output["time"])
+    us = output["time"].dt.epoch("us")
+    if ((us < -((2**63) // 1000)) | (us > (2**63 - 1) // 1000)).any():
+        raise ValueError("output timestamp is outside the engine's supported range")
+    output = output.with_columns(pl.col("time").cast(_TIME)).filter(pl.col("time") == output_time)
+    columns = [pl.col(name).cast(dtype) if name in output.columns else pl.lit(None, dtype).alias(name)
+               for name, dtype in SCHEMA.items()]
+    return {port: output.select(columns)}
+
+
+def calculation(function, window, ports, *, replaced=(), sequential=False):
+    """Adapt an app function to the worker's per-window call.
+
+    ``ports`` maps each output port to its value kind. A canonical has one
+    port, listed in ``replaced``; its result is a frame, not a scalar.
+    """
     def call(frame, context):
-        public, public_context = _epoch_input(frame, context, window, ports)
-        token = _FRAME_LIBRARY.set(library)
-        try:
-            outputs = function(_as_library(public, library), public_context)
-            output_time = public_context["output_time"]
-            return _epoch_outputs(outputs, ports, replaced, [output_time], scalar_time=output_time)
-        finally:
-            _FRAME_LIBRARY.reset(token)
+        public, public_context, previous = _call_input(frame, context, window)
+        arguments = (public, public_context, previous) if sequential else (public, public_context)
+        outputs = function(*arguments)
+        output_time = public_context["output_time"]
+        if replaced:
+            (port,) = ports
+            return _canonical_output(outputs, port, output_time)
+        return _app_outputs(outputs, ports, output_time)
 
     return call
 
 
-def _epoch_batch_function(function, window, ports, replaced):
-    """Adapt the worker's vectorized run to one batch per Acquirium group."""
-    library = _frame_library(function)
-
-    def call(frame, context):
-        windows = context["windows"].cast({key: pl.Int64 for key in ("anchor", "body_start", "body_end")})
-        inputs = context["inputs"].cast({
-            key: pl.Int64 for key in ("anchor", "reads_start", "reads_end")
-        })
-        frame = frame.with_columns(pl.col("anchor").cast(pl.Int64))
-        # Split rows and bindings by window once, not once per window.
-        window_rows = frame.partition_by("instance", "anchor", as_dict=True, include_key=False)
-        window_inputs = inputs.partition_by("instance", "anchor", as_dict=True)
-        no_rows, no_inputs = frame.drop("instance", "anchor").clear(), inputs.clear()
-        result = {port: [] for port in ports}
-        token = _FRAME_LIBRARY.set(library)
-        try:
-            for (instance,), group in windows.group_by("instance", maintain_order=True):
-                chunks, public_windows = [], []
-                for spec in group.iter_rows(named=True):
-                    anchor = spec["anchor"]
-                    bound = window_inputs.get((instance, anchor), no_inputs)
-                    view, window_context = _epoch_input(
-                        window_rows.get((instance, anchor), no_rows),
-                        {
-                            "template": context["template"], "instance": instance,
-                            "anchor_ns": anchor, "body_ns": (spec["body_start"], spec["body_end"]),
-                            "parameters": context["instances"][instance]["parameters"],
-                            "inputs": [
-                                {**item, "reads_ns": (item["reads_start"], item["reads_end"])}
-                                for item in bound.iter_rows(named=True)
-                            ],
-                        },
-                        window, ports,
-                    )
-                    chunks.append(view.with_columns(
-                        pl.lit(window_context["output_time"], dtype=_TIME).alias("output_time")
-                    ))
-                    public_windows.append(window_context)
-                shared = {**public_windows[0], "windows": public_windows}
-                outputs = function(_as_library(pl.concat(chunks), library), shared)
-                anchors = [item["output_time"] for item in public_windows]
-                for port, out in _epoch_outputs(outputs, ports, replaced, anchors).items():
-                    result.setdefault(port, []).append(out.select(
-                        "time", "value",
-                        pl.col("text") if "text" in out else pl.lit(None, pl.String).alias("text"),
-                        pl.lit(instance).alias("instance"),
-                    ))
-        finally:
-            _FRAME_LIBRARY.reset(token)
-        return {port: pl.concat(frames) for port, frames in result.items()}
-
-    return call
-
-
-__all__ = [
-    "SCHEMA",
-    "emit",
-    "emit_windows",
-    "empty",
-    "previous_outputs",
-    "previous_value",
-    "same_period",
-]
+__all__ = ["Previous", "SCHEMA"]

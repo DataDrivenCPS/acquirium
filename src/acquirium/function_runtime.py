@@ -16,7 +16,7 @@ from acquirium import functions
 def runtime_manifest(dependencies=()):
     """Identify the interpreter, adapters, and distributions the worker must use."""
     distributions = {}
-    for name in sorted(set(dependencies) | {"acquirium", "pandas", "polars", "pyarrow"}):
+    for name in sorted(set(dependencies) | {"acquirium", "polars", "pyarrow"}):
         try:
             distributions[name] = metadata.version(name)
         except metadata.PackageNotFoundError as error:
@@ -31,7 +31,11 @@ def runtime_manifest(dependencies=()):
 
 
 class _HelperModules(MetaPathFinder, Loader):
-    """Load the declared helper source within this calculation's invocation."""
+    """Load the captured helper sources within this calculation's invocation.
+
+    A helper whose file is ``__init__.py`` is a package, so its captured
+    submodules import through it.
+    """
 
     def __init__(self, sources):
         self.sources = sources
@@ -39,7 +43,9 @@ class _HelperModules(MetaPathFinder, Loader):
 
     def find_spec(self, fullname, path, target=None):
         if fullname in self.sources:
-            return spec_from_loader(fullname, self, origin=self.sources[fullname][0])
+            origin = self.sources[fullname][0]
+            return spec_from_loader(fullname, self, origin=origin,
+                                    is_package=Path(origin).name == "__init__.py")
         return None
 
     def create_module(self, spec):
@@ -64,8 +70,12 @@ class _HelperModules(MetaPathFinder, Loader):
             sys.meta_path.remove(self)
 
 
-def load_calculation(namespace, source, path, entrypoint, window, ports, replaced, batch, manifest, helpers):
-    """Load an immutable calculation payload after checking its recorded runtime."""
+def load_calculation(namespace, source, path, entrypoint, window, ports, replaced, sequential, manifest, helpers):
+    """Load an immutable calculation payload after checking its recorded runtime.
+
+    The app file runs under the wrapper module's name, never ``__main__``, so
+    its ``if __name__ == "__main__":`` block does not run on the worker.
+    """
     actual = runtime_manifest(manifest["distributions"])
     if actual != manifest:
         changed = ", ".join(key for key in manifest if manifest[key] != actual[key])
@@ -74,8 +84,9 @@ def load_calculation(namespace, source, path, entrypoint, window, ports, replace
     namespace["__file__"] = path
     with loader.installed():
         exec(compile(source, path, "exec"), namespace)
-    adapter = functions._epoch_batch_function if batch else functions._epoch_function
-    calculate = adapter(namespace[entrypoint], window, ports, replaced)
+    calculate = functions.calculation(
+        namespace[entrypoint], window, ports, replaced=replaced, sequential=sequential,
+    )
     if not helpers:
         return calculate
 

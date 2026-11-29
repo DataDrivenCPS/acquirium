@@ -17,14 +17,14 @@ def raw(rows):
         "time": [START + timedelta(seconds=s) for s, _ in rows],
         "value": [None if isinstance(v, str) else float(v) for _, v in rows],
         "text": [v if isinstance(v, str) else None for _, v in rows],
-    }, schema={"time": pl.Datetime("us", "UTC"), "value": pl.Float64, "text": pl.String}).to_pandas(use_pyarrow_extension_array=True)
+    }, schema={"time": pl.Datetime("us", "UTC"), "value": pl.Float64, "text": pl.String})
 
 
 def cleaned(frame, minute):
-    """Run the cleaner and read its output for the requested minute."""
+    """Run the cleaner and read its series at the requested minute, as the canonical keeps it."""
     context = {"output_time": START + minute * MINUTE, "parameters": {"threshold": 1.0}}
-    result = clean(frame, context)["turbidity"]
-    return result.loc[result["time"] == START + minute * MINUTE, "value"].to_list()
+    result = clean(frame, context)
+    return result.filter(pl.col("time") == START + minute * MINUTE)["value"].to_list()
 
 
 def test_clean_drops_faults_and_spikes_and_averages_each_minute():

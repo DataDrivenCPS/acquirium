@@ -808,6 +808,35 @@ def compile_parts(graph: QueryGraph, registry: Mapping = REGISTRY) -> tuple:
     return var_map, select_parts, where_clauses
 
 
+def _anchor_clauses(graph: QueryGraph, nid: int, var_map: Mapping, registry: Mapping) -> List[str]:
+    """The patterns of the measurements ``nid`` is chained from.
+
+    ``measurement(frm=<measurement alias>)`` reaches app outputs grouped by
+    that point, so its UNION branch must also match the point it starts
+    from. The parent's own stream columns get branch-local names, so each
+    row still binds one measurement's columns.
+    """
+    data_ids = set(graph.data_nodes)
+    parents = {edge.target_id: edge.source_id for edge in graph.edges
+               if edge.target_id in data_ids and edge.source_id in data_ids}
+    chain, current = [], nid
+    while current in parents and parents[current] not in chain:
+        current = parents[current]
+        chain.append(current)
+    clauses: List[str] = []
+    for anchor in reversed(chain):
+        block = list(_node_constraint_clauses(var_map[anchor], graph.nodes[anchor], registry))
+        for edge_idx, edge in enumerate(graph.edges):
+            if edge.target_id == anchor:
+                block.append(_edge_pattern(var_map[edge.source_id], var_map[anchor], edge, edge_idx,
+                                           is_data_edge=True))
+        block.extend(_data_node_clauses(var_map[anchor], anchor, graph.data_nodes[anchor], registry))
+        text = " ".join(block)
+        clauses.append(re.sub(rf"\?(ext|unit|extunit|lbl|extsrc|extname){anchor}\b",
+                              rf"?anchor{anchor}_\1", text))
+    return clauses
+
+
 def _branch_closures(graph: QueryGraph) -> dict:
     """Map each data node to the non-data nodes reachable from it along
     edges leaving it (``context()`` entities and their descendants).
@@ -889,7 +918,8 @@ def _compile_parts_multi(graph: QueryGraph, registry: Mapping = REGISTRY) -> tup
     for nid, info in graph.data_nodes.items():
         v = var_map[nid]
         members = {nid} | branch_nodes.get(nid, set())
-        b: List[str] = list(_node_constraint_clauses(v, graph.nodes[nid], registry))
+        b: List[str] = _anchor_clauses(graph, nid, var_map, registry)
+        b.extend(_node_constraint_clauses(v, graph.nodes[nid], registry))
         for edge_idx, edge in enumerate(graph.edges):
             if edge.target_id == nid:
                 b.append(_edge_pattern(

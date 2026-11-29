@@ -6,8 +6,8 @@ from plant_apps import pump_power_kw
 acq = aq.init()
 try:
     app = pump_power_kw(acq)
-    print(acq.deploy_app(app, dry_run=True))
-    print(acq.deploy_app(app))
+    print(acq.preview(app))
+    print(acq.deploy(app))
 
     readings = acq.query().entity("pump", alias="pump").measurement(app="pump-power-kw")
     print(readings.dataframe(shape="narrow", limit=3))
@@ -18,6 +18,6 @@ try:
     )
     print(readings.dataframe(shape="narrow", start="2026-01-01"))
 
-    print(acq.remove_app(app.name))
+    print(acq.remove(app))
 finally:
     aq.shutdown()

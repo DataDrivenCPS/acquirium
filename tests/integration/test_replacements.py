@@ -1,15 +1,23 @@
-"""Authoritative reads and physical app inputs through a real server restart."""
-from datetime import timedelta
-from pathlib import Path
+"""Authoritative reads and canonical inputs through a real server restart."""
+import importlib.util
 
 import polars as pl
 import pytest
 
 import acquirium as aq
+from examples.turbidity import calculations
 from examples.turbidity.run import LOCATIONS, SOURCE, TURBIDITY, readings, register
 
 # Each test starts its own server with aq.init().
 pytestmark = pytest.mark.usefixtures("separate_server")
+
+
+def load(path):
+    """Import a calculation file written by the test."""
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 @pytest.mark.integration
@@ -18,47 +26,33 @@ def test_replacement_discovery_physical_inputs_and_history_survive_restart(tmp_p
     module = tmp_path / "calibrate.py"
     module.write_text('''import polars as pl
 
-def calibrate(frame: pl.DataFrame, context):
-    return {"calibrated": frame.select("time", pl.col("value") + 0.1)}
+def calibrate(frame, context):
+    return frame.select("time", pl.col("value") + 0.1)
 ''')
+    calibrate = load(module).calibrate
     client = aq.init(**options)
     try:
         # Set up four turbidity streams and deploy the cleaner and its downstream alarm.
         register(client)
-        calculations = Path(__file__).resolve().parents[2] / "examples/turbidity/calculations.py"
-        minute = timedelta(minutes=1)
-        groups = [f"urn:turbidity:{location}" for location in LOCATIONS]
-        cleaner_parameters = {group: {"threshold": 1.0} for group in groups}
-        cleaner_parameters["urn:turbidity:combined"] = {"threshold": 0.5}
-        alarm_parameters = {group: {"limit_ntu": 0.5, "sustained_minutes": 15} for group in groups}
-        alarm_parameters["urn:turbidity:combined"] = {"limit_ntu": 0.3, "sustained_minutes": 5}
         turbidity = (
             client.query()
             .measurement(alias="turbidity", quantity_kind=TURBIDITY)
             .context(alias="location")
         )
-        clean = aq.App(
-            name="turbidity-clean",
-            inputs={"raw": aq.Selection.from_query(
-                turbidity, measurement="turbidity", group="location",
-                parameters=cleaner_parameters,
-            )},
-            outputs={"turbidity": aq.ReplacementOutput()},
-            function=aq.PythonFunction.from_file(calculations, "clean"),
-            window=aq.Rolling(lookback=5 * minute, step=minute, lookahead=5 * minute),
+        clean = aq.Canonical(
+            name="turbidity-clean", measurement=turbidity, function=calculations.clean,
+            window=aq.Rolling(lookback="5m", step="1m", lookahead="5m"),
+            parameters={"threshold": 1.0},
+            group_parameters={"urn:turbidity:combined-turbidity": {"threshold": 0.5}},
         )
-        client.deploy_app(clean)
         alarm = aq.App(
-            name="turbidity-alarm",
-            inputs={"turbidity": aq.Selection.from_query(
-                turbidity, measurement="turbidity", group="location",
-                parameters=alarm_parameters,
-            )},
-            outputs={"alarm": aq.Output(on_group=True)},
-            function=aq.PythonFunction.from_file(calculations, "alarm"),
-            window=aq.Rolling(lookback=15 * minute, step=minute),
+            name="turbidity-alarm", group="location", inputs={"turbidity": turbidity},
+            outputs={"alarm": aq.Output()}, function=calculations.alarm,
+            window=aq.Rolling(lookback="15m", step="1m"),
+            parameters={"limit_ntu": 0.5, "sustained_minutes": 15},
+            group_parameters={"urn:turbidity:combined": {"limit_ntu": 0.3, "sustained_minutes": 5}},
         )
-        client.deploy_app(alarm)
+        client.deploy(clean, alarm)
         receipt = client.insert_timeseries_batch(SOURCE, {
             location: readings(location, normal) for location, normal in LOCATIONS.items()
         })["receipts"][0]
@@ -71,13 +65,10 @@ def calibrate(frame: pl.DataFrame, context):
         all_turbidity = client.query().measurement(alias="ntu", quantity_kind=TURBIDITY).data()
         assert len(all_turbidity.bindings) == 4
         assert all_turbidity.total_rows == 100
-        # A calibration stage becomes the current view without adding a new measurement.
-        calibrated = aq.App(
-            "calibrate", {"clean": aq.Selection.outputs_of(clean, "turbidity")},
-            {"calibrated": aq.ReplacementOutput()},
-            aq.PythonFunction.from_file(module, "calibrate"),
-        )
-        client.deploy_app(calibrated)
+        # A calibration stage becomes the canonical view without adding a new measurement.
+        calibrated = aq.Canonical(name="calibrate", measurement=clean, function=calibrate,
+                                  window=aq.Pointwise())
+        client.deploy(calibrated)
         expected = cleaned.with_columns(pl.col("value") + .1)
         assert raw.dataframe().equals(expected)
         # Adding a matching downstream quantity did not rebind the cleaner.
@@ -97,10 +88,9 @@ def calibrate(frame: pl.DataFrame, context):
         assert raw.dataframe(epoch=first_epoch).equals(cleaned)
         assert raw.dataframe(view="raw", value_mode="coalesce").equals(original)
         # Removing the calibration stage makes the cleaner current again.
-        client.remove_app(calibrated.name)
+        client.remove(calibrated)
         assert raw.dataframe().equals(cleaned)
-        client.remove_app(alarm.name)
-        client.remove_app(clean.name)
+        client.remove(alarm, clean)
         assert raw.dataframe(view="raw", value_mode="coalesce").equals(original)
     finally:
         aq.shutdown()

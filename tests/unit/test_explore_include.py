@@ -160,7 +160,7 @@ class TestIncludeAll:
                   "enumeration_kind", "data_source"]
     # every attribute except type and cp_type, entity ones first
     ENTITY_ATTRS = ["process", "medium", "label", "substance", "quantity_kind", "unit",
-                    "enumeration_kind", "data_source", "app"]
+                    "enumeration_kind", "data_source", "app", "port"]
 
     def test_measurement_node(self):
         b = base().include("all")

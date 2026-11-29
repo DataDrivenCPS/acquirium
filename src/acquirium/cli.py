@@ -368,16 +368,18 @@ def app_deploy(
     config: Optional[Path] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Report what deploying would do.")] = False,
 ):
-    """Deploy an App declaration or a factory accepting (client, parameters)."""
-    from acquirium import Acquirium, App
+    """Deploy App and Canonical declarations, or a factory accepting (client, parameters)."""
+    from acquirium import Acquirium, App, Canonical
     cfg = load_config(config).data
     host, port, ssl = _config_server_address(cfg)
     client = Acquirium(server_url=host, server_port=port, use_ssl=ssl)
     target = load_app_target(spec)
-    declaration = target(client, {}) if callable(target) else target
-    if not isinstance(declaration, App):
-        raise ValueError("app target must be an App declaration or factory")
-    typer.echo(json.dumps(client.deploy_app(declaration, dry_run=dry_run), indent=2))
+    result = target(client, {}) if callable(target) and not isinstance(target, (App, Canonical)) else target
+    declarations = [result] if isinstance(result, (App, Canonical)) else list(result or [])
+    if not declarations or any(not isinstance(item, (App, Canonical)) for item in declarations):
+        raise ValueError("app target must be App or Canonical declarations, or a factory returning them")
+    deploy = client.preview if dry_run else client.deploy
+    typer.echo(json.dumps(deploy(*declarations), indent=2))
 
 
 @app.command("migrate")

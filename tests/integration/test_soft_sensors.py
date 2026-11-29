@@ -1,11 +1,11 @@
 """Semantic discovery and derived reads through a real local server."""
 
+import importlib.util
 import json
 import os
 import time
 from dataclasses import replace
 
-import pandas as pd
 import polars as pl
 import pytest
 
@@ -71,8 +71,6 @@ def test_semantic_python_chain_repairs_the_discovered_outputs(tmp_path):
         query = client.query().entity(uri=TANK_A, alias="tank").measurement(app=MEAN, alias="mean")
         discovered = query.data().metadata(include_stream_uris=True)
         assert discovered["stream_uri"].unique().to_list() == [MEAN_A]
-        selection = aq.Selection.from_query(query, measurement="mean", group="tank")
-        assert selection.group != selection.stream
 
         # A late negative timestamp belongs to the preceding bucket. Correcting two
         # later readings retracts the alarm and leaves the original epoch readable.
@@ -106,20 +104,19 @@ def test_semantic_python_chain_repairs_the_discovered_outputs(tmp_path):
             ALARM_STREAM: [],
         })
         # Updating the alarm parameter also evaluates previously published windows.
-        client.deploy_app(declarations(threshold=22)[-1])
+        client.deploy(declarations(client, threshold=22)[-1])
         assert_outputs(client, {ALARM_STREAM: [(0, 23), (10, 22.5)]})
     finally:
         aq.shutdown()
 
 
 def test_rolling_app_repairs_overlapping_windows_through_restart(tmp_path):
-    app = replace(declarations()[0], window=aq.Rolling(lookback=pd.Timedelta("10s"), step=pd.Timedelta("5s")))
-    assert aq.App.from_dict(app.to_dict()).to_dict() == app.to_dict()
     client = aq.init(data_dir=tmp_path / "data", exact_only=True, timeout=180)
     try:
         # Three readings fall on the grid. The 10 s window includes both endpoints.
         register(client)
-        assert client.deploy_app(app)["app"]["status"] == "active"
+        app = replace(declarations(client)[0], window=aq.Rolling(lookback="10s", step="5s"))
+        assert client.deploy(app)[0]["status"] == "active"
         client.insert_timeseries(SOURCE, "a1", [(0, 4), (5 * SECOND, 8), (10 * SECOND, 10)])
         assert_outputs(client, {MEAN_A: [(0, 4), (5, 6), (10, 22 / 3), (15, 9), (20, 10)]})
 
@@ -161,7 +158,9 @@ def test_native_warm_worker_failure_is_isolated_and_retryable(tmp_path, monkeypa
         f"    if Path({str(failure)!r}).exists():\n"
         "        raise RuntimeError('test dependency unavailable')\n"
     )
-    monkeypatch.setenv("PYTHONPATH", str(environment) + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    # No distribution owns the dependency, so the app captures its source;
+    # the worker imports that copy, not one on its own path.
+    monkeypatch.syspath_prepend(str(environment))
     module = tmp_path / "calculations.py"
     module.write_text(
         "import soft_sensor_test_dependency\n"
@@ -170,12 +169,16 @@ def test_native_warm_worker_failure_is_isolated_and_retryable(tmp_path, monkeypa
             "def tank_mean(frame, context):\n    soft_sensor_test_dependency.check()",
         )
     )
+    spec = importlib.util.spec_from_file_location("soft_sensor_test_calculations", module)
+    functions = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(functions)
+    pid_log.unlink()  # Count only the workers' imports.
     config = tmp_path / "acquirium.toml"
     config.write_text('[server]\ndata_dir = "data"\nengine_workers = 1\n')
     client = aq.init(config, exact_only=True, timeout=180)
     try:
         register(client)
-        deploy(client, module=module)
+        deploy(client, functions=functions)
         client.insert_timeseries_batch(SOURCE, {
             "a1": [(SECOND, 20)], "a2": [(2 * SECOND, 40)], "b1": [(3 * SECOND, 24)],
         })

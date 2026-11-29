@@ -26,7 +26,7 @@ from acquirium.Server.config import load_active_config, load_app_target
 from acquirium.Server.actors import ActorSupervisor
 from acquirium.Server.manager import Manager
 from acquirium.Storage.graph_store import sparql_results_to_rows as _sparql_results_to_rows
-from acquirium.apps import App
+from acquirium.apps import Declaration
 from escapement import Capacity, Closed, Fault, NotFound, Refused, Timeout
 
 from acquirium.internals.models import (
@@ -509,6 +509,7 @@ def _deploy_config_apps(cfg: dict, actors: ActorSupervisor) -> None:
     if not entries and not cfg.get("actors"):
         return
     from acquirium.Client.acquirium import Acquirium
+    from acquirium.declarations import App, Canonical
 
     host, port, use_ssl = _self_connect_cfg(cfg)
     aq = Acquirium(server_url=host, server_port=port, use_ssl=use_ssl)
@@ -523,9 +524,8 @@ def _deploy_config_apps(cfg: dict, actors: ActorSupervisor) -> None:
             target = load_app_target(spec, base_dir=base_dir)
             parameters = {key: value for key, value in entry.items() if key not in {"spec", "name"}}
             result = target(aq, parameters) if callable(target) else target
-            deployments = [result] if isinstance(result, App) else list(result or [])
-            for declaration in deployments:
-                aq.deploy_app(declaration)
+            deployments = [result] if isinstance(result, (App, Canonical)) else list(result or [])
+            aq.deploy(*deployments)
             log.info("Deployed config app '%s' (%s): %d app(s)", entry.get("name", spec), spec, len(deployments))
         except Exception:
             log.exception("Config app %s failed to deploy", spec)
@@ -813,28 +813,36 @@ def inspect_app(name: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=f"unknown app {name!r}")
 
 
-@app.put("/apps/{name}")
-def deploy_app(
-    name: str, definition: Annotated[dict, Body()], dry_run: bool = False,
-) -> dict[str, Any]:
-    """Deploy an app, or with ``dry_run`` report what deploying it would do."""
+class AppDeployment(BaseModel):
+    apps: list[dict]
+    dry_run: bool = False
+
+
+class AppRemoval(BaseModel):
+    names: list[str]
+
+
+@app.post("/apps")
+def deploy_apps(request: AppDeployment) -> dict[str, Any]:
+    """Deploy declarations together, or with ``dry_run`` report what that would do."""
     try:
-        if definition.get("name") != name:
-            raise ValueError("app name must match the route")
-        declaration = App.from_dict(definition)
-        if dry_run:
-            return {"ok": True, "app": app.state.manager.apps.preview(declaration)}
-        return {"ok": True, "app": app.state.manager.deploy_app(declaration)}
+        declarations = [Declaration.from_dict(definition) for definition in request.apps]
+        if request.dry_run:
+            return {"ok": True, "apps": app.state.manager.apps.preview(declarations)}
+        return {"ok": True, "apps": app.state.manager.deploy_apps(declarations)}
     except Exception as error:
         raise HTTPException(status_code=400, detail=str(error))
 
 
-@app.delete("/apps/{name}")
-def remove_app(name: str):
+@app.post("/apps/remove")
+def remove_apps(request: AppRemoval) -> dict[str, Any]:
+    """Remove apps together."""
     try:
-        return {"ok": True, **app.state.manager.remove_app(name)}
-    except KeyError:
-        raise HTTPException(status_code=404, detail=f"unknown app {name!r}")
+        return {"ok": True, "apps": app.state.manager.remove_apps(request.names)}
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=f"unknown app {error.args[0]!r}")
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=str(error))
 
 
 @app.get("/engine/status")

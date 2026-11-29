@@ -3,17 +3,17 @@
     uv run --locked python -m examples.turbidity.run
 """
 
+from datetime import datetime, timedelta, timezone
 import tempfile
 from pathlib import Path
 
-import pandas as pd
-
 import acquirium as aq
+from examples.turbidity import calculations
 
 SOURCE = "turbidity-analysers"
 TURBIDITY = "http://qudt.org/vocab/quantitykind/Turbidity"
-START = pd.Timestamp("2026-01-01T00:00:00Z")
-MINUTE = pd.Timedelta("1m")
+START = datetime(2026, 1, 1, tzinfo=timezone.utc)
+MINUTE = timedelta(minutes=1)
 LOCATIONS = {"filter-1": 0.15, "filter-2": 0.12, "filter-3": 0.2, "combined": 0.1}
 
 
@@ -54,67 +54,41 @@ def run(client):
     register(client)
 
     # Start cleaner deployment
-    calculations = Path(__file__).with_name("calculations.py")
     # Find the turbidity measurements and their plant locations.
     turbidity = (
         client.query()
         .measurement(alias="turbidity", quantity_kind=TURBIDITY)
         .context(alias="location")
     )
-    clean_app = aq.App(
+    # The cleaned series becomes the canonical version of each analyser's measurement.
+    cleaner = aq.Canonical(
         name="turbidity-clean",
-        inputs={
-            "raw": aq.Selection.from_query(
-                turbidity,
-                measurement="turbidity",
-                group="location",
-                # Set the largest acceptable deviation from the local median.
-                parameters={
-                    "urn:turbidity:filter-1": {"threshold": 1.0},
-                    "urn:turbidity:filter-2": {"threshold": 1.0},
-                    "urn:turbidity:filter-3": {"threshold": 1.0},
-                    "urn:turbidity:combined": {"threshold": 0.5},
-                },
-            ),
-        },
-        # Make cleaned values the default for the analyser measurement.
-        outputs={"turbidity": aq.ReplacementOutput()},
-        function=aq.PythonFunction.from_file(calculations, "clean"),
+        measurement=turbidity,
+        function=calculations.clean,
         # Clean each minute using readings on either side.
-        window=aq.Rolling(
-            lookback=pd.Timedelta("5m"),
-            step=pd.Timedelta("1m"),
-            lookahead=pd.Timedelta("5m"),
-        ),
+        window=aq.Rolling(lookback="5m", step="1m", lookahead="5m"),
+        # The largest acceptable deviation from the local median, tighter
+        # for the combined outlet. Each analyser's point is its group.
+        parameters={"threshold": 1.0},
+        group_parameters={"urn:turbidity:combined-turbidity": {"threshold": 0.5}},
     )
-    client.deploy_app(clean_app)
     # End cleaner deployment
 
     # Start alarm deployment
-    # The same query now reads the cleaner's output.
+    # The same query reads the cleaned values, one call per location.
     alarm_app = aq.App(
         name="turbidity-alarm",
-        inputs={
-            "turbidity": aq.Selection.from_query(
-                turbidity,
-                measurement="turbidity",
-                group="location",
-                parameters={
-                    "urn:turbidity:filter-1": {"limit_ntu": 0.5, "sustained_minutes": 15},
-                    "urn:turbidity:filter-2": {"limit_ntu": 0.5, "sustained_minutes": 15},
-                    "urn:turbidity:filter-3": {"limit_ntu": 0.5, "sustained_minutes": 15},
-                    # The combined outlet uses a lower limit and shorter duration.
-                    "urn:turbidity:combined": {"limit_ntu": 0.3, "sustained_minutes": 5},
-                },
-            ),
-        },
-        # Attach the alarm to its plant location for queries.
-        outputs={"alarm": aq.Output(on_group=True)},
-        function=aq.PythonFunction.from_file(calculations, "alarm"),
+        group="location",
+        inputs={"turbidity": turbidity},
+        outputs={"alarm": aq.Output()},
+        function=calculations.alarm,
         # Read enough history for the longest configured duration.
-        window=aq.Rolling(lookback=pd.Timedelta("15m"), step=pd.Timedelta("1m")),
+        window=aq.Rolling(lookback="15m", step="1m"),
+        parameters={"limit_ntu": 0.5, "sustained_minutes": 15},
+        # The combined outlet uses a lower limit and shorter duration.
+        group_parameters={"urn:turbidity:combined": {"limit_ntu": 0.3, "sustained_minutes": 5}},
     )
-    client.deploy_app(alarm_app)
+    client.deploy(cleaner, alarm_app)
     # End alarm deployment
 
     # Load the baseline and save its published epoch.

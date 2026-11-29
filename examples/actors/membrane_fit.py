@@ -1,7 +1,5 @@
 """Fit membrane permeability in an actor and apply it in a separate app."""
 
-from pathlib import Path
-
 import pandas as pd
 import polars as pl
 
@@ -54,24 +52,27 @@ fit = aq.Actor(
 
 
 def predict(frame, context):
-    pressure = frame.filter(pl.col("input") == "pressure")["value"].drop_nulls()
-    permeability = frame.filter(pl.col("input") == "permeability")["value"].drop_nulls()
-    if pressure.is_empty() or permeability.is_empty():
+    """Flux from the latest pressure and the latest fitted permeability in the window."""
+    latest = frame.drop_nulls("value").sort("time").group_by("input").last()
+    values = dict(zip(latest["input"], latest["value"]))
+    if "pressure" not in values or "permeability" not in values:
         return {"flux": None}
-    return {"flux": pressure.item() * permeability.item()}
+    return {"flux": values["pressure"] * values["permeability"]}
 
 
-prediction = aq.App(
-    name="predict-membrane-flux",
-    inputs={
-        "pressure": aq.Selection.from_stream(aq.Stream.from_source("membrane", "pressure")),
-        # Read the latest coefficient available at each pressure sample's time.
-        "permeability": aq.Selection.from_stream(
-            aq.Stream.from_source("actor:membrane-fit", "permeability"),
-            as_of=pd.Timedelta("2h"),
-        ),
-    },
-    outputs={"flux": aq.Output()},
-    function=aq.PythonFunction.from_file(Path(__file__), "predict"),
-    window=aq.Pointwise(),
-)
+def prediction(client, parameters):
+    pressure = str(client.stream("membrane", "pressure"))
+    permeability = str(client.stream("actor:membrane-fit", "permeability"))
+    return aq.App(
+        name="predict-membrane-flux",
+        group=aq.ALL,
+        inputs={
+            "pressure": client.query().measurement(alias="pressure", stream=pressure),
+            "permeability": client.query().measurement(alias="permeability", stream=permeability),
+        },
+        outputs={"flux": aq.Output()},
+        function=predict,
+        # Each second, predict from the readings of the minute before it; a
+        # coefficient more than a minute old is no longer applied.
+        window=aq.Rolling(lookback="1m", step="1s"),
+    )

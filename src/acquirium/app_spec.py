@@ -4,12 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from hashlib import sha256
-from pathlib import Path
 import re
 import sys
-
-import pandas as pd
 
 from acquirium.core import time_ns
 
@@ -45,9 +41,9 @@ def duration_ns(value: timedelta | str, name: str) -> int:
     return seconds * 1_000_000_000 + value.microseconds * 1000 + getattr(value, "nanoseconds", 0)
 
 
-def duration(ns: int) -> pd.Timedelta:
-    """Rebuild a stored nanosecond duration without losing precision."""
-    return pd.Timedelta(ns, unit="ns")
+def duration(ns: int) -> timedelta:
+    """Rebuild a stored duration; app durations have microsecond precision."""
+    return timedelta(microseconds=ns // 1000)
 
 
 @dataclass(frozen=True)
@@ -92,26 +88,31 @@ class Rolling:
 
 @dataclass(frozen=True)
 class PythonFunction:
-    """Identify a calculation by its location, source digest, and entry point."""
+    """A calculation identified by its whole file, entry point, and captured imports.
+
+    ``helpers`` holds ``(module name, path, sha256)`` for each local module
+    the file imports, directly or through another helper; ``dependencies``
+    names the installed distributions it imports, whose versions the worker
+    must match. Build one with ``from_function``; the server reads each file
+    by path and refuses it if its digest changed.
+    """
 
     path: str
     sha256: str
     entrypoint: str
-    batch: bool = False
     sequential: bool = False
     helpers: tuple[tuple[str, str, str], ...] = ()
     dependencies: tuple[str, ...] = ()
 
     def __post_init__(self):
-        if self.batch and self.sequential:
-            raise ValueError("a Python function can be batch or sequential")
         if not isinstance(self.helpers, tuple) or any(
             not isinstance(helper, tuple) or len(helper) != 3
             or not all(isinstance(part, str) for part in helper)
-            or not helper[0].isidentifier() or helper[0] in sys.stdlib_module_names
+            or not all(part.isidentifier() for part in helper[0].split("."))
+            or helper[0].split(".")[0] in sys.stdlib_module_names
             for helper in self.helpers
         ):
-            raise ValueError("helpers must name standalone Python module sources")
+            raise ValueError("helpers must name local Python module sources")
         if len({name for name, _, _ in self.helpers}) != len(self.helpers):
             raise ValueError("a helper module name must be unique")
         if not isinstance(self.dependencies, tuple) or any(
@@ -120,55 +121,36 @@ class PythonFunction:
             raise ValueError("dependencies must be a sequence of distribution names")
 
     @classmethod
+    def from_function(cls, function):
+        """Capture a module-level function defined in a Python file."""
+        from acquirium.capture import capture
+        return capture(function)
+
+    @classmethod
     def from_dict(cls, data):
         """Rebuild a function from its ``to_dict`` spec; other kinds are rejected."""
         if not isinstance(data, dict) or data.get("kind") != "python":
-            raise ValueError("apps require a PythonFunction")
-        fields = {"kind", "path", "sha256", "entrypoint", "batch", "sequential", "helpers", "dependencies"}
+            raise ValueError("apps require a Python function")
+        fields = {"kind", "path", "sha256", "entrypoint", "sequential", "helpers", "dependencies"}
         if not {"path", "sha256", "entrypoint"} <= data.keys() <= fields:
             raise ValueError(f"Python function fields must be among {sorted(fields)}")
         helpers = data.get("helpers", ())
         if not isinstance(helpers, (list, tuple)) or any(
             not isinstance(helper, dict) or helper.keys() != {"name", "path", "sha256"} for helper in helpers
         ):
-            raise ValueError("helpers must name standalone Python module sources")
+            raise ValueError("helpers must name local Python module sources")
         dependencies = data.get("dependencies", ())
         if not isinstance(dependencies, (list, tuple)):
             raise ValueError("dependencies must be a sequence of distribution names")
         return cls(
-            data["path"], data["sha256"], data["entrypoint"],
-            data.get("batch", False), data.get("sequential", False),
+            data["path"], data["sha256"], data["entrypoint"], data.get("sequential", False),
             tuple((helper["name"], helper["path"], helper["sha256"]) for helper in helpers),
             tuple(dependencies),
         )
 
-    @classmethod
-    def from_file(cls, path, entrypoint, *, batch=False, sequential=False, helpers=None, dependencies=()):
-        """Record the calculation and named helper sources at their current digests.
-
-        Helpers map top-level import names to local Python files. Dependencies
-        names installed distributions whose versions must match the deployment.
-        """
-        path = Path(path).resolve()
-        captured = []
-        for name, source in sorted((helpers or {}).items()):
-            if not name.isidentifier() or name in sys.stdlib_module_names:
-                raise ValueError(f"invalid helper module name {name!r}")
-            source = Path(source).resolve()
-            captured.append((name, str(source), sha256(source.read_bytes()).hexdigest()))
-        if isinstance(dependencies, str):
-            raise ValueError("dependencies must be a sequence of distribution names")
-        dependencies = tuple(dependencies)
-        if any(not isinstance(name, str) for name in dependencies):
-            raise ValueError("dependencies must be a sequence of distribution names")
-        return cls(str(path), sha256(path.read_bytes()).hexdigest(), entrypoint, batch, sequential,
-                   tuple(captured), tuple(sorted(set(dependencies))))
-
     def to_dict(self):
-        """Build the transport spec with execution flags only when enabled."""
+        """Build the transport spec, listing optional fields only when set."""
         spec = {"kind": "python", "path": self.path, "sha256": self.sha256, "entrypoint": self.entrypoint}
-        if self.batch:
-            spec["batch"] = True
         if self.sequential:
             spec["sequential"] = True
         if self.helpers:

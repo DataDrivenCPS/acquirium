@@ -90,7 +90,7 @@ def test_query_data_keeps_distinct_properties_on_one_stream(hist):
     hist.insert_timeseries(SOURCE, "FT_shared", [(T0, 7.0)])
     stream = hist.stream(SOURCE, "FT_shared")
     query = hist.query().measurement(stream=stream)
-    for view in ("stored", "current"):
+    for view in ("raw", "canonical"):
         data = query.data(view=view)
         assert {binding.property_uri: binding.property_label for binding in data.bindings} == points
         rows = data.dataframe(shape="narrow", compact=False)

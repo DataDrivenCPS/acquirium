@@ -1,12 +1,10 @@
-"""Turbidity soft-sensor calculations; this self-contained file is pinned by its digest.
+"""Turbidity soft-sensor calculations; each app's identity is this whole file.
 
 Each function receives one window's input readings as a polars frame and
 returns one value per output, stamped at ``context["output_time"]``, or ``None``.
 """
 
 from datetime import timedelta
-
-import json
 
 import polars as pl
 
@@ -29,7 +27,7 @@ def fill_gaps(frame, context):
     """Keep the snapped value at this minute, or interpolate across a gap
     shorter than the app's rolling window looks back."""
     t = context["output_time"]
-    max_gap = context["operator"]["window"]["lookback"]
+    max_gap = t - context["window_start"]
     readings = frame.sort("time")
 
     exact = readings.filter(pl.col("time") == t)
@@ -65,9 +63,8 @@ def high_turbidity(frame, context):
     """1 when turbidity is above this location's threshold, otherwise 0."""
     if frame.is_empty():
         return {"alarm": None}
-    # The input's context holds the selected upstream group: the location URI.
-    location = json.loads(frame["context"][0])["group"]
-    threshold = THRESHOLDS_NTU.get(location)
+    # The app is grouped by location.
+    threshold = THRESHOLDS_NTU.get(context["group"])
     if threshold is None:
         return {"alarm": None}
     return {"alarm": 1 if frame["value"][0] > threshold else 0}
@@ -79,7 +76,7 @@ def sustained_high_turbidity(frame, context):
     # Only report at minutes that have an alarm value, so output stops with the data.
     if frame.filter(pl.col("time") == t).is_empty():
         return {"alarm": None}
-    # Set per location by the app's `parameters`.
+    # Set per location by the app's `group_parameters`.
     minutes = context["parameters"]["sustained_minutes"]
     span = frame.filter(pl.col("time") >= t - timedelta(minutes=minutes))
     # Both ends are included, so N minutes holds N + 1 samples.

@@ -4,12 +4,12 @@ import pytest
 from rdflib import Graph, Literal, RDF, RDFS, URIRef
 import shifty
 
-from acquirium import App, Output, PythonFunction, Selection
-from acquirium.apps import output_reference
+from acquirium.apps import Output, Selection, output_reference
 from acquirium._ontologies import S223_IRI, load_bundled_graph
 from acquirium.internals.internals_namespaces import QUDT, S223
 from acquirium.Server.manager import Manager
 from tests import app_calculations
+from tests.app_helpers import captured, declaration as App
 
 UNIT = "http://qudt.org/vocab/unit/DEG_C"
 KIND = "http://qudt.org/vocab/quantitykind/Temperature"
@@ -36,11 +36,12 @@ def test_output_property_types_and_discovery(manager, fields, quantitative):
     declaration = App(
         "property-types",
         {"input": Selection("SELECT ?stream ?group WHERE { BIND(<urn:input> AS ?stream) BIND(<urn:plant> AS ?group) }")},
-        {"result": Output(on_group=True, **fields)},
-        PythonFunction.from_file(app_calculations.__file__, "mean"),
+        {"mean": Output(**fields)},
+        captured(app_calculations.__file__, "mean"),
+        attach="entity",
     )
-    manager.deploy_app(declaration)
-    reference = output_reference(declaration.name, "urn:plant", "result")
+    manager.deploy_apps([declaration])
+    reference = output_reference(declaration.name, "urn:plant", "mean")
     point = URIRef(reference + "__point")
     metadata = manager.graph_store.data_graph("derived:property-types")
     assert (point, RDF.type, S223.Property) in metadata
@@ -54,7 +55,7 @@ def test_output_property_types_and_discovery(manager, fields, quantitative):
         }}
     """, wait_for_fresh=True)
     assert matches["rows"] == [[point]]
-    manager.remove_app(declaration.name)
+    manager.remove_apps([declaration.name])
 
 
 def test_quantifiable_property_validation_without_an_observing_sensor():

@@ -22,6 +22,7 @@ class BulkIngestDriver(CSVIngestDriver):
         # columns have no model point.
         if stream_name.startswith("turbidity-"):
             location = stream_name.removeprefix("turbidity-")
-            self.declare(stream_name, property_uri=f"urn:bulk/loc-{location}-turbidity")
+            self.declare(stream_name, property_uri=f"urn:bulk/loc-{location}-turbidity",
+                         data_source=self.source_id)
         else:
             self.declare(stream_name)

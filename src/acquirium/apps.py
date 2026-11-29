@@ -28,6 +28,7 @@ from rdflib import Graph, Literal, RDF, RDFS, URIRef
 
 from acquirium import replacements
 from acquirium.function_runtime import runtime_manifest
+from acquirium.functions import RESERVED_COLUMNS
 from acquirium.internals.atomic_file import ContentStore, canonical_json, is_sha256
 from acquirium.internals.models import compute_stream_uri, looks_like_uri
 from acquirium.Storage.graph_registry import DERIVED_SOURCE_PREFIX
@@ -57,10 +58,13 @@ def _digest(value):
 
 @dataclass(frozen=True)
 class Selection:
-    """SPARQL selection with explicit stream and group columns.
+    """One compiled input query: the SPARQL and the columns that matter.
 
-    An app names each of its inputs by its key in ``App.inputs``; the
-    selection says which streams that input reads.
+    ``aq.App`` and ``aq.Canonical`` build these from query-DSL inputs. Each
+    result row binds the stream in ``stream`` to the group in ``group`` (or
+    to the app's single group when it is None), and carries ``aliases``,
+    ``(alias, column)`` pairs naming the entity or point each query alias
+    matched; the function's frame shows them as columns.
     """
 
     query: str
@@ -68,106 +72,25 @@ class Selection:
     group: str | None = "group"
     unit: str | None = "unit"
     point_unit: str | None = None
+    aliases: tuple[tuple[str, str], ...] = ()
+    # A canonical's unit: the worker converts each stream's values to it.
     target_unit: str | None = None
+    # Never bind this app's own outputs; set to the declaring app.
     exclude_app: str | None = None
+    # A chained canonical reads exactly this app's port, group by group.
     upstream: str | None = None
     upstream_port: str | None = None
-    # Per-group operator parameters (JSON values), keyed by group. When set,
-    # only the listed groups are selected; inspect warns about the groups skipped.
-    parameters: Mapping[str, Mapping[str, Any]] | None = None
-    # A maximum age, such as pd.Timedelta("2h"): read this input as of each
-    # window, its latest reading at or before the window's timestamp and no
-    # older, instead of the readings in the window. Such an input creates no windows.
-    as_of: timedelta | None = None
     # Which replacement stage each selected identity binds: "canonical" (the
     # chain's final stage) or "raw" (its original input). Unset means
-    # "canonical", or exactly the stream selected for outputs_of.
+    # "canonical", or exactly the stream selected for a direct upstream.
     view: str | None = None
-    # The apps whose candidate output metadata the selection sees beside the
-    # plant graph. outputs_of links its upstream port directly instead.
+    # The apps whose candidate output metadata the query sees beside the
+    # plant graph: those its measurements name with app=.
     depends_on: tuple[str, ...] = ()
 
-    @classmethod
-    def from_stream(cls, stream, *, as_of=None, view=None):
-        """Bind a stream handle or URI to the app's shared input group."""
-        uri = str(stream)
-        if not looks_like_uri(uri):
-            raise ValueError("stream must be an Acquirium stream handle or URI")
-        return cls(
-            f"SELECT ?stream WHERE {{ BIND({URIRef(uri).n3()} AS ?stream) }}",
-            group=None, as_of=as_of, view=view,
-        )
 
-    @classmethod
-    def outputs_of(cls, app, port, *, combine=False, parameters=None, as_of=None):
-        """Select one output port of another app.
-
-        By default each upstream group feeds its own operator, under the same
-        group. ``combine=True`` feeds every upstream group into one operator.
-        ``parameters`` maps groups to values the function reads from
-        ``context["parameters"]``. ``as_of`` reads the port as of each window,
-        no older than that duration, as for any selection.
-        Deployment rejects the selection while ``app`` is not deployed with
-        this port.
-        """
-        if port not in app.outputs:
-            raise ValueError(f"app {app.name!r} has no output port {port!r}")
-        return cls(
-            _output_query(app.name, port),
-            group=None if combine else "group",
-            upstream=app.name,
-            upstream_port=port,
-            parameters=parameters,
-            as_of=as_of,
-        )
-
-    @classmethod
-    def from_query(
-        cls,
-        query,
-        *,
-        measurement: str,
-        group: str | None = None,
-        target_unit: str | None = None,
-        exclude_app: str | None = None,
-        parameters: Mapping[str, Mapping[str, Any]] | None = None,
-        view: str | None = None,
-        depends_on: Sequence[str] = (),
-    ):
-        """Freeze the query DSL as SPARQL; resolve its inputs again on graph edits.
-
-        ``measurement`` and ``group`` are aliases in the query: the
-        measurement node whose streams this input reads, and the entity whose
-        streams share one calculation. ``parameters`` maps groups to values
-        the function reads from ``context["parameters"]``, as for
-        ``outputs_of``. ``view`` chooses the replacement stage each matched
-        measurement binds; by default it is the chain's final stage, as for a
-        normal read.
-        ``depends_on`` names the apps whose candidate output metadata the
-        selection can see in addition to the plant graph.
-        """
-        node = query.query_graph.resolve_alias(measurement)
-        if node is None or node not in query.query_graph.data_nodes:
-            raise ValueError(f"{measurement!r} must name a measurement alias")
-        group_node = query.query_graph.resolve_alias(group) if group else None
-        if group and group_node is None:
-            raise ValueError(f"unknown group alias {group!r}")
-        return cls(
-            query.to_sparql(),
-            stream=f"ext{node}",
-            group=f"v{group_node}" if group_node is not None else f"ext{node}",
-            unit=f"extunit{node}",
-            point_unit=f"unit{node}",
-            target_unit=target_unit,
-            exclude_app=exclude_app,
-            parameters=parameters,
-            view=view,
-            depends_on=tuple(depends_on) if not isinstance(depends_on, str) else depends_on,
-        )
-
-
-def _output_query(app, port):
-    """The query outputs_of records, which marks the selection as a direct port link."""
+def output_query(app, port):
+    """The query a direct upstream link records: one app port, by group."""
     return f"""
             SELECT * WHERE {{
                 ?point <{PRODUCED_BY}> {Literal(app).n3()} ;
@@ -178,47 +101,61 @@ def _output_query(app, port):
 
 
 def _direct_output(selection):
-    """Distinguish saved outputs_of links from custom queries with upstream hints."""
-    return selection.upstream is not None and selection.query == _output_query(
+    """Whether a selection is a direct upstream link rather than a query."""
+    return selection.upstream is not None and selection.query == output_query(
         selection.upstream, selection.upstream_port,
     )
 
 
 def _selection_dict(selection):
     data = asdict(selection)
-    if data["as_of"] is not None:
-        data["as_of"] = duration_ns(data["as_of"], "as_of")
+    data["aliases"] = [list(pair) for pair in selection.aliases]
     data["depends_on"] = sorted(set(data["depends_on"]))
     return data
 
 
+def _selection_from_dict(item):
+    item = dict(item)
+    item["aliases"] = tuple(tuple(pair) for pair in item.get("aliases", ()))
+    item["depends_on"] = tuple(item.get("depends_on", ()))
+    return Selection(**item)
+
+
 @dataclass(frozen=True)
 class Output:
+    """A measurement an app derives: one value per window and group.
+
+    The port name is its key in ``outputs`` and in the function's result.
+    ``value_kind="text"`` declares a port whose function returns strings.
+    """
+
     unit: str | None = None
     quantity_kind: str | None = None
     label: str | None = None
-    on_group: bool = False
-    # "text" for a port whose function emits text; reads default to it.
     value_kind: str = "numeric"
 
 
 @dataclass(frozen=True)
-class ReplacementOutput:
-    """An output that continues one input's measurement as its authoritative stage.
+class Replacement:
+    """A canonical's single port: it continues the measurement it replaces.
 
-    ``of`` names the input it replaces; an app with one input may leave it
-    out. The quantity kind and value kind come from that input, and so does
-    the unit unless ``unit`` names a compatible one. Reads of the input's
-    measurement, and other apps that select it, follow the replacement.
+    The quantity kind and value kind come from the replaced stream, and so
+    does the unit unless ``unit`` names a compatible one.
     """
 
-    of: str | None = None
+    of: str
     unit: str | None = None
     label: str | None = None
 
 
+# What an app's outputs attach to, set by its group: the group entity
+# (s223:hasProperty), the group's point (only acq:outputGroup, which every
+# output carries), or nothing, for aq.ALL.
+ATTACHMENTS = ("entity", "point", "none")
+
+
 def _input_items(inputs):
-    """``(name, selection)`` pairs for an app's inputs mapping."""
+    """``(name, selection)`` pairs for a declaration's inputs mapping."""
     if not isinstance(inputs, Mapping):
         raise ValueError("app inputs map input names to selections")
     items = []
@@ -233,16 +170,37 @@ def _input_items(inputs):
     return items
 
 
+def _json_parameters(values, what):
+    if not isinstance(values, Mapping) or any(not isinstance(key, str) or not key for key in values):
+        raise ValueError(f"{what} map names to values")
+    try:
+        _json(dict(values))
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{what} values must be JSON") from error
+    return dict(values)
+
+
 @dataclass(frozen=True)
-class App:
+class Declaration:
+    """The compiler's form of an app, as the server stores and recompiles it.
+
+    ``aq.App`` and ``aq.Canonical`` produce this form with ``to_dict``; the
+    server rebuilds it with ``from_dict`` and validates it again. A
+    canonical is a declaration whose one output is a ``Replacement``.
+    """
+
     name: str
     # Each input's name keys one selection, or a list of selections that
     # feed the same input. The function's frame labels rows with the name.
     inputs: Mapping[str, Selection | Sequence[Selection]]
-    outputs: Mapping[str, Output | ReplacementOutput]
+    outputs: Mapping[str, Output | Replacement]
     function: PythonFunction
-    window: Pointwise | FixedBucket | Rolling = field(default_factory=Pointwise)
+    window: Pointwise | FixedBucket | Rolling
     freshness: TypeLiteral["synchronous", "asynchronous"] = "synchronous"
+    # Constants for every group, and per-group overrides keyed by group.
+    parameters: Mapping[str, Any] = field(default_factory=dict)
+    group_parameters: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    attach: str = "none"
 
     def to_dict(self):
         if not is_simple_name(self.name) or not self.outputs:
@@ -250,9 +208,11 @@ class App:
                 "apps require a simple name (letters, digits, _, ., -) and declared outputs"
             )
         if not isinstance(self.window, (Pointwise, FixedBucket, Rolling)):
-            raise ValueError("only pointwise, fixed-bucket and rolling windows are supported")
+            raise ValueError("window must be aq.Pointwise(), aq.FixedBucket(...) or aq.Rolling(...)")
         if self.freshness not in ("synchronous", "asynchronous"):
             raise ValueError("app freshness must be 'synchronous' or 'asynchronous'")
+        if self.attach not in ATTACHMENTS:
+            raise ValueError(f"attach must be one of {ATTACHMENTS}")
         if not isinstance(self.function, PythonFunction):
             raise ValueError(f"app {self.name!r} requires a PythonFunction")
         function = self.function.to_dict()
@@ -261,68 +221,53 @@ class App:
             raise ValueError("output port names must be nonempty")
         outputs = {}
         for port, spec in self.outputs.items():
-            if isinstance(spec, ReplacementOutput):
-                of = spec.of
-                if of is None:
-                    if len(self.inputs) != 1:
-                        raise ValueError(
-                            f"replacement output {port!r} must name the input it replaces "
-                            "with of=, because the app has several inputs"
-                        )
-                    of = next(iter(self.inputs))
-                if of not in self.inputs:
-                    raise ValueError(f"replacement output {port!r} names unknown input {of!r}")
-                outputs[port] = {"replaces": of, "unit": spec.unit, "label": spec.label}
+            if isinstance(spec, Replacement):
+                if spec.of not in self.inputs:
+                    raise ValueError(f"replacement output {port!r} names unknown input {spec.of!r}")
+                outputs[port] = {"replaces": spec.of, "unit": spec.unit, "label": spec.label}
             elif isinstance(spec, Output):
-                if type(spec.on_group) is not bool:
-                    raise ValueError("output on_group must be a boolean")
                 if spec.value_kind != normalize_value_kind(spec.value_kind):
                     raise ValueError("output value_kind must be 'numeric' or 'text'")
                 outputs[port] = asdict(spec)
             else:
-                raise ValueError(f"output {port!r} must be an Output or a ReplacementOutput")
-        ages = {}
-        for name, selection in items:
-            dependencies = selection.depends_on
-            if not isinstance(dependencies, (tuple, list)) or any(
-                not isinstance(app, str) or not app for app in dependencies
-            ):
-                raise ValueError("depends_on must be a sequence of app names")
-            if selection.as_of is not None and duration_ns(selection.as_of, "as_of") <= 0:
-                raise ValueError("as_of must be a positive duration")
-            if ages.setdefault(name, selection.as_of) != selection.as_of:
-                raise ValueError(f"input {name!r} is read as of different ages")
-            if selection.view is not None and selection.view not in replacements.VIEWS:
+                raise ValueError(f"output {port!r} must be an aq.Output")
+        if any(isinstance(spec, Replacement) for spec in self.outputs.values()) and (
+            len(self.outputs) != 1 or function.get("sequential")
+        ):
+            raise ValueError("a canonical has one output and is not sequential")
+        for _, selection in items:
+            if selection.view is not None and selection.view not in replacements.STORAGE_VIEWS:
                 raise ValueError("selection view must be 'canonical' or 'raw'")
-            for values in (selection.parameters or {}).values():
-                if not isinstance(values, Mapping) or any(
-                    not isinstance(key, str) or not key for key in values
-                ):
-                    raise ValueError("parameters map groups to named values")
-                try:
-                    _json(dict(values))
-                except (TypeError, ValueError) as error:
-                    raise ValueError("parameter values must be JSON") from error
+            for alias, _ in selection.aliases:
+                if alias in RESERVED_COLUMNS:
+                    raise ValueError(f"query alias {alias!r} is a reserved frame column")
+        parameters = _json_parameters(self.parameters, "parameters")
+        if not isinstance(self.group_parameters, Mapping):
+            raise ValueError("group_parameters map groups to parameters")
+        group_parameters = {
+            str(group): _json_parameters(values, f"group_parameters[{group!r}]")
+            for group, values in self.group_parameters.items()
+        }
         window = self.window.to_dict()
-        sizes = [value for key, value in window.items() if key.endswith("_ns")]
-        sizes.extend(duration_ns(selection.as_of, "as_of") for _, selection in items
-                     if selection.as_of is not None)
-        if any(value % 1000 for value in sizes):
-            raise ValueError("Python soft sensor windows and as-of ages must have microsecond precision")
-        data = dict(
+        if any(value % 1000 for key, value in window.items() if key.endswith("_ns")):
+            raise ValueError("app windows must have microsecond precision")
+        return dict(
             name=self.name,
             inputs=[{"input": name, **_selection_dict(selection)} for name, selection in items],
             outputs=outputs,
             function=function,
             window=window,
             freshness=self.freshness,
+            parameters=parameters,
+            group_parameters=group_parameters,
+            attach=self.attach,
         )
-        return data
 
     @classmethod
     def from_dict(cls, data):
-        required = {"name", "inputs", "outputs", "function", "window", "freshness"}
-        if set(data) != required:
+        required = {"name", "inputs", "outputs", "function", "window", "freshness",
+                    "parameters", "group_parameters", "attach"}
+        if not isinstance(data, Mapping) or set(data) != required:
             raise ValueError(f"app fields must be {sorted(required)}")
         window = data["window"]
         if window["kind"] == "pointwise":
@@ -342,20 +287,20 @@ class App:
         for item in data["inputs"]:
             item = dict(item)
             name = item.pop("input")
-            item["depends_on"] = tuple(item["depends_on"])
-            if item.get("as_of") is not None:
-                item["as_of"] = duration(item["as_of"])
-            inputs.setdefault(name, []).append(Selection(**item))
-        app = cls(
+            inputs.setdefault(name, []).append(_selection_from_dict(item))
+        declaration = cls(
             data["name"],
             {name: items[0] if len(items) == 1 else items for name, items in inputs.items()},
             {key: _output_from_dict(item) for key, item in data["outputs"].items()},
             PythonFunction.from_dict(data["function"]),
             value,
             freshness=data["freshness"],
+            parameters=data["parameters"],
+            group_parameters=data["group_parameters"],
+            attach=data["attach"],
         )
-        app.to_dict()
-        return app
+        declaration.to_dict()
+        return declaration
 
     def input_items(self):
         """``(name, selection)`` pairs, one per selection."""
@@ -364,24 +309,26 @@ class App:
 
 def _output_from_dict(item):
     if "replaces" in item:
-        return ReplacementOutput(of=item["replaces"], unit=item.get("unit"), label=item.get("label"))
+        return Replacement(of=item["replaces"], unit=item.get("unit"), label=item.get("label"))
     return Output(**item)
 
 
-def _output_metadata(rdf, name, group, port, reference, spec, resolved=None):
+def _output_metadata(rdf, name, group, port, reference, spec, attach, resolved=None):
     """Graph metadata for one output stream and its point.
 
-    A replacement's point carries the unit, quantity kind and value kind it
-    inherited, and is not attached to its group: reads and selections of
-    the measurement it replaces already reach it.
+    Every output point names its app, port and group (``acq:outputGroup``).
+    An app grouped by entity also attaches it to that entity; see
+    ``ATTACHMENTS``. A replacement's point carries the unit, quantity kind
+    and value kind it inherited, and is not attached to anything: reads and
+    queries of the measurement it replaces already reach it.
     """
-    if isinstance(spec, ReplacementOutput):
+    if isinstance(spec, Replacement):
         resolved = resolved or {}
         unit, quantity_kind = resolved.get("unit"), resolved.get("quantity_kind")
         value_kind, on_group = resolved.get("value_kind", "numeric"), False
     else:
         unit, quantity_kind = spec.unit, spec.quantity_kind
-        value_kind, on_group = spec.value_kind, spec.on_group
+        value_kind, on_group = spec.value_kind, attach == "entity"
     ref, point = URIRef(reference), URIRef(f"{reference}__point")
     rdf.add((ref, ACQUIRIUM_SOURCE_ID, Literal(_source_id(name))))
     rdf.add((ref, ACQUIRIUM_REF_NAME, Literal(_json([group, port]))))
@@ -396,7 +343,7 @@ def _output_metadata(rdf, name, group, port, reference, spec, resolved=None):
     rdf.add((point, OUTPUT_GROUP, URIRef(group) if looks_like_uri(group) else Literal(group)))
     if on_group:
         if not looks_like_uri(group):
-            raise ValueError("output on_group requires a group URI")
+            raise ValueError(f"app {name!r} attaches outputs to its group, so group {group!r} must be a URI")
         rdf.add((URIRef(group), S223.hasProperty, point))
     rdf.add((point, RDFS.label, Literal(spec.label or f"{name} {port}")))
     if unit:
@@ -412,9 +359,6 @@ def _warnings(report):
         f"input {role!r} matches no streams"
         for role, count in sorted(report["matches"].items())
         if not count
-    ] + [
-        f"input {role!r} skips groups without parameters: {', '.join(groups)}"
-        for role, groups in sorted(report["skipped"].items())
     ]
 
 
@@ -428,8 +372,10 @@ def _operator_id(app: str, group: str) -> str:
 
 
 def _definition(app) -> dict[str, Any]:
-    """An app's validated declaration, from an ``App`` or its dict form."""
-    return app.to_dict() if isinstance(app, App) else App.from_dict(app).to_dict()
+    """An app's validated declaration, from a declaration object or its dict form."""
+    if hasattr(app, "to_dict"):
+        app = app.to_dict()
+    return Declaration.from_dict(app).to_dict()
 
 
 def _window_and_roles(declaration):
@@ -446,13 +392,9 @@ def _window_and_roles(declaration):
             "anchors": {"grid": {"origin": spec.get("origin_ns", 0), "step": spec["step_ns"]}},
             "body": "point",
         }
-    roles = {}
-    for item in declaration["inputs"]:
-        age = item.get("as_of")
-        reach = {"latest": {"max_age": age}} if age is not None else {
-            "span": {"before": spec.get("lookback_ns", 0), "after": spec.get("lookahead_ns", 0)}
-        }
-        roles[item["input"]] = {"reach": reach, "driving": age is None, "reads": "bound"}
+    reach = {"span": {"before": spec.get("lookback_ns", 0), "after": spec.get("lookahead_ns", 0)}}
+    roles = {item["input"]: {"reach": reach, "driving": True, "reads": "bound"}
+             for item in declaration["inputs"]}
     return window, roles
 
 
@@ -504,13 +446,20 @@ class Apps:
                 raise ValueError(f"cannot read Python calculation {function['path']!r}: {error}") from error
             if sha256(code).hexdigest() != digest:
                 raise ValueError(
-                    "Python calculation changed since PythonFunction.from_file(); "
-                    "rebuild its declaration before deploying"
+                    f"{function['path']} changed since its app was declared; "
+                    "declare the app again before deploying"
                 )
         return code
 
     def _compile(self, declarations, apps, graph):
-        """Resolve declared inputs against the graph and build concrete instances and bindings."""
+        """Resolve declared inputs against the graph and build concrete instances and bindings.
+
+        Apps compile in dependency order, so a query that names another app
+        with ``app=`` sees that app's candidate outputs, and a chained
+        canonical can link to the stage before it. Each binding's context
+        holds the aliases its query row matched, which the worker turns into
+        frame columns, and a canonical's unit conversion.
+        """
         dependencies = {name: set() for name in sorted(declarations)}
         for name, declaration in declarations.items():
             for item in declaration["inputs"]:
@@ -518,7 +467,8 @@ class Apps:
                 for dependency in item.get("depends_on", ()):
                     if dependency not in declarations:
                         raise ValueError(
-                            f"app {name!r} input {item['input']!r} depends on undeployed app {dependency!r}"
+                            f"app {name!r} input {item['input']!r} reads app {dependency!r}, "
+                            "which is not deployed; deploy them together"
                         )
                     dependencies[name].add(dependency)
                 if upstream is None:
@@ -535,7 +485,7 @@ class Apps:
             raise ValueError(f"app dependency cycle: {' -> '.join(error.args[1])}") from error
 
         plan = {"templates": [], "instances": [], "bindings": []}
-        bindings, matches, skipped = {}, {}, {}
+        bindings, matches = {}, {}
         outputs = {name: {} for name in apps}
         metadata = {}
         instances_by_app = {name: [] for name in apps}
@@ -561,13 +511,13 @@ class Apps:
                     metadata[name] = self._output_graph(apps[name], instances_by_app[name], resolved)
             return {_source_id(name): metadata[name] for name in names}
 
-        # The selection behind each bound input, so a rebound input can
-        # describe the stream it ends up reading.
-        selected = {}
+        # The selection and unit behind each bound input, so a rebound input
+        # can convert from, and report, the unit it ends up reading.
+        selected, units = {}, {}
         for name in order:
             app = apps[name]
-            groups, parameters = {}, {}
-            matches[name], skipped[name] = {}, {}
+            groups = {}
+            matches[name] = {}
             for role, selection in app.input_items():
                 conversion = (
                     self._conversions(selection.target_unit) if selection.target_unit else None
@@ -575,79 +525,71 @@ class Apps:
                 matches[name].setdefault(role, 0)
                 direct = _direct_output(selection)
                 if direct:
-                    # Match the context of the original outputs_of SPARQL so a
-                    # recovered plan still sees the same bindings and parameters.
+                    # A chained canonical reads the stage before it, group by
+                    # group, and sees the aliases that stage's query matched.
                     rows = []
-                    if selection.upstream != selection.exclude_app:
-                        for group, ports in outputs[selection.upstream].items():
-                            stream = ports[selection.upstream_port]
-                            rows.append((f"{stream}__point", group, stream))
-                    result = {"columns": ("point", "group", "stream"), "rows": rows}
+                    declared = declarations[selection.upstream]["outputs"][selection.upstream_port]
+                    for group, ports in outputs[selection.upstream].items():
+                        stream = ports[selection.upstream_port]
+                        # A canonical stage has one binding per group; it
+                        # passes on that binding's aliases and unit.
+                        upstream = bindings[selection.upstream, group]
+                        aliases, unit = {}, declared.get("unit")
+                        if len(upstream) == 1:
+                            aliases = json.loads(upstream[0]["context"])["aliases"]
+                            unit = unit or units.get(
+                                (selection.upstream, upstream[0]["role"], upstream[0]["stream"]))
+                        rows.append((group, stream, aliases, unit))
                 else:
                     result = graph.scoped_query(
                         selection.query, candidate_sources(selection.depends_on),
                     )
-                columns = result.get("columns", [])
-                if selection.stream not in columns or (
-                    selection.group and selection.group not in columns
-                ):
-                    raise ValueError(
-                        "selection must return its declared stream and group columns"
-                    )
-                excluded = set()
-                if selection.exclude_app and not direct:
+                    columns = result.get("columns", [])
+                    if selection.stream not in columns or (
+                        selection.group and selection.group not in columns
+                    ):
+                        raise ValueError("selection must return its declared stream and group columns")
                     excluded = {
                         ref for ports in outputs.get(selection.exclude_app, {}).values()
                         for ref in ports.values()
                     }
-                for values in result.get("rows", []):
-                    row = dict(zip(columns, values))
-                    stream = row[selection.stream]
-                    if str(stream) in excluded:
-                        continue
-                    group = row.get(selection.group) if selection.group else name
-                    if not stream or not group:
-                        raise ValueError("selected stream/group must be bound")
-                    group, stream = str(group), str(stream)
-                    context = {
-                        str(key): str(value)
-                        for key, value in row.items()
-                        if value is not None
-                    }
-                    if selection.parameters is not None:
-                        values = selection.parameters.get(group)
-                        if values is None:
-                            skipped[name].setdefault(role, set()).add(group)
+                    rows = []
+                    for values in result.get("rows", []):
+                        row = dict(zip(columns, values))
+                        stream = row[selection.stream]
+                        # Rows of another measurement's UNION branch, such
+                        # as the point a chained measurement starts from.
+                        if stream is None or str(stream) in excluded:
                             continue
-                        merged = parameters.setdefault(group, {})
-                        for key, value in values.items():
-                            if merged.setdefault(key, value) != value:
-                                raise ValueError(
-                                    f"app {name!r} sets parameter {key!r} of group "
-                                    f"{group} to different values"
-                                )
-                    unit = row.get(selection.unit) if selection.unit else None
-                    unit = unit or (
-                        row.get(selection.point_unit) if selection.point_unit else None
-                    )
+                        group = row.get(selection.group) if selection.group else name
+                        if not stream or not group:
+                            raise ValueError("selected stream/group must be bound")
+                        aliases = {alias: str(row[column]) for alias, column in selection.aliases
+                                   if row.get(column) is not None}
+                        unit = row.get(selection.unit) if selection.unit else None
+                        unit = unit or (row.get(selection.point_unit) if selection.point_unit else None)
+                        rows.append((str(group), str(stream), aliases, unit and str(unit)))
+                for group, stream, aliases, unit in rows:
+                    context = {"aliases": aliases}
                     if conversion is not None:
                         if not unit or self.converter is None:
-                            raise ValueError("input unit is required for conversion")
-                        context.update(conversion(str(unit)))
+                            raise ValueError(
+                                f"app {name!r} converts to {selection.target_unit}, "
+                                f"but stream {stream} has no unit"
+                            )
+                        context["conversion"] = conversion(unit)
                     groups.setdefault(group, []).append({
                         "template": name, "instance": group, "role": role, "stream": stream,
                         "valid_from": None, "valid_to": None, "context": _json(context),
                     })
-                    selected.setdefault((name, group, role, stream), (selection, conversion))
+                    selected.setdefault((name, group, role, stream), conversion)
+                    units[name, role, stream] = unit
                     matches[name][role] += 1
+            declaration = declarations[name]
             for group, rows in sorted(groups.items()):
                 bindings[name, group] = rows
-                group_parameters = dict(parameters.get(group, {}))
-                group_key = [group]
-                if group_parameters.setdefault("group", group_key) != group_key:
-                    raise ValueError(
-                        f"app {name!r} parameter 'group' is reserved for the group key {group!r}"
-                    )
+                group_parameters = {**declaration["parameters"],
+                                    **declaration["group_parameters"].get(group, {})}
                 ports = {port: output_reference(name, group, port) for port in sorted(app.outputs)}
                 outputs[name][group] = ports
                 instance = {
@@ -665,18 +607,16 @@ class Apps:
         views = replacements.input_views(declarations)
 
         def rebind(binding, target, metadata):
-            # Units and conversion factors describe the values the input reads.
-            unit = metadata.get("unit")
-            if not unit:
+            # The input now reads the stage's unit, and a canonical's
+            # conversion starts from it.
+            name, role = binding["template"], binding["role"]
+            unit = metadata.get("unit") or units.get((name, role, binding["stream"]))
+            units[name, role, target] = unit
+            conversion = selected[(name, binding["instance"], role, binding["stream"])]
+            if conversion is None or not unit:
                 return dict(binding, stream=target)
-            identity = (binding["template"], binding["instance"], binding["role"], binding["stream"])
-            selection, conversion = selected[identity]
             context = json.loads(binding["context"])
-            for column in (selection.unit, selection.point_unit):
-                if column and column in context:
-                    context[column] = unit
-            if conversion is not None:
-                context.update(conversion(unit))
+            context["conversion"] = conversion(unit)
             return dict(binding, stream=target, context=_json(context))
 
         resolved = replacements.compile(
@@ -688,6 +628,7 @@ class Apps:
             (row for rows in bindings.values() for row in rows),
             key=lambda row: (row["template"], row["instance"], row["role"], row["stream"], row["context"]),
         )
+        self._check_units(declarations, plan["bindings"], units)
         bound = Counter((row["template"], row["role"]) for row in plan["bindings"])
         # An input that follows replacements counts each identity once,
         # however many of its stages the query matched.
@@ -697,14 +638,34 @@ class Apps:
         metadata = {
             name: self._output_graph(app, instances_by_app[name], resolved) for name, app in apps.items()
         }
-        report = {
-            name: {
-                "matches": matches[name],
-                "skipped": {role: sorted(groups) for role, groups in skipped[name].items()},
-            }
-            for name in matches
-        }
+        report = {name: {"matches": matches[name]} for name in matches}
         return plan, metadata, report
+
+    @staticmethod
+    def _check_units(declarations, bindings, units):
+        """Refuse an app input that reads streams in different units.
+
+        A function sees bare values, so one input must have one unit. A
+        canonical reads each stream on its own and may convert it, so its
+        input is exempt; a canonical with ``unit=`` is how streams in
+        different units are normalized for an app.
+        """
+        found = {}
+        for row in bindings:
+            name, role = row["template"], row["role"]
+            if replacements.claimed_inputs(declarations[name]):
+                continue
+            unit = units.get((name, role, row["stream"]))
+            if unit:
+                found.setdefault((name, role), {}).setdefault(unit, []).append(row["stream"])
+        for (name, role), by_unit in sorted(found.items()):
+            if len(by_unit) > 1:
+                listed = "; ".join(f"{unit}: {', '.join(sorted(set(streams)))}"
+                                   for unit, streams in sorted(by_unit.items()))
+                raise ValueError(
+                    f"app {name!r} input {role!r} reads streams in different units ({listed}); "
+                    "normalize them with an aq.Canonical that sets unit="
+                )
 
     @staticmethod
     def _output_graph(app, instances, resolved):
@@ -713,7 +674,7 @@ class Apps:
         for instance in instances:
             for port, spec in app.outputs.items():
                 ref = instance["outputs"][port]
-                _output_metadata(graph, app.name, instance["key"], port, ref, spec, resolved.get(ref))
+                _output_metadata(graph, app.name, instance["key"], port, ref, spec, app.attach, resolved.get(ref))
         return graph
 
     def _compatible_units(self, before, after):
@@ -793,8 +754,9 @@ class Apps:
     def _function(self, declaration, previous, *, redeploy=False):
         """Prepare new wrapper bytes or retain an existing artifact on recovery."""
         function = declaration["function"]
-        ports = sorted(declaration["outputs"])
-        batch = function.get("batch", False)
+        # The worker checks each port's results against its value kind.
+        ports = {port: spec.get("value_kind", "numeric") for port, spec in sorted(declaration["outputs"].items())}
+        sequential = function.get("sequential", False)
         replaced = sorted(replacements.claimed_inputs(declaration))
         window = declaration["window"]
         runtime = None
@@ -824,20 +786,20 @@ class Apps:
             "from acquirium.function_runtime import load_calculation as __acquirium_load\n"
             f"__acquirium_calculate = __acquirium_load(globals(), {source!r}, {function['path']!r}, "
             f"{function['entrypoint']!r}, {window!r}, {ports!r}, {replaced!r}, "
-            f"{batch!r}, {runtime!r}, {helpers!r})\n"
+            f"{sequential!r}, {runtime!r}, {helpers!r})\n"
         ).encode()
         digest = sha256(code).hexdigest()
         return {
             "module": f"aq_app_{digest}", "name": "__acquirium_calculate",
-            "digest": digest, "mode": "vectorized" if batch else "per_window",
+            "digest": digest, "mode": "per_window",
         }, [("", source), *(("", contents) for _, contents in helpers.values()),
             ("aq_app_", code)], runtime
 
-    def _candidate(self, declarations, *, redeploy=None):
+    def _candidate(self, declarations, *, redeploy=()):
         """Build a candidate plan and the module artifacts needed to activate it."""
         if not declarations:
             return {"templates": [], "instances": [], "bindings": []}, [], self.graph.graph_status()["source_version"]
-        apps = {name: App.from_dict(declaration) for name, declaration in declarations.items()}
+        apps = {name: Declaration.from_dict(declaration) for name, declaration in declarations.items()}
         desired = {_source_id(name) for name in declarations}
         sources = self.graph.app_sources() | desired
         with self.graph.selection_snapshot(sources) as view:
@@ -848,7 +810,7 @@ class Apps:
         modules = []
         for name, declaration in sorted(declarations.items()):
             function, artifacts, runtime = self._function(
-                declaration, old.get(name), redeploy=name == redeploy,
+                declaration, old.get(name), redeploy=name in redeploy,
             )
             modules.extend(artifacts)
             window, roles = _window_and_roles(declaration)
@@ -924,7 +886,7 @@ class Apps:
             else:
                 self.reconcile()
 
-    def _install(self, declarations, *, redeploy=None):
+    def _install(self, declarations, *, redeploy=()):
         """Activate a changed plan and adopt it after the engine publishes it."""
         plan, modules, revision = self._candidate(declarations, redeploy=redeploy)
         changed = plan != self.state["plan"]
@@ -1004,44 +966,66 @@ class Apps:
         """Whether the adopted plan was compiled for the requested graph view."""
         return self._revision == revision
 
-    def deploy(self, app):
-        with self.lock:
-            self._settle()
-            definition = _definition(app)
-            declarations = dict(self.state["apps"])
-            declarations[definition["name"]] = definition
-            self._install(declarations, redeploy=definition["name"])
-            return self.inspect(definition["name"])
+    def deploy(self, apps):
+        """Deploy declarations together, as one plan, and inspect them.
 
-    def remove(self, name):
+        Declarations that read each other must be deployed in the same call
+        or after the apps they read. Deploying an unchanged declaration again
+        rechecks its runtime, so a pinned distribution's upgrade takes effect.
+        """
+        with self.lock:
+            self._settle()
+            definitions = [_definition(app) for app in apps]
+            names = [definition["name"] for definition in definitions]
+            if len(set(names)) != len(names):
+                raise ValueError("each app may be deployed once per call")
+            declarations = dict(self.state["apps"])
+            declarations.update(zip(names, definitions))
+            self._install(declarations, redeploy=set(names))
+            return [self.inspect(name) for name in names]
+
+    def remove(self, names):
+        """Remove apps together; apps that read a removed one must go with it."""
         with self.lock:
             self._settle()
             declarations = dict(self.state["apps"])
-            del declarations[name]
+            for name in names:
+                if name not in declarations:
+                    raise KeyError(name)
+                del declarations[name]
             self._install(declarations)
-            return {"name": name, "status": "removed", "active_plan": _plan_id(self.state["plan"])}
+            return [{"name": name, "status": "removed", "active_plan": _plan_id(self.state["plan"])}
+                    for name in names]
 
-    def preview(self, app):
-        """Preview an activation without publishing it."""
+    def preview(self, apps):
+        """Report what deploying ``apps`` together would do, without publishing it."""
         with self.lock:
-            definition = _definition(app)
-            name = definition["name"]
-            declarations = {**self.state["apps"], name: definition}
-            plan, _, _ = self._candidate(declarations, redeploy=name)
+            definitions = {definition["name"]: definition for definition in map(_definition, apps)}
+            declarations = {**self.state["apps"], **definitions}
+            plan, _, _ = self._candidate(declarations, redeploy=set(definitions))
             preview = self.core.engine.preview(plan)
-            template = next(t for t in plan["templates"] if t["id"] == name)
-            report = template["annotations"]["report"]
-            result = {
-                "name": name, "dry_run": True, "plan": _plan_id(plan),
-                "active_plan": _plan_id(self.state["plan"]), "epoch": preview["base"],
-                "freshness": template["definition"]["freshness"],
-                "matches": report["matches"], "warnings": _warnings(report),
-                "within_limits": all(item["within_limits"] for item in preview["instances"].values()),
-                "instances": [
-                    {"template": template, "key": key, **counts}
-                    for (template, key), counts in preview["instances"].items()
-                ],
-            }
+            templates = {t["id"]: t for t in plan["templates"]}
+            groups = {}
+            for row in plan["bindings"]:
+                groups.setdefault(row["template"], {}).setdefault(row["instance"], {}).setdefault(
+                    row["role"], []).append(row["stream"])
+            result = []
+            for name in definitions:
+                template = templates[name]
+                report = template["annotations"]["report"]
+                result.append({
+                    "name": name, "dry_run": True, "plan": _plan_id(plan),
+                    "active_plan": _plan_id(self.state["plan"]), "epoch": preview["base"],
+                    "freshness": template["definition"]["freshness"],
+                    "matches": report["matches"], "warnings": _warnings(report),
+                    "within_limits": all(item["within_limits"] for (key, item) in preview["instances"].items()
+                                         if key[0] == name),
+                    "instances": [
+                        {"template": template_id, "key": key, **counts}
+                        for (template_id, key), counts in preview["instances"].items() if template_id == name
+                    ],
+                    "groups": groups.get(name, {}),
+                })
             return result
 
     def inspect(self, name):
@@ -1093,8 +1077,6 @@ class Apps:
         for name in names:
             definition, spec = declarations[name], specs[name]
             failures = failures_by_app.get(name, {})
-            as_of = {role: {"max_age_ns": row["reach"]["latest"]["max_age"]}
-                     for role, row in spec["roles"].items() if row["reads"] == "bound" and "latest" in row["reach"]}
             operators = []
             for instance in instances.get(name, []):
                 group = instance["key"]
@@ -1105,8 +1087,6 @@ class Apps:
                     "function": definition["function"],
                     "window": definition["window"],
                 }
-                if as_of:
-                    operator["as_of"] = as_of
                 operator["version"] = _digest([spec, instance["parameters"], outputs, instance["annotations"]])
                 operators.append(operator)
             errors = [item["message"] for item in failures.values() if "message" in item]

@@ -38,7 +38,7 @@ from acquirium.Client.explore.typed import (
     result_datatypes,
 )
 from acquirium.Client.query_graph import DataNodeInfo, QueryEdge, QueryGraph, QueryNode
-from acquirium.internals.internals_namespaces import S223
+from acquirium.internals.internals_namespaces import OUTPUT_GROUP, S223
 from acquirium.internals._names import accepts_old_names, warn_deprecated
 
 if TYPE_CHECKING:
@@ -73,6 +73,8 @@ class Query:
     client: "AcquiriumClient | None" = None
     query_graph: QueryGraph = field(default_factory=QueryGraph)
     cache: Dict[str, Any] = field(default_factory=dict, compare=False)
+    # The replacement view set with ``view()``; reads and app inputs use it.
+    selected_view: Optional[str] = None
 
     # ---------- internal helpers ----------
 
@@ -94,7 +96,19 @@ class Query:
         return max(self.query_graph.nodes, default=-1) + 1
 
     def _with_graph(self, g: QueryGraph) -> "Query":
-        return Query(client=self.client, query_graph=g)
+        return Query(client=self.client, query_graph=g, selected_view=self.selected_view)
+
+    def view(self, name: str) -> "Query":
+        """Read the matched measurements through ``"canonical"`` or ``"raw"``.
+
+        ``"canonical"``, the default, reads each measurement's last
+        replacement stage; ``"raw"`` reads its original samples. An app input
+        built from this query binds the same stage.
+        """
+        from acquirium.replacements import VIEWS
+        if name not in VIEWS:
+            raise ValueError("view must be 'canonical' or 'raw'")
+        return Query(client=self.client, query_graph=self.query_graph, selected_view=name)
 
     def _as_uri(self, value: str | URIRef, kind: str) -> str:
         """Coerce a class/predicate input to a URI: passthrough or text-resolve."""
@@ -583,6 +597,12 @@ class Query:
 
             aq.query().measurement(uri="wbs:RO-in-pressure")
 
+        ``frm`` naming a measurement reaches the app outputs grouped by
+        that measurement's point (an ``aq.App`` with ``group=`` set to a
+        measurement alias)::
+
+            q.measurement(alias="turbidity").measurement(frm="turbidity", app="spikes", port="count")
+
         ``ref`` keeps only the given streams: a reference URI, a
         :class:`~acquirium.Client.streams.Stream`, or a list of either (an
         empty list matches nothing)::
@@ -670,7 +690,7 @@ class Query:
         if isinstance(frm, str) and frm.strip().lower() in {"*", "all"}:
             if not g.nodes:
                 raise ValueError("measurement(frm='*'): query has no nodes to expand from")
-            src_ids = sorted(g.nodes.keys())
+            src_ids = sorted(nid for nid in g.nodes if nid not in g.data_nodes)
         elif isinstance(frm, (list, tuple)):
             src_ids = []
             for f in frm:
@@ -694,9 +714,14 @@ class Query:
                 self._require_free_alias(g, a, verb="measurement")
             new_id = max(g.nodes, default=-1) + 1
             g = g.with_node(QueryNode(id=new_id, alias=a, constraints={"is_data_node": True}))
-            g = g.with_edge(QueryEdge(source_id=src_id, target_id=new_id, hops=1,
-                                      cp_union=include_connection_points),
-                            new_pointer=new_id)
+            if src_id in g.data_nodes:
+                # From a measurement: the app outputs grouped by that point.
+                edge = QueryEdge(source_id=src_id, target_id=new_id, hops=1,
+                                 predicates=[f"^{OUTPUT_GROUP}"], cp_union=False)
+            else:
+                edge = QueryEdge(source_id=src_id, target_id=new_id, hops=1,
+                                 cp_union=include_connection_points)
+            g = g.with_edge(edge, new_pointer=new_id)
             g = g.with_data_node(DataNodeInfo(node_id=new_id, refs=refs))
             created.append(new_id)
 
@@ -1767,8 +1792,9 @@ class Query:
     ) -> "DataObject":
         """Return a lazy DataObject for the matched measurements.
 
-        ``view`` selects "canonical" or "raw". By default normal discovery
-        reads the final replacement; app/ref filters read that stage.
+        ``view`` selects "canonical" or "raw", overriding ``view()``. By
+        default normal discovery reads the final replacement; app/ref
+        filters read that stage.
         """
         from acquirium.Client.data_object import DataObject
         return DataObject._from_query(
@@ -1780,7 +1806,7 @@ class Query:
             include_dependencies=include_dependencies,
             cast_value=cast_value,
             value_mode=value_mode,
-            view=view,
+            view=view if view is not None else self.selected_view,
         )
 
     def dataframe(

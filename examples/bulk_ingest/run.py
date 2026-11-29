@@ -2,9 +2,7 @@
 
 uv run --locked python -m examples.bulk_ingest.run --output /tmp/acquirium-bulk
 
-Pass --batch to run the same apps with batch_transforms.py, whose functions
-get every affected window in one call. Pass --engine-path postgres://...
-to keep the engine's store in PostgreSQL.
+Pass --engine-path postgres://... to keep the engine's store in PostgreSQL.
 
 Generates one wide CSV per day (4 turbidity columns plus filler columns, one
 row every 10 s), starts a local server whose driver watches an empty
@@ -19,14 +17,13 @@ import math
 import random
 import time
 from datetime import datetime, timedelta, timezone
-from dataclasses import replace
 from pathlib import Path
 
 import acquirium as aq
 from acquirium.apps import output_reference
 from acquirium.internals.models import compute_stream_uri
 
-from .chain import MAX_GAP, SOFT_SENSORS, SOURCE, SUSTAINED_MINUTES
+from .chain import MAX_GAP, SOURCE, SUSTAINED_MINUTES, raw_turbidity, soft_sensors
 from .chain import MINUTE as MINUTE_NS
 from .transforms import THRESHOLDS_NTU
 
@@ -107,7 +104,7 @@ def expected_outputs(raw):
     def fill(snapped):
         times, out = sorted(snapped), dict(snapped)
         for t0, t1 in zip(times, times[1:]):
-            if t1 - t0 < MAX_GAP.value:
+            if t1 - t0 < MAX_GAP // timedelta(microseconds=1) * 1000:
                 for t in range(t0 + MINUTE_NS, t1, MINUTE_NS):
                     out[t] = snapped[t0] + (snapped[t1] - snapped[t0]) * (t - t0) / (t1 - t0)
         return out
@@ -163,21 +160,6 @@ def wait_for(condition, timeout, message):
         time.sleep(0.5)
 
 
-def soft_sensors(batch):
-    if not batch:
-        return SOFT_SENSORS
-    # The same apps, with each Python function swapped for its batch version.
-    return [
-        replace(
-            app,
-            function=aq.PythonFunction.from_file(
-                DIRECTORY / "batch_transforms.py", app.function.entrypoint, batch=True,
-            ),
-        )
-        for app in SOFT_SENSORS
-    ]
-
-
 def run(args):
     root = args.output.resolve()
     root.mkdir(parents=True)
@@ -188,14 +170,12 @@ def run(args):
     print(f"generated {args.days} day(s): {rows} rows, {readings} readings")
     client = aq.init(write_config(root, incoming, args.engine_path), timeout=180)
     try:
-        query = SOFT_SENSORS[0].inputs["turbidity"].query
-        wait_for(lambda: len(client.client.sparql_query(query)["rows"]) == len(LOCATIONS),
+        wait_for(lambda: len(raw_turbidity(client).data().bindings) == len(LOCATIONS),
                  60, "driver did not register the turbidity points")
         started = time.monotonic()
-        for app in soft_sensors(args.batch):
-            state = client.deploy_app(app)["app"]
+        for state in client.deploy(*soft_sensors(client)):
             if state["status"] != "active" or state["error"] or state["warnings"]:
-                raise RuntimeError(f"{app.name}: {state}")
+                raise RuntimeError(f"{state['name']}: {state}")
         deploy_s = time.monotonic() - started
 
         before = client.engine_status()
@@ -222,7 +202,6 @@ def run(args):
         requests = status["applied"] - before["applied"]
         mismatches = verify(client, expected_outputs(raw))
         summary = {
-            "batch": args.batch,
             "engine_path": args.engine_path,
             "days": args.days,
             "rows": rows,
@@ -253,7 +232,6 @@ def main():
     parser.add_argument("--filler-columns", type=int, default=60)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--timeout", type=float, default=3600)
-    parser.add_argument("--batch", action="store_true", help="use the batch calculations")
     parser.add_argument("--engine-path", help="engine store: a DuckDB file or a postgres:// URL (default: under --output)")
     raise SystemExit(run(parser.parse_args()))
 

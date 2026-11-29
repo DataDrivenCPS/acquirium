@@ -13,7 +13,7 @@ from rdflib import URIRef
 
 from acquirium.Client.explore.core import Query
 from acquirium.Client.explore.expr import AttrProxy
-from acquirium.apps import App
+from acquirium.declarations import App, Canonical, deploy_order
 from acquirium.internals._names import accepts_old_names, new_names
 from acquirium.Client.client import AcquiriumClient, CAPACITY_RETRY_S, DEFAULT_HEALTH_REQUEST_TIMEOUT
 from acquirium.Client.streams import Stream
@@ -407,14 +407,39 @@ class Acquirium:
         streams = [new_names(stream) for stream in streams]
         self.client.register_streams(streams)
 
-    def deploy_app(self, declaration: App, *, dry_run: bool = False) -> dict[str, Any]:
-        """Compile semantic inputs and activate a complete native plan.
+    def deploy(self, *declarations: App | Canonical) -> list[dict[str, Any]]:
+        """Deploy ``aq.App`` and ``aq.Canonical`` declarations together.
 
-        With ``dry_run=True`` nothing is published or activated; the result
-        reports, per app, the operators the plan would add, rebuild or rebind
-        and the groups and input rows that re-evaluates.
+        They activate as one plan, ordered so each comes after the apps it
+        reads with ``app=`` or, for a chained canonical, the stage before it.
+        Redeploying a declaration whose file changed recomputes its history.
+        Returns each app's inspection, in the order the declarations were given.
         """
-        return self.client.deploy_app(declaration.to_dict(), dry_run=dry_run)
+        return self._deploy(declarations, dry_run=False)
+
+    def preview(self, *declarations: App | Canonical) -> list[dict[str, Any]]:
+        """Report what deploying ``declarations`` together would do, changing nothing.
+
+        Each app's report lists its groups and the streams each binds, and,
+        per group, the windows and input rows its deployment would recompute.
+        Reports come in the order the declarations were given.
+        """
+        return self._deploy(declarations, dry_run=True)
+
+    def _deploy(self, declarations, *, dry_run):
+        # The server installs them in dependency order; answer in the caller's.
+        ordered = deploy_order(declarations)
+        result = self.client.deploy_apps([declaration.to_dict() for declaration in ordered], dry_run=dry_run)
+        by_name = {declaration.name: report for declaration, report in zip(ordered, result["apps"])}
+        return [by_name[declaration.name] for declaration in declarations]
+
+    def remove(self, *declarations: App | Canonical | str) -> list[dict[str, Any]]:
+        """Remove apps together, by declaration or name.
+
+        An app another remaining app reads cannot be removed alone.
+        """
+        names = [item if isinstance(item, str) else item.name for item in declarations]
+        return self.client.remove_apps(names)["apps"]
 
     def wait(self, receipt, *, timeout=30):
         return self.client.wait(receipt, timeout=timeout)
@@ -445,9 +470,6 @@ class Acquirium:
     def inspect_app(self, name: str) -> dict[str, Any]:
         """Inspect declared output schemas, settings, streams, and progress."""
         return self.client.inspect_app(name)
-
-    def remove_app(self, name: str) -> dict[str, Any]:
-        return self.client.remove_app(name)
 
     # ------------------------------------------------------------------
     # LOGGING API (plant-level convenience methods)

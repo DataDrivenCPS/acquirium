@@ -36,6 +36,7 @@ from acquirium.internals.internals_namespaces import (
     OF_MEDIUM,
     OF_SUBSTANCE,
     PRODUCED_BY,
+    OUTPUT_PORT,
     WATR,
 )
 
@@ -116,6 +117,9 @@ REGISTRY: dict[str, Attr] = {
         # app compiler. Absent on measurements that came from a driver.
         Attr("app", (str(PRODUCED_BY),), "any", DATA, literal=True,
              doc='app that derived the measurement ("normalize-temperatures")'),
+        # The output port of that app, recorded with it.
+        Attr("port", (str(OUTPUT_PORT),), "any", DATA, literal=True,
+             doc='output port of the app that derived the measurement ("max")'),
         # true on the property generated for a stream that was registered
         # without a property_uri; gone once the stream is connected.
         Attr("is_disconnected", (str(IS_DISCONNECTED),), "any", DATA, literal=True,
@@ -137,7 +141,7 @@ REGISTRY: dict[str, Attr] = {
 # saved, and metadata_objects() carries it regardless.
 NOT_IN_ALL = {
     "entity": frozenset({"type", "cp_type", "id", "is_disconnected"}),
-    "data": frozenset({"type", "app", "label", "id", "is_disconnected"}),
+    "data": frozenset({"type", "app", "port", "label", "id", "is_disconnected"}),
 }
 
 

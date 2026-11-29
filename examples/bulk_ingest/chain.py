@@ -9,76 +9,21 @@
                      -> bulk-plant-turbidity-alarms  locations in sustained alarm
 """
 
-from pathlib import Path
-
-import pandas as pd
+from datetime import timedelta
 
 import acquirium as aq
 
-CALCULATIONS = Path(__file__).resolve().parent / "transforms.py"
+from . import transforms
+
 SOURCE = "bulk-ingest"
 
 MINUTE = 60 * 1_000_000_000
 # Gaps shorter than this are filled by linear interpolation; fill_gaps reads
 # it back as its window's lookback.
-MAX_GAP = pd.Timedelta("2h")
+MAX_GAP = timedelta(hours=2)
 
 NTU = "http://qudt.org/vocab/unit/NTU"
 TURBIDITY = "http://qudt.org/vocab/quantitykind/Turbidity"
-
-RAW_TURBIDITY = """
-PREFIX s223: <http://data.ashrae.org/standard223#>
-PREFIX ref: <https://brickschema.org/schema/Brick/ref#>
-PREFIX acq: <urn:acquirium#>
-PREFIX qudt: <http://qudt.org/schema/qudt/>
-PREFIX qk: <http://qudt.org/vocab/quantitykind/>
-
-SELECT ?stream ?group WHERE {
-    ?group s223:hasProperty ?point .
-    ?point qudt:hasQuantityKind qk:Turbidity ;
-           ref:hasExternalReference ?stream .
-    ?stream acq:sourceId "bulk-ingest" .
-}
-"""
-
-location_turbidity = aq.Output(unit=NTU, quantity_kind=TURBIDITY, on_group=True)
-location_alarm = aq.Output(on_group=True)
-plant_turbidity_output = aq.Output(unit=NTU, quantity_kind=TURBIDITY)
-plant_count = aq.Output()
-
-snap = aq.App(
-    name="bulk-turbidity-snap",
-    inputs={"turbidity": aq.Selection(RAW_TURBIDITY)},
-    outputs={"turbidity": location_turbidity},
-    function=aq.PythonFunction.from_file(CALCULATIONS, "snap_to_minute"),
-    window=aq.FixedBucket(pd.Timedelta("1m")),
-)
-
-fill = aq.App(
-    name="bulk-turbidity-fill",
-    inputs={"snapped": aq.Selection.outputs_of(snap, "turbidity")},
-    outputs={"turbidity": location_turbidity},
-    function=aq.PythonFunction.from_file(CALCULATIONS, "fill_gaps"),
-    window=aq.Rolling(lookback=MAX_GAP, step=pd.Timedelta("1m"), lookahead=MAX_GAP),
-)
-
-plant_turbidity = aq.App(
-    name="bulk-plant-turbidity",
-    inputs={"filled": aq.Selection.outputs_of(fill, "turbidity", combine=True)},
-    outputs={
-        "mean": plant_turbidity_output,
-        "max": plant_turbidity_output,
-        "reporting": plant_count,
-    },
-    function=aq.PythonFunction.from_file(CALCULATIONS, "plant_turbidity"),
-)
-
-high = aq.App(
-    name="bulk-turbidity-high",
-    inputs={"filled": aq.Selection.outputs_of(fill, "turbidity")},
-    outputs={"alarm": location_alarm},
-    function=aq.PythonFunction.from_file(CALCULATIONS, "high_turbidity"),
-)
 
 # Minutes a location must stay high before its sustained alarm fires. The
 # sustained app's window covers the longest of these.
@@ -89,29 +34,59 @@ SUSTAINED_MINUTES = {
     "urn:bulk/loc-3": 5,
 }
 
-sustained = aq.App(
-    name="bulk-turbidity-sustained",
-    inputs={
-        "high": aq.Selection.outputs_of(
-            high,
-            "alarm",
-            parameters={
-                location: {"sustained_minutes": minutes}
-                for location, minutes in SUSTAINED_MINUTES.items()
-            },
-        )
-    },
-    outputs={"alarm": location_alarm},
-    function=aq.PythonFunction.from_file(CALCULATIONS, "sustained_high_turbidity"),
-    window=aq.Rolling(lookback=pd.Timedelta("15m"), step=pd.Timedelta("1m")),
-)
+turbidity = aq.Output(unit=NTU, quantity_kind=TURBIDITY)
+count = aq.Output()
 
-plant_alarms = aq.App(
-    name="bulk-plant-turbidity-alarms",
-    inputs={"sustained": aq.Selection.outputs_of(sustained, "alarm", combine=True)},
-    outputs={"locations": plant_count},
-    # Sustained alarms are 0 or 1, so their sum counts the locations in alarm.
-    function=aq.PythonFunction.from_file(CALCULATIONS, "plant_alarms"),
-)
 
-SOFT_SENSORS = [snap, fill, plant_turbidity, high, sustained, plant_alarms]
+def raw_turbidity(client):
+    """The analysers' turbidity, with the location each one measures."""
+    return (client.query().measurement(alias="turbidity", quantity_kind=TURBIDITY, data_source=SOURCE)
+            .context(alias="location"))
+
+
+def soft_sensors(client):
+    def at_location(app, port):
+        """An earlier app's output at each location; it attached there."""
+        return client.query().measurement(alias=port, app=app, port=port).context(alias="location")
+
+    def everywhere(app, port):
+        return client.query().measurement(alias=port, app=app, port=port)
+
+    return [
+        aq.App(
+            name="bulk-turbidity-snap", group="location",
+            inputs={"turbidity": raw_turbidity(client)}, outputs={"turbidity": turbidity},
+            function=transforms.snap_to_minute, window=aq.FixedBucket("1m"),
+        ),
+        aq.App(
+            name="bulk-turbidity-fill", group="location",
+            inputs={"snapped": at_location("bulk-turbidity-snap", "turbidity")},
+            outputs={"turbidity": turbidity}, function=transforms.fill_gaps,
+            window=aq.Rolling(lookback=MAX_GAP, step="1m", lookahead=MAX_GAP),
+        ),
+        aq.App(
+            name="bulk-plant-turbidity", group=aq.ALL,
+            inputs={"filled": everywhere("bulk-turbidity-fill", "turbidity")},
+            outputs={"mean": turbidity, "max": turbidity, "reporting": count},
+            function=transforms.plant_turbidity, window=aq.Pointwise(),
+        ),
+        aq.App(
+            name="bulk-turbidity-high", group="location",
+            inputs={"filled": at_location("bulk-turbidity-fill", "turbidity")},
+            outputs={"alarm": aq.Output()}, function=transforms.high_turbidity, window=aq.Pointwise(),
+        ),
+        aq.App(
+            name="bulk-turbidity-sustained", group="location",
+            inputs={"high": at_location("bulk-turbidity-high", "alarm")},
+            outputs={"alarm": aq.Output()}, function=transforms.sustained_high_turbidity,
+            window=aq.Rolling(lookback="15m", step="1m"),
+            group_parameters={location: {"sustained_minutes": minutes}
+                              for location, minutes in SUSTAINED_MINUTES.items()},
+        ),
+        aq.App(
+            name="bulk-plant-turbidity-alarms", group=aq.ALL,
+            inputs={"sustained": everywhere("bulk-turbidity-sustained", "alarm")},
+            # Sustained alarms are 0 or 1, so their sum counts the locations in alarm.
+            outputs={"locations": count}, function=transforms.plant_alarms, window=aq.Pointwise(),
+        ),
+    ]

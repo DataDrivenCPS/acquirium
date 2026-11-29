@@ -16,13 +16,13 @@ conductivity ──> smoothed conductivity     exponentially weighted mean
 conductivity ──> conductivity drift        CUSUM statistic and alarm
 flux, TMP ─────> membrane permeability     recursive least squares, hourly
 flux, TMP ─────> flux residual             flux − permeability × TMP
-  + permeability, as of each reading
+  + permeability, the latest in two hours
 ```
 
-Each function is declared with `sequential=True`. Escapement evaluates its
-windows in event-time order and passes each call the latest earlier window
-that wrote outputs as `context["previous"]`. Those outputs are the function's
-state, so each function writes what it carries forward: the smoothed value,
+Each of the first three functions takes a third parameter, `previous`.
+Escapement evaluates its windows in event-time order and passes each call the
+latest earlier window that wrote outputs. Those outputs are the function's
+state, so each function returns what it carries forward: the smoothed value,
 the CUSUM statistic, and the permeability estimate with its variance. Nothing
 else is kept between calls, so the results are the same however late the
 readings arrive, and they survive restarts like any derived stream.
@@ -30,9 +30,10 @@ readings arrive, and they survive restarts like any derived stream.
 Read these files in order:
 
 - [metadata.ttl](metadata.ttl): the skids and the class of each point.
-- [declarations.py](declarations.py): registration, one selection per
-  measurement class, and per-skid parameters: the smoothing time constant, the
-  drift detector's target, allowance and limit, and the fit's forgetting factor.
+- [declarations.py](declarations.py): registration, one query per
+  measurement class grouped by skid, and the parameters: the smoothing time
+  constant, each skid's drift target, allowance and limit, and the fit's
+  forgetting factor.
 - [functions.py](functions.py): the three sequential functions, and the
   residual.
 - [run.py](run.py): simulated readings, a late spike, its deletion, and a late
@@ -44,12 +45,12 @@ The simulated skid 1 fouls: its permeability falls from 3.0 by
 forgetting factor of 0.8 per hourly window implies. The drift alarm raises
 about half an hour after the rise. Skid 2 holds steady.
 
-The residual app reads the permeability estimate with
-`Selection.outputs_of(..., as_of=pd.Timedelta("2h"))`. Each five-minute reading takes
-the latest estimate at or before it, and none once the estimate is more than
-two hours old, so a stalled fit is not applied indefinitely. The estimate
-does not create windows: a residual is written at each time with both flux
-and TMP. Each hour's estimate is stamped at the hour's start and fitted to
+The residual app queries the permeability estimate by app and port and
+reads it through a rolling window that looks back two hours and steps every
+five minutes. Each five-minute reading takes the latest estimate at or before
+it, and none once the estimate is more than two hours old, so a stalled fit
+is not applied indefinitely. A residual is written at each time with both
+flux and TMP. Each hour's estimate is stamped at the hour's start and fitted to
 that hour's readings, so a residual compares a reading with an estimate
 fitted partly to it. Skid 1's residual turns negative, since its estimate lags
 the fouling, and skid 2's is about zero.
@@ -71,6 +72,7 @@ Escapement sends a sequential function's windows to the worker in runs, so a
 repair costs little more than the function's own work per window it reaches,
 a fraction of a millisecond here. A filter that forgets
 slowly repairs to the end of its history: give it a coarser window, as the
-permeability fit's hourly buckets do, or restart it each period with
-`acquirium.functions.same_period`. See [the apps reference](../../docs/reference/apps.md)
-for the declaration and the context it receives.
+permeability fit's hourly buckets do, or restart it each period by comparing
+`previous.output_time` with the output time. See
+[the apps reference](../../docs/reference/apps/app-class.md) for the
+declaration and the context it receives.

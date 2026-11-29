@@ -1,6 +1,4 @@
-"""Convert each selected Fahrenheit reading to Celsius."""
-from pathlib import Path
-
+"""Convert each Fahrenheit reading to a new Celsius measurement."""
 import acquirium as aq
 
 
@@ -12,13 +10,12 @@ def convert(frame, context):
 
 
 def fahrenheit_to_celsius(client, parameters):
-    query = client.query().measurement(
-        alias="temperature", unit="http://qudt.org/vocab/unit/DEG_F"
-    )
+    temperature = client.query().measurement(alias="temperature", unit="http://qudt.org/vocab/unit/DEG_F")
     return aq.App(
         name="fahrenheit-to-celsius",
-        inputs={"temperature": aq.Selection.from_query(query, measurement="temperature")},
+        group="temperature",
+        inputs={"temperature": temperature},
         outputs={"celsius": aq.Output(unit="http://qudt.org/vocab/unit/DEG_C")},
-        function=aq.PythonFunction.from_file(Path(__file__), "convert"),
+        function=convert,
         window=aq.Pointwise(),
     )

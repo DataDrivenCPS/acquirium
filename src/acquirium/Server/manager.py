@@ -663,15 +663,17 @@ class Manager:
             if self.apps.state["apps"]:
                 self.apps.refresh()
 
-    def deploy_app(self, app):
-        result = self.apps.deploy(app)
+    def deploy_apps(self, apps):
+        """Deploy declarations together as one plan; see ``Apps.deploy``."""
+        result = self.apps.deploy(apps)
         # Deployment projects new output metadata. Publish the matching query
         # view before a client can query those outputs using the result.
         self._current_refs()
         return result
 
-    def remove_app(self, name):
-        result = self.apps.remove(name)
+    def remove_apps(self, names):
+        """Remove apps together; see ``Apps.remove``."""
+        result = self.apps.remove(names)
         self._current_refs()
         return result
 

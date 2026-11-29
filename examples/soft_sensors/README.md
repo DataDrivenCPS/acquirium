@@ -10,8 +10,9 @@ an alarm above 27 °C. It then adds a late reading, corrects a value, moves a pr
 between tanks, and deletes a reading.
 
 Read [metadata.ttl](metadata.ttl) for the tank membership and
-[declarations.py](declarations.py) for the selections. Each output is attached to
-its tank or plant, so the next app finds it through the graph. Moving a probe
+[declarations.py](declarations.py) for the queries. Each app is grouped by tank
+or plant, and its output is attached there, so the next app's query finds it
+through the graph. Moving a probe
 recalculates both tanks' history using its current membership.
 
 The means weight observations equally. The alarm stores the hottest temperature

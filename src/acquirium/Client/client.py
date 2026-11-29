@@ -84,21 +84,22 @@ if TYPE_CHECKING:
 def _raise_for_status(response: requests.Response) -> None:
     """Like response.raise_for_status(), but enriches the HTTPError message with the
     response body. For FastAPI servers this extracts the 'detail' field so the caller
-    sees the server-side error message rather than just the status code."""
+    sees the server-side error message rather than just the status code.
+    Tests drive the client through an httpx transport, so the status is read
+    directly rather than through one library's exception type."""
+    if response.status_code < 400:
+        return
+    detail = response.text
     try:
-        response.raise_for_status()
-    except HTTPError as exc:
-        detail = response.text
-        try:
-            parsed = response.json()
-            detail = str(parsed.get("detail", parsed))
-        except ValueError:
-            pass
-        raise HTTPError(
-            f"{exc}; response body: {detail}",
-            response=response,
-            request=response.request,
-        ) from exc
+        parsed = response.json()
+        detail = str(parsed.get("detail", parsed))
+    except ValueError:
+        pass
+    raise HTTPError(
+        f"{response.status_code} error for {response.url}; response body: {detail}",
+        response=response,
+        request=response.request,
+    )
 
 
 #: RDF serialisations Acquirium accepts, keyed by file suffix.
@@ -909,18 +910,17 @@ class AcquiriumClient:
         _raise_for_status(response)
         return response.json()
 
-    def deploy_app(self, definition: dict, *, dry_run: bool = False) -> dict:
-        params = {"dry_run": "true"} if dry_run else {}
-        response = self._http.put(
-            f"{self.base_url}/apps/{definition['name']}",
-            json=definition,
-            params=params or None,
+    def deploy_apps(self, definitions: list[dict], *, dry_run: bool = False) -> dict:
+        """Deploy compiled declarations together, or preview them with ``dry_run``."""
+        response = self._http.post(
+            f"{self.base_url}/apps", json={"apps": definitions, "dry_run": dry_run}, timeout=None,
         )
         _raise_for_status(response)
         return response.json()
 
-    def remove_app(self, name: str) -> dict:
-        response = self._http.delete(f"{self.base_url}/apps/{name}")
+    def remove_apps(self, names: list[str]) -> dict:
+        """Remove apps together."""
+        response = self._http.post(f"{self.base_url}/apps/remove", json={"names": names}, timeout=None)
         _raise_for_status(response)
         return response.json()
 

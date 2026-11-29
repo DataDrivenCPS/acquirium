@@ -2,9 +2,9 @@
 
 from pathlib import Path
 
-import pandas as pd
-
 import acquirium as aq
+
+from . import functions
 
 DIRECTORY = Path(__file__).resolve().parent
 SOURCE = "membrane-skids"
@@ -17,24 +17,17 @@ MINUTE = 60_000_000_000
 HOUR = 60 * MINUTE
 CONDUCTIVITY_UNIT = "http://qudt.org/vocab/unit/MicroS-PER-CentiM"
 PRESSURE_UNIT = "http://qudt.org/vocab/unit/BAR"
-PREFIXES = """
-PREFIX ex: <urn:membrane:>
-PREFIX s223: <http://data.ashrae.org/standard223#>
-PREFIX ref: <https://brickschema.org/schema/Brick/ref#>
-PREFIX acq: <urn:acquirium#>
-"""
-# Per skid: the smoothing time constant, the drift detector's normal level,
-# allowance and alarm limit (uS/cm), and the permeability fit's forgetting
-# factor per hourly window and starting estimate (L/m2/h/bar). The estimate
-# trails a steady decline by about forgetting / (1 - forgetting) windows.
-SMOOTHING = {skid: {"tau_seconds": 30 * 60} for skid in SKIDS}
+# The smoothing time constant; the drift detector's normal level, allowance
+# and alarm limit (uS/cm) for each skid; and the permeability fit's
+# forgetting factor per hourly window and starting estimate (L/m2/h/bar).
+# The estimate trails a steady decline by about forgetting / (1 - forgetting)
+# windows.
+SMOOTHING = {"tau_seconds": 30 * 60}
 DRIFT_LIMITS = {
     "urn:membrane:skid-1": {"target": 50.0, "slack": 2.0, "limit": 40.0},
     "urn:membrane:skid-2": {"target": 60.0, "slack": 2.0, "limit": 40.0},
 }
-FIT = {
-    skid: {"forgetting": 0.8, "initial": 3.0, "initial_variance": 100.0} for skid in SKIDS
-}
+FIT = {"forgetting": 0.8, "initial": 3.0, "initial_variance": 100.0}
 
 
 def register(client):
@@ -58,72 +51,52 @@ def register(client):
     client.insert_graph_file(DIRECTORY / "metadata.ttl", source_id="membrane-layout")
 
 
-def measured(kind, parameters=None):
-    """Each skid's point of class ``kind``, grouped by skid."""
-    return aq.Selection(
-        PREFIXES
-        + f"""
-        SELECT ?stream ?group WHERE {{
-            ?group a ex:MembraneSkid ; s223:hasProperty ?point .
-            ?point a ex:{kind} ; ref:hasExternalReference ?stream .
-            ?stream acq:sourceId "{SOURCE}" .
-        }}
-        """,
-        parameters=parameters,
-    )
-
-
-def declarations(*, module=None):
-    module = Path(module) if module is not None else DIRECTORY / "functions.py"
-
-    def function(entrypoint, sequential=True):
-        return aq.PythonFunction.from_file(module, entrypoint, sequential=sequential)
+def declarations(client):
+    def measured(kind):
+        """Each skid's point of class ``kind``."""
+        return (client.query().entity("urn:membrane:MembraneSkid", alias="skid")
+                .measurement(alias=kind, type=f"urn:membrane:{kind}"))
 
     def output(unit=None):
-        return aq.Output(unit=unit, on_group=True)
+        return aq.Output(unit=unit)
 
-    permeability = aq.App(
-        name=PERMEABILITY,
-        inputs={
-            "flux": measured("PermeateFlux", FIT),
-            "tmp": measured("TransmembranePressure"),
-        },
-        outputs={"permeability": output(), "variance": output()},
-        function=function("permeability"),
-        # One estimate per hour, from that hour's mean flux and TMP.
-        window=aq.FixedBucket(pd.Timedelta("1h")),
-    )
+    conductivity = measured("PermeateConductivity")
+    flux, tmp = measured("PermeateFlux"), measured("TransmembranePressure")
     return [
         aq.App(
-            name=SMOOTHED,
-            inputs={"conductivity": measured("PermeateConductivity", SMOOTHING)},
+            name=SMOOTHED, group="skid", inputs={"conductivity": conductivity},
             outputs={"smoothed": output(CONDUCTIVITY_UNIT)},
-            function=function("smoothed"),
+            function=functions.smoothed, window=aq.Pointwise(), parameters=SMOOTHING,
         ),
         aq.App(
-            name=DRIFT,
-            inputs={"conductivity": measured("PermeateConductivity", DRIFT_LIMITS)},
+            name=DRIFT, group="skid", inputs={"conductivity": conductivity},
             outputs={"cusum": output(CONDUCTIVITY_UNIT), "alarm": output(CONDUCTIVITY_UNIT)},
-            function=function("drift"),
+            function=functions.drift, window=aq.Pointwise(), group_parameters=DRIFT_LIMITS,
         ),
-        permeability,
         aq.App(
-            name=RESIDUAL,
+            name=PERMEABILITY, group="skid", inputs={"flux": flux, "tmp": tmp},
+            outputs={"permeability": output(), "variance": output()},
+            function=functions.permeability,
+            # One estimate per hour, from that hour's mean flux and TMP.
+            window=aq.FixedBucket("1h"), parameters=FIT,
+        ),
+        aq.App(
+            name=RESIDUAL, group="skid",
             inputs={
-                "flux": measured("PermeateFlux"),
-                "tmp": measured("TransmembranePressure"),
-                # Each reading reads the latest hourly estimate at or before
-                # it, and none once the fit is two hours stale.
-                "permeability": aq.Selection.outputs_of(permeability, "permeability", as_of=pd.Timedelta("2h")),
+                "flux": flux, "tmp": tmp,
+                "permeability": (client.query().entity("urn:membrane:MembraneSkid", alias="skid")
+                                 .measurement(alias="permeability", app=PERMEABILITY, port="permeability")),
             },
             outputs={"expected": output(), "residual": output()},
-            function=function("residual", sequential=False),
+            function=functions.residual,
+            # Each five-minute reading sees the estimates of the two hours
+            # before it, so a stalled fit is not applied indefinitely.
+            window=aq.Rolling(lookback="2h", step="5m"),
         ),
     ]
 
 
-def deploy(client, *, module=None):
-    for declaration in declarations(module=module):
-        state = client.deploy_app(declaration)["app"]
+def deploy(client):
+    for state in client.deploy(*declarations(client)):
         if state["status"] != "active" or state["error"]:
-            raise RuntimeError(f"{declaration.name}: {state}")
+            raise RuntimeError(f"{state['name']}: {state}")

@@ -1,14 +1,14 @@
 from datetime import datetime, timezone
 from unittest.mock import Mock
 
-import pandas as pd
 import pytest
 
 from tests import app_calculations
+from tests.app_helpers import captured, declaration as App, stream_input
 from tests.epoch_helpers import epoch_server, plan, value
 
-from acquirium import App, Output, PythonFunction, Selection
-from acquirium.apps import Apps, output_reference
+from acquirium.app_spec import Rolling
+from acquirium.apps import Apps, Declaration, Output, Selection, output_query, output_reference
 from acquirium.Server.manager import Manager
 from acquirium.internals.models import compute_stream_uri
 
@@ -62,15 +62,24 @@ def mean(name, stream, group="urn:tank"):
             )
         },
         {"mean": Output()},
-        PythonFunction.from_file(app_calculations.__file__, "mean"),
+        captured(app_calculations.__file__, "mean"),
     )
 
 
+def outputs_of(app, port, **options):
+    """Select another app's port by query, in that app's groups unless ``group=None``."""
+    return Selection(output_query(app.name, port), depends_on=(app.name,), view="stored", **options)
+
+
+def deploy(client, *apps):
+    """Deploy declarations together through the HTTP API and return their inspections."""
+    return client.client.deploy_apps([app.to_dict() for app in apps])["apps"]
+
+
 def test_python_chain_repairs_history_and_recovers_without_source_files(tmp_path):
-    from dataclasses import replace
     from pathlib import Path
 
-    from acquirium import PythonFunction
+    import acquirium as aq
     from examples.transformation import temperature_conversion
 
     data = tmp_path / "server"
@@ -78,11 +87,8 @@ def test_python_chain_repairs_history_and_recovers_without_source_files(tmp_path
     module.write_bytes(Path(temperature_conversion.__file__).read_bytes())
     downstream = tmp_path / "downstream.py"
     downstream.write_text(
-        'import json\n'
         'def read(frame, context):\n'
-        '    binding = json.loads(frame["context"][0])\n'
-        '    assert binding["group"] == context["parameters"]["group"][0]\n'
-        '    assert binding["stream"] == frame["stream"][0]\n'
+        '    assert context["group"] == frame["temperature"][0]\n'
         '    return {"double": 2 * frame["value"][0]}\n',
         encoding="utf-8",
     )
@@ -96,35 +102,33 @@ def test_python_chain_repairs_history_and_recovers_without_source_files(tmp_path
         """Read one worker output at the current or a pinned epoch."""
         return client.stream(uri).dataframe(epoch=epoch)["value"].to_list()
 
+    def running(app, path, entrypoint):
+        """Compile ``app`` but run ``entrypoint`` from the copied file at ``path``."""
+        return Declaration.from_dict({**app.to_dict(), "function": captured(path, entrypoint).to_dict()})
+
     with epoch_server(data) as system:
         manager, _, client = system
         ref = register(system, "conversion")
-        original = temperature_conversion.fahrenheit_to_celsius(client, {})
-        declaration = replace(original, function=PythonFunction.from_file(module, "convert"))
-        output = output_reference(declaration.name, ref, "celsius")
-        assert client.deploy_app(declaration, dry_run=True)["app"]["within_limits"]
+        point = "urn:conversion:point"
+        # The example's App is grouped by measurement, so its output is keyed by the point.
+        example = temperature_conversion.fahrenheit_to_celsius(client, {})
+        declaration = running(example, module, "convert")
+        output = output_reference(declaration.name, point, "celsius")
+        assert client.preview(example)[0]["within_limits"]
         assert not list((data / "app-functions").iterdir())
 
-        # A selection sees only the plant graph unless it names the apps
-        # whose candidate outputs it reads.
-        chained = App(
-            "double-celsius",
-            {"celsius": replace(Selection.outputs_of(declaration, "celsius"), upstream=None, upstream_port=None)},
-            {"double": Output()},
-            PythonFunction.from_file(downstream, "read"),
-        )
-        chained_output = output_reference(chained.name, ref, "double")
-        assert client.deploy_app(chained)["app"]["matches"] == {"celsius": 0}
-
-        assert client.deploy_app(declaration)["app"]["status"] == "active"
-        assert client.deploy_app(chained, dry_run=True)["app"]["matches"] == {"celsius": 0}
-
-        # Naming the predecessor binds its candidate output.
-        chained = replace(chained, inputs={
-            "celsius": replace(chained.inputs["celsius"], depends_on=(declaration.name,))
-        })
-        assert client.deploy_app(chained, dry_run=True)["app"]["matches"] == {"celsius": 1}
-        assert client.deploy_app(chained)["app"]["matches"] == {"celsius": 1}
+        # A second app reads the conversion's output from the point it was grouped by.
+        celsius = (client.query().measurement(alias="temperature", unit="http://qudt.org/vocab/unit/DEG_F")
+                   .measurement(frm="temperature", alias="celsius", app=example.name, port="celsius"))
+        chained = running(aq.App(name="double-celsius", group="temperature", inputs={"celsius": celsius},
+                                 outputs={"double": aq.Output()}, function=temperature_conversion.convert,
+                                 window=aq.Pointwise()), downstream, "read")
+        chained_output = output_reference(chained.name, point, "double")
+        # Alone it fails, since the app it reads is not deployed; together they deploy in order.
+        with pytest.raises(Exception, match="not deployed"):
+            deploy(client, chained)
+        first, second = deploy(client, declaration, chained)
+        assert first["status"] == "active" and second["matches"] == {"celsius": 1}
         original_epoch = write(68)
         assert read(output) == [20]
         assert read(chained_output) == [40]
@@ -156,7 +160,7 @@ def test_python_chain_repairs_history_and_recovers_without_source_files(tmp_path
         write(104)
         assert read(output) == [40]
         assert read(chained_output) == [80]
-        manager.remove_app(chained.name)
+        manager.remove_apps([chained.name])
         assert read(chained_output) == []
         assert read(output) == [40]
 
@@ -176,9 +180,9 @@ def test_reading_graph_status_delivers_experiment_metadata_and_refreshes_apps(sy
             group=None,
         )},
         {"mean": Output()},
-        PythonFunction.from_file(app_calculations.__file__, "mean"),
+        captured(app_calculations.__file__, "mean"),
     )
-    manager.deploy_app(declaration)
+    manager.deploy_apps([declaration])
     assert manager.apps.inspect(name)["operators"] == []
     # Recording the first sample creates a stream. Deliver its metadata so the app can bind it.
     when = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -197,13 +201,13 @@ def test_reading_graph_status_delivers_experiment_metadata_and_refreshes_apps(sy
     experiments.delete_runs([run])
     assert manager.apps.inspect(name)["operators"] == []
     assert value(manager.core.engine.snapshot(), output, time_ns(when)) is None
-    manager.remove_app(name)
+    manager.remove_apps([name])
 
 
 def test_experiment_metadata_retries_app_refresh_after_delivery(system, monkeypatch):
     manager, _, _ = system
     experiments = manager.experiments
-    manager.deploy_app(mean("retry-experiment-app", "urn:never-recorded"))
+    manager.deploy_apps([mean("retry-experiment-app", "urn:never-recorded")])
     experiments.define("retry-app-refresh")
     install = manager.apps._install
     with monkeypatch.context() as patch:
@@ -220,14 +224,14 @@ def test_experiment_metadata_retries_app_refresh_after_delivery(system, monkeypa
     monkeypatch.setattr(manager.apps, "_install", lambda declarations: (calls.append(True), install(declarations)))
     experiments.sync_metadata_graph()
     assert calls == [True]
-    manager.remove_app("retry-experiment-app")
+    manager.remove_apps(["retry-experiment-app"])
 
 
-def test_app_declaration_rejects_a_legacy_lookback_field():
+def test_app_declaration_rejects_unknown_fields():
     definition = mean("invalid-app", "urn:invalid:temperature").to_dict()
     definition["lookback"] = "all"
     with pytest.raises(ValueError, match="app fields must be"):
-        App.from_dict(definition)
+        Declaration.from_dict(definition)
 
 
 def test_asynchronous_app_publishes_with_its_readers_without_delaying_writes(tmp_path):
@@ -247,7 +251,7 @@ def test_asynchronous_app_publishes_with_its_readers_without_delaying_writes(tmp
         "            if time.monotonic() >= deadline:\n"
         '                raise RuntimeError("test did not release the refresh")\n'
         "            time.sleep(0.01)\n"
-        '    return {"mean": frame.select("time", "value")}\n'
+        '    return {"mean": frame["value"][0]}\n'
     )
 
     def wait_until(condition):
@@ -262,27 +266,25 @@ def test_asynchronous_app_publishes_with_its_readers_without_delaying_writes(tmp
     directory = tmp_path / "data"
     with epoch_server(directory) as system:
         manager, http, client = system
-        # Train an asynchronous fit and use its most recent result in a synchronous scorer.
-        fit_inputs = mean("fit", register(system, "train")).inputs
-        score_inputs = mean("score", register(system, "measure")).inputs
-        fit = App(
-            "fit", fit_inputs, {"mean": Output()}, PythonFunction.from_file(module, "fit"),
-            freshness="asynchronous",
-        )
+        # Train an asynchronous fit. A synchronous scorer adds the fit within
+        # its one-second lookback to each half-second's measurement.
+        fit = App("fit", mean("fit", register(system, "train")).inputs, {"mean": Output()},
+                  captured(module, "fit"), freshness="asynchronous")
         scorer = App(
             "score",
-            {**score_inputs, "fit": Selection.outputs_of(fit, "mean", as_of=pd.Timedelta(timestamp, "ns"))},
-            {"score": Output()},
-            PythonFunction.from_file(app_calculations.__file__, "total"),
+            {**mean("score", register(system, "measure")).inputs, "fit": outputs_of(fit, "mean")},
+            {"total": Output()},
+            captured(app_calculations.__file__, "total"),
+            Rolling(lookback="1s", step="500ms"),
         )
         fit_ref = output_reference(fit.name, "urn:tank", "mean")
-        score_ref = output_reference(scorer.name, "urn:tank", "score")
+        score_ref = output_reference(scorer.name, "urn:tank", "total")
 
-        invalid = http.put("/apps/fit", json={**fit.to_dict(), "freshness": "background"})
+        invalid = http.post("/apps", json={"apps": [{**fit.to_dict(), "freshness": "background"}]})
         assert invalid.status_code == 400 and "app freshness" in invalid.text
-        assert client.deploy_app(fit, dry_run=True)["app"]["freshness"] == "asynchronous"
-        assert client.deploy_app(fit)["app"]["freshness"] == "asynchronous"
-        assert client.deploy_app(scorer)["app"]["freshness"] == "synchronous"
+        assert manager.apps.preview([fit])[0]["freshness"] == "asynchronous"
+        assert deploy(client, fit)[0]["freshness"] == "asynchronous"
+        assert deploy(client, scorer)[0]["freshness"] == "synchronous"
 
         client.insert_timeseries("train", "temperature", [(timestamp, 2)])
         wait_until(lambda: value(manager.core.engine.snapshot(), fit_ref, timestamp) == 2)
@@ -324,19 +326,19 @@ def test_python_redeployment_uses_the_declared_source_bytes(system, tmp_path):
     ref = register(system, "content-hash")
     module = tmp_path / "calculation.py"
     source = ('def calculate(frame, context):\n'
-              '    return {"mean": frame.select("time", (frame["value"] * 2).alias("value"))}\n')
+              '    return {"mean": frame["value"][0] * 2}\n')
     module.write_text(source)
     base = mean("content-hash-app", ref)
 
     def app(path=module):
-        return App(base.name, base.inputs, base.outputs, PythonFunction.from_file(path, "calculate"))
+        return App(base.name, base.inputs, base.outputs, captured(path, "calculate"))
 
     def write(value, request_id):
         receipt = manager.insert_timeseries(source_id="content-hash", stream_name="temperature",
             rows=[(1000, value)], request_id=request_id).receipt
         return manager.core.wait(receipt)
 
-    manager.deploy_app(app())
+    manager.deploy_apps([app()])
     original = manager.apps.inspect(base.name)["operators"][0]
     output = output_reference(base.name, "urn:tank", "mean")
     assert value(write(10, "initial"), output, 1000) == 20
@@ -346,30 +348,31 @@ def test_python_redeployment_uses_the_declared_source_bytes(system, tmp_path):
     # Editing a file cannot change the active deployment.
     assert value(write(20, "old-code"), output, 1000) == 40
     edited = app()
-    # A new descriptor requires the bytes it named until they are retained.
+    # A new declaration requires the bytes it named until they are retained.
     module.write_text("# edited after declaration\n")
     with pytest.raises(ValueError, match="changed since"):
-        manager.deploy_app(edited)
+        manager.deploy_apps([edited])
     module.unlink()
     with pytest.raises(ValueError, match="cannot read"):
-        manager.deploy_app(edited)
+        manager.deploy_apps([edited])
     assert manager.apps.inspect(base.name)["operators"][0]["version"] == original["version"]
     module.write_text(new_source)
-    manager.deploy_app(edited)
+    manager.deploy_apps([edited])
     updated = manager.apps.inspect(base.name)["operators"][0]
     assert updated["version"] != original["version"]
     assert value(manager.core.engine.snapshot(), output, 1000) == 60
+    # The same bytes in another file are the same calculation.
     same_content = tmp_path / "same.py"
     same_content.write_bytes(module.read_bytes())
-    manager.deploy_app(app(same_content))
+    manager.deploy_apps([app(same_content)])
     assert manager.apps.inspect(base.name)["operators"][0]["version"] == updated["version"]
-    # An older descriptor still identifies its stored bytes, even after editing.
-    manager.deploy_app(declaration)
+    # An older declaration still identifies its stored bytes, even after editing.
+    manager.deploy_apps([declaration])
     assert value(manager.core.engine.snapshot(), output, 1000) == 40
     module.unlink()
     same_content.unlink()
     assert value(write(30, "removed-file"), output, 1000) == 60
-    manager.remove_app(base.name)
+    manager.remove_apps([base.name])
 
 
 def test_python_apps_isolate_captured_helpers_and_can_redeploy_stale_runtime(tmp_path, monkeypatch):
@@ -384,22 +387,25 @@ def test_python_apps_isolate_captured_helpers_and_can_redeploy_stale_runtime(tmp
     monkeypatch.setattr(Manager, "_build_embedding_indexes", lambda self: None)
     source = "helper-source"
     ref = str(compute_stream_uri(source, "reading"))
-    calculation = tmp_path / "calculation.py"
-    calculation.write_text(
-        "from calculation_gain import GAIN\n"
-        "def measure(frame, context):\n"
-        "    import calculation_gain\n"
-        "    assert GAIN == calculation_gain.GAIN\n"
-        "    return {'out': frame['value'][0] * GAIN}\n",
-    )
-    helpers = {name: tmp_path / f"{name}.py" for name in ("left", "right")}
-    helpers["left"].write_text("GAIN = 2\n")
-    helpers["right"].write_text("GAIN = 3\n")
+    # Two copies of one calculation, each beside its own helper module of
+    # the same name: each app captures the helper next to its file.
+    calculations = {}
+    for name, gain in (("left", 2), ("right", 3)):
+        directory = tmp_path / name
+        directory.mkdir()
+        (directory / "calculation.py").write_text(
+            "from calculation_gain import GAIN\n"
+            "def measure(frame, context):\n"
+            "    import calculation_gain\n"
+            "    assert GAIN == calculation_gain.GAIN\n"
+            "    return {'out': frame['value'][0] * GAIN}\n",
+        )
+        (directory / "calculation_gain.py").write_text(f"GAIN = {gain}\n")
+        calculations[name] = directory / "calculation.py"
     data = tmp_path / "data"
 
     def declaration(name):
-        return App(name, {"raw": Selection.from_stream(ref)}, {"out": Output()},
-                   PythonFunction.from_file(calculation, "measure", helpers={"calculation_gain": helpers[name]}))
+        return App(name, {"raw": stream_input(ref)}, {"out": Output()}, captured(calculations[name], "measure"))
 
     def write(manager, when, reading):
         receipt = manager.insert_timeseries(
@@ -416,22 +422,22 @@ def test_python_apps_isolate_captured_helpers_and_can_redeploy_stale_runtime(tmp
         _build_stream_triples(graph, dict(source_id=source, stream_name="reading", value_kind="numeric"),
                               {}, {}, lambda *_: True)
         manager.insert_graph(graph.serialize(format="nt"), format="nt", source_id=source)
-        manager.deploy_app(declaration("left"))
-        manager.deploy_app(declaration("right"))
+        manager.deploy_apps([declaration("left"), declaration("right")])
         snapshot = write(manager, 1000, 10)
         assert (output(snapshot, "left", 1000), output(snapshot, "right", 1000)) == (20., 30.)
         del snapshot
         assert not list((data / "app-functions").glob("aq_app_*.py"))
 
-    # Changing a source on disk and restarting still uses each captured helper.
-    helpers["left"].write_text("GAIN = 4\n")
+    # Changing a helper on disk and restarting still uses each captured helper.
+    (tmp_path / "left" / "calculation_gain.py").write_text("GAIN = 4\n")
     right = declaration("right")
     with closing(Manager(data_dir=data, exact_only=True, engine_workers=1)) as manager:
         manager.recover_apps()
         snapshot = write(manager, 2000, 10)
         assert (output(snapshot, "left", 2000), output(snapshot, "right", 2000)) == (20., 30.)
         del snapshot
-        manager.deploy_app(declaration("left"))
+        # Declaring the app again captures the edited helper.
+        manager.deploy_apps([declaration("left")])
         snapshot = manager.core.engine.snapshot()
         assert (output(snapshot, "left", 2000), output(snapshot, "right", 2000)) == (40., 30.)
         del snapshot
@@ -441,10 +447,10 @@ def test_python_apps_isolate_captured_helpers_and_can_redeploy_stale_runtime(tmp
         runtime = compiler.runtime_manifest
         with monkeypatch.context() as patch:
             patch.setattr(compiler, "runtime_manifest", lambda deps: {**runtime(deps), "adapter": "older"})
-            failed = manager.deploy_app(right)
+            failed, = manager.deploy_apps([right])
         assert failed["status"] == "failed"
         assert "redeploy the app" in failed["error"]
-        assert manager.deploy_app(right)["status"] == "active"
+        assert manager.deploy_apps([right])[0]["status"] == "active"
         assert output(manager.core.engine.snapshot(), "right", 2000) == 30.
 
 
@@ -454,7 +460,7 @@ def test_invalid_cycle_keeps_the_previous_plan_and_projection(system):
     reference = output_reference(name, group, "mean")
     previous = manager.core.engine.snapshot().plan()
     declaration = mean(name, reference, group)
-    response = http.put(f"/apps/{name}", json=declaration.to_dict())
+    response = http.post("/apps", json={"apps": [declaration.to_dict()]})
     assert response.status_code == 400
     assert manager.core.engine.snapshot().plan() == previous
     assert not list(manager.graph_store.data_graph(f"derived:{name}"))
@@ -471,7 +477,7 @@ def test_activation_failure_and_later_writes_can_be_retried_across_restart(tmp_p
         "def calculate(frame, context):\n"
         f"    if Path({str(flag)!r}).exists():\n"
         '        raise RuntimeError("sensor offline")\n'
-        '    return {"mean": frame.select("time", "value")}\n'
+        '    return {"mean": frame["value"][0]}\n'
     )
 
     def retry(manager, request_id):
@@ -488,14 +494,14 @@ def test_activation_failure_and_later_writes_can_be_retried_across_restart(tmp_p
             manager, _, client = system
             ref = register(system, "halted")
             template = mean("halted-app", ref)
-            declaration = App(template.name, template.inputs, template.outputs, PythonFunction.from_file(module, "calculate"))
+            declaration = App(template.name, template.inputs, template.outputs, captured(module, "calculate"))
             output = output_reference(declaration.name, "urn:tank", "mean")
 
             # Existing history makes the worker fail during activation. The app is
             # still installed and an unchanged refresh does not resubmit its plan.
             client.insert_timeseries("halted", "temperature", [(1000, 10)])
             flag.touch()
-            failed = client.deploy_app(declaration)["app"]
+            failed, = deploy(client, declaration)
             assert failed["status"] == "failed" and "sensor offline" in failed["error"]
             assert any(row["annotations"]["app"] == declaration.to_dict() for row in manager.core.plan_at()["templates"])
             accepted = manager.core.engine.status()["accepted"]
@@ -554,39 +560,6 @@ def test_closing_reports_work_left_by_a_drain_timeout(caplog):
     ]
 
 
-def test_frozen_unit_factors_execute_in_native_python_worker(system):
-    from pathlib import Path
-    manager, http, client = system
-    ref = register(system, "units")
-    selection = Selection(
-        f"SELECT ?stream ?group ?unit WHERE {{ BIND(<{ref}> AS ?stream) BIND(<urn:tank> AS ?group) "
-        "BIND(<http://qudt.org/vocab/unit/DEG_F> AS ?unit) }",
-        target_unit="http://qudt.org/vocab/unit/DEG_C",
-    )
-    module = (
-        Path(__file__).resolve().parents[2]
-        / "scripts/apps/temperature_normalization.py"
-    )
-    declaration = App(
-        "units-app",
-        {"temperature": selection},
-        {"temperature": Output(unit="http://qudt.org/vocab/unit/DEG_C")},
-        PythonFunction.from_file(module, "normalize"),
-    )
-    manager.deploy_app(declaration)
-    snapshot = manager.core.wait(
-        manager.insert_timeseries(
-            source_id="units",
-            stream_name="temperature",
-            rows=[(2222000, 68)],
-            request_id="one",
-        ).receipt
-    )
-    assert value(snapshot,
-        output_reference(declaration.name, "urn:tank", "temperature"), 2222000
-    ) == pytest.approx(20)
-
-
 def test_group_output_links_are_owned_and_removed_with_membership(system):
     from acquirium.internals.internals_namespaces import S223
     from rdflib import URIRef
@@ -604,10 +577,11 @@ def test_group_output_links_are_owned_and_removed_with_membership(system):
                 "?stream <urn:group> ?group }"
             )
         },
-        {"mean": Output(on_group=True)},
-        PythonFunction.from_file(app_calculations.__file__, "mean"),
+        {"mean": Output()},
+        captured(app_calculations.__file__, "mean"),
+        attach="entity",
     )
-    client.deploy_app(declaration)
+    deploy(client, declaration)
     output = output_reference(declaration.name, "urn:attached:tank", "mean")
     graph = manager.graph_store.data_graph("derived:attached-mean")
     assert (
@@ -635,7 +609,7 @@ def test_group_output_links_are_owned_and_removed_with_membership(system):
     assert ref in str(
         client.query().measurement(unit="http://qudt.org/vocab/unit/DEG_F").execute()
     )
-    client.remove_app(declaration.name)
+    client.remove(declaration.name)
 
 
 def test_output_attachment_rejects_literal_groups_without_changing_active_plan(system):
@@ -648,28 +622,19 @@ def test_output_attachment_rejects_literal_groups_without_changing_active_plan(s
                 f'SELECT ?stream ?group WHERE {{ BIND(<{ref}> AS ?stream) BIND("tank" AS ?group) }}'
             )
         },
-        {"mean": Output(on_group=True)},
-        PythonFunction.from_file(app_calculations.__file__, "mean"),
+        {"mean": Output()},
+        captured(app_calculations.__file__, "mean"),
+        attach="entity",
     )
     previous = manager.core.engine.snapshot().plan()
-    response = http.put(f"/apps/{declaration.name}", json=declaration.to_dict())
+    response = http.post("/apps", json={"apps": [declaration.to_dict()]})
     assert response.status_code == 400
-    assert "group URI" in response.text
+    assert "must be a URI" in response.text
     assert manager.core.engine.snapshot().plan() == previous
     assert not list(manager.graph_store.data_graph(f"derived:{declaration.name}"))
 
 
-def test_output_attachment_requires_a_boolean():
-    with pytest.raises(ValueError, match="on_group must be a boolean"):
-        App(
-            "invalid-output",
-            {},
-            {"value": Output(on_group="yes")},
-            PythonFunction.from_file(app_calculations.__file__, "mean"),
-        ).to_dict()
-
-
-def test_outputs_of_chains_by_port_combines_groups_and_guards_dependencies(system):
+def test_output_queries_chain_by_port_combine_groups_and_guard_dependencies(system):
     from acquirium.internals.internals_namespaces import OUTPUT_PORT
     from rdflib import Literal, URIRef
     from rdflib.namespace import XSD
@@ -677,64 +642,48 @@ def test_outputs_of_chains_by_port_combines_groups_and_guards_dependencies(syste
     manager, http, client = system
     ref = register(system, "ports")
     first = mean("ports-first", ref)
-    with pytest.raises(ValueError, match="no output port"):
-        Selection.outputs_of(first, "missing")
 
     def downstream(name, **options):
-        return App(
-            name,
-            {"mean": Selection.outputs_of(first, "mean", **options)},
-            {"mean": Output()},
-            PythonFunction.from_file(app_calculations.__file__, "mean"),
-        )
+        return App(name, {"mean": outputs_of(first, "mean", **options)}, {"mean": Output()},
+                   captured(app_calculations.__file__, "mean"))
 
-    response = http.put("/apps/ports-early", json=downstream("ports-early").to_dict())
+    response = http.post("/apps", json={"apps": [downstream("ports-early").to_dict()]})
     assert response.status_code == 400
     assert "not deployed" in response.text
 
-    client.deploy_app(first)
+    deploy(client, first)
     point = URIRef(f"{output_reference(first.name, 'urn:tank', 'mean')}__point")
     graph = manager.graph_store.data_graph(f"derived:{first.name}")
     assert (point, OUTPUT_PORT, Literal("mean", datatype=XSD.string)) in graph
 
-    same = client.deploy_app(downstream("ports-same"))["app"]
-    combined = client.deploy_app(downstream("ports-combined", combine=True))["app"]
+    same, combined = deploy(client, downstream("ports-same"), downstream("ports-combined", group=None))
     assert same["matches"] == {"mean": 1} and not same["warnings"]
     snapshot = manager.core.wait(
         manager.insert_timeseries(
             source_id="ports", stream_name="temperature", rows=[(5000, 7)], request_id="one"
         ).receipt
     )
-    # The default keeps the upstream group; combine uses one group for the app.
+    # Grouping by the output group keeps the upstream group; no group gives the app one.
     assert value(snapshot, output_reference("ports-same", "urn:tank", "mean"), 5000) == 7
-    assert (
-        value(snapshot, output_reference("ports-combined", "ports-combined", "mean"), 5000)
-        == 7
-    )
+    assert value(snapshot, output_reference("ports-combined", "ports-combined", "mean"), 5000) == 7
     assert combined["matches"] == {"mean": 1}
 
+    # An app that others read cannot be removed alone.
     with pytest.raises(ValueError, match="not deployed"):
-        manager.remove_app(first.name)
+        manager.remove_apps([first.name])
     assert manager.apps.inspect(first.name)["status"] == "active"
-    manager.remove_app("ports-same")
-    manager.remove_app("ports-combined")
-    manager.remove_app(first.name)
+    manager.remove_apps(["ports-same", "ports-combined", first.name])
 
-    empty = mean("ports-empty", "urn:ports:no-such-stream")
-    empty = App(
-        empty.name,
-        {"input": Selection("SELECT ?stream ?group WHERE { FILTER(false) }")},
-        empty.outputs,
-        empty.function,
-    )
-    state = client.deploy_app(empty)["app"]
+    empty = App("ports-empty", {"input": Selection("SELECT ?stream ?group WHERE { FILTER(false) }")},
+                {"mean": Output()}, first.function)
+    state, = deploy(client, empty)
     assert state["warnings"] == ["input 'input' matches no streams"]
-    manager.remove_app(empty.name)
+    manager.remove_apps([empty.name])
 
 
 def test_explicit_output_chain_compiles_when_its_first_source_appears(source_graph, tmp_path):
     apps = Apps(Mock(), source_graph, tmp_path)
-    calculation = PythonFunction.from_file(app_calculations.__file__, "mean")
+    calculation = captured(app_calculations.__file__, "mean")
     selection = Selection(
         "SELECT ?stream WHERE { ?stream a <urn:chain:source> . }", group=None,
     )
@@ -742,9 +691,9 @@ def test_explicit_output_chain_compiles_when_its_first_source_appears(source_gra
     # Reverse the names so compilation must follow the links, not name order.
     for number in reversed(range(10)):
         name = f"chain-{number}"
-        app = App(name, {"input": selection}, {"out": Output()}, calculation)
+        app = App(name, {"input": selection}, {"mean": Output()}, calculation)
         declarations[name] = app.to_dict()
-        selection = Selection.outputs_of(app, "out")
+        selection = Selection(output_query(name, "mean"), group="group", upstream=name, upstream_port="mean")
 
     assert not apps._candidate(declarations)[0]["instances"]
     source_graph.insert_graph(
@@ -754,92 +703,59 @@ def test_explicit_output_chain_compiles_when_its_first_source_appears(source_gra
     plan, _, _ = apps._candidate(declarations)
     assert [instance["template"] for instance in plan["instances"]] == sorted(declarations)
     assert [binding["stream"] for binding in plan["bindings"]] == [
-        output_reference(f"chain-{number}", "chain-9", "out") for number in range(1, 10)
+        output_reference(f"chain-{number}", "chain-9", "mean") for number in range(1, 10)
     ] + ["urn:chain:raw"]
 
-    declarations["chain-9"] = App(
-        "chain-9", {"input": selection}, {"out": Output()}, calculation,
-    ).to_dict()
+    declarations["chain-9"] = App("chain-9", {"input": selection}, {"mean": Output()}, calculation).to_dict()
     with pytest.raises(ValueError, match="app dependency cycle"):
         apps._candidate(declarations)
 
 
-def test_selection_parameters_become_operator_parameters_for_listed_groups(system):
+def test_parameters_are_constants_with_per_group_overrides(system, tmp_path):
     manager, http, client = system
     ref = register(system, "parameters")
-    first = mean("parameters-first", ref)
-    client.deploy_app(first)
-
-    def thresholds(name, parameters):
-        return App(
-            name,
-            {"mean": Selection.outputs_of(first, "mean", parameters=parameters)},
-            {"mean": Output()},
-            PythonFunction.from_file(app_calculations.__file__, "mean"),
-        )
-
-    state = client.deploy_app(thresholds("parameters-listed", {"urn:tank": {"threshold": 3.5}}))["app"]
-    operator, = state["operators"]
-    assert operator["parameters"] == {"group": ["urn:tank"], "threshold": 3.5}
-    assert not state["warnings"]
-    context, = [item["context"] for item in operator["inputs"]]
-    assert "threshold" not in context
-    # A parameter is part of the operator's definition, so a new value is a new version.
-    state = client.deploy_app(thresholds("parameters-listed", {"urn:tank": {"threshold": 4}}))["app"]
-    changed, = state["operators"]
-    assert changed["parameters"] == {"group": ["urn:tank"], "threshold": 4}
-    assert changed["version"] != operator["version"]
-
-    state = client.deploy_app(thresholds("parameters-other", {"urn:elsewhere": {"threshold": 1}}))["app"]
-    assert state["operators"] == []
-    assert state["warnings"] == [
-        "input 'mean' matches no streams",
-        "input 'mean' skips groups without parameters: urn:tank",
-    ]
-    with pytest.raises(ValueError, match="must be JSON"):
-        thresholds("parameters-invalid", {"urn:tank": {"threshold": float("nan")}}).to_dict()
-    for name in ("parameters-listed", "parameters-other", first.name):
-        manager.remove_app(name)
-
-
-def test_python_functions_read_typed_parameters_and_the_window(system, tmp_path):
-    manager, http, client = system
-    ref = register(system, "typed-parameters")
-    manager.core.wait(
-        manager.insert_timeseries(
-            source_id="typed-parameters",
-            stream_name="temperature",
-            rows=[(5000, 12)],
-            request_id="typed-parameters",
-        ).receipt
-    )
+    manager.core.wait(manager.insert_timeseries(
+        source_id="parameters", stream_name="temperature", rows=[(5000, 12)], request_id="parameters",
+    ).receipt)
     module = tmp_path / "scaled.py"
     module.write_text(
         "def scaled(frame, context):\n"
-        "    assert context['operator']['window'] == {'kind': 'pointwise'}\n"
-        "    assert context['parameters']['group'] == ('urn:tank',)\n"
+        "    assert set(context) == {'output_time', 'window_start', 'window_end', 'group', 'parameters'}\n"
         "    return {'mean': frame['value'][0] * context['parameters']['scale']}\n"
     )
-    template = mean("typed-parameters", ref)
-    selection = Selection(template.inputs["input"].query, parameters={"urn:tank": {"scale": 2.5}})
-    declaration = App(
-        template.name, {"input": selection}, template.outputs, PythonFunction.from_file(module, "scaled")
-    )
-    state = client.deploy_app(declaration)["app"]
-    assert state["error"] is None, state
+    query = f"SELECT ?stream ?group WHERE {{ BIND(<{ref}> AS ?stream) VALUES ?group {{ <urn:a> <urn:b> }} }}"
+
+    def scaled(**options):
+        return App("parameters", {"input": Selection(query)}, {"mean": Output()}, captured(module, "scaled"),
+                   **options)
+
+    # Every group gets the constants; a group listed in group_parameters
+    # overrides them.
+    a, b = (output_reference("parameters", group, "mean") for group in ("urn:a", "urn:b"))
+    state, = deploy(client, scaled(parameters={"scale": 2}, group_parameters={"urn:b": {"scale": 3}}))
+    assert sorted(operator["parameters"]["scale"] for operator in state["operators"]) == [2, 3]
     snapshot = manager.core.engine.snapshot()
-    assert value(snapshot, output_reference(declaration.name, "urn:tank", "mean"), 5000) == 30
-    manager.remove_app(declaration.name)
+    assert (value(snapshot, a, 5000), value(snapshot, b, 5000)) == (24, 36)
+    # A parameter is part of the operator's definition, so only the changed
+    # group gets a new version and recalculates.
+    versions = {operator["id"]: operator["version"] for operator in state["operators"]}
+    state, = deploy(client, scaled(parameters={"scale": 2}, group_parameters={"urn:b": {"scale": 4}}))
+    changed = {operator["id"]: operator["version"] for operator in state["operators"]}
+    assert sum(versions[key] != changed[key] for key in versions) == 1
+    assert value(manager.core.engine.snapshot(), b, 5000) == 48
+    with pytest.raises(ValueError, match="must be JSON"):
+        scaled(parameters={"scale": float("nan")}).to_dict()
+    manager.remove_apps(["parameters"])
 
 
-@pytest.mark.parametrize(("mode", "grouping"), [
-    pytest.param("default", "tank", id="pointwise-entity"),
-    pytest.param("batch", "stream", id="batch-stream"),
-    pytest.param("sequential", None, id="sequential-combined"),
+@pytest.mark.parametrize(("grouping", "sequential"), [
+    pytest.param("tank", False, id="entity"),
+    pytest.param("stream", False, id="stream"),
+    pytest.param(None, True, id="all-sequential"),
 ])
-def test_python_context_includes_group_key_without_configured_parameters(system, tmp_path, mode, grouping):
+def test_context_names_the_group(system, tmp_path, grouping, sequential):
     manager, _, client = system
-    source = f"group-context-{mode}-{grouping or 'combined'}"
+    source = f"group-context-{grouping or 'all'}"
     ref = register(system, source)
     manager.core.wait(manager.insert_timeseries(
         source_id=source, stream_name="temperature", rows=[(1000, 20), (2000, 22)],
@@ -847,52 +763,31 @@ def test_python_context_includes_group_key_without_configured_parameters(system,
     ).receipt)
     module = tmp_path / "identity.py"
     module.write_text(
-        "import polars as pl\n"
-        "from acquirium.functions import emit_windows\n"
         "def identify(frame, context):\n"
-        "    key = context['parameters']['group']\n"
-        "    assert isinstance(key, tuple)\n"
-        "    group, = key\n"
-        "    assert {key: group}[key] == group\n"
-        "    if 'windows' in context:\n"
-        "        times = [window['output_time'] for window in context['windows']]\n"
-        "        return {'identity': emit_windows(pl.DataFrame({'output_time': times, 'text': [group] * len(times)}))}\n"
-        "    return {'identity': group}\n"
+        "    return {'identity': context['group']}\n"
+        "def identify_after(frame, context, previous):\n"
+        "    return {'identity': context['group']}\n"
     )
     selection = Selection(
         f"SELECT ?stream ?tank WHERE {{ BIND(<{ref}> AS ?stream) BIND(<urn:tank> AS ?tank) }}",
         group=grouping,
     )
-    declaration = App(
-        source, {"input": selection}, {"identity": Output(value_kind="text")},
-        PythonFunction.from_file(module, "identify", batch=mode == "batch", sequential=mode == "sequential"),
-    )
-    state = client.deploy_app(declaration)["app"]
+    function = captured(module, "identify_after" if sequential else "identify")
+    assert function.sequential is sequential
+    declaration = App(source, {"input": selection}, {"identity": Output(value_kind="text")}, function)
+    state, = deploy(client, declaration)
     assert state["error"] is None, state
     expected = {"tank": "urn:tank", "stream": ref, None: source}[grouping]
     output = output_reference(source, expected, "identity")
     snapshot = manager.core.engine.snapshot()
     assert value(snapshot, output, 1000) == expected
     assert value(snapshot, output, 2000) == expected
-    manager.remove_app(source)
+    manager.remove_apps([source])
 
 
-def test_group_parameter_cannot_override_selected_group(system):
+def test_a_chain_repairs_corrections_and_deletions(system, tmp_path):
     manager, _, client = system
-    ref = register(system, "reserved-group-parameter")
-    declaration = mean("reserved-group-parameter", ref)
-    query = declaration.inputs["input"].query
-    declaration.inputs["input"] = Selection(query, parameters={"urn:tank": {"group": "urn:other"}})
-    with pytest.raises(ValueError, match="parameter 'group' is reserved"):
-        manager.deploy_app(declaration)
-
-
-@pytest.mark.parametrize("mode", ["default", "batch"])
-def test_arrow_pandas_and_polars_functions_share_a_pipeline(system, tmp_path, mode):
-    import acquirium as aq
-
-    manager, _, client = system
-    source = f"pandas-{mode}"
+    source = "repairs"
     ref = register(system, source)
     manager.core.wait(manager.insert_timeseries(
         source_id=source, stream_name="temperature", rows=[(1000, 10), (2000, 20)],
@@ -900,108 +795,32 @@ def test_arrow_pandas_and_polars_functions_share_a_pipeline(system, tmp_path, mo
     ).receipt)
     module = tmp_path / "calculations.py"
     module.write_text(
-        "from __future__ import annotations\n"
-        "import pandas as pd\n"
-        "import polars as pl\n"
-        "from acquirium.functions import emit, empty, emit_windows\n"
-        "def pandas_sum(frame: pd.DataFrame, context):\n"
-        "    assert isinstance(frame, pd.DataFrame)\n"
-        "    assert all(isinstance(dtype, pd.ArrowDtype) for dtype in frame.dtypes)\n"
-        "    if frame.empty:\n"
-        "        return {'mean': empty()}\n"
-        "    if 'windows' in context:\n"
-        "        means = frame.groupby('output_time', as_index=False)['value'].sum()\n"
-        "        result = emit_windows(means)\n"
-        "    else:\n"
-        "        result = emit(context, frame['value'].sum())\n"
-        "    assert isinstance(result, pd.DataFrame)\n"
-        "    return {'mean': result}\n"
-        "def polars_double(frame: pl.DataFrame, context):\n"
-        "    assert isinstance(frame, pl.DataFrame)\n"
-        "    result = emit(context, frame['value'][0] * 2 if frame.height else None)\n"
-        "    assert isinstance(result, pl.DataFrame)\n"
-        "    return {'double': result}\n"
+        "def total(frame, context):\n"
+        "    return {'total': frame['value'].sum() if frame.height else None}\n"
+        "def double(frame, context):\n"
+        "    return {'double': frame['value'][0] * 2 if frame.height else None}\n"
     )
-    first = App(source, mean(source, ref).inputs, {"mean": Output()},
-                aq.PythonFunction.from_file(module, "pandas_sum", batch=mode == "batch"))
-    second = App(f"{source}-double", {"clean": Selection.outputs_of(first, "mean")},
-                 {"double": Output()}, aq.PythonFunction.from_file(module, "polars_double"))
+    first = App(source, mean(source, ref).inputs, {"total": Output()}, captured(module, "total"))
+    second = App(f"{source}-double", {"total": outputs_of(first, "total")}, {"double": Output()},
+                 captured(module, "double"))
     try:
-        assert client.deploy_app(first)["app"]["status"] == "active"
-        assert client.deploy_app(second)["app"]["status"] == "active"
+        assert [state["status"] for state in deploy(client, first, second)] == ["active", "active"]
         out = output_reference(second.name, "urn:tank", "double")
         snapshot = manager.core.engine.snapshot()
         assert [value(snapshot, out, t) for t in (1000, 2000)] == [20, 40]
+        # A correction at one time repairs only that time downstream.
         receipt = manager.insert_timeseries(source_id=source, stream_name="temperature",
             rows=[(1000, 5)], request_id="corrected").receipt
         snapshot = manager.core.wait(receipt)
         assert [value(snapshot, out, t) for t in (1000, 2000)] == [10, 40]
+        # Clearing the source retracts the whole chain.
         snapshot = manager.core.wait(manager.core.clear(source, "deleted", [ref]))
         assert value(snapshot, out, 1000) is None
         assert value(snapshot, out, 2000) is None
         assert client.inspect_app(first.name)["app"]["status"] == "active"
         assert client.inspect_app(second.name)["app"]["status"] == "active"
     finally:
-        if second.name in manager.apps.state["apps"]:
-            manager.remove_app(second.name)
-        if first.name in manager.apps.state["apps"]:
-            manager.remove_app(first.name)
-
-
-def test_as_of_selections_read_the_latest_reading_of_a_slower_stream(system, tmp_path):
-    manager, http, client = system
-    reading = register(system, "as-of-reading")
-    gain = register(system, "as-of-gain")
-    module = tmp_path / "calibrated.py"
-    module.write_text(
-        "import polars as pl\n"
-        "def calibrated(frame, context):\n"
-        "    x = frame.filter(pl.col('input') == 'x')['value']\n"
-        "    gain = frame.filter(pl.col('input') == 'gain')['value']\n"
-        "    if x.is_empty() or gain.is_empty():\n"
-        "        return {'mean': None}\n"
-        "    return {'mean': x[0] * gain[0]}\n"
-    )
-    template = mean("as-of", reading)
-    selected = Selection.from_stream
-
-    def declaration(age):
-        return App(
-            template.name,
-            {"x": selected(client.stream(reading)), "gain": selected(gain, as_of=age)},
-            template.outputs,
-            PythonFunction.from_file(module, "calibrated"),
-        )
-
-    assert declaration(None).to_dict()["inputs"][1]["as_of"] is None
-    with pytest.raises(ValueError, match="positive"):
-        declaration(pd.Timedelta(0)).to_dict()
-    with pytest.raises(ValueError, match="different ages"):
-        App(template.name, {"gain": [selected(gain, as_of=pd.Timedelta(5, "ns")), selected(reading)]},
-            template.outputs, PythonFunction.from_file(module, "calibrated")).to_dict()
-
-    state = client.deploy_app(declaration(pd.Timedelta("3us")))["app"]
-    assert state["error"] is None, state
-    for source, rows in (("as-of-reading", [(t, 1.0) for t in range(1000, 9000, 1000)]),
-                         ("as-of-gain", [(1000, 2.0), (5000, 3.0)])):
-        manager.core.wait(manager.insert_timeseries(
-            source_id=source, stream_name="temperature", rows=rows, request_id=source).receipt)
-    reference = output_reference(template.name, template.name, "mean")
-    def values():
-        snapshot = manager.core.engine.snapshot()
-        return [value(snapshot, reference, t) for t in range(1000, 9000, 1000)]
-    def operator():
-        return manager.apps.inspect(template.name)["operators"][0]
-
-    # Each reading takes the latest gain at most 3000 ns old.
-    assert values() == [2, 2, 2, 2, 3, 3, 3, 3]
-    version = operator()["version"]
-    # A shorter maximum age is a new definition, which rebuilds the history.
-    client.deploy_app(declaration(pd.Timedelta("2us")))
-    assert values() == [2, 2, 2, None, 3, 3, 3, None]
-    assert operator()["as_of"] == {"gain": {"max_age_ns": 2000}}
-    assert operator()["version"] != version
-    manager.remove_app(template.name)
+        manager.remove_apps([name for name in (second.name, first.name) if name in manager.apps.state["apps"]])
 
 
 def test_a_flow_totalizer_repairs_every_later_volume(system):
@@ -1011,12 +830,9 @@ def test_a_flow_totalizer_repairs_every_later_volume(system):
     ref = register(system, "flow-totalizer")
     template = mean("flow-totalizer", ref)
     hour = 3_600_000_000_000
-    client.deploy_app(App(
-        template.name,
-        template.inputs,
-        {"volume": Output(), "rate": Output()},
-        PythonFunction.from_file(transforms.__file__, "daily_volume", sequential=True),
-    ))
+    function = captured(transforms.__file__, "daily_volume")
+    assert function.sequential
+    deploy(client, App(template.name, template.inputs, {"volume": Output(), "rate": Output()}, function))
 
     def insert(rows, request_id):
         manager.core.wait(manager.insert_timeseries(
@@ -1034,10 +850,10 @@ def test_a_flow_totalizer_repairs_every_later_volume(system):
     # A late reading of 30 at 22:30 adds 10 to every volume of that day.
     insert([(int(22.5 * hour), 30.0)], "late")
     assert volumes(22, 22.5, 23, 24, 25) == [0, 10, 20, 10, 20]
-    manager.remove_app(template.name)
+    manager.remove_apps([template.name])
 
 
-def test_dry_run_reports_the_work_of_a_deploy_without_making_it(system):
+def test_preview_reports_the_work_of_a_deploy_without_making_it(system):
     manager, http, client = system
     ref = register(system, "dry-run")
     manager.core.wait(
@@ -1049,59 +865,38 @@ def test_dry_run_reports_the_work_of_a_deploy_without_making_it(system):
         ).receipt
     )
     declaration = mean("dry-run-mean", ref)
-    preview = client.deploy_app(declaration, dry_run=True)["app"]
-    assert preview["dry_run"] and preview["within_limits"]
-    added, = [row for row in preview["instances"] if row["template"] == declaration.name]
+
+    def preview(app):
+        """Preview one declaration through the HTTP API."""
+        (result,) = client.client.deploy_apps([app.to_dict()], dry_run=True)["apps"]
+        return result
+
+    report = preview(declaration)
+    assert report["dry_run"] and report["within_limits"]
+    added, = report["instances"]
     assert (added["windows"], added["input_rows"], added["output_rows"]) == (2, 2, 0)
-    assert preview["matches"] == {"input": 1} and preview["warnings"] == []
+    assert report["matches"] == {"input": 1} and report["warnings"] == []
+    assert report["groups"] == {"urn:tank": {"input": [ref]}}
     # Nothing was deployed, published or activated.
     assert "dry-run-mean" not in {item["name"] for item in client.list_apps()["apps"]}
     assert not list(manager.graph_store.data_graph("derived:dry-run-mean"))
-    assert preview["active_plan"] == manager.apps.preview(declaration)["active_plan"]
 
-    client.deploy_app(declaration)
-    redefined = App(
-        declaration.name, declaration.inputs, declaration.outputs,
-        PythonFunction.from_file(app_calculations.__file__, "total"),
-    )
-    preview = client.deploy_app(redefined, dry_run=True)["app"]
-    changed, = [row for row in preview["instances"] if row["template"] == declaration.name]
+    # Against the deployed app, a new function recalculates every window;
+    # the same declaration recalculates none.
+    deploy(client, declaration)
+    redefined = App(declaration.name, declaration.inputs, {"total": Output()},
+                    captured(app_calculations.__file__, "total"))
+    changed, = preview(redefined)["instances"]
     assert (changed["windows"], changed["input_rows"], changed["output_rows"]) == (2, 2, 2)
-    unchanged = client.deploy_app(declaration, dry_run=True)["app"]
-    same, = [row for row in unchanged["instances"] if row["template"] == declaration.name]
+    same, = preview(declaration)["instances"]
     assert same["windows"] == same["output_rows"] == 0
 
-    dependent = App(
-        "dry-run-dependent",
-        {"mean": Selection.outputs_of(App("dry-run-missing", {}, {"mean": Output()}, declaration.function),
-                                      "mean")},
-        {"mean": Output()},
-        declaration.function,
-    )
-    response = http.put(
-        f"/apps/{dependent.name}", params={"dry_run": "true"}, json=dependent.to_dict()
-    )
+    missing = App("dry-run-missing", {}, {"mean": Output()}, declaration.function)
+    dependent = App("dry-run-dependent", {"mean": outputs_of(missing, "mean")}, {"mean": Output()},
+                    declaration.function)
+    response = http.post("/apps", json={"apps": [dependent.to_dict()], "dry_run": True})
     assert response.status_code == 400 and "not deployed" in response.text
-    manager.remove_app(declaration.name)
-
-
-def test_conflicting_parameters_for_one_group_are_rejected(system):
-    manager, http, client = system
-    ref = register(system, "conflict")
-    template = mean("parameters-conflict", ref)
-    query = template.inputs["input"].query
-    declaration = App(
-        template.name,
-        {
-            "a": Selection(query, parameters={"urn:tank": {"limit": 1}}),
-            "b": Selection(query, parameters={"urn:tank": {"limit": 2}}),
-        },
-        template.outputs,
-        template.function,
-    )
-    response = http.put(f"/apps/{declaration.name}", json=declaration.to_dict())
-    assert response.status_code == 400
-    assert "different values" in response.text
+    manager.remove_apps([declaration.name])
 
 
 def test_engine_snapshot_waits_for_the_plan_to_catch_up_with_the_graph(system):
@@ -1110,10 +905,10 @@ def test_engine_snapshot_waits_for_the_plan_to_catch_up_with_the_graph(system):
     query = f"SELECT ?stream ?group WHERE {{ VALUES ?stream {{ <{ref}> }} ?stream <urn:catch-up> ?group }}"
     declaration = App(
         "catch-up-mean", {"input": Selection(query)}, {"mean": Output()},
-        PythonFunction.from_file(app_calculations.__file__, "mean"),
+        captured(app_calculations.__file__, "mean"),
     )
     manager.insert_graph(f"<{ref}> <urn:catch-up> <urn:room:A> .", source_id="catch-up-groups")
-    manager.deploy_app(declaration)
+    manager.deploy_apps([declaration])
     manager.core.wait(manager.insert_timeseries(
         source_id="catch-up", stream_name="temperature", rows=[(4000, 7)], request_id="one",
     ).receipt)
@@ -1135,7 +930,7 @@ def test_engine_snapshot_waits_for_the_plan_to_catch_up_with_the_graph(system):
     }
     assert outputs == {moved}
     assert value(manager.core.engine.snapshot(), moved, 4000) == 7
-    manager.remove_app(declaration.name)
+    manager.remove_apps([declaration.name])
 
 
 def test_startup_refuses_an_engine_plan_without_acquirium_annotations(tmp_path):

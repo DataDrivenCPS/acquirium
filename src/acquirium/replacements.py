@@ -35,8 +35,8 @@ def _instances(plan):
 def input_views(declarations):
     """The view each app input binds through, keyed by ``(app, input name)``.
 
-    An unset view follows the chain to its final stage, except for
-    ``outputs_of`` selections, which name one stage. An input an output
+    An unset view follows the chain to its final stage, except for a
+    selection of an upstream app's output, which names one stage. An input an output
     replaces always binds the stream it selects: that is how stages are
     ordered, and following the chain would lead back to the app itself.
     """
@@ -94,12 +94,6 @@ def compile(plan, bindings, declarations, views, *, streams, rebind, previous_pl
 
 def resolve_claims(instances, bindings, declarations, streams, compatible):
     """Resolve replacement metadata before selecting dependent apps or rebinding readers."""
-    as_of = {
-        (name, item["input"])
-        for name, declaration in declarations.items()
-        for item in declaration["inputs"]
-        if item.get("as_of") is not None
-    }
     claims, sources = {}, {}
     for instance in instances:
         name = instance["template"]
@@ -108,8 +102,6 @@ def resolve_claims(instances, bindings, declarations, streams, compatible):
             refs = {item["stream"] for item in inputs if item["role"] == role}
             if len(refs) != 1:
                 raise ValueError(f"app {name!r} replacement input {role!r} must select exactly one stream per group")
-            if (name, role) in as_of:
-                raise ValueError(f"app {name!r} replacement input {role!r} must drive execution, not use as_of")
             source = refs.pop()
             if source in claims:
                 raise ValueError(f"stream {source!r} has competing replacements: {claims[source]} and {name}.{port}")

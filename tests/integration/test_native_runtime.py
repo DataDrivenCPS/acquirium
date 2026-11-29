@@ -40,20 +40,18 @@ def test_config_deploys_the_sine_driver_and_python_threshold(tmp_path):
 
     # Keep the startup factory local to the test that exercises the config loader.
     (tmp_path / "configured_threshold.py").write_text(dedent("""\
-        from pathlib import Path
-
         import acquirium as aq
+        from sine_threshold import threshold
 
 
         def build_app(client, parameters):
             wave = client.query().measurement(alias="wave", uri="urn:example:sine-wave")
             return aq.App(
                 name="high-wave",
-                inputs={"wave": aq.Selection.from_query(wave, measurement="wave")},
+                group="wave",
+                inputs={"wave": wave},
                 outputs={"high": aq.Output()},
-                function=aq.PythonFunction.from_file(
-                    Path(__file__).with_name("sine_threshold.py"), "threshold"
-                ),
+                function=threshold,
                 window=aq.Pointwise(),
             )
         """))

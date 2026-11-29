@@ -1,27 +1,13 @@
-"""Pure calculations; this self-contained file is pinned by its content digest."""
+"""Pure calculations; each app's identity is this whole file."""
 
 from datetime import timedelta
 
 import polars as pl
 
-from acquirium.functions import previous_value, same_period
-
 
 def tank_mean(frame, context):
     """Sample-weighted mean of all selected observations in one UTC bucket."""
-
-    def factor(key):
-        return pl.col("context").str.json_path_match(f"$.{key}").cast(pl.Float64)
-
-    values = frame.select(
-        (
-            (pl.col("value") + factor("from_offset"))
-            * factor("from_multiplier")
-            / factor("to_multiplier")
-            - factor("to_offset")
-        ).alias("celsius")
-    )
-    return {"mean": values["celsius"].mean()}
+    return {"mean": frame["value"].mean()}
 
 
 def hottest_tank(frame, context):
@@ -38,17 +24,17 @@ def high_temperature(frame, context):
     return {"alarm": value if value is not None and value > context["parameters"]["threshold"] else None}
 
 
-def daily_volume(frame, context):
-    """Integrate hourly flow rates, carrying the previous rate and daily volume."""
-    rates = frame["value"].drop_nulls()
+def daily_volume(frame, context, previous):
+    """Integrate hourly flow rates, carrying the previous rate and the day's volume."""
+    rates = frame.filter(pl.col("value").is_not_null())["value"]
     if rates.is_empty():
-        return {}
+        return {"rate": None, "volume": None}
     rate = rates.item()
-    earlier_rate = previous_value(context, "rate")
+    earlier_rate = previous.value("rate")
     volume = 0.0
     if earlier_rate is not None:
-        elapsed = context["output_time"] - context["previous"]["output_time"]
-        if same_period(context, timedelta(days=1)):
-            volume = previous_value(context, "volume")
+        elapsed = context["output_time"] - previous.output_time
+        if previous.output_time.date() == context["output_time"].date():
+            volume = previous.value("volume", 0.0)
         volume += (earlier_rate + rate) / 2 * (elapsed / timedelta(hours=1))
     return {"rate": rate, "volume": volume}

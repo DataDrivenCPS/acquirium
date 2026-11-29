@@ -40,7 +40,7 @@ def recompute(observations):
     expected = {}
     for skid in SKIDS:
         conductivity = sorted(observations[name(skid, "conductivity")].items())
-        tau = (SMOOTHING[skid]["tau_seconds"] * 1_000_000_000)
+        tau = SMOOTHING["tau_seconds"] * 1_000_000_000
         smoothed, last = {}, None
         for time, value in conductivity:
             if last is not None:
@@ -58,7 +58,7 @@ def recompute(observations):
         for measurement in ("flux", "tmp"):
             for time, value in observations[name(skid, measurement)].items():
                 hours.setdefault(time // HOUR * HOUR, {}).setdefault(measurement, []).append(value)
-        fit = FIT[skid]
+        fit = FIT
         estimate, variance = fit["initial"], fit["initial_variance"]
         permeability, variances = {}, {}
         for hour, values in sorted(hours.items()):

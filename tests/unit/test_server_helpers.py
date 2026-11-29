@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 from escapement import Fault
 
-from acquirium import Actor, App
+from acquirium import ALL, Actor, App, Pointwise
 from acquirium.Server.actors import ActorSupervisor
 from acquirium.Server.app import (
     _accepted_sparql_formats,
@@ -68,7 +68,7 @@ def test_bad_actor_config_does_not_block_app_deployment(monkeypatch, entries, va
             raise AssertionError("test should only load the declaration")
 
     actor = Actor("sample", Handler, {}, {}, {"sample": timedelta(seconds=1)})
-    app = App("other-app", {}, {}, {})
+    app = App(name="other-app", group=ALL, inputs={}, outputs={}, function=len, window=Pointwise())
     client = Mock()
     supervisor = ActorSupervisor(Mock())
     start = Mock()
@@ -81,7 +81,7 @@ def test_bad_actor_config_does_not_block_app_deployment(monkeypatch, entries, va
     _deploy_config_apps({"actors": entries, "apps": [{"spec": "app"}]}, supervisor)
 
     assert start.call_count == valid_actors
-    client.deploy_app.assert_called_once_with(app)
+    client.deploy.assert_called_once_with(app)
 
 
 def test_actor_class_receives_toml_parameters(monkeypatch):
