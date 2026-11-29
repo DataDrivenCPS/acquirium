@@ -22,10 +22,24 @@ def is_simple_name(value) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", value) is not None
 
 
-def duration_ns(value: timedelta, name: str) -> int:
-    """Convert a duration such as ``pd.Timedelta("5m")`` to nanoseconds."""
+# A duration is one or more "<integer><unit>" terms, largest unit first and
+# each unit at most once, as in "1h30m". "m" is minutes; there are no months
+# or years, whose length varies.
+_DURATION_UNITS = {"d": 86_400_000_000_000, "h": 3_600_000_000_000, "m": 60_000_000_000,
+                   "s": 1_000_000_000, "ms": 1_000_000, "us": 1000}
+_DURATION_TERM = re.compile(r"(\d+)(us|ms|s|m|h|d)")
+
+
+def duration_ns(value: timedelta | str, name: str) -> int:
+    """Convert a duration such as ``"5m"``, ``"1h30m"`` or a timedelta to nanoseconds."""
+    if isinstance(value, str):
+        terms = list(_DURATION_TERM.finditer(value))
+        order = [list(_DURATION_UNITS).index(term.group(2)) for term in terms]
+        if not terms or "".join(term.group() for term in terms) != value or order != sorted(set(order)):
+            raise ValueError(f'{name} must be a duration such as "5m" or "1h30m", not {value!r}')
+        return sum(int(term.group(1)) * _DURATION_UNITS[term.group(2)] for term in terms)
     if not isinstance(value, timedelta):
-        raise TypeError(f"{name} must be a timedelta, such as pd.Timedelta(\"5m\")")
+        raise TypeError(f'{name} must be a duration such as "5m" or a timedelta')
     # pd.Timedelta subclasses timedelta and adds a nanoseconds component.
     seconds = value.days * 86_400 + value.seconds
     return seconds * 1_000_000_000 + value.microseconds * 1000 + getattr(value, "nanoseconds", 0)
@@ -46,7 +60,7 @@ class Pointwise:
 class FixedBucket:
     """Buckets of ``width``, aligned to ``origin`` (the Unix epoch by default)."""
 
-    width: timedelta
+    width: timedelta | str
     origin: datetime | int | str = 0
 
     def __post_init__(self):
@@ -60,9 +74,9 @@ class FixedBucket:
 class Rolling:
     """A result every ``step``, reading ``lookback`` before and ``lookahead`` after it."""
 
-    lookback: timedelta
-    step: timedelta
-    lookahead: timedelta = timedelta()
+    lookback: timedelta | str
+    step: timedelta | str
+    lookahead: timedelta | str = "0s"
     origin: datetime | int | str = 0
 
     def __post_init__(self):

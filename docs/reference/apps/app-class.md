@@ -4,8 +4,10 @@ title: App declarations, windows, and functions
 
 ## Windows
 
-Window declarations take durations as `datetime.timedelta` values, such as
-`pd.Timedelta("5m")`. An origin is a timestamp: a `datetime`, an ISO string, or
+Window declarations take durations as strings of `<integer><unit>` terms, such
+as `"5m"` or `"1h30m"`, or as `datetime.timedelta` values. The units are `us`,
+`ms`, `s`, `m` (minutes), `h` and `d`, each at most once and largest first;
+months and years are not durations. An origin is a timestamp: a `datetime`, an ISO string, or
 UTC nanoseconds, with the Unix epoch as the default. In a Python function's
 context, durations are `datetime.timedelta` values and timestamps are
 timezone-aware UTC `datetime` values.
@@ -17,7 +19,7 @@ default. Asynchronous streams are not automatically forward-filled.
 start. Results can change before or after the bucket ends; there is no wait for
 wall-clock completion.
 
-`Rolling(lookback, step, lookahead=timedelta(0), origin=0)` emits at grid points
+`Rolling(lookback, step, lookahead="0s", origin=0)` emits at grid points
 `origin + k * step`. At time `t` it reads `[t - lookback, t + lookahead]`, including
 both endpoints. A correction repairs every window that reads the changed time.
 Empty spans produce no results. Overlapping windows reread their shared history.
