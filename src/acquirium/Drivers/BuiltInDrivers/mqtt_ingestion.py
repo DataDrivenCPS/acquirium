@@ -11,7 +11,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Lock
+from threading import Lock, RLock
 from typing import Any, Callable
 from uuid import uuid4
 import ast
@@ -71,37 +71,98 @@ class MQTTStreamSpec:
 @dataclass
 class _PendingMessage:
     observations: deque[tuple[str, datetime, Any]]
-    acknowledge: Callable[[], None]
+    acknowledge: Callable[[], None] | None
     qos: int
 
 
+@dataclass
+class _Delivery:
+    mid: int
+    qos: int
+    connection: object
+    accepted: bool = False
+
+
 class _Window:
-    """Messages the broker has sent one client that are not yet acknowledged.
+    """Pending packet IDs and receive-window measurements for one broker session.
 
     While all ``size`` slots are taken the broker holds back further messages,
     so a window that stays full means a backlog is building on the broker.
+    Acceptance callbacks can run while the network thread reconnects. The lock
+    orders them against socket closure and the broker's session decision.
     """
 
     def __init__(self, size: int) -> None:
         self.size = size
-        self._unacked = 0
-        self._lock = Lock()
+        # Paho can report a synchronous socket failure from inside ack().
+        self._lock = RLock()
         self._full_since: float | None = None
         self._full_time = 0.0
         self._sampled = time.monotonic()
+        self._connection: object | None = None
+        self._deliveries: dict[int, _Delivery] = {}
 
-    def received(self) -> None:
+    @property
+    def unacked(self) -> int:
+        """Count the broker's deliveries still tracked for acknowledgment."""
         with self._lock:
-            self._unacked += 1
-            if self._unacked >= self.size and self._full_since is None:
+            return len(self._deliveries)
+
+    def _end_full_period(self) -> None:
+        if self._full_since is not None and len(self._deliveries) < self.size:
+            self._full_time += time.monotonic() - self._full_since
+            self._full_since = None
+
+    def socket_closed(self, client, userdata, socket) -> None:
+        """Hold ACKs until CONNACK says whether these deliveries still belong to the session."""
+        with self._lock:
+            self._connection = None
+
+    def connected(self, client: mqtt.Client, *, resumed: bool) -> None:
+        """Reopen the ACK window and discard packet IDs from an expired session."""
+        with self._lock:
+            self._connection = object()
+            if not resumed:
+                self._deliveries.clear()
+                self._end_full_period()
+            else:
+                for delivery in [item for item in self._deliveries.values() if item.qos == 2]:
+                    self._ack(client, delivery)
+
+    def deliver(self, client: mqtt.Client, mid: int, qos: int) -> _Delivery | None:
+        """Track a new packet once, or acknowledge a retransmission already accepted."""
+        with self._lock:
+            if self._connection is None:
+                return None
+            delivery = self._deliveries.get(mid)
+            if delivery is not None:
+                delivery.connection = self._connection
+                self._ack(client, delivery)
+                return None
+            delivery = self._deliveries[mid] = _Delivery(mid, qos, self._connection)
+            if self._full_since is None and len(self._deliveries) >= self.size:
                 self._full_since = time.monotonic()
+            return delivery
 
-    def acked(self) -> None:
+    def accepted(self, client: mqtt.Client, delivery: _Delivery) -> None:
+        """Send or defer the ACK for this exact delivery after Acquirium accepts it."""
         with self._lock:
-            self._unacked -= 1
-            if self._full_since is not None and self._unacked < self.size:
-                self._full_time += time.monotonic() - self._full_since
-                self._full_since = None
+            delivery.accepted = True
+            self._ack(client, delivery)
+
+    def _ack(self, client: mqtt.Client, delivery: _Delivery) -> None:
+        # An expired session can reuse a packet ID while the old callback is
+        # still buffered. Compare the delivery itself before sending anything.
+        if (self._deliveries.get(delivery.mid) is not delivery or not delivery.accepted
+                or self._connection is None):
+            return
+        # On a resumed connection, wait for QoS 1 redelivery before releasing
+        # the ID. For QoS 2 Paho does not deliver a repeated PUBREL to us.
+        if delivery.qos == 1 and delivery.connection is not self._connection:
+            return
+        if client.ack(delivery.mid, delivery.qos) == mqtt.MQTT_ERR_SUCCESS:
+            del self._deliveries[delivery.mid]
+            self._end_full_period()
 
     def sample(self) -> tuple[float, float]:
         """Return the seconds since the last sample and the share of them
@@ -229,7 +290,8 @@ class MQTTIngestDriver(EventIngestDriver):
                     return
                 logger.warning("mqtt: dropping QoS 0 readings because the driver buffer is full")
             else:
-                self.when_accepted(pending.acknowledge)
+                if pending.acknowledge is not None:
+                    self.when_accepted(pending.acknowledge)
             self._messages.popleft()
 
     def _check_lag(self) -> None:
@@ -359,6 +421,9 @@ class MQTTIngestDriver(EventIngestDriver):
                     )
                     client.enable_logger(logger)
                     self._windows[client_key] = _Window(self.receive_maximum)
+                    # Paho closes the old socket before clearing its outgoing
+                    # queue for reconnect. Gate ACKs before it can reuse the client.
+                    client.on_socket_close = self._windows[client_key].socket_closed
                     client.on_connect = self._on_connect(client_key)
                     client.on_message = self._on_message(client_key)
                     self._clients[client_key] = client
@@ -413,10 +478,13 @@ class MQTTIngestDriver(EventIngestDriver):
         ))
 
     def _on_connect(self, client_key: str):
+        window = self._windows[client_key]
+
         def on_connect(client: mqtt.Client, userdata, flags, reason_code, properties):
             if reason_code.is_failure:
                 logger.error("mqtt connect failed client=%s reason=%s", client_key, reason_code)
                 return
+            window.connected(client, resumed=flags.session_present)
             with self._clients_lock:
                 topics = list(self._topic_specs.get(client_key, {}).keys())
             if topics:
@@ -456,16 +524,17 @@ class MQTTIngestDriver(EventIngestDriver):
         """Build the receive callback that fans a message out to its stream readers."""
         window = self._windows[client_key]
 
-        def acknowledge(client: mqtt.Client, msg: mqtt.MQTTMessage) -> None:
-            client.ack(msg.mid, msg.qos)
-            if msg.qos:
-                window.acked()
-
         def on_message(client: mqtt.Client, userdata, msg: mqtt.MQTTMessage):
             topic = msg.topic
+            acknowledge = None
             if msg.qos:
-                # A QoS 0 message takes no slot.
-                window.received()
+                delivery = window.deliver(client, msg.mid, msg.qos)
+                if delivery is None:
+                    return
+
+                def acknowledge():
+                    window.accepted(client, delivery)
+
             observations = deque()
             try:
                 logger.debug("mqtt message client=%s topic=%s", client_key, topic)
@@ -483,7 +552,7 @@ class MQTTIngestDriver(EventIngestDriver):
                     logger.warning("mqtt: dropping QoS 0 readings while waiting for buffer space")
                     return
                 self._messages.append(_PendingMessage(
-                    observations, lambda: acknowledge(client, msg), msg.qos,
+                    observations, acknowledge, msg.qos,
                 ))
                 self._buffer_messages()
             self._added.set()

@@ -157,7 +157,7 @@ def test_buffer_overflow_recovers_when_the_server_returns_without_reconnecting(t
         accepting = server(topic, source_id, refuse=False)
         aq.insert_timeseries_arrow.side_effect = accepting.insert_timeseries_arrow.side_effect
         eventually(lambda: sorted(accepting.stored) == list(range(6)))
-        eventually(lambda: all(window._unacked == 0 for window in driver._windows.values()))
+        eventually(lambda: all(window.unacked == 0 for window in driver._windows.values()))
         for reconnect in reconnects:
             reconnect.assert_not_called()
     finally:
