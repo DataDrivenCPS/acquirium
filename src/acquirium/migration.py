@@ -29,7 +29,9 @@ PREFIX qudt: <http://qudt.org/schema/qudt/>
 SELECT DISTINCT ?uri ?source_id ?stream_name ?property_uri ?value_kind ?unit ?quantity_kind
 WHERE {
     ?uri acq:sourceId ?source_id ; acq:refName ?stream_name .
-    OPTIONAL { ?uri acq:valueKind ?value_kind . }
+    OPTIONAL { ?uri acq:valueKind ?declared_kind . }
+    OPTIONAL { ?uri acq:inferredValueKind ?inferred_kind . }
+    BIND(COALESCE(?declared_kind, ?inferred_kind) AS ?value_kind)
     OPTIONAL { ?uri qudt:hasUnit ?ref_unit . }
     OPTIONAL {
         ?property_uri ref:hasExternalReference ?uri .
@@ -160,6 +162,18 @@ def _catalog(
             raise ValueError(f"Stream {source}/{name} has conflicting registration metadata")
         streams[uri] = registration
     return streams
+
+
+def _infer_numeric_kind(client: AcquiriumClient, uri: str) -> bool:
+    """Recover the effective numeric kind from a legacy default read.
+
+    SQL-backed servers keep their inferred kind outside RDF. The default
+    Arrow value column exposes the effective kind even when the first row
+    is a text fault whose numeric value is null. Empty responses from older
+    servers use a generic schema, so they cannot establish a kind.
+    """
+    first = client.timeseries_df(uri, limit=1, view="stored")
+    return not first.is_empty() and first.schema["value"].is_numeric()
 
 
 def _batches(
@@ -454,11 +468,6 @@ def migrate_readings(
     if legacy_streams.keys() - source_info.keys():
         raise ValueError("The legacy server did not report counts for all registered streams")
     populated = target.timeseries_exists_batch(list(target_streams), view="stored") if target_streams else set()
-    for uri, registration in legacy_streams.items():
-        prior = target_streams.get(uri, {})
-        for key in ("property_uri", "value_kind", "unit", "quantity_kind"):
-            if key in prior and prior[key] != registration.get(key):
-                raise ValueError(f"Destination {key} differs for stream {uri}")
 
     output_lock = Lock()
 
@@ -485,6 +494,24 @@ def migrate_readings(
         return stream, actual, valueless
 
     with _stream_pool(source, target, min(workers, len(legacy_streams) or 1)) as run:
+        # Read only missing kinds. Typed replay preserves values verbatim, so
+        # it cannot infer the kind registration must already publish.
+        untyped = (uri for uri, registration in legacy_streams.items()
+                   if "value_kind" not in registration and source_info[uri].row_count)
+
+        def probe_kind(source_client, _target_client, uri):
+            return uri, _infer_numeric_kind(source_client, uri)
+
+        for uri, numeric in run(untyped, probe_kind):
+            if numeric:
+                legacy_streams[uri]["value_kind"] = "numeric"
+
+        for uri, registration in legacy_streams.items():
+            prior = target_streams.get(uri, {})
+            for key in ("property_uri", "value_kind", "unit", "quantity_kind"):
+                if key in prior and prior[key] != registration.get(key):
+                    raise ValueError(f"Destination {key} differs for stream {uri}")
+
         # Finish every inspection before mutating destination registrations or data.
         candidates = (uri for uri in legacy_streams if uri in populated)
         inspected = dict(run(enumerate(candidates, start=1), inspect_stream))

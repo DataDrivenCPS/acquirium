@@ -34,7 +34,7 @@ def test_migration_merges_with_live_readings_and_refuses_conflicts(tmp_path, mon
             [uri, "gateway", "temperature", "urn:example:temperature", "numeric",
              "http://qudt.org/vocab/unit/DEG_C", "http://qudt.org/vocab/quantitykind/Temperature"],
             [unused, "gateway", "unused", None, "numeric", None, None],
-            [later_uri, "gateway", "zz-later", None, "numeric", None, None],
+            [later_uri, "gateway", "zz-later", None, None, None, None],
             [str(compute_stream_uri("derived:test", "mean")), "derived:test", "mean", None, "numeric", None, None],
             [str(compute_stream_uri("experiment/old", "samples")), "experiment/old", "samples",
              None, "numeric", None, None],
@@ -47,6 +47,8 @@ def test_migration_merges_with_live_readings_and_refuses_conflicts(tmp_path, mon
     }
 
     at = datetime(2026, 1, 1, microsecond=123456, tzinfo=timezone.utc)
+    # The legacy SQL store inferred the numeric kind without changing RDF.
+    legacy.timeseries_df.return_value = pl.DataFrame({"ts": [at], "value": [30.0]})
     numeric = [(at, 21.5), (at + timedelta(microseconds=1), 22.0), (at + timedelta(microseconds=2), 23.0)]
     faults = [(at + timedelta(seconds=3), stored_text)]
     null_at = at + timedelta(seconds=4)
@@ -85,10 +87,17 @@ def test_migration_merges_with_live_readings_and_refuses_conflicts(tmp_path, mon
 
     client = aq.init(data_dir=tmp_path, exact_only=True, timeout=60)
     try:
+        def replay_later(value):
+            """Seed a destination row without going through value-kind inference."""
+            frame = pl.DataFrame({"stream_name": ["zz-later"], "ts": [at],
+                                  "number": [value], "text": [None]}, schema_overrides={"text": pl.String})
+            client.client.insert_timeseries_arrow("gateway", frame.to_arrow(), stored=True)
+
         report = []
         migrate_readings(legacy, client.client, dry_run=True, report=report.append)
         assert report == ["Found 3 raw streams and 7 legacy rows."]
         legacy.timeseries_info_batch.assert_called_once_with([uri, unused, later_uri], view="stored")
+        legacy.timeseries_df.assert_called_once_with(later_uri, limit=1, view="stored")
         assert client.client.sparql_query(
             "SELECT ?stream WHERE { ?stream <urn:acquirium#sourceId> 'gateway' }",
             wait_for_fresh=True,
@@ -105,16 +114,18 @@ def test_migration_merges_with_live_readings_and_refuses_conflicts(tmp_path, mon
         }, {
             "source_id": "gateway",
             "stream_name": "zz-later",
-            "value_kind": "numeric",
         }, {
             "source_id": "live",
             "stream_name": "other",
             "value_kind": "numeric",
         }])
         client.insert_timeseries("gateway", "temperature", [numeric[0], numeric[2], *live_numeric, *live_text])
-        client.insert_timeseries("gateway", "zz-later", [(at, 30.0)])
+        replay_later(30.0)
         client.insert_timeseries("live", "other", [(at, 100.0)])
         wave = client.stream("gateway", "temperature")
+        later = client.stream("gateway", "zz-later")
+        assert later.dataframe().is_empty()
+        assert later.dataframe(value_mode="numeric").rows() == [(at, 30.0)]
 
         # Detect a one-ULP conflict in the next source batch before filling the gap.
         conflict_at, exact = numeric[2]
@@ -127,13 +138,13 @@ def test_migration_merges_with_live_readings_and_refuses_conflicts(tmp_path, mon
         client.insert_timeseries("gateway", "temperature", [numeric[2]])
 
         # The global preflight checks later streams before it writes any gaps.
-        client.insert_timeseries("gateway", "zz-later", [(at, 31.0)])
+        replay_later(31.0)
         applied = client.engine_status()["applied"]
         with pytest.raises(ValueError, match=f"Destination readings differ for {later_uri}"):
             migrate_readings(legacy, client.client, dry_run=False, report=report.append)
         assert client.engine_status()["applied"] == applied
         assert numeric[1] not in wave.dataframe(value_mode="numeric").rows()
-        client.insert_timeseries("gateway", "zz-later", [(at, 30.0)])
+        replay_later(30.0)
 
         # Interrupt the run after its first missing batch has published.
         insert = client.client.insert_timeseries_arrow
@@ -175,8 +186,9 @@ def test_migration_merges_with_live_readings_and_refuses_conflicts(tmp_path, mon
             "Skipped 2 legacy rows with no value in total.",
         ]
         assert str(wave) == uri
-        assert wave.dataframe(value_mode="numeric").rows() == sorted(numeric + live_numeric)
+        assert wave.dataframe().rows() == sorted(numeric + live_numeric)
         assert wave.dataframe(value_mode="text").rows() == faults + live_text
+        assert later.dataframe().rows() == [(at, 30.0)]
         assert client.stream("live", "other").dataframe().rows() == [(at, 100.0)]
         assert client.client.sparql_query(
             f"SELECT ?name WHERE {{ <{unused}> <urn:acquirium#refName> ?name }}",
