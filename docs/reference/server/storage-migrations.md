@@ -93,8 +93,11 @@ cause a conflict before any writes. A numeric reading and a text reading at
 the same timestamp also conflict.
 
 The copy retains source IDs, stream names and property links, value kinds,
-stored units, quantity kinds, timestamps, and numeric or text values. It covers
-raw readings from registered streams. Load the plant model and other graph
+stored units, quantity kinds, timestamps, and numeric or text values. A stream
+linked to several properties is copied and counted once, with all its links.
+For populated legacy streams with no kind in RDF, the default read's Arrow
+type tells migration whether the legacy store inferred a numeric kind.
+The copy covers raw readings from registered streams. Load the plant model and other graph
 data separately. Deploy the updated apps to rebuild derived readings.
 Keep the legacy backup for experiment runs, artifacts, logs, and older
 versions of corrected readings.

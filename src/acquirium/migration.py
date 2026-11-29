@@ -8,7 +8,7 @@ ranges to avoid rereading history that already matches.
 from collections.abc import Callable, Collection, Iterable, Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack, closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from itertools import islice
 from threading import Lock, local
@@ -139,12 +139,26 @@ class _Inspection:
     windows: list[_Window] | None
 
 
+@dataclass
+class _Registration:
+    """One physical stream and the metadata attached to each linked point.
+
+    A ``None`` point stands for the generated property that registration
+    creates for a stream without a plant property.
+    """
+
+    source_id: str
+    stream_name: str
+    value_kind: str | None
+    points: dict[str | None, dict[str, str]] = field(default_factory=dict)
+
+
 def _catalog(
     client: AcquiriumClient, *, legacy: bool = False, only: Collection[str] | None = None,
-) -> dict[str, dict[str, str]]:
-    """Read canonical registrations keyed by stream URI for a metadata comparison."""
+) -> dict[str, _Registration]:
+    """Read each canonical stream once, with all of its property links."""
     result = client.sparql_query(_STREAMS, include_dependencies=False, wait_for_fresh=True)
-    streams: dict[str, dict[str, str]] = {}
+    streams: dict[str, _Registration] = {}
     for row in result["rows"]:
         registration = {key: value for key, value in zip(result["columns"], row) if value is not None}
         uri = registration.pop("uri")
@@ -155,13 +169,58 @@ def _catalog(
             continue
         if uri != str(compute_stream_uri(source, name)):
             raise ValueError(f"Stream {source}/{name} has a noncanonical URI: {uri}")
-        if registration.get("property_uri") == f"{uri}__point":
+        point = registration.get("property_uri")
+        if point == f"{uri}__point":
             # Stream registration recreates this default point on the destination.
-            del registration["property_uri"]
-        if uri in streams and streams[uri] != registration:
+            point = None
+        kind = registration.get("value_kind")
+        stream = streams.get(uri)
+        if stream is None:
+            stream = streams[uri] = _Registration(source, name, kind)
+        elif (stream.source_id, stream.stream_name, stream.value_kind) != (source, name, kind):
             raise ValueError(f"Stream {source}/{name} has conflicting registration metadata")
-        streams[uri] = registration
+        metadata = {key: registration[key] for key in ("unit", "quantity_kind") if key in registration}
+        if stream.points.setdefault(point, metadata) != metadata:
+            raise ValueError(f"Stream {source}/{name} has conflicting metadata for property {point}")
     return streams
+
+
+def _registration_updates(uri: str, stream: _Registration, prior: _Registration | None) -> list[dict[str, str]]:
+    """Check existing links and return registrations for missing fields and links."""
+    previous_points = prior.points if prior is not None else {}
+    prior_kind = prior.value_kind if prior is not None else None
+    if prior_kind is not None and prior_kind != stream.value_kind:
+        raise ValueError(f"Destination value_kind differs for stream {uri}")
+    for point, metadata in previous_points.items():
+        if point in stream.points:
+            matching = (stream.points[point],)
+        elif point is None:
+            # A registration can attach a previously generated point to the
+            # plant. Validate carried metadata against the new links first.
+            matching = stream.points.values()
+        else:
+            raise ValueError(f"Destination property_uri differs for stream {uri}")
+        for key, value in metadata.items():
+            if any(fields.get(key) != value for fields in matching):
+                raise ValueError(f"Destination {key} differs for stream {uri}")
+
+    identity = {"source_id": stream.source_id, "stream_name": stream.stream_name}
+    if stream.value_kind is not None:
+        identity["value_kind"] = stream.value_kind
+    updates = []
+    for point, metadata in stream.points.items():
+        previous = previous_points.get(point)
+        if previous != metadata:
+            request = {**identity, **{key: value for key, value in metadata.items() if key not in (previous or {})}}
+            if point is not None:
+                request["property_uri"] = point
+            updates.append(request)
+    if not updates and prior_kind != stream.value_kind:
+        point = next(iter(stream.points))
+        if point is not None:
+            identity["property_uri"] = point
+        updates.append(identity)
+    return updates
 
 
 def _infer_numeric_kind(client: AcquiriumClient, uri: str) -> bool:
@@ -307,19 +366,19 @@ def _count_matches(
     return total, matched
 
 
-def _write_batch(target: AcquiriumClient, registration: dict[str, str], batch: pl.DataFrame) -> None:
+def _write_batch(target: AcquiriumClient, registration: _Registration, batch: pl.DataFrame) -> None:
     table = batch.with_columns(
         pl.col("ts").cast(pl.Datetime("ns", "UTC")),
-        pl.lit(registration["stream_name"]).alias("stream_name"),
+        pl.lit(registration.stream_name).alias("stream_name"),
     ).to_arrow()
-    result = target.insert_timeseries_arrow(registration["source_id"], table, stored=True)
+    result = target.insert_timeseries_arrow(registration.source_id, table, stored=True)
     last = result["receipts"][-1]
     if not last["published"]:
         target.wait(last)
 
 
 def _copy_missing(
-    source: AcquiriumClient, target: AcquiriumClient, uri: str, registration: dict[str, str],
+    source: AcquiriumClient, target: AcquiriumClient, uri: str, registration: _Registration,
     windows: list[_Window] | None, update: Callable[[int], None],
 ) -> int:
     """Submit only missing rows and return the total source readings examined."""
@@ -366,7 +425,7 @@ def _check_valueless_rows(
 
 
 def _copy_stream(
-    source: AcquiriumClient, target: AcquiriumClient, uri: str, registration: dict[str, str],
+    source: AcquiriumClient, target: AcquiriumClient, uri: str, registration: _Registration,
     checked: _Inspection | None, legacy_count: int, label: str, progress: Callable[[str], None],
 ) -> tuple[int, int]:
     """Copy and verify one physical stream after the global preflight passes."""
@@ -478,14 +537,14 @@ def migrate_readings(
     def inspect_stream(source_client, target_client, item):
         index, uri = item
         registration = legacy_streams[uri]
-        stream = f"{registration['source_id']}/{registration['stream_name']}"
+        stream = f"{registration.source_id}/{registration.stream_name}"
         label = f"Preflight ({index}/{len(populated)}) {stream}"
         with _progress(notify, label) as update:
             return uri, _inspect(source_client, target_client, uri, update)
 
     def copy_stream(source_client, target_client, item):
         index, (uri, registration) = item
-        stream = f"{registration['source_id']}/{registration['stream_name']}"
+        stream = f"{registration.source_id}/{registration.stream_name}"
         label = f"({index}/{len(legacy_streams)}) {stream}"
         actual, valueless = _copy_stream(
             source_client, target_client, uri, registration,
@@ -497,20 +556,22 @@ def migrate_readings(
         # Read only missing kinds. Typed replay preserves values verbatim, so
         # it cannot infer the kind registration must already publish.
         untyped = (uri for uri, registration in legacy_streams.items()
-                   if "value_kind" not in registration and source_info[uri].row_count)
+                   if registration.value_kind is None and source_info[uri].row_count)
 
         def probe_kind(source_client, _target_client, uri):
             return uri, _infer_numeric_kind(source_client, uri)
 
         for uri, numeric in run(untyped, probe_kind):
             if numeric:
-                legacy_streams[uri]["value_kind"] = "numeric"
+                legacy_streams[uri].value_kind = "numeric"
 
+        registrations = []
+        changed_streams = 0
         for uri, registration in legacy_streams.items():
-            prior = target_streams.get(uri, {})
-            for key in ("property_uri", "value_kind", "unit", "quantity_kind"):
-                if key in prior and prior[key] != registration.get(key):
-                    raise ValueError(f"Destination {key} differs for stream {uri}")
+            updates = _registration_updates(uri, registration, target_streams.get(uri))
+            if updates:
+                registrations.extend(updates)
+                changed_streams += 1
 
         # Finish every inspection before mutating destination registrations or data.
         candidates = (uri for uri in legacy_streams if uri in populated)
@@ -525,9 +586,8 @@ def migrate_readings(
             return
 
         # Register even empty streams before workers start writing readings.
-        registrations = [stream for uri, stream in legacy_streams.items() if target_streams.get(uri) != stream]
         if registrations:
-            progress(f"Registering destination streams ({len(registrations):,})...")
+            progress(f"Registering destination streams ({changed_streams:,})...")
             target.register_streams(registrations)
         verified = skipped = 0
         for stream, actual, valueless in run(enumerate(legacy_streams.items(), start=1), copy_stream):

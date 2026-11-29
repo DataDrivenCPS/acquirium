@@ -33,6 +33,8 @@ def test_migration_merges_with_live_readings_and_refuses_conflicts(tmp_path, mon
         "rows": [
             [uri, "gateway", "temperature", "urn:example:temperature", "numeric",
              "http://qudt.org/vocab/unit/DEG_C", "http://qudt.org/vocab/quantitykind/Temperature"],
+            [uri, "gateway", "temperature", "urn:example:secondary-temperature", "numeric",
+             "http://qudt.org/vocab/unit/DEG_F", "http://qudt.org/vocab/quantitykind/Temperature"],
             [unused, "gateway", "unused", None, "numeric", None, None],
             [later_uri, "gateway", "zz-later", None, None, None, None],
             [str(compute_stream_uri("derived:test", "mean")), "derived:test", "mean", None, "numeric", None, None],
@@ -190,6 +192,17 @@ def test_migration_merges_with_live_readings_and_refuses_conflicts(tmp_path, mon
         assert wave.dataframe(value_mode="text").rows() == faults + live_text
         assert later.dataframe().rows() == [(at, 30.0)]
         assert client.stream("live", "other").dataframe().rows() == [(at, 100.0)]
+        # Add both property links while counting and copying one physical stream.
+        points = client.client.sparql_query(f"""
+            SELECT ?point ?unit WHERE {{
+                ?point <https://brickschema.org/schema/Brick/ref#hasExternalReference> <{uri}> ;
+                       <http://qudt.org/schema/qudt/hasUnit> ?unit .
+            }}
+            """, wait_for_fresh=True)
+        assert sorted(map(tuple, points["rows"])) == [
+            ("urn:example:secondary-temperature", "http://qudt.org/vocab/unit/DEG_F"),
+            ("urn:example:temperature", "http://qudt.org/vocab/unit/DEG_C"),
+        ]
         assert client.client.sparql_query(
             f"SELECT ?name WHERE {{ <{unused}> <urn:acquirium#refName> ?name }}",
             wait_for_fresh=True,
