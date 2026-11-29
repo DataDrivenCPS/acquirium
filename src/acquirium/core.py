@@ -281,12 +281,15 @@ class Core:
                 if not self._submitting:
                     self._state.notify_all()
 
-    def activate(self, request_id: str, plan):
+    def activate(self, request_id: str, plan, *, modules=()):
+        if modules:
+            return self._submit(lambda: self.engine.activate_modules(request_id, plan, modules))
         return self._submit(lambda: self.engine.activate(request_id, plan))
 
-    def publish_catalog(self, request_id: str, revision: str, plan=None):
+    def publish_catalog(self, request_id: str, revision: str, plan=None, *, modules=()):
         """Admit a durable semantic revision with the optional plan it prepared."""
-        return self._submit(lambda: self.engine.publish_catalog(request_id, revision, plan))
+        options = {"modules": modules} if modules else {}
+        return self._submit(lambda: self.engine.publish_catalog(request_id, revision, plan, **options))
 
     def write_group(self, source: str, request_id: str, rows):
         """Admit an already-normalized Arrow recording as one inbox request."""

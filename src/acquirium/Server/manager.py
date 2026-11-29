@@ -15,6 +15,7 @@ from rdflib import Graph, Literal, RDF, URIRef
 from rdflib.namespace import NamespaceManager
 from acquirium.Storage.graph_store import OxigraphGraphStore
 import sys
+from escapement import Engine
 
 from acquirium.core import Core, IngestResult
 from acquirium.apps import MODULE_DIRECTORY, Apps, output_value_kind
@@ -172,7 +173,8 @@ class Manager:
                     epoch_requests=epoch_requests,
                     max_pending=max_pending_requests,
                     history_epochs=history_epochs,
-                    module_paths=[*sys.path, str(artifacts.resolve())],
+                    module_paths=(sys.path if hasattr(Engine, "activate_modules")
+                                  else [*sys.path, str(artifacts.resolve())]),
                 )
                 if hasattr(self.core.engine, "publish_catalog"):
                     self._catalogs = StreamCatalogs(base)

@@ -486,8 +486,8 @@ def _plan_id(plan):
     return f"acquirium:{_digest(plan)}"
 
 
-# Activation saves each Python module here by content hash, and the engine's
-# workers import them from it.
+# Keep original source bytes available when compiling a later declaration.
+# The released engine also discovers generated modules here.
 MODULE_DIRECTORY = "app-functions"
 
 
@@ -987,13 +987,23 @@ class Apps:
         changed = plan != self.state["plan"]
         catalog_revision = self.catalog(plan) if self.catalog is not None else None
         if changed or catalog_revision != self._catalog_revision:
+            supplied = []
+            direct = hasattr(type(self.core.engine), "activate_modules")
             for prefix, code in modules:
-                self._artifact(code, prefix=prefix)
+                if prefix and direct:
+                    digest = sha256(code).hexdigest()
+                    name = f"{prefix}{digest}"
+                    file = str((self.directory / MODULE_DIRECTORY / f"{name}.py").absolute())
+                    supplied.append((name, digest, file, False, code))
+                else:
+                    self._artifact(code, prefix=prefix)
+            options = {"modules": supplied} if supplied else {}
             self._published = (*self._published[:2], True)
             try:
                 receipt = (
-                    self.core.activate(uuid4().hex, plan) if catalog_revision is None
-                    else self.core.publish_catalog(uuid4().hex, catalog_revision, plan if changed else None)
+                    self.core.activate(uuid4().hex, plan, **options) if catalog_revision is None
+                    else self.core.publish_catalog(uuid4().hex, catalog_revision, plan if changed else None,
+                                                   **options)
                 )
                 self._pending = receipt, revision
             except BaseException:
