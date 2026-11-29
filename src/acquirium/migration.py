@@ -3,6 +3,13 @@
 Migration checks all registrations and populated streams before submitting
 writes. The later copy and verification passes can use the preflight's gap
 ranges to avoid rereading history that already matches.
+
+Every step can be repeated. The survey and preflight only read, stream
+registration checks what the destination already holds, and copies write
+only readings the destination lacks. ``retries`` repeats a step that lost
+its connection or met a server that may recover, so one dropped request
+does not end a long run. A repeated copy compares its stream again first,
+because the failed attempt may have published some of its readings.
 """
 
 from collections.abc import Callable, Collection, Iterable, Iterator
@@ -12,10 +19,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from itertools import islice
 from threading import Lock, local
-from time import monotonic
+from time import monotonic, sleep
 
 import polars as pl
-from requests import HTTPError
+from requests import ConnectionError as RequestConnectionError, HTTPError, Timeout
+from requests.exceptions import ChunkedEncodingError
+from urllib3.exceptions import HTTPError as TransportError
 
 from acquirium.Client.client import AcquiriumClient
 from acquirium.Storage.graph_registry import DERIVED_SOURCE_PREFIX
@@ -45,10 +54,49 @@ ORDER BY ?uri
 _VALUE_MODES = ("numeric", "text")
 _MAX_WINDOWS = 8
 _UTC_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+# Answers from a proxy or from a server that is restarting or full. The
+# client already resends 503s for writes; reads and checks surface them here.
+_TRANSIENT_STATUS = frozenset({502, 503, 504})
+# The first retry waits this long, doubling up to the cap.
+_RETRY_DELAY_S = 1.0
+_MAX_RETRY_DELAY_S = 30.0
 
 
 def _quiet(_message: str) -> None:
     pass
+
+
+def _transient(error: BaseException) -> bool:
+    """Whether a later attempt might succeed where ``error`` failed.
+
+    Lost connections, timeouts, and 502/503/504 answers qualify. Conflicts,
+    changed counts, and other ``ValueError`` or ``RuntimeError`` failures
+    describe the data, so repeating the step would only repeat them.
+    Arrow reads consume the response body directly, so a connection that
+    drops mid-stream raises urllib3's error rather than one from requests.
+    """
+    if isinstance(error, HTTPError):
+        return error.response is not None and error.response.status_code in _TRANSIENT_STATUS
+    return isinstance(error, (
+        RequestConnectionError, Timeout, ChunkedEncodingError, TransportError, ConnectionError, TimeoutError,
+    ))
+
+
+def _retrying(call: Callable[[], object], *, retries: int, label: str, log: Callable[[str], None]):
+    """Return ``call()``, repeating it up to ``retries`` times after transient errors.
+
+    The last error, and any error that is not transient, propagates.
+    ``call`` must be safe to repeat after it fails partway.
+    """
+    for attempt in range(retries + 1):
+        try:
+            return call()
+        except Exception as error:
+            if attempt == retries or not _transient(error):
+                raise
+            delay = min(_MAX_RETRY_DELAY_S, _RETRY_DELAY_S * 2**attempt)
+            log(f"{label} failed: {error}. Retrying in {delay:g}s ({attempt + 1}/{retries})")
+            sleep(delay)
 
 
 @contextmanager
@@ -481,6 +529,7 @@ def migrate_readings(
     report: Callable[[str], None],
     progress: Callable[[str], None] = _quiet,
     workers: int = 1,
+    retries: int = 0,
 ) -> None:
     """Plan or copy missing raw readings using the server APIs.
 
@@ -488,45 +537,57 @@ def migrate_readings(
     readings and verifies imported readings against the source. Keep
     ingestion paused on both servers so their readings stay stable across
     passes. ``workers`` limits the number of streams processed at once.
-    The callbacks receive summary lines and optional live progress.
+    ``retries`` is how many times to repeat the server checks or one
+    stream's step after a transient error; other streams continue while
+    one waits. The callbacks receive summary lines and optional live progress.
     """
     if workers < 1:
         raise ValueError("Migration workers must be at least 1")
+    if retries < 0:
+        raise ValueError("Migration retries must be at least 0")
     if source.address == target.address:
         raise ValueError("Source and destination must be different servers")
 
     started = monotonic()
-    progress("Checking source and destination servers...")
-    source.health()
-    try:
-        source_status = source.engine_status()
-    except HTTPError as error:
-        if error.response is None or error.response.status_code != 404:
-            raise
-    else:
-        # An older Escapement server can export its published readings over HTTP.
-        if source_status["accepted"] != source_status["applied"] or source_status["fault"]:
-            raise ValueError("The source has pending or failed writes. Wait for it to drain before migrating")
 
-    try:
-        status = target.engine_status()
-    except HTTPError as error:
-        if error.response is None or error.response.status_code != 404:
-            raise
-        raise ValueError("The destination must be a running Escapement server") from error
-    if status["accepted"] != status["applied"] or status["fault"]:
-        raise ValueError("The destination has pending or failed writes. Wait for it to drain before migrating")
-    if target.list_apps()["apps"]:
-        raise ValueError("Start with a destination that has no deployed apps")
+    def survey():
+        """Check both servers, then read registrations and counts. Nothing here writes."""
+        progress("Checking source and destination servers...")
+        source.health()
+        try:
+            source_status = source.engine_status()
+        except HTTPError as error:
+            if error.response is None or error.response.status_code != 404:
+                raise
+        else:
+            # An older Escapement server can export its published readings over HTTP.
+            if source_status["accepted"] != source_status["applied"] or source_status["fault"]:
+                raise ValueError("The source has pending or failed writes. Wait for it to drain before migrating")
 
-    progress("Reading stream registrations and row counts...")
-    legacy_streams = _catalog(source, legacy=True)
-    target_streams = _catalog(target, only=legacy_streams.keys())
-    # Counts must describe the same physical streams as the typed export.
-    source_info = source.timeseries_info_batch(list(legacy_streams), view="stored") if legacy_streams else {}
-    if legacy_streams.keys() - source_info.keys():
-        raise ValueError("The legacy server did not report counts for all registered streams")
-    populated = target.timeseries_exists_batch(list(target_streams), view="stored") if target_streams else set()
+        try:
+            status = target.engine_status()
+        except HTTPError as error:
+            if error.response is None or error.response.status_code != 404:
+                raise
+            raise ValueError("The destination must be a running Escapement server") from error
+        if status["accepted"] != status["applied"] or status["fault"]:
+            raise ValueError("The destination has pending or failed writes. Wait for it to drain before migrating")
+        if target.list_apps()["apps"]:
+            raise ValueError("Start with a destination that has no deployed apps")
+
+        progress("Reading stream registrations and row counts...")
+        legacy_streams = _catalog(source, legacy=True)
+        target_streams = _catalog(target, only=legacy_streams.keys())
+        # Counts must describe the same physical streams as the typed export.
+        source_info = source.timeseries_info_batch(list(legacy_streams), view="stored") if legacy_streams else {}
+        if legacy_streams.keys() - source_info.keys():
+            raise ValueError("The legacy server did not report counts for all registered streams")
+        populated = target.timeseries_exists_batch(list(target_streams), view="stored") if target_streams else set()
+        return legacy_streams, target_streams, source_info, populated
+
+    legacy_streams, target_streams, source_info, populated = _retrying(
+        survey, retries=retries, label="Checking servers", log=progress,
+    )
 
     output_lock = Lock()
 
@@ -534,22 +595,42 @@ def migrate_readings(
         with output_lock:
             progress(message)
 
+    def retry(label: str, call: Callable[[], object]):
+        return _retrying(call, retries=retries, label=label, log=notify)
+
     def inspect_stream(source_client, target_client, item):
         index, uri = item
         registration = legacy_streams[uri]
         stream = f"{registration.source_id}/{registration.stream_name}"
         label = f"Preflight ({index}/{len(populated)}) {stream}"
-        with _progress(notify, label) as update:
-            return uri, _inspect(source_client, target_client, uri, update)
+
+        def inspect():
+            with _progress(notify, label) as update:
+                return _inspect(source_client, target_client, uri, update)
+        return uri, retry(label, inspect)
 
     def copy_stream(source_client, target_client, item):
         index, (uri, registration) = item
         stream = f"{registration.source_id}/{registration.stream_name}"
         label = f"({index}/{len(legacy_streams)}) {stream}"
-        actual, valueless = _copy_stream(
-            source_client, target_client, uri, registration,
-            inspected.get(uri), source_info[uri].row_count, label, notify,
-        )
+        checked = inspected.get(uri)
+        attempts = 0
+
+        def copy():
+            nonlocal attempts, checked
+            attempts += 1
+            if attempts > 1:
+                # The failed attempt may have published some readings, so
+                # plan from the destination as it is now, as preflight did.
+                checked = None
+                if uri in target_client.timeseries_exists_batch([uri], view="stored"):
+                    with _progress(notify, f"Rechecking {label}") as update:
+                        checked = _inspect(source_client, target_client, uri, update)
+            return _copy_stream(
+                source_client, target_client, uri, registration,
+                checked, source_info[uri].row_count, label, notify,
+            )
+        actual, valueless = retry(f"Copying {label}", copy)
         return stream, actual, valueless
 
     with _stream_pool(source, target, min(workers, len(legacy_streams) or 1)) as run:
@@ -559,7 +640,7 @@ def migrate_readings(
                    if registration.value_kind is None and source_info[uri].row_count)
 
         def probe_kind(source_client, _target_client, uri):
-            return uri, _infer_numeric_kind(source_client, uri)
+            return uri, retry(f"Reading the value kind of {uri}", lambda: _infer_numeric_kind(source_client, uri))
 
         for uri, numeric in run(untyped, probe_kind):
             if numeric:
@@ -588,7 +669,8 @@ def migrate_readings(
         # Register even empty streams before workers start writing readings.
         if registrations:
             progress(f"Registering destination streams ({changed_streams:,})...")
-            target.register_streams(registrations)
+            # Registration checks the metadata already present, so resending it is safe.
+            retry("Registering destination streams", lambda: target.register_streams(registrations))
         verified = skipped = 0
         for stream, actual, valueless in run(enumerate(legacy_streams.items(), start=1), copy_stream):
             verified += actual

@@ -66,7 +66,14 @@ acquirium migrate --from legacy.toml --to escapement.toml
 Use `--workers 4` to process up to four streams at once. The default is one
 worker. The command completes all stream comparisons in preflight before
 registering streams or writing readings. It then copies and verifies
-independent streams concurrently. If a copy fails, active streams can
+independent streams concurrently. After a lost connection, a timeout, or a
+502, 503, or 504 answer, the command waits and repeats the failed step: the
+server checks, one stream's preflight or copy, or the stream registration.
+A repeated copy compares that stream again first, so it writes only what
+the failed attempt did not publish. Waits start at one second and double up
+to 30 seconds. `--retries N` sets the number of repeats per step, three by
+default; `--retries 0` stops at the first error. Conflicts and changed
+counts are never retried. If a copy still fails, active streams can
 finish before the command exits. Rerunning the migration checks what was
 published and fills any remaining gaps. Each worker opens its own HTTP
 sessions, so higher worker counts increase concurrent load on both servers.

@@ -240,3 +240,73 @@ def test_migration_merges_with_live_readings_and_refuses_conflicts(tmp_path, mon
         assert wave.dataframe(value_mode="text").rows() == faults[1:] + live_text
     finally:
         aq.shutdown()
+
+
+@pytest.mark.usefixtures("separate_server")
+def test_migration_retries_transient_failures_and_rechecks_partial_copies(tmp_path, monkeypatch):
+    legacy = create_autospec(AcquiriumClient, instance=True)
+    legacy.address = "http://legacy:8000"
+    missing = Response()
+    missing.status_code = 404
+    unavailable = Response()
+    unavailable.status_code = 503
+    # The first health check finds the legacy server restarting.
+    legacy.health.side_effect = [HTTPError(response=unavailable), None]
+    legacy.engine_status.side_effect = HTTPError(response=missing)
+    uri = str(compute_stream_uri("gateway", "temperature"))
+    legacy.sparql_query.return_value = {
+        "columns": ["uri", "source_id", "stream_name", "property_uri", "value_kind", "unit", "quantity_kind"],
+        "rows": [[uri, "gateway", "temperature", None, "numeric", None, None]],
+    }
+    legacy.timeseries_info_batch.return_value = {uri: TimeseriesInfo(row_count=3)}
+    at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    rows = [(at + timedelta(seconds=index), float(index)) for index in range(3)]
+
+    def legacy_batches(stream_uri, *, value_mode, view, start=None, end=None):
+        frame = pl.DataFrame(rows if value_mode == "numeric" else [], schema=["ts", "value"], orient="row")
+        yield from frame.iter_slices(1)
+
+    legacy.timeseries_batches.side_effect = legacy_batches
+    monkeypatch.setattr(migration, "MAX_REQUEST_ROWS", 1)
+    monkeypatch.setattr(migration, "_RETRY_DELAY_S", 0)
+
+    client = aq.init(data_dir=tmp_path, exact_only=True, timeout=60)
+    try:
+        insert = client.client.insert_timeseries_arrow
+        calls = []
+
+        def dropped_once(source_id, table, *, stored):
+            """Publish the first reading, then lose the connection once."""
+            calls.append(table["ts"].to_pylist())
+            if len(calls) == 2:
+                raise ConnectionError("connection reset")
+            return insert(source_id, table, stored=stored)
+
+        monkeypatch.setattr(client.client, "insert_timeseries_arrow", dropped_once)
+        report, progress = [], []
+        migrate_readings(legacy, client.client, dry_run=False, report=report.append,
+                         progress=progress.append, retries=1)
+        assert report[-1] == "Verified 3 readings in 1 destination streams."
+        assert client.stream("gateway", "temperature").dataframe().rows() == rows
+        # The repeated copy skips the reading the failed attempt published.
+        assert [len(call) for call in calls] == [1, 1, 1, 1]
+        assert calls[2] == calls[1]
+        assert any(line.startswith("Checking servers failed") for line in progress)
+        assert any(line.startswith("Copying (1/1) gateway/temperature failed: connection reset")
+                   for line in progress)
+        assert any(line.startswith("Rechecking (1/1) gateway/temperature") for line in progress)
+
+        # A data error fails at once, and so does a transient error once retries run out.
+        legacy.health.side_effect = None
+        monkeypatch.setattr(client.client, "insert_timeseries_arrow", insert)
+        rows[0] = (rows[0][0], 10.0)
+        with pytest.raises(ValueError, match="Destination readings differ"):
+            migrate_readings(legacy, client.client, dry_run=False, report=report.append, retries=3)
+        assert legacy.timeseries_info_batch.call_count == 2
+        legacy.health.side_effect = HTTPError(response=unavailable)
+        legacy.health.reset_mock()
+        with pytest.raises(HTTPError):
+            migrate_readings(legacy, client.client, dry_run=False, report=report.append, retries=2)
+        assert legacy.health.call_count == 3
+    finally:
+        aq.shutdown()
