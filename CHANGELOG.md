@@ -147,6 +147,9 @@ change in any release.
   still UTC. Other forms that were inferred before, such as `2026/01/01` or
   `01/02/2026`, are rejected. The client converts timestamps to nanoseconds
   before sending, so an invalid one fails the call before any request.
+- Escapement enforces `history_epochs` and the shutdown drain timeout itself,
+  and filters reads by value kind before their row limit. Retention advances
+  as epochs publish, so history a closed read held is freed by the next write.
 - Acquirium requires Escapement 0.2.0 and uses its catalog publication,
   snapshot pinning, module attachment, and grouped writes. The engine
   requires [layout 6 storage](docs/reference/server/storage-migrations.md).

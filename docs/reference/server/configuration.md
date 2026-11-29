@@ -35,7 +35,7 @@ max_pending_requests = 100000
 | `engine_workers` | 2 | Python workers available to synchronous app calculations |
 | `epoch_requests` | 128 | Maximum accepted requests processed per epoch |
 | `max_pending_requests` | 100000 | Maximum accepted requests awaiting publication. A full queue returns HTTP 503 for new requests |
-| `history_epochs` | unlimited | Optional number of recent epochs to retain. Older snapshots and feed cursors can expire, including epochs referenced by experiments |
+| `history_epochs` | unlimited | Optional number of recent epochs to retain. Escapement prunes as each epoch publishes, never past a pinned snapshot or an unfinished read. Older snapshots and feed cursors can expire, including epochs referenced by experiments |
 | `drain_timeout` | 10 | Seconds shutdown waits for pending writes to publish; what's left is processed at the next start |
 | `graph_path` | `data_dir/.oxigraph` | Embedded RDF storage |
 | `exact_only` | false | Resolve exact ontology surfaces without downloading an embedding model |

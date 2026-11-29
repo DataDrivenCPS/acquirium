@@ -14,7 +14,7 @@ import pyarrow as pa
 from acquirium.Client.explore.core import Query
 from acquirium.Client.streams import Stream
 from acquirium.app_spec import duration_ns, is_simple_name
-from acquirium.core import read_stream, time_ns
+from acquirium.core import time_ns
 
 State = TypeVar("State")
 Timestamp = datetime | int | str
@@ -68,14 +68,14 @@ class InputSnapshot:
 
     def _read_streams(self, streams: tuple[str, ...], start: int | None,
                       end: int | None) -> pl.DataFrame:
-        frames = []
-        for stream in streams:
-            # A graph binding can exist before its first reading.
-            batches = list(read_stream(self._snapshot, stream, start=start, end=end))
-            if batches:
-                frames.append(pl.from_arrow(pa.Table.from_batches(batches)).select(
-                    pl.lit(stream).alias("stream_uri"), "time", pl.col("number").alias("value"), "text",
-                ))
+        # One read per stream keeps the rows in binding order. A stream with
+        # no readings yet, such as a new graph binding, reads as empty.
+        frames = [
+            pl.from_arrow(
+                pa.RecordBatchReader.from_stream(self._snapshot.read([stream], start=start, end=end)).read_all()
+            ).select(pl.lit(stream).alias("stream_uri"), "time", pl.col("number").alias("value"), "text")
+            for stream in streams
+        ]
         return pl.concat(frames) if frames else pl.DataFrame(schema=_STREAM_SCHEMA)
 
 

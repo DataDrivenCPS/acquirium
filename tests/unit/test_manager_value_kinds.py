@@ -43,7 +43,11 @@ def test_arrow_batches_pin_the_epoch_before_iteration_until_close(tmp_path, monk
             assert manager.core.engine.status()["retention"] == original
             assert next(batches).column("value").to_pylist() == [1.0]
 
-        # Closing an unfinished response releases the retention lease.
+        # Closing an unfinished response releases the retention lease. The
+        # engine prunes as epochs publish, so the next write frees that history.
+        manager.core.wait(manager.insert_timeseries(
+            source_id=source, stream_name=name, rows=[(2_000, 4)],
+        ).receipt)
         deadline = time.monotonic() + 5
         while manager.core.engine.status()["retention"] < latest:
             assert time.monotonic() < deadline

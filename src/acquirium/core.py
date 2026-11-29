@@ -8,14 +8,11 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import logging
 from pathlib import Path
-from threading import Condition, Event, Thread
 
 import polars as pl
 import pyarrow as pa
-import pyarrow.compute as pc
-from escapement import Closed, Engine, EscapementError, NotFound, Receipt, Refused
+from escapement import Engine, NotFound, Receipt, Refused
 
 from acquirium.internals.models import MAX_REQUEST_ROWS
 from acquirium.Storage.values import split_values
@@ -30,7 +27,6 @@ SCHEMA = pa.schema(
 # Text and coalesced reads return the value column as strings.
 TEXT_SCHEMA = SCHEMA.set(1, pa.field("value", pa.string()))
 END_OF_EPOCH = 2**64 - 1
-logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -44,19 +40,17 @@ def schema(mode: str) -> pa.Schema:
 
 
 def _selected(times, values, texts, mode: str, stream: str) -> pa.RecordBatch:
-    """The readings a read in ``mode`` returns, from an Escapement batch:
-    numbers only, text only, or every reading as text ("coalesce")."""
+    """Reshape an Escapement batch into a read in ``mode``. The engine has
+    already kept only numbers or only text (see ``_VALUES``); "coalesce"
+    returns every reading as text."""
     if mode == "coalesce":
         # Python's str() keeps numbers as they read elsewhere ("20.0", not "20").
         values = pa.array(
             [str(n) if s is None else s for n, s in zip(values.to_pylist(), texts.to_pylist())],
             type=pa.string(),
         )
-    else:
-        if mode == "text":
-            values = texts
-        keep = pc.is_valid(values)
-        times, values = pc.filter(times, keep), pc.filter(values, keep)
+    elif mode == "text":
+        values = texts
     return pa.RecordBatch.from_arrays(
         [
             times.cast(SCHEMA.field("ts").type),
@@ -146,21 +140,6 @@ def times_ns(values) -> list[int | None]:
     return result
 
 
-def read_stream(snapshot, stream: str, **options):
-    """Yield one stream's Arrow record batches from ``snapshot``.
-
-    ``options`` pass through to ``Snapshot.read``. Escapement raises
-    ``NotFound`` for a stream that has never been written, which readers
-    here treat as a stream with no readings yet.
-    """
-    try:
-        data = snapshot.read([stream], **options)
-    except NotFound:
-        return
-    with pa.RecordBatchReader.from_stream(data) as reader:
-        yield from reader
-
-
 def latest_per_key(rows: pl.DataFrame) -> pl.DataFrame:
     """Keep the last row at each ``stream_uri`` and ``ts``, sorted by that key.
 
@@ -170,13 +149,9 @@ def latest_per_key(rows: pl.DataFrame) -> pl.DataFrame:
     return rows.unique(subset=["stream_uri", "ts"], keep="last").sort(["stream_uri", "ts"])
 
 
-def _stop(stop, drain, failure):
-    try:
-        stop(drain=drain)
-    except BaseException as error:
-        failure.append(error)
-    finally:
-        del stop  # The error's traceback must not keep the owner alive.
+# The Escapement value filter behind each read mode. A coalesced read keeps
+# both kinds and stringifies the numbers in ``_selected``.
+_VALUES = {"numeric": "number", "text": "text", "coalesce": None}
 
 
 def _read_range(start, end, limit, order, batch_size, mode):
@@ -209,37 +184,9 @@ class Core:
     """Acquirium's Arrow transport for Escapement."""
 
     def __init__(self, path: str | Path, *, history_epochs: int | None = None, **settings):
-        if history_epochs is not None and (type(history_epochs) is not int or history_epochs < 1):
-            raise ValueError("history_epochs must be a positive integer")
-        self.engine = Engine.open(path, **settings)
-        self._stopping = None
-        self._stop_failure = []
-        self.pending_at_close = 0
-        # Orders submissions against close. Submissions do not exclude each
-        # other: Escapement admits concurrent ones in one transaction.
-        self._state = Condition()
-        self._submitting = 0
-        self._closing = False
-        self._retention_stop = Event()
-        self._retention_thread = None
-        if history_epochs is not None:
-            self._retention_thread = Thread(
-                target=self._prune_history, args=(history_epochs,), name="escapement-retention", daemon=True,
-            )
-            self._retention_thread.start()
-
-    def _prune_history(self, history_epochs):
-        """Advance retention while preserving the oldest pinned snapshot."""
-        while not self._retention_stop.wait(1):
-            try:
-                status = self.engine.status()
-                before = status["published"] - history_epochs + 1
-                if before > status["retention"]:
-                    self.engine.prune(before)
-            except Closed:
-                return
-            except EscapementError:
-                logger.exception("could not advance Escapement retention")
+        # Escapement prunes to the last ``history_epochs`` published epochs
+        # after each publication, never past a pinned snapshot or open read.
+        self.engine = Engine.open(path, history_epochs=history_epochs, **settings)
 
     @contextmanager
     def pinned_snapshot(self, epoch=None):
@@ -311,44 +258,29 @@ class Core:
             pl.col("stream_uri").alias("stream"), pl.col("ts").alias("time"), "number", "text"
         ).to_arrow()
         deletes = [(stream, None, None) for stream in replace]
-        receipt = self._submit(lambda: self.engine.write(
+        receipt = self.engine.write(
             source, request_id, payload, deletes=deletes, catalog_revision=catalog_revision,
-        ))
+        )
         return IngestResult(receipt, count)
-
-    def _submit(self, submit):
-        """Keep close from overtaking a running submission."""
-        with self._state:
-            if self._closing:
-                raise Closed("engine is closed")
-            self._submitting += 1
-        try:
-            return submit()
-        finally:
-            with self._state:
-                self._submitting -= 1
-                if not self._submitting:
-                    self._state.notify_all()
 
     def activate(self, request_id: str, plan, *, modules=()):
         """Admit activation of a complete plan and any supplied modules."""
-        return self._submit(lambda: self.engine.activate_modules(request_id, plan, modules))
+        return self.engine.activate_modules(request_id, plan, modules)
 
     def publish_catalog(self, request_id: str, revision: str, plan=None, *, modules=()):
         """Admit a durable semantic revision with the optional plan it prepared."""
-        return self._submit(lambda: self.engine.publish_catalog(request_id, revision, plan, modules=modules))
+        return self.engine.publish_catalog(request_id, revision, plan, modules=modules)
 
     def write_group(self, source: str, request_id: str, rows):
         """Admit an already-normalized Arrow recording as one inbox request."""
-        return self._submit(lambda: self.engine.write_group(source, request_id, rows))
-
+        return self.engine.write_group(source, request_id, rows)
 
     def clear(self, source: str, request_id: str, streams):
         """Delete every reading of ``streams`` in one request."""
         deletes = [(stream, None, None) for stream in sorted(set(streams))]
         if not deletes:
             raise ValueError("clear needs at least one stream")
-        return self._submit(lambda: self.engine.write(source, request_id, deletes=deletes))
+        return self.engine.write(source, request_id, deletes=deletes)
 
     def wait(self, receipt, timeout: float = 30):
         """Return the snapshot that publishes the accepted request."""
@@ -400,43 +332,18 @@ class Core:
         except NotFound as error:
             raise ValueError("epoch is not published") from error
 
-        newest = order == "desc"
-
-        def read(start, end, count):
-            return read_stream(snapshot, stream, start=start, end=end, limit=count, newest_first=newest)
-
-        def raw_batches():
-            # Try the indexed first/last readings for limited requests. If
-            # the public value mode filters some out, continue with one lazy
-            # range read over the rest of the same snapshot.
-            count, last = 0, None
-            for rows in read(lo, hi, limit):
-                yield rows
-                count += rows.num_rows
-                if rows.num_rows:
-                    last = rows["time"][-1].value
-            if limit is not None and count == limit and mode != "coalesce":
-                if newest:
-                    yield from read(lo, last, None)
-                elif last < 2**63 - 1:
-                    yield from read(last + 1, hi, None)
-
         def pages():
-            remaining = limit
+            # Escapement filters by value kind before the limit, so one read
+            # returns exactly the rows this mode selects.
+            data = snapshot.read([stream], start=lo, end=hi, limit=limit,
+                                 newest_first=order == "desc", values=_VALUES[mode])
             found = False
-            if remaining != 0:
-                for rows in raw_batches():
+            with pa.RecordBatchReader.from_stream(data) as reader:
+                for rows in reader:
                     batch = _selected(rows["time"], rows["number"], rows["text"], mode, stream)
-                    count = batch.num_rows
-                    if remaining is not None:
-                        count = min(count, remaining)
-                    for offset in range(0, count, batch_size):
+                    for offset in range(0, batch.num_rows, batch_size):
                         found = True
-                        yield batch.slice(offset, min(batch_size, count - offset))
-                    if remaining is not None:
-                        remaining -= count
-                        if remaining == 0:
-                            break
+                        yield batch.slice(offset, batch_size)
             if not found:
                 yield pa.RecordBatch.from_pylist([], schema=schema(mode))
 
@@ -503,31 +410,10 @@ class Core:
         }
 
     def close(self, *, drain=True, timeout: float | None = None) -> bool:
-        """Stop processing requests after any running submissions finish.
+        """Stop the engine, draining pending requests unless ``drain`` is false.
 
-        Return false if the shutdown thread is still running after waiting
-        for it. A subsequent call waits on that same shutdown.
+        Returns false if it is still stopping after ``timeout`` seconds; a
+        later call waits on that same stop. A submission racing the close is
+        either admitted and drained, or raises ``Closed``.
         """
-        with self._state:
-            self._closing = True
-            self._state.wait_for(lambda: not self._submitting)
-            if self._stopping is None:
-                self.pending_at_close = self.engine.status()["pending"]
-                self._stopping = Thread(
-                    target=_stop, args=(self._close, drain, self._stop_failure),
-                    name="escapement-epoch-stop", daemon=True,
-                )
-                self._stopping.start()
-            stopping = self._stopping
-        stopping.join(timeout)
-        if stopping.is_alive():
-            return False
-        if self._stop_failure:
-            raise self._stop_failure[0]
-        return True
-
-    def _close(self, *, drain):
-        self._retention_stop.set()
-        if self._retention_thread is not None:
-            self._retention_thread.join()
-        self.engine.close(drain=drain)
+        return self.engine.close(drain=drain, timeout=timeout)

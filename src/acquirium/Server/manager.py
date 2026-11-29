@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import uuid
 from contextlib import nullcontext
 from functools import partial, wraps
@@ -1178,12 +1179,20 @@ class Manager:
                 close()
             except Exception:
                 logger.exception("Manager.close: failed to close %s", label)
+        # An Escapement snapshot stays readable after the engine closes, and
+        # keeps the store's file ownership until it is freed. A snapshot can
+        # be reachable only from cyclic garbage, such as the frame of a
+        # finished request that an exception's traceback still references
+        # (rdflib's SPARQL update leaves one). Collect it now, so this process
+        # can open the same data directory again.
+        gc.collect()
         logger.debug("Manager.close: done")
 
     def _close_engine(self) -> None:
         if not self.core.close(timeout=self.drain_timeout):
+            # The engine is still stopping, and its status stays readable.
             logger.warning(
                 "Manager.close: Escapement did not drain within %ss; leaving %d "
                 "pending request(s) for the next start",
-                self.drain_timeout, self.core.pending_at_close,
+                self.drain_timeout, self.core.engine.status()["pending"],
             )

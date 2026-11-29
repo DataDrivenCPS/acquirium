@@ -543,7 +543,7 @@ def test_closing_reports_work_left_by_a_drain_timeout(caplog):
     manager.graph_store = SimpleNamespace(close=lambda: closed.append("graph"))
     manager.core = SimpleNamespace(
         close=lambda timeout: closed.append(("engine", timeout)) and False,
-        pending_at_close=3,
+        engine=SimpleNamespace(status=lambda: {"pending": 3}),
     )
     with caplog.at_level(logging.WARNING, logger="acquirium.manager"):
         manager.close()
