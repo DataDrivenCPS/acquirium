@@ -23,7 +23,7 @@ from typing import Any, Mapping, Sequence
 from typing import Literal as TypeLiteral
 
 from acquirium.app_spec import FixedBucket, Pointwise, PythonFunction, Rolling, duration, duration_ns
-from escapement import Receipt
+from escapement import EscapementError, Receipt
 from rdflib import Graph, Literal, RDF, RDFS, URIRef
 
 from acquirium import replacements
@@ -82,6 +82,8 @@ class Selection:
     # chain's final stage), "raw" (its original input), or "stored" (exactly
     # the stream selected). Unset means "current", or "stored" for outputs_of.
     view: str | None = None
+    # None identifies a saved selection that used the complete derived graph.
+    depends_on: tuple[str, ...] | None = ()
 
     @classmethod
     def from_stream(cls, stream, *, as_of=None, view=None):
@@ -108,20 +110,14 @@ class Selection:
         """
         if port not in app.outputs:
             raise ValueError(f"app {app.name!r} has no output port {port!r}")
-        query = f"""
-            SELECT * WHERE {{
-                ?point <{PRODUCED_BY}> {Literal(app.name).n3()} ;
-                       <{OUTPUT_PORT}> {Literal(port).n3()} ;
-                       <{OUTPUT_GROUP}> ?group ;
-                       <{HAS_EXTERNAL_REFERENCE}> ?stream .
-            }}"""
         return cls(
-            query,
+            _output_query(app.name, port),
             group=None if combine else "group",
             upstream=app.name,
             upstream_port=port,
             parameters=parameters,
             as_of=as_of,
+            depends_on=None,
         )
 
     @classmethod
@@ -135,6 +131,7 @@ class Selection:
         exclude_app: str | None = None,
         parameters: Mapping[str, Mapping[str, Any]] | None = None,
         view: str | None = None,
+        depends_on: Sequence[str] = (),
     ):
         """Freeze the query DSL as SPARQL; resolve its inputs again on graph edits.
 
@@ -145,6 +142,8 @@ class Selection:
         ``outputs_of``. ``view`` chooses the replacement stage each matched
         measurement binds; by default it is the chain's final stage, as for a
         normal read.
+        ``depends_on`` names the apps whose candidate output metadata the
+        selection can see in addition to the plant graph.
         """
         node = query.query_graph.resolve_alias(measurement)
         if node is None or node not in query.query_graph.data_nodes:
@@ -162,17 +161,38 @@ class Selection:
             exclude_app=exclude_app,
             parameters=parameters,
             view=view,
+            depends_on=tuple(depends_on) if not isinstance(depends_on, str) else depends_on,
         )
+
+
+def _output_query(app, port):
+    """The query serialized by outputs_of, retained for old declaration readers."""
+    return f"""
+            SELECT * WHERE {{
+                ?point <{PRODUCED_BY}> {Literal(app).n3()} ;
+                       <{OUTPUT_PORT}> {Literal(port).n3()} ;
+                       <{OUTPUT_GROUP}> ?group ;
+                       <{HAS_EXTERNAL_REFERENCE}> ?stream .
+            }}"""
+
+
+def _direct_output(selection):
+    """Distinguish saved outputs_of links from custom queries with upstream hints."""
+    return selection.upstream is not None and selection.query == _output_query(
+        selection.upstream, selection.upstream_port,
+    )
 
 
 def _selection_dict(selection):
     # Omitted when unset, so declarations saved before as-of inputs keep their form.
     data = asdict(selection)
-    for key in ("as_of", "view"):
+    for key in ("as_of", "view", "depends_on"):
         if data[key] is None:
             del data[key]
     if "as_of" in data:
         data["as_of"] = duration_ns(data["as_of"], "as_of")
+    if "depends_on" in data:
+        data["depends_on"] = sorted(set(data["depends_on"]))
     return data
 
 
@@ -273,6 +293,12 @@ class App:
                 raise ValueError(f"output {port!r} must be an Output or a ReplacementOutput")
         ages = {}
         for name, selection in items:
+            dependencies = selection.depends_on
+            if dependencies is not None and (
+                not isinstance(dependencies, (tuple, list))
+                or any(not isinstance(app, str) or not app for app in dependencies)
+            ):
+                raise ValueError("depends_on must be a sequence of app names")
             if selection.as_of is not None and duration_ns(selection.as_of, "as_of") <= 0:
                 raise ValueError("as_of must be a positive duration")
             if ages.setdefault(name, selection.as_of) != selection.as_of:
@@ -329,6 +355,9 @@ class App:
         for item in data["inputs"]:
             item = dict(item)
             name = item.pop("input")
+            item.setdefault("depends_on", None)
+            if isinstance(item["depends_on"], list):
+                item["depends_on"] = tuple(item["depends_on"])
             if item.get("as_of") is not None:
                 item["as_of"] = duration(item["as_of"])
             inputs.setdefault(name, []).append(Selection(**item))
@@ -529,6 +558,12 @@ class Apps:
         for name, declaration in declarations.items():
             for item in declaration["inputs"]:
                 upstream, port = item.get("upstream"), item.get("upstream_port")
+                for dependency in item.get("depends_on", ()):
+                    if dependency not in declarations:
+                        raise ValueError(
+                            f"app {name!r} input {item['input']!r} depends on undeployed app {dependency!r}"
+                        )
+                    dependencies[name].add(dependency)
                 if upstream is None:
                     continue
                 if port not in declarations.get(upstream, {}).get("outputs", {}):
@@ -545,6 +580,30 @@ class Apps:
         plan = {"templates": [], "instances": [], "bindings": []}
         bindings, matches, skipped = {}, {}, {}
         outputs = {name: {} for name in apps}
+        metadata = {}
+        instances_by_app = {name: [] for name in apps}
+
+        def candidate_sources(names):
+            """Build output RDF after the named predecessor instances exist."""
+            missing = set(names) - metadata.keys()
+            if missing:
+                ancestors = set(missing)
+                pending = list(missing)
+                while pending:
+                    earlier = dependencies[pending.pop()] - ancestors
+                    pending.extend(earlier)
+                    ancestors.update(earlier)
+                instances = [row for row in plan["instances"] if row["template"] in ancestors]
+                resolved = {}
+                if any(replacements.claimed_inputs(declarations[name]) for name in missing):
+                    streams = self._replacement_metadata(instances, bindings, declarations, graph)
+                    resolved, _ = replacements.resolve_claims(
+                        instances, bindings, declarations, streams, self._compatible_units,
+                    )
+                for name in missing:
+                    metadata[name] = self._output_graph(apps[name], instances_by_app[name], resolved)
+            return {_source_id(name): metadata[name] for name in names}
+
         # The selection behind each bound input, so a rebound input can
         # describe the stream it ends up reading.
         selected = {}
@@ -557,9 +616,8 @@ class Apps:
                     self._conversions(selection.target_unit) if selection.target_unit else None
                 )
                 matches[name].setdefault(role, 0)
-                if selection.upstream is None:
-                    result = graph.sparql_query(selection.query, wait_for_fresh=True)
-                else:
+                direct = _direct_output(selection)
+                if direct:
                     # Match the context of the original outputs_of SPARQL so a
                     # recovered plan still sees the same bindings and parameters.
                     rows = []
@@ -568,6 +626,12 @@ class Apps:
                             stream = ports[selection.upstream_port]
                             rows.append((f"{stream}__point", group, stream))
                     result = {"columns": ("point", "group", "stream"), "rows": rows}
+                elif selection.depends_on is not None:
+                    result = graph.scoped_query(
+                        selection.query, candidate_sources(selection.depends_on),
+                    )
+                else:
+                    result = graph.sparql_query(selection.query, wait_for_fresh=True)
                 columns = result.get("columns", [])
                 if selection.stream not in columns or (
                     selection.group and selection.group not in columns
@@ -576,13 +640,19 @@ class Apps:
                         "selection must return its declared stream and group columns"
                     )
                 excluded = set()
-                if selection.exclude_app and selection.upstream is None:
-                    excluded = {
-                        str(subject)
-                        for subject in graph.data_graph(
-                            _source_id(selection.exclude_app)
-                        ).subjects(ACQUIRIUM_SOURCE_ID, None)
-                    }
+                if selection.exclude_app and not direct:
+                    if selection.depends_on is not None:
+                        excluded = {
+                            ref for ports in outputs.get(selection.exclude_app, {}).values()
+                            for ref in ports.values()
+                        }
+                    else:
+                        excluded = {
+                            str(subject)
+                            for subject in graph.data_graph(
+                                _source_id(selection.exclude_app)
+                            ).subjects(ACQUIRIUM_SOURCE_ID, None)
+                        }
                 for values in result.get("rows", []):
                     row = dict(zip(columns, values))
                     stream = row[selection.stream]
@@ -633,11 +703,13 @@ class Apps:
                     )
                 ports = {port: output_reference(name, group, port) for port in sorted(app.outputs)}
                 outputs[name][group] = ports
-                plan["instances"].append({
+                instance = {
                     "template": name, "key": group,
                     "outputs": ports,
                     "parameters": group_parameters, "annotations": None,
-                })
+                }
+                instances_by_app[name].append(instance)
+                plan["instances"].append(instance)
 
         plan["instances"].sort(key=lambda row: (row["template"], row["key"]))
         streams = {}
@@ -675,12 +747,9 @@ class Apps:
         for (name, role), view in views.items():
             if view != "stored":
                 matches[name][role] = bound[(name, role)]
-        metadata = {name: Graph() for name in declarations}
-        for instance in plan["instances"]:
-            name, group = instance["template"], instance["key"]
-            for port, spec in apps[name].outputs.items():
-                ref = instance["outputs"][port]
-                _output_metadata(metadata[name], name, group, port, ref, spec, resolved.get(ref))
+        metadata = {
+            name: self._output_graph(app, instances_by_app[name], resolved) for name, app in apps.items()
+        }
         report = {
             name: {
                 "matches": matches[name],
@@ -689,6 +758,16 @@ class Apps:
             for name in matches
         }
         return plan, metadata, report
+
+    @staticmethod
+    def _output_graph(app, instances, resolved):
+        """Project an app's candidate output points without changing the live graph."""
+        graph = Graph()
+        for instance in instances:
+            for port, spec in app.outputs.items():
+                ref = instance["outputs"][port]
+                _output_metadata(graph, app.name, instance["key"], port, ref, spec, resolved.get(ref))
+        return graph
 
     def _compatible_units(self, before, after):
         """Whether a replacement may express its input's values in another unit."""
@@ -807,14 +886,18 @@ class Apps:
         }
         with self.graph.selection_snapshot(sources | exclusions) as view:
             view.stage({source: Graph() for source in sources - desired})
-            # Output metadata can change other apps' input selections. Repeat
-            # against the staged graph until those selections settle.
-            for _ in range(8):
-                plan, metadata, report = self._compile(declarations, apps, view)
-                if not view.stage({_source_id(name): graph for name, graph in metadata.items()}):
-                    break
+            legacy = any(selection.depends_on is None and not _direct_output(selection)
+                         for app in apps.values() for _, selection in app.input_items())
+            if legacy:
+                # Saved unscoped SPARQL can find outputs with no declared link.
+                for _ in range(8):
+                    plan, metadata, report = self._compile(declarations, apps, view)
+                    if not view.stage({_source_id(name): graph for name, graph in metadata.items()}):
+                        break
+                else:
+                    raise ValueError("derived semantic selections did not stabilize")
             else:
-                raise ValueError("derived semantic selections did not stabilize")
+                plan, metadata, report = self._compile(declarations, apps, view)
 
         old = {row["id"]: row for row in (self.state["plan"] or {}).get("templates", [])}
         modules = []
@@ -987,15 +1070,17 @@ class Apps:
             self._install(declarations)
             return {"name": name, "status": "removed", "active_plan": _plan_id(self.state["plan"])}
 
-    def preview(self, app):
+    def preview(self, app, *, compare_dependencies=False):
+        """Preview an activation and optionally compare plant-only legacy bindings."""
         with self.lock:
             definition = _definition(app)
             name = definition["name"]
-            plan, _, _ = self._candidate({**self.state["apps"], name: definition})
+            declarations = {**self.state["apps"], name: definition}
+            plan, _, _ = self._candidate(declarations)
             preview = self.core.engine.preview(plan)
             template = next(t for t in plan["templates"] if t["id"] == name)
             report = template["annotations"]["report"]
-            return {
+            result = {
                 "name": name, "dry_run": True, "plan": _plan_id(plan),
                 "active_plan": _plan_id(self.state["plan"]), "epoch": preview["base"],
                 "freshness": template["definition"]["freshness"],
@@ -1006,6 +1091,38 @@ class Apps:
                     for (template, key), counts in preview["instances"].items()
                 ],
             }
+            if compare_dependencies:
+                result["dependency_comparison"] = self._compare_dependencies(declarations, plan)
+            return result
+
+    def _compare_dependencies(self, declarations, legacy_plan):
+        """Report changes if unscoped selections used the plant graph."""
+        proposed = {}
+        for name, declaration in declarations.items():
+            inputs = []
+            for item in declaration["inputs"]:
+                upstream, port = item.get("upstream"), item.get("upstream_port")
+                direct = upstream is not None and item["query"] == _output_query(upstream, port)
+                inputs.append(item if direct or "depends_on" in item else dict(item, depends_on=[]))
+            proposed[name] = dict(declaration, inputs=inputs)
+        try:
+            plan, _, _ = self._candidate(proposed)
+            self.core.engine.preview(plan)
+        except (ValueError, EscapementError) as error:
+            return {"error": str(error)}
+
+        def changes(before, after):
+            before, after = {_json(row) for row in before}, {_json(row) for row in after}
+            return {"added": list(map(json.loads, sorted(after - before))),
+                    "removed": list(map(json.loads, sorted(before - after)))}
+
+        return {
+            "groups": changes(
+                ({"app": row["template"], "group": row["key"]} for row in legacy_plan["instances"]),
+                ({"app": row["template"], "group": row["key"]} for row in plan["instances"]),
+            ),
+            "bindings": changes(legacy_plan["bindings"], plan["bindings"]),
+        }
 
     def inspect(self, name):
         return self._inspect([name])[0]

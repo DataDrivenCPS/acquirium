@@ -414,14 +414,19 @@ class Acquirium:
         streams = [new_names(stream) for stream in streams]
         self.client.register_streams(streams)
 
-    def deploy_app(self, declaration: App, *, dry_run: bool = False) -> dict[str, Any]:
+    def deploy_app(self, declaration: App, *, dry_run: bool = False,
+                   compare_dependencies: bool = False) -> dict[str, Any]:
         """Compile semantic inputs and activate a complete native plan.
 
         With ``dry_run=True`` nothing is published or activated; the result
         reports, per app, the operators the plan would add, rebuild or rebind
         and the groups and input rows that re-evaluates.
+        With ``compare_dependencies=True`` the preview also shows how the
+        candidate would change if saved unscoped selections used the plant graph.
         """
-        return self.client.deploy_app(declaration.to_dict(), dry_run=dry_run)
+        return self.client.deploy_app(
+            declaration.to_dict(), dry_run=dry_run, compare_dependencies=compare_dependencies,
+        )
 
     def wait(self, receipt, *, timeout=30):
         return self.client.wait(receipt, timeout=timeout)

@@ -117,6 +117,17 @@ def test_python_chain_repairs_history_and_recovers_without_source_files(tmp_path
         assert client.deploy_app(chained)["app"]["matches"] == {"celsius": 0}
 
         assert client.deploy_app(declaration)["app"]["status"] == "active"
+        preview = client.deploy_app(chained, dry_run=True, compare_dependencies=True)["app"]
+        comparison = preview["dependency_comparison"]
+        assert comparison["groups"] == {"added": [], "removed": [{"app": chained.name, "group": ref}]}
+        assert [row["stream"] for row in comparison["bindings"]["removed"]] == [output]
+
+        # Naming the predecessor keeps the binding while using its candidate graph.
+        chained = replace(chained, inputs={
+            "celsius": replace(chained.inputs["celsius"], depends_on=(declaration.name,))
+        })
+        assert client.deploy_app(chained, dry_run=True)["app"]["matches"] == {"celsius": 1}
+        assert client.deploy_app(chained)["app"]["matches"] == {"celsius": 1}
         original_epoch = write(68)
         assert read(output) == [20]
         assert read(chained_output) == [40]

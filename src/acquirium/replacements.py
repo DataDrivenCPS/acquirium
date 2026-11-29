@@ -68,6 +68,26 @@ def compile(plan, bindings, declarations, views, *, streams, rebind, previous_pl
         op["outputs"][port] for op in _instances(previous_plan)
         for port in annotation(op, "replaces")
     } - outputs
+    for instance in instances:
+        name = instance["template"]
+        for item in bindings[name, instance["key"]]:
+            if item["stream"] in removed and views[(name, item["role"])] == "stored":
+                raise ValueError(f"app {name!r} still uses removed output {item['stream']!r}; rebind its input")
+    resolved, sources = resolve_claims(instances, bindings, declarations, streams, compatible)
+    for instance in instances:
+        outputs = instance["outputs"]
+        claimed = {port: sources[ref][0] for port, ref in outputs.items() if ref in sources}
+        if claimed:
+            # Reads report the unit of the stage they resolve to.
+            units = {port: resolved[outputs[port]]["unit"] for port in claimed
+                     if resolved[outputs[port]]["unit"] is not None}
+            instance["annotations"] = {"replaces": claimed, **({"units": units} if units else {})}
+    _follow(plan, bindings, views, removed, rebind, {**streams, **resolved})
+    return resolved
+
+
+def resolve_claims(instances, bindings, declarations, streams, compatible):
+    """Resolve replacement metadata before selecting dependent apps or rebinding readers."""
     as_of = {
         (name, item["input"])
         for name, declaration in declarations.items()
@@ -78,9 +98,6 @@ def compile(plan, bindings, declarations, views, *, streams, rebind, previous_pl
     for instance in instances:
         name = instance["template"]
         inputs = bindings[name, instance["key"]]
-        for item in inputs:
-            if item["stream"] in removed and views[(name, item["role"])] == "stored":
-                raise ValueError(f"app {name!r} still uses removed output {item['stream']!r}; rebind its input")
         for port, role in claimed_inputs(declarations[name]).items():
             refs = {item["stream"] for item in inputs if item["role"] == role}
             if len(refs) != 1:
@@ -125,16 +142,7 @@ def compile(plan, bindings, declarations, views, *, streams, rebind, previous_pl
 
     for ref in sources:
         inherit(ref)
-    for instance in instances:
-        outputs = instance["outputs"]
-        claimed = {port: sources[ref][0] for port, ref in outputs.items() if ref in sources}
-        if claimed:
-            # Reads report the unit of the stage they resolve to.
-            units = {port: resolved[outputs[port]]["unit"] for port in claimed
-                     if resolved[outputs[port]]["unit"] is not None}
-            instance["annotations"] = {"replaces": claimed, **({"units": units} if units else {})}
-    _follow(plan, bindings, views, removed, rebind, {**streams, **resolved})
-    return resolved
+    return resolved, sources
 
 
 def units(plan):

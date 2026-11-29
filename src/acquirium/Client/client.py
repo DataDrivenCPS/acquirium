@@ -895,11 +895,15 @@ class AcquiriumClient:
         _raise_for_status(response)
         return response.json()
 
-    def deploy_app(self, definition: dict, *, dry_run: bool = False) -> dict:
+    def deploy_app(self, definition: dict, *, dry_run: bool = False,
+                   compare_dependencies: bool = False) -> dict:
+        params = {"dry_run": "true"} if dry_run else {}
+        if compare_dependencies:
+            params["compare_dependencies"] = "true"
         response = self._http.put(
             f"{self.base_url}/apps/{definition['name']}",
             json=definition,
-            params={"dry_run": "true"} if dry_run else None,
+            params=params or None,
         )
         _raise_for_status(response)
         return response.json()

@@ -131,8 +131,10 @@ stream gets its own calculation. With an entity alias as `group`, all streams
 for that entity feed one calculation.
 
 The selection stores the query, rather than a fixed list of matches. Acquirium
-resolves it again when the graph changes. Scope queries to the intended points
-or sources; `exclude_app` can exclude an app's own outputs from a broad query.
+resolves it again when the graph changes. App selections see the plant graph
+and candidate outputs from any apps named in `depends_on`. Supply the names
+when a selection needs those apps' output metadata. Public queries can discover
+all published derived streams.
 
 `Selection(query, stream="stream", group="group")` accepts SPARQL
 returning the named columns. Here `group=None` combines all selected streams into
@@ -145,3 +147,9 @@ must apply the factors; declaring a target unit does not convert the frame.
 `Selection.outputs_of(app, port)` binds a named output from another app and
 keeps its groups. Use `combine=True` to feed all of those groups into one
 calculation.
+
+Saved selections created before `depends_on` still see all derived outputs.
+Use `deploy_app(app, dry_run=True, compare_dependencies=True)` to see which
+groups and bindings would change if those saved selections used the plant
+graph. Use `outputs_of` for links to a specific output port and `depends_on`
+when a SPARQL query needs output metadata.

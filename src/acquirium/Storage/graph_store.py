@@ -233,13 +233,16 @@ class _SelectionSnapshot:
     def __init__(self, store, revision, sources):
         self._store, self.revision, self._sources = store, revision, sources
         self._diverged = self._inferred = False
+        self._has_published_apps = any(map(len, sources.values()))
+        self._scoped = None
+        self._selection_built = False
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
         try:
-            if self._diverged:
+            if self._selection_built:
                 self._store._drop_selection()
         finally:
             self._store._selection_lock.release()
@@ -264,8 +267,22 @@ class _SelectionSnapshot:
         if not self._diverged:
             return self._store.sparql_query(query, wait_for_fresh=True)
         if not self._inferred:
+            self._selection_built = True
             self._store._publish_selection(self._sources)
-            self._inferred = True
+            self._inferred, self._scoped = True, None
+        return self._store._query_selection(query)
+
+    def scoped_query(self, query, sources):
+        """Infer the base graph with only the caller's candidate app sources."""
+        if not sources and not self._has_published_apps:
+            return self._store.sparql_query(query, wait_for_fresh=True)
+        if self._scoped != sources:
+            self._selection_built = True
+            self._inferred = False
+            self._store._publish_selection({
+                name: sources[name] if name in sources else Graph() for name in self._sources
+            })
+            self._scoped = sources
         return self._store._query_selection(query)
 
 
