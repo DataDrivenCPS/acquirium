@@ -158,10 +158,15 @@ q.resolved_nodes(only_data_nodes=True)
 
 ```python
 Query.data(*, start=None, end=None, limit=None, order="asc",
-           include_dependencies=True, cast_value=None, value_mode="default")
+           include_dependencies=True, cast_value=None, value_mode="default", view=None)
 ```
 
-Runs the query and returns a [`DataObject`](data-object.md) for the streams of its measurement nodes. The values are not fetched yet. They are fetched once, when a method of the `DataObject` first needs them.
+Runs the query, resolves its stream bindings, and captures a published epoch.
+The [`DataObject`](data-object.md) fetches the readings at that epoch when a
+method first needs them. For ordinary queries, the server resolves the graph
+bindings and stream views together. Traversal programs and nearest-place
+queries resolve the graph in several client requests before capturing the data
+epoch.
 A query without a measurement node returns an empty `DataObject`.
 
 **Parameters**
@@ -177,6 +182,7 @@ A query without a measurement node returns an empty `DataObject`.
   - `"int"`: as `"float"`, and number columns are returned as integers. Fractions are cut off, with a `UserWarning`.
   - `"str"`: every value is returned as text.
 - `value_mode` (`str`, default `"default"`): which stored values of a stream are read. `"default"` follows the kind of the stream. `"numeric"` reads only numeric values, `"text"` only text values, and `"coalesce"` both, as text.
+- `view` (`str | None`, default `None`): `"current"` reads the last replacement, `"raw"` the base stream, and `"stored"` the selected physical stream. The default follows replacements for ordinary discovery and reads the selected stage for app or explicit stream filters.
 
 **Returns**
 
@@ -203,7 +209,7 @@ DataObject(lazy, 2 streams, aliases=['m'], entities=['pump'])
 ```python
 Query.dataframe(shape="wide", *, start=None, end=None, limit=None, order="asc",
                 include_dependencies=True, cast_value=None, value_mode="default",
-                include_stream=False, compact=True)
+                view=None, include_stream=False, compact=True)
 ```
 
 Runs the query, fetches the time series of the matched streams and returns them as one table. It is the same as `q.data(...).dataframe(...)`.
@@ -213,7 +219,7 @@ Runs the query, fetches the time series of the matched streams and returns them 
 - `shape` (`str`, default `"wide"`): the layout of the table.
   - `"wide"`: a `time` column and one column per property. The column is named `<alias>__<label>`, with the CURIE of the property when it has no label.
   - `"narrow"`: one row per reading, with the columns `data_alias`, `property_id`, `time`, `value_numeric` and `value_text`.
-- `start`, `end`, `limit`, `order`, `include_dependencies`, `cast_value`, `value_mode`: as in [`Query.data`](#querydata).
+- `start`, `end`, `limit`, `order`, `include_dependencies`, `cast_value`, `value_mode`, `view`: as in [`Query.data`](#querydata).
 - `include_stream` (`bool`, default `False`): in the narrow layout, add a `stream` column with the stream of each reading. `include_ref=` is the deprecated name of this parameter.
 - `compact` (`bool`, default `True`): `True` shows CURIEs and labels. With `False`, the narrow layout has full URIs and these columns: `data_alias`, `property_uri`, `stream_uri`, one `entity__<alias>` column per entity node, `time`, `value_numeric` and `value_text`.
 

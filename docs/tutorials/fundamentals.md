@@ -27,7 +27,7 @@ The data is persistent among runs.
 The server can also be started on its own with the `acquirium` command (see the [CLI reference](../reference/server/cli.md)).
 This tutorial only uses `aq.init()`.
 
-#### Text matcher
+### Text matcher
 
 The server has a text matcher, so you can write plain text such as "mg/L" instead of RDF terms.
 

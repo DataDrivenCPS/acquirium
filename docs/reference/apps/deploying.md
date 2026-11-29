@@ -18,6 +18,12 @@ rows, and stored output rows that may be replaced or retracted. `may_change`
 flags a dependency that could change the group's inputs. `within_limits`
 checks the counted work against engine limits.
 
+Pass `compare_dependencies=True` with `dry_run=True` to audit saved unscoped
+SPARQL selections. `dependency_comparison` reports added and removed groups
+and bindings if those selections used the plant graph. An `error` field
+means the proposed plan failed validation. Follow the [migration steps](../../how-to/check-deploy-apps.md#audit-saved-app-dependencies)
+to declare any derived inputs the comparison identifies.
+
 `client.remove_app(name)` removes an app after its dependants are removed. Its
 current outputs are retracted; historical versions remain. Output ownership
 stays reserved. For operating steps and failure recovery, see
@@ -25,23 +31,23 @@ stays reserved. For operating steps and failure recovery, see
 
 ### Deployment files
 
-Paths name files on the server at deployment. `PythonFunction.from_file` hashes
-the file; deployment checks the hash and retains a copy under it. The running
-app uses that copy, so the source file can be edited or removed afterwards.
-To deploy an edit, rebuild the declaration and redeploy; the path can stay the
-same. Identical file content keeps the same calculation version.
+Paths name files available to the server at deployment. `PythonFunction.from_file`
+hashes the calculation and any declared helper sources. Deployment verifies
+the hashes and captures the source. The running app continues to use those
+bytes if the originals change or are removed. Rebuild the declaration and
+redeploy to pick up edits.
 
-The worker copies the calculation file into a temporary directory. Helpers
-must be in that file or installed packages; adjacent files and paths relative
-to `__file__` are unavailable. Dependencies use the server's installed Python
-environment. Pin that environment and record interpreter and platform versions
-with the release.
+Use `helpers={...}` for standalone local Python modules that the worker
+should import from captured source. Installed libraries come from the worker's
+Python environment. New deployments record the interpreter, Acquirium's
+calculation adapter, and the versions of Acquirium, pandas, Polars, PyArrow,
+and any additional distributions named in `dependencies=(...)`. This checks
+the runtime when a worker loads the calculation. Manage package installation
+and external assets such as models as part of the deployment environment.
 
-The file digest does not cover installed packages or model assets. Version
-those separately and record their identities in the calculation when they affect
-results. Changing a dependency alone does not trigger history recalculation.
-Drain accepted work before changing a shared environment, preserve earlier
-releases for recovery, and deploy a newly versioned calculation.
+After a runtime change, explicitly redeploy the app to record the new
+environment and recompute history. A dry run can show the work involved.
+See [Python functions](app-class.md#python-functions) for the declaration options.
 
 Complete any work spawned by a function before returning.
 

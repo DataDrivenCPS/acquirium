@@ -46,21 +46,35 @@ at one epoch. `after=<sequence>` waits for that receipt to publish first, so a
 writer can read its own data. Stream counts and time bounds come from the
 engine's statistics without reading rows.
 
-Point mappings and default value kinds come from the catalog published at the
-read's epoch. On Escapement 0.1.3, Acquirium journals the engine request and
-records its accepted sequence in `stream-catalogs/history.sqlite3`. On restart
-it replays an interrupted request under the same ID before serving reads.
-An epoch created before the first catalog still uses the legacy metadata
-lookup. An open Arrow response keeps its epoch readable until it closes.
+(historical-stream-metadata)=
+### Historical stream metadata
+
+The catalog published with an epoch records its point-to-stream links,
+replacement stages, units, and value kinds. For example, if a stream becomes
+numeric after publishing a text reading, a read at the earlier cataloged epoch
+still defaults to text.
+
+Epochs from before the first catalog can use the current graph for point links
+and value kinds. To read a known physical stream at one of those epochs, pass
+its stream URI with `view="stored"` and an explicit `value_mode`. Use `"text"`
+for text readings or `"coalesce"` to get every reading as text.
+
+On Escapement 0.1.3, Acquirium records each catalog's accepted request sequence
+in `stream-catalogs/history.sqlite3`. On restart it replays any interrupted
+catalog request under its original ID before serving reads. An open Arrow
+response keeps its epoch readable until it closes. A lazy `DataObject` can
+outlive the retention window, so materialize it while its epoch is available.
 
 ## Apps
 
-A deploy compiles every app declaration into one complete plan. Selections
-are re-resolved against candidate output metadata in a private graph until
-they stop changing. A declaration that never stabilizes fails.
-Escapement validates the plan and
-rejects cycles and outputs with two owners. `dry_run=True` asks Escapement what
-the plan would re-evaluate, without activating it.
+A deploy compiles every app declaration into one complete plan. Acquirium
+resolves `outputs_of()` links and SPARQL selections with declared dependencies
+in dependency order. Saved unscoped SPARQL selections still use repeated
+compilation against candidate output metadata until their bindings stabilize.
+Escapement validates the concrete plan and rejects cycles and outputs with two
+owners. A dry run estimates the work an activation would trigger.
+[App inputs](../reference/apps/inputs.md#input-selections) describes the
+selection rules and how to preview a change in scope.
 
 The active plan records the declarations and the output graph. Once the plan
 publishes, Acquirium projects its output metadata into the graph. A restart
@@ -82,9 +96,10 @@ deadline is left to the process's exit. Writes that were accepted but not
 published stay in the inbox and are processed at the next start after a crash
 or a database failure.
 
-Graph writes and epochs are separate transactions. App inspection reports the
-graph revision a plan was compiled against; nothing promises an atomic graph
-and data change.
+Graph edits commit before the corresponding catalog and plan publish. If
+reconciliation fails, the graph edit still stands and app inspection reports
+the error. `GET /engine/snapshot` reports whether the published plan has caught
+up to the graph with `plan_current`.
 
 ## Change feed
 

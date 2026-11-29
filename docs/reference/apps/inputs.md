@@ -124,7 +124,7 @@ rows apart. Selections listed under one name must agree on `as_of` and `view`.
 URI. Inputs declared this way feed one shared calculation. Set `as_of` to a
 maximum age, such as `pd.Timedelta("1h")`, to read the latest sample at each output timestamp.
 
-`Selection.from_query(query, measurement=..., group=None, parameters=None, view=None)`
+`Selection.from_query(query, measurement=..., group=None, parameters=None, view=None, depends_on=())`
 turns a query into a selection. `measurement` is the alias of the query's
 measurement node whose streams the input reads. Without a `group`, each matched
 stream gets its own calculation. With an entity alias as `group`, all streams
@@ -149,7 +149,6 @@ keeps its groups. Use `combine=True` to feed all of those groups into one
 calculation.
 
 Saved selections created before `depends_on` still see all derived outputs.
-Use `deploy_app(app, dry_run=True, compare_dependencies=True)` to see which
-groups and bindings would change if those saved selections used the plant
-graph. Use `outputs_of` for links to a specific output port and `depends_on`
-when a SPARQL query needs output metadata.
+Use `outputs_of` for links to a specific output port and `depends_on` when a
+SPARQL query needs output metadata. See [audit saved app dependencies](../../how-to/check-deploy-apps.md#audit-saved-app-dependencies)
+for the dry-run comparison and migration steps.

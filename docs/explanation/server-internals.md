@@ -59,6 +59,8 @@ Everything the server stores is in one folder, `.acquirium` by default:
   .ontoenv/            the catalog of the loaded ontologies
   escapement-epoch.duckdb  the time-series engine store
   experiments.duckdb     the experiment and logbook ledger
+  stream-catalogs/     stream metadata revisions and the 0.1.3 receipt journal
+  app-functions/       saved Python calculation and helper source
   drivers/             the state files of the drivers
   embedding_cache/     the embeddings of the text matcher
   .runtime/            the log and lock files of a server started by aq.init()
@@ -76,7 +78,10 @@ epochs, and app plans. The default is a DuckDB file. Set `engine_path` to a
 PostgreSQL URL to store the same engine state in PostgreSQL.
 
 The separate SQL ledger stores experiment records and logbook entries. The graph
-stores stream registrations and logbook links.
+stores live registrations and logbook links. Keep `stream-catalogs/` with the
+engine store in a backup so restored epochs can resolve their stream metadata.
+[Storage upgrades and backups](../reference/server/storage-migrations.md#backup-and-restore)
+covers local files and PostgreSQL.
 
 ## The graph store
 
@@ -130,9 +135,9 @@ See [the text matcher](text-resolution.md) for how a match is made.
 
 The server does these in order:
 
-- It opens the two stores. When the data folder is new, the ontologies that ship with Acquirium are loaded into the graph store.
+- It opens the graph, engine, and experiment ledger. On a new data directory it loads the bundled ontologies into the graph.
 - It builds the indexes of the text matcher.
-- It fills the `streams` table from the graph, and prepares the deployed apps.
+- It rebuilds the stream lookup from the graph, recovers any interrupted catalog publication, and adopts the engine's published app plan.
 - It starts answering requests.
 - It starts the drivers of `acquirium.toml`, and then deploys the apps of `acquirium.toml`.
 

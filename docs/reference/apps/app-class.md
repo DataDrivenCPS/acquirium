@@ -26,16 +26,16 @@ Apps do not choose arbitrary output timestamps or run on a wall-clock schedule.
 
 ## Python functions
 
-`PythonFunction.from_file(path, entrypoint, batch=False, sequential=False)` pins
-a function's file content. The entrypoint has signature `function(frame, context)`.
+`PythonFunction.from_file(path, entrypoint, *, batch=False, sequential=False, helpers=None, dependencies=())`
+pins a function's file content. The entrypoint has signature `function(frame, context)`.
 The [calculation guide](../../how-to/write-soft-sensors.md#python-functions) walks through one.
 
 Pass `helpers={"calibration": "calibration.py"}` to capture a standalone
 helper imported as `import calibration`. The helper source is retained with
 the calculation and each app uses its own captured version. Redeploy with a
 new declaration to pick up helper edits. Pass `dependencies=("your-library",)`
-to record additional installed distribution versions. Newly deployed plans
-record the interpreter and dataframe adapter versions. If the worker reports
+to record additional installed distribution versions. The worker checks these
+alongside the interpreter and standard calculation dependencies. If it reports
 a runtime mismatch, redeploy the app to accept the current runtime.
 
 For diagrams connecting stream groups, windows, timestamps, and function calls,

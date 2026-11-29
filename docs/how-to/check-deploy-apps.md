@@ -38,6 +38,24 @@ Check `preview["warnings"]` as well. A selection that matches no streams
 is allowed, because the driver may not have registered them yet, but more often
 it means the query is narrower than you meant.
 
+### Audit saved app dependencies
+
+Saved SPARQL selections from before `depends_on` can see other apps' outputs
+without declaring a dependency. Preview the saved definition to see which
+groups and bindings would change if those queries saw only the plant graph.
+
+```python
+saved = aq.App.from_dict(client.inspect_app("high-mean")["app"]["definition"])
+preview = client.deploy_app(saved, dry_run=True, compare_dependencies=True)["app"]
+print(preview["dependency_comparison"])
+```
+
+Update the source declaration to use `Selection.outputs_of()` when the input
+comes from one known port. If the selection needs an app's output metadata,
+list its name in `depends_on`. Preview the revised declaration before
+deploying it. An empty comparison describes the graph as it is now. Review
+the query too, since future graph changes could reveal more matches.
+
 ## Deployment and status
 
 ```python
@@ -68,9 +86,10 @@ and deploy it again. The path can stay the same. Acquirium identifies the code
 by its content hash and saves a copy when you deploy. Editing or removing the
 original file does not change a running app.
 
-Changed code creates a new calculation version and recomputes the app's history.
-A preview shows how much work that involves. Redeploying identical code keeps
-the same version, even if its source path changes.
+Changed calculation or helper bytes create a new version and recompute the
+app's history. An explicit redeploy also records a changed worker runtime.
+A preview shows how much work that involves. When the calculation and runtime
+are the same, moving the source file preserves the calculation version.
 
 ## Recovery from a failed calculation
 

@@ -40,6 +40,16 @@ change in any release.
   senders still share admission transactions.
 
 ### Fixed
+- Historical reads use the stream catalog saved at their epoch, including
+  on Escapement 0.1.3. Arrow responses keep their epoch readable while open.
+- Migration preserves inferred numeric kinds and every property link, while
+  copying each physical stream once.
+- Experiment ledger recreation clears recording intents. Recordings validate
+  artifact references before persisting an intent and reject batches that
+  exceed the engine's single-request limit before admitting any samples.
+- Deferred MQTT acknowledgments stay tied to their broker delivery across
+  reconnects. Default client IDs distinguish deployments sharing a broker.
+- Calculation artifacts and stream catalogs persist on Windows.
 - `inspect_app` and `list_apps` no longer wait up to 30 seconds while a
   deployment is still publishing; they report the app as `pending`. A server
   restarting with accepted requests still to publish starts without waiting
@@ -55,6 +65,11 @@ change in any release.
   from `self.config` themselves. A value assigned in `setup()` still wins.
 
 ### Added
+- `Selection.outputs_of()` compiles named dependencies in order. New app
+  SPARQL selections can name derived sources through `depends_on`. A dry run
+  with `compare_dependencies=True` audits saved unscoped selections.
+- Python app declarations can capture standalone helper modules and check
+  the worker runtime and declared dependency versions on load.
 - Per-window app functions can return numbers, strings, or `None` directly
   under the output name. Acquirium timestamps values at the window output time.
 - Replacement outputs: `aq.ReplacementOutput(of=None, unit=None, label=None)`

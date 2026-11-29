@@ -158,7 +158,11 @@ Use HTTP `Accept` to select a response serialization. The default is `applicatio
   "head": {"vars": ["s", "p", "o"]},
   "results": {
     "bindings": [
-      {"s": {"type": "uri", "value": "urn:example#foo"}, ...}
+      {
+        "s": {"type": "uri", "value": "urn:example#foo"},
+        "p": {"type": "uri", "value": "http://www.w3.org/2000/01/rdf-schema#label"},
+        "o": {"type": "literal", "value": "Feed pump"}
+      }
     ]
   }
 }
@@ -216,12 +220,13 @@ The server compares the graph's `owl:imports` and `owl:Ontology` triples before 
 
 | Endpoint | Contract |
 | --- | --- |
-| `POST /resolve_storage_keys` | Property and stream URIs to the selected streams; ambiguous properties fail |
-| `POST /stream_views` | `{uris: [...], epoch: optional}` returns `{epoch, streams}` with each reference's `current` and `raw` streams at the pinned epoch and the replacement head's unit, if any |
+| `POST /resolve_storage_keys` | Resolve property and stream URIs at an optional epoch. Ambiguous properties fail |
+| `POST /stream_views` | `{uris: [...], epoch: optional}` returns the epoch and each reference's `current` and `raw` streams, with unit metadata when available |
+| `POST /sparql_snapshot` | Resolve SPARQL bindings and stream views at one published epoch |
 | `POST /insert_timeseries` | JSON list of `{source_id, stream_name, request_id, values, replace: false}`; items sharing a `request_id` form one atomic request, and `replace` makes that stream hold exactly `values` |
 | `POST /insert_timeseries_arrow` | Arrow `source_id, stream_name, ts, value`; required `X-Acquirium-Request-Id` |
 | `POST /delete_timeseries` | `{source_id, stream_name, timestamps: [UTC-ns], request_id}` |
-| `GET /timeseries` | Arrow `ts: timestamp[ns, UTC], value: float64, uri: utf8`; `after=<sequence>` waits until that receipt is published |
+| `GET /timeseries` | Arrow columns `ts`, `value`, and `uri`. `after=<sequence>` waits for the receipt to publish |
 | `POST /timeseries_info` | `{uris: [...], view: "current", epoch: optional}` to counts and UTC bounds |
 | `POST /timeseries_exists` | Same read selectors; returns `{uris: [...]}` with rows present |
 | `GET /engine/status` | Accepted/applied frontiers, backlog, per-operator failures, processor error, timings, worker queue/RSS, server PID and peak RSS |
@@ -233,19 +238,24 @@ For migration, `POST /insert_timeseries_arrow?stored=true` accepts `number`
 (Float64) and `text` (string) columns in place of `value`. Each row must set
 exactly one of them. These writes preserve stored values, including empty
 text, and use the same registered-stream and receipt rules as live ingest.
-`GET /timeseries` uses query parameters; `/resolve_storage_keys`,
-`GET /engine/status` reports the published epoch, admitted and applied
-where available. `GET /engine/snapshot` reports the plan and stream failures
 
 Timeseries reads accept `view="current"` (the last replacement), `"raw"`
 (the chain's original input), or `"stored"` (the requested physical stream).
-`GET /timeseries` uses query parameters; `/resolve_storage_keys`,
-`/timeseries_info`, and `/timeseries_exists` accept `view` in their JSON
-bodies. Reads and `/resolve_storage_keys` also accept an optional `epoch`:
-resolution and rows use the same published epoch, including across
-pagination. Without an epoch, the read captures the current one after waiting
-for `after`, if supplied. An explicit epoch must include that receipt. Counts
-and existence checks resolve and count against the current snapshot. See [replacement outputs](../apps/outputs.md#replacement-outputs).
+`GET /timeseries` uses query parameters. `/resolve_storage_keys`,
+`/timeseries_info`, and `/timeseries_exists` accept `view` and `epoch` in their
+JSON bodies. Resolution, counts, and readings use the selected epoch. Without
+an explicit epoch, `/timeseries` captures the current one after waiting for
+`after`, if supplied. An explicit epoch must include that receipt. See
+[replacement outputs](../apps/outputs.md#replacement-outputs) and
+[historical stream metadata](../../explanation/escapement-core.md#historical-stream-metadata).
+
+`POST /sparql_snapshot` accepts `query`, `include_dependencies` (default
+`true`), and `stream_columns`, the SPARQL result columns containing stream
+URIs. It returns `query` with `columns` and `rows`, and `views` with `epoch`,
+`streams`, and `raw_units`. HTTP 409 means the published plan has yet to catch
+up to the graph. HTTP 404 means a cataloged semantic snapshot is unavailable.
+The Python client uses this endpoint for ordinary queries that create a
+`DataObject`.
 
 JSON values contain timestamp/value pairs. Integer timestamps are UTC nanoseconds;
 ISO datetime strings are also accepted. A timestamp without a time zone is interpreted as UTC. Values are numbers or text,
@@ -292,10 +302,11 @@ at the captured epoch.
 Timeseries parameters include `uri`, optional `start` and `end` datetime strings or
 `start_ns` and `end_ns` integers, optional `limit`, `order=asc|desc`, and an optional
 published `epoch`. Bounds are half-open. Without a limit, paging returns the
-complete range. Related reads should use the same captured epoch. `value_mode` is
-`default` (the stream's declared kind), `numeric`, `text` or `coalesce` (every
-reading as a string). The Arrow `value` column is `float64` for numeric reads
-and `string` otherwise.
+complete range. Related reads should use the same captured epoch. `value_mode`
+can be `default` for the stream's effective kind at that epoch, `numeric` for
+numeric readings, `text` for text readings, or `coalesce` for every reading as
+a string. Arrow timestamps are UTC nanoseconds. The `value` column is
+`float64` for numeric reads and `string` otherwise.
 
 
 ## Semantic resolution
@@ -383,11 +394,19 @@ Resolve both sides of a conversion together and return a *convertible* pair. Can
 
 ```json
 {
-  "from":    {"uri": ".../PSI", "label": "Psi", "symbol": "psi", "multiplier": 6894.757293168362, "offset": 0.0, ...},
-  "to":      {"uri": ".../BAR", "label": "Bar", "symbol": "bar", "multiplier": 100000.0,          "offset": 0.0, ...},
-  "factors": {"from_uri": ".../PSI", "to_uri": ".../BAR",
-              "from_multiplier": 6894.757293168362, "from_offset": 0.0,
-              "to_multiplier": 100000.0, "to_offset": 0.0, "compatible": true}
+  "from": {
+    "uri": "http://qudt.org/vocab/unit/PSI", "label": "Psi", "symbol": "psi",
+    "multiplier": 6894.757293168362, "offset": 0.0
+  },
+  "to": {
+    "uri": "http://qudt.org/vocab/unit/BAR", "label": "Bar", "symbol": "bar",
+    "multiplier": 100000.0, "offset": 0.0
+  },
+  "factors": {
+    "from_uri": "http://qudt.org/vocab/unit/PSI", "to_uri": "http://qudt.org/vocab/unit/BAR",
+    "from_multiplier": 6894.757293168362, "from_offset": 0.0,
+    "to_multiplier": 100000.0, "to_offset": 0.0, "compatible": true
+  }
 }
 ```
 
@@ -563,9 +582,14 @@ observation response.
 `POST /experiments/runs/{run_id}/record` accepts a JSON array of discriminated
 entries for values, artifact bytes or digests, sample rows, and existing stream
 intervals. It returns ordered observation receipts and owned sample stream URIs.
-Registration, samples, revisions, artifact ownership, observations, and resolved
-graph intent commit together. Invalid entries reject the whole SQL batch.
-See [batch recording forms](../experiments/_index.md).
+Acquirium validates the batch before admitting samples. The ledger commits
+observations, artifact ownership, and graph update intent together. Sample
+receipts may precede publication.
+
+With grouped writes, send `X-Acquirium-Recording-Id` to retry the recording
+under the same idempotency key. On Escapement 0.1.3, each recording can admit up
+to 10,000 distinct sample keys in one request. See
+[recording values](../experiments/recording.md) for the version-specific behavior.
 
 `POST /experiments/metadata/sync` takes `{}` and returns
 `{"ok": true, "unpublished": []}` after delivering the durable outbox and
@@ -580,6 +604,7 @@ automatically. See [storage upgrades and backups](storage-migrations.md).
 - `GET /apps` lists declarations and their status.
 - `GET /apps/{name}` inspects the declared app and its published operators.
 - `PUT /apps/{name}?dry_run=true` previews a declaration. Without `dry_run`, the request deploys it.
+- Add `compare_dependencies=true` to the preview to audit saved unscoped SPARQL selections.
 - `DELETE /apps/{name}` removes an app. Remove any dependants first.
 
 See the [app reference](../apps/_index.md) for declaration fields.

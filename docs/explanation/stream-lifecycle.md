@@ -118,25 +118,27 @@ When the `value_kind` was not given, the stream becomes numeric when it receives
 Until then its values are read as text:
 
 ```python
-acq.insert_timeseries("lab", "feed-temp", [(datetime(2026, 1, 1, 0, tzinfo=timezone.utc), "n/a")])
+first = acq.insert_timeseries("lab", "feed-temp", [(datetime(2026, 1, 1, 0, tzinfo=timezone.utc), "n/a")])
+text_epoch = acq.wait(first["receipts"][0])["epoch"]
 acq.insert_timeseries("lab", "feed-temp", [(datetime(2026, 1, 1, 1, tzinfo=timezone.utc), 21.5)])
 
 acq.stream("lab", "feed-temp").dataframe()
 ```
 ```text
-shape: (2, 2)
+shape: (1, 2)
 ┌─────────────────────────┬───────┐
 │ time                    ┆ value │
 │ ---                     ┆ ---   │
-│ datetime[μs, UTC]       ┆ f64   │
+│ datetime[ns, UTC]       ┆ f64   │
 ╞═════════════════════════╪═══════╡
-│ 2026-01-01 00:00:00 UTC ┆ null  │
 │ 2026-01-01 01:00:00 UTC ┆ 21.5  │
 └─────────────────────────┴───────┘
 ```
 
-The text value is still stored.
-A numeric stream returns it as null, and `value_mode="coalesce"` returns every value as text (see [Values](values.md)).
+The default read now returns only numbers. The earlier `"n/a"` is still
+available through `dataframe(value_mode="text")` or a default read at
+`dataframe(epoch=text_epoch)`. `value_mode="coalesce"` returns every reading
+as text. See [Values](values.md) for the read modes.
 
 Since rows are overwritten by stream and timestamp, running an import twice does not duplicate anything.
 `replace=True` goes further and makes the stream contain exactly the rows of the call (see [1 - Inserting Data](../tutorials/inserting-data.md#inserting-the-same-data-twice)).

@@ -284,8 +284,10 @@ Reads the values of the stream.
 - `limit` (`int`, optional): largest number of rows to return.
 - `order` (`str`, default `"asc"`): `"asc"` for oldest first, `"desc"` for newest first.
 - `timeout` (`float`, default `60.0`): seconds to wait for the server.
+- `epoch` (`int`, optional): read at a published epoch. See [historical stream metadata](../../explanation/escapement-core.md#historical-stream-metadata) for epochs from before catalog history.
+- `view` (`str`, default `"current"`): `"current"` reads the last replacement, `"raw"` the original input, and `"stored"` the requested physical stream.
 - `value_mode` (`str`, default `"default"`): which values are returned.
-  - `"default"`: the values of the stream's kind. A text value in a numeric stream is returned as null.
+  - `"default"`: only values of the stream's effective kind at the selected epoch.
   - `"numeric"`: only the numeric values.
   - `"text"`: only the text values.
   - `"coalesce"`: every value, as text.
@@ -318,7 +320,7 @@ shape: (3, 2)
 ┌─────────────────────────┬───────┐
 │ time                    ┆ value │
 │ ---                     ┆ ---   │
-│ datetime[μs, UTC]       ┆ f64   │
+│ datetime[ns, UTC]       ┆ f64   │
 ╞═════════════════════════╪═══════╡
 │ 2026-01-01 00:00:00 UTC ┆ 1.5   │
 │ 2026-01-01 01:00:00 UTC ┆ 2.5   │
@@ -328,7 +330,7 @@ shape: (1, 2)
 ┌─────────────────────────┬───────┐
 │ time                    ┆ value │
 │ ---                     ┆ ---   │
-│ datetime[μs, UTC]       ┆ f64   │
+│ datetime[ns, UTC]       ┆ f64   │
 ╞═════════════════════════╪═══════╡
 │ 2026-01-01 02:00:00 UTC ┆ 3.5   │
 └─────────────────────────┴───────┘

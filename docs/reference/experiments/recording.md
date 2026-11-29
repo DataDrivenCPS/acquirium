@@ -11,9 +11,10 @@ different payload under that ID is refused. The samples in the batch share
 one engine receipt and publish together. Keep the ID when retrying after a
 network interruption.
 
-On engines without grouped writes, a recording can write at most 10,000
-distinct sample keys. An oversized recording is rejected before any samples
-are admitted.
+On Escapement 0.1.3, a recording can write at most 10,000 distinct sample keys
+across all entries in its batch. Acquirium rejects an oversized recording
+before admitting any samples. Retry deduplication for the recording ID
+requires grouped writes.
 
 | Item | Description |
 |---|---|
