@@ -28,14 +28,16 @@ class StreamCatalogs:
             self._sync_directory(self.directory.parent)
         path = self.directory / f"{revision}.json"
         if not path.exists():
-            with NamedTemporaryFile(dir=self.directory, delete=False) as handle:
-                temporary = Path(handle.name)
-                try:
+            temporary = None
+            try:
+                with NamedTemporaryFile(dir=self.directory, delete=False) as handle:
+                    temporary = Path(handle.name)
                     handle.write(data)
                     handle.flush()
                     os.fsync(handle.fileno())
-                    os.replace(temporary, path)
-                finally:
+                os.replace(temporary, path)
+            finally:
+                if temporary is not None:
                     temporary.unlink(missing_ok=True)
             self._sync_directory(self.directory)
         return revision

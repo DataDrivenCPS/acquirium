@@ -40,9 +40,10 @@ def test_historical_reads_keep_the_catalog_that_published_their_samples(tmp_path
         before = manager.core.wait(manager.insert_timeseries(
             source_id=source, stream_name="first", rows=[(1000, "Bad")],
         ).receipt).epoch
-        inferred = manager.core.wait(manager.insert_timeseries(
-            source_id=source, stream_name="first", rows=[(2000, 7)],
-        ).receipt).epoch
+        numeric = dict(source_id=source, stream_name="first", rows=[(2000, 7)], request_id="infer")
+        receipt = manager.insert_timeseries(**numeric).receipt
+        inferred = manager.core.wait(receipt).epoch
+        assert manager.insert_timeseries(**numeric).receipt.sequence == receipt.sequence
         assert values(manager, before) == ["Bad"]
         assert values(manager, inferred) == [7.0]
         selection = manager.sparql_snapshot(f"SELECT ?stream WHERE {{ BIND(<{reference}> AS ?stream) }}",

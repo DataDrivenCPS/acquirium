@@ -403,9 +403,15 @@ class Manager:
                 point_refs.setdefault(point, []).append(ref)
                 kinds[ref] = str(graph.value(URIRef(ref), ACQUIRIUM_VALUE_KIND))
                 raw_units[ref] = [[str(unit), None] for unit in graph.objects(URIRef(point), HAS_UNIT)]
+        raw = resolve(plan, kinds, view="raw")
+        # A replacement inherits its source's kind at the same inference cut.
+        # The ordinary app refresh can project that change back into RDF later.
+        for ref, source in raw.items():
+            if ref != source and source in kinds:
+                kinds[ref] = kinds[source]
         return self._catalogs.stage({
             "points": point_refs, "kinds": kinds, "raw_units": raw_units,
-            "current": resolve(plan, kinds, view="current"), "raw": resolve(plan, kinds, view="raw"),
+            "current": resolve(plan, kinds, view="current"), "raw": raw,
             "units": units(plan),
         })
 
