@@ -42,7 +42,7 @@ def test_failed_recording_leaves_no_observation_and_can_retry(ledger, monkeypatc
         if failure == "samples":
             def fail(*args, **kwargs):
                 raise OSError("injected failure")
-            patch.setattr(store.samples, "write", fail)
+            patch.setattr(store.samples, "write_group", fail)
         elif failure in {"registration", "outbox"}:
             owner, name = (ledger.metadata, "enqueue") if failure == "outbox" else (ledger, "_own_streams")
             original = getattr(owner, name)
@@ -60,7 +60,7 @@ def test_failed_recording_leaves_no_observation_and_can_retry(ledger, monkeypatc
                 return result
             patch.setattr(ledger, "_execute", fail)
         with pytest.raises(OSError, match="injected"):
-            ledger.record_batch(run, entries)
+            ledger.record_batch(run, entries, recording_id="report")
     # Observations, artifacts, and graph intent commit together or not at
     # all. Samples precede them: once written they stay, unreferenced, in a
     # stream reserved for the run.
@@ -71,8 +71,9 @@ def test_failed_recording_leaves_no_observation_and_can_retry(ledger, monkeypatc
     assert after["experiment_streams"] == (0 if failure == "registration" else 1)
     assert ledger.observations(study) == []
 
-    # Retry the same batch, then verify that clearing it removes its stored data.
-    receipts = ledger.record_batch(run, entries)
+    # Retry the same recording, then verify that clearing it removes its
+    # stored data. A new recording ID would first replay the failed intent.
+    receipts = ledger.record_batch(run, entries, recording_id="report")
     assert [r["sequence"] for r in receipts] == [1, 2]
     assert counts(store)["samples"] == 1
     ledger.finish(run, "succeeded")

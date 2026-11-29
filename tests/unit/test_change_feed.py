@@ -179,7 +179,7 @@ def test_a_recording_refused_at_capacity_is_retryable_and_left_uncommitted(tmp_p
             raise Capacity("request capacity reached")
 
         with monkeypatch.context() as patch:
-            patch.setattr(manager.core.engine, "write", over_capacity)
+            patch.setattr(manager.core.engine, "write_group", over_capacity)
             response = http.post(endpoint, json=entries)
         # The rejected request can be retried and creates no extra ledger observation.
         assert response.status_code == 503 and response.headers["Retry-After"] == "1"
