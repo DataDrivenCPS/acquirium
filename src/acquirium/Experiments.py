@@ -365,6 +365,9 @@ class ExperimentStore:
         batch = self._prepare_recording(run_id, normalized)
         if known is None:
             with self.store._lock, self.store._write_conn() as conn:
+                # Recovery replays every stored intent. Check referenced
+                # artifacts in the same transaction that makes it durable.
+                self._check_recording(conn, run_id, batch)
                 self._execute(conn, "INSERT INTO experiment_recordings "
                               "(run_id, recording_id, digest, entries) VALUES (?, ?, ?, ?)",
                               [run_id, recording_id, digest, serialized])
@@ -567,7 +570,7 @@ class ExperimentStore:
         """Authoritative SQL state checks, repeated in each transaction."""
         self._recording_variables(conn, run_id, (item.variable_id for item in batch.observations))
         for item in batch.observations:
-            if item.artifact_digest and item.attachment is None and self._execute(conn,
+            if item.artifact_digest is not None and item.attachment is None and self._execute(conn,
                     "SELECT 1 FROM experiment_artifacts WHERE digest=?", [item.artifact_digest]).fetchone() is None:
                 raise ValueError("unknown artifact digest")
 

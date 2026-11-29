@@ -8,6 +8,7 @@ be arranged from a client.
 """
 import threading
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 
 import pytest
 
@@ -283,6 +284,29 @@ def test_recording_without_groups_rejects_oversized_batch_before_admission(ledge
     [receipt] = ledger.record_batch(run, [{"form": "samples", "variable_id": level, "samples": rows}])
     assert receipt["accepted"] == accepted + 1
     assert samples.settled().extent()[0]["count"] == MAX_REQUEST_ROWS
+
+
+def test_missing_artifact_reference_does_not_leave_a_recording_intent(ledger, monkeypatch):
+    # Artifact-only recordings can exercise the grouped ledger path without
+    # calling the engine's optional grouped sample API.
+    monkeypatch.setattr(type(ledger.store.samples), "supports_groups", True)
+    study = ledger.define("referenced file")["template_id"]
+    report = ledger.declare(study, "report", "output", "file", {})["variable_id"]
+    run = ledger.start(study, {})["run_id"]
+    data = b"experiment results"
+    digest = sha256(data).hexdigest()
+    entries = [{"form": "artifact_reference", "variable_id": report, "artifact_digest": digest}]
+
+    with pytest.raises(ValueError, match="unknown artifact digest"):
+        ledger.record_batch(run, entries, recording_id="report-reference")
+    assert _count(ledger.store, "experiment_recordings") == 0
+    assert ledger.observations(study) == []
+
+    # An absent artifact can be attached and the original request retried.
+    ledger.attach_file(run, report, "results.txt", "text/plain", data)
+    [receipt] = ledger.record_batch(run, entries, recording_id="report-reference")
+    assert receipt["sequence"] == 2
+    ledger.finish(run, "succeeded")
 
 
 def test_grouped_recording_recovers_after_its_samples_are_accepted(ledger, monkeypatch):
