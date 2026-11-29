@@ -153,6 +153,7 @@ class Core:
         self._submitting = 0
         self._closing = False
         self._retention_stop = Event()
+        self._native_snapshot = getattr(self.engine, "pinned_snapshot", None)
         self._snapshot_lock = Lock()
         self._snapshot_pins: Counter[int] = Counter()
         self._retention_thread = None
@@ -179,10 +180,13 @@ class Core:
                 logger.exception("could not advance Escapement retention")
 
     @contextmanager
-    def pinned_snapshot(self):
+    def pinned_snapshot(self, epoch=None):
         """Keep a published epoch readable throughout a handler's work."""
+        if self._native_snapshot is not None:
+            yield self._native_snapshot(epoch)
+            return
         with self._snapshot_lock:
-            snapshot = self.engine.snapshot()
+            snapshot = self.engine.snapshot(epoch)
             epoch = snapshot.epoch
             self._snapshot_pins[epoch] += 1
         try:
@@ -193,7 +197,8 @@ class Core:
                 if not self._snapshot_pins[epoch]:
                     del self._snapshot_pins[epoch]
 
-    def ingest(self, source: str, request_id: str, frame: pl.DataFrame, *, replace=()) -> IngestResult:
+    def ingest(self, source: str, request_id: str, frame: pl.DataFrame, *, replace=(),
+               catalog_revision=None) -> IngestResult:
         """Submit ``stream_uri``, timezone-aware ``ts`` and ``value`` rows, or rows
         with ``operation`` ``"delete"``. Each value is stored as its row's
         ``value_kind`` (numeric when absent; see ``split_values``).
@@ -222,7 +227,7 @@ class Core:
                 "_row", "stream_uri", "ts", "operation", "value", "value_kind"
             )),
         ]).sort("_row").drop("_row")
-        return self._write_readings(source, request_id, rows, replace)
+        return self._write_readings(source, request_id, rows, replace, catalog_revision)
 
     def ingest_stored(self, source: str, request_id: str, frame: pl.DataFrame) -> IngestResult:
         """Replay a typed reading, preserving its stored number or text verbatim."""
@@ -244,7 +249,7 @@ class Core:
         if not isinstance(dtype, pl.Datetime) or dtype.time_zone is None:
             raise ValueError("ts must be a timezone-aware datetime column")
 
-    def _write_readings(self, source, request_id, rows, replace):
+    def _write_readings(self, source, request_id, rows, replace, catalog_revision=None):
         # Keep the last surviving operation at each stream and time.
         # A row with neither a number nor text deletes the key.
         rows = (
@@ -256,7 +261,10 @@ class Core:
             pl.col("stream_uri").alias("stream"), pl.col("ts").alias("time"), "number", "text"
         ).to_arrow()
         deletes = [(stream, None, None) for stream in replace]
-        receipt = self._submit(lambda: self.engine.write(source, request_id, payload, deletes=deletes))
+        options = {"catalog_revision": catalog_revision} if catalog_revision is not None else {}
+        receipt = self._submit(lambda: self.engine.write(
+            source, request_id, payload, deletes=deletes, **options,
+        ))
         return IngestResult(receipt, count)
 
     def _submit(self, submit):
@@ -275,6 +283,10 @@ class Core:
 
     def activate(self, request_id: str, plan):
         return self._submit(lambda: self.engine.activate(request_id, plan))
+
+    def publish_catalog(self, request_id: str, revision: str, plan=None):
+        """Admit a durable semantic revision with the optional plan it prepared."""
+        return self._submit(lambda: self.engine.publish_catalog(request_id, revision, plan))
 
 
     def clear(self, source: str, request_id: str, streams):
@@ -320,6 +332,7 @@ class Core:
         batch_size=10_000,
         epoch=None,
         mode="numeric",
+        snapshot=None,
     ):
         """Stream a half-open time range from one published epoch.
 
@@ -328,7 +341,8 @@ class Core:
         """
         lo, hi = _read_range(start, end, limit, order, batch_size, mode)
         try:
-            snapshot = self.engine.snapshot(epoch)
+            if snapshot is None:
+                snapshot = self.engine.snapshot(epoch)
         except NotFound as error:
             raise ValueError("epoch is not published") from error
 

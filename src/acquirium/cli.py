@@ -628,7 +628,8 @@ def config_init(
 
 # What an Acquirium data folder holds. ``clear`` refuses a folder with none of
 # these, so a mistyped path cannot erase unrelated files.
-_DATA_DIR_MARKERS = (".oxigraph", "escapement-epoch.duckdb", "experiments.duckdb", ".runtime", ".ontoenv", "embedding_cache")
+_DATA_DIR_MARKERS = (".oxigraph", "escapement-epoch.duckdb", "experiments.duckdb", ".runtime",
+                     ".ontoenv", "embedding_cache", "stream-catalogs")
 _EMBEDDING_CACHE = "embedding_cache"
 
 

@@ -982,6 +982,26 @@ def stream_views(req: StreamViewsRequest) -> dict[str, Any]:
     return app.state.manager.stream_views(req.uris, epoch=req.epoch)
 
 
+class SemanticSnapshotRequest(BaseModel):
+    query: str
+    include_dependencies: bool = True
+    stream_columns: list[str]
+
+
+@app.post("/sparql_snapshot")
+@_engine_errors
+def sparql_snapshot(req: SemanticSnapshotRequest):
+    """Resolve stream bindings and capture the data epoch that serves them."""
+    result = app.state.manager.sparql_snapshot(
+        req.query, req.include_dependencies, set(req.stream_columns),
+    )
+    if result is None:
+        raise HTTPException(status_code=404, detail="semantic snapshots are unavailable")
+    if result.get("plan_current") is False:
+        raise HTTPException(status_code=409, detail="the published plan is behind the metadata graph")
+    return result
+
+
 
 def _receipt(receipt, source_id, request_id, wait):
     """Report an admitted request and whether publication has caught up.

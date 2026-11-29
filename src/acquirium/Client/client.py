@@ -561,6 +561,17 @@ class AcquiriumClient:
         ]
         return {"columns": columns, "rows": rows}
 
+    def sparql_snapshot(self, query: str, *, include_dependencies: bool, stream_columns: list[str]):
+        """Resolve query rows and stream views at one epoch, if the server supports it."""
+        response = self._http.post(f"{self.base_url}/sparql_snapshot", json={
+            "query": query, "include_dependencies": include_dependencies,
+            "stream_columns": stream_columns,
+        })
+        if response.status_code == 404:
+            return None
+        _raise_for_status(response)
+        return response.json()
+
     def sparql_update(self, update: str, *, source_id: str) -> dict:
         """Execute a SPARQL UPDATE against one explicitly owned data graph."""
         url = f"{self.base_url}/sparql_update"

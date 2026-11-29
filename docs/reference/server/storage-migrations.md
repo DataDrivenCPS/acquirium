@@ -127,7 +127,8 @@ backup_dir=$(mktemp -d "$backup_root/acquirium-backup.XXXXXX") &&
 ```
 
 This copies the default graph and DuckDB databases along with saved app
-functions. The `-L` option copies the targets of symbolic links. If you
+functions and the stream catalogs referenced by published epochs. The
+`-L` option copies the targets of symbolic links. If you
 configured any of the following outside `data_dir`, run the matching lines
 too, substituting your actual paths.
 

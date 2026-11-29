@@ -496,10 +496,12 @@ def _source_id(name):
 
 
 class Apps:
-    def __init__(self, core, graph, directory, *, converter=None, lock=None):
+    def __init__(self, core, graph, directory, *, converter=None, lock=None, catalog=None):
         self.core, self.graph, self.converter = core, graph, converter
         self.lock = lock if lock is not None else RLock()
         self.directory = Path(directory)
+        self.catalog = catalog
+        self._catalog_revision = None
         self._revision = -1
         self.error = None
         # Streams matched and groups skipped per app and input by the
@@ -957,6 +959,8 @@ class Apps:
         (epoch,) = self.core.engine.epochs_of([receipt])
         if epoch is None or epoch > snapshot.epoch:
             return
+        if self.catalog is not None:
+            self._catalog_revision = snapshot.catalog_revision
         self._adopt(snapshot.plan(), revision, epoch=epoch)
         self._pending = None
 
@@ -968,6 +972,8 @@ class Apps:
         with self.lock:
             status = self.core.engine.status()
             snapshot = self.core.engine.snapshot()
+            if self.catalog is not None:
+                self._catalog_revision = snapshot.catalog_revision
             self._adopt(snapshot.plan(), epoch=snapshot.epoch)
             if status["pending"]:
                 self._pending = Receipt(status["accepted"]), None
@@ -978,12 +984,18 @@ class Apps:
     def _install(self, declarations):
         """Activate a changed plan and adopt it after the engine publishes it."""
         plan, modules, revision = self._candidate(declarations)
-        if plan != self.state["plan"]:
+        changed = plan != self.state["plan"]
+        catalog_revision = self.catalog(plan) if self.catalog is not None else None
+        if changed or catalog_revision != self._catalog_revision:
             for prefix, code in modules:
                 self._artifact(code, prefix=prefix)
             self._published = (*self._published[:2], True)
             try:
-                self._pending = self.core.activate(uuid4().hex, plan), revision
+                receipt = (
+                    self.core.activate(uuid4().hex, plan) if catalog_revision is None
+                    else self.core.publish_catalog(uuid4().hex, catalog_revision, plan if changed else None)
+                )
+                self._pending = receipt, revision
             except BaseException:
                 self._published = (*self._published[:2], False)
                 raise
@@ -1040,7 +1052,7 @@ class Apps:
         install, or when installing fails, whose error ``inspect`` reports.
         """
         revision = self.graph.graph_status()["source_version"]
-        if self._revision >= revision or not self.state["apps"]:
+        if self._revision >= revision or (self.catalog is None and not self.state["apps"]):
             return True
         if not self.lock.acquire(timeout=timeout):
             return False
@@ -1052,6 +1064,10 @@ class Apps:
         finally:
             self.lock.release()
         return self._revision >= revision
+
+    def reflects_revision(self, revision):
+        """Whether the adopted plan was compiled for the requested graph view."""
+        return self._revision == revision
 
     def deploy(self, app):
         with self.lock:

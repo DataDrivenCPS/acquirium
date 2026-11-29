@@ -19,7 +19,7 @@ import sys
 from acquirium.core import Core, IngestResult
 from acquirium.apps import MODULE_DIRECTORY, Apps, output_value_kind
 from acquirium.Storage.graph_store import select_values
-from acquirium.Storage.graph_registry import METADATA_SOURCE_ID
+from acquirium.Storage.graph_registry import DERIVED_SOURCE_PREFIX, METADATA_SOURCE_ID
 from acquirium.Storage.ledger import is_postgres, open_ledger
 from acquirium.Storage.logbook import Logbook
 from acquirium.Storage.values import (
@@ -30,6 +30,7 @@ from acquirium.Experiments import ExperimentStore
 from acquirium.ExperimentSamples import EscapementSamples
 from acquirium.internals.qudt_units import QUDTUnitConverter
 from acquirium.Server.config import OntologySource
+from acquirium.Server.stream_catalog import StreamCatalogs
 from acquirium.internals.models import LogEntry, TimeIntervalModel, compute_stream_uri
 from acquirium.internals.internals_namespaces import *
 
@@ -153,6 +154,8 @@ class Manager:
         self._refs_revision = -1
         self._stream_refs = {}
         self._point_refs = {}
+        self._stream_units = {}
+        self._catalogs = None
         try:
             with phase("Opening the readings store and starting Escapement"):
                 artifacts = base / MODULE_DIRECTORY
@@ -171,12 +174,15 @@ class Manager:
                     history_epochs=history_epochs,
                     module_paths=[*sys.path, str(artifacts.resolve())],
                 )
+                if hasattr(self.core.engine, "publish_catalog"):
+                    self._catalogs = StreamCatalogs(base)
             # App deployment and experiment metadata delivery share one lock:
             # delivery may reconcile apps, while deployment may edit metadata.
             semantic_lock = RLock()
             self.apps = Apps(
                 self.core, graph, base, converter=self._ensure_qudt_converter,
                 lock=semantic_lock,
+                catalog=self._catalog_candidate if self._catalogs is not None else None,
             )
             with phase("Opening the experiment and logbook ledger"):
                 # Experiment records stay in SQL, beside Escapement: the same
@@ -307,14 +313,18 @@ class Manager:
     def _sync_stream_refs_from_graph(self) -> int:
         """Rebuild the reference lookup from a fresh inferred RDF view."""
         q = f"""
-        SELECT ?point ?ref_node ?source_id ?stream_name ?value_kind
+        SELECT ?point ?ref_node ?source_id ?stream_name ?value_kind ?property_unit ?stream_unit
         WHERE {{
           ?ref_node <{ACQUIRIUM_SOURCE_ID}> ?source_id .
           ?ref_node <{ACQUIRIUM_REF_NAME}> ?stream_name .
           OPTIONAL {{ ?ref_node <{ACQUIRIUM_VALUE_KIND}> ?declared_kind . }}
           OPTIONAL {{ ?ref_node <{INFERRED_VALUE_KIND}> ?inferred_kind . }}
           BIND(COALESCE(?declared_kind, ?inferred_kind) AS ?value_kind)
-          OPTIONAL {{ ?point <{HAS_EXTERNAL_REFERENCE}> ?ref_node . }}
+          OPTIONAL {{
+            ?point <{HAS_EXTERNAL_REFERENCE}> ?ref_node .
+            OPTIONAL {{ ?point <{HAS_UNIT}> ?property_unit . }}
+          }}
+          OPTIONAL {{ ?ref_node <{HAS_UNIT}> ?stream_unit . }}
         }}
         """
         # Read the revision first: a change landing during the query leaves
@@ -334,7 +344,8 @@ class Manager:
         # Built aside and swapped in whole, so readers never see a partial map.
         stream_refs: dict[str, dict[str, str]] = {}
         point_refs: dict[str, set[str]] = {}
-        for property_uri, ref_node, source_id, stream_name, value_kind in rows:
+        stream_units = {}
+        for property_uri, ref_node, source_id, stream_name, value_kind, property_unit, stream_unit in rows:
             sid, name, ref = str(source_id), str(stream_name), str(ref_node)
             expected = str(compute_stream_uri(sid, name))
             if ref != expected:
@@ -350,9 +361,51 @@ class Manager:
             stream_refs[ref] = {"source_id": sid, "stream_name": name, "value_kind": kind}
             if property_uri is not None:
                 point_refs.setdefault(str(property_uri), set()).add(ref)
+            stream_units.setdefault(ref, set()).add((property_unit, stream_unit))
         self._stream_refs, self._point_refs = stream_refs, point_refs
+        self._stream_units = stream_units
         self._refs_revision = revision
         return len(stream_refs)
+
+    def _published_catalog(self, snapshot):
+        """The immutable catalog selected by an epoch, if the epoch has one."""
+        if self._catalogs is None:
+            return None
+        revision = snapshot.catalog_revision
+        return self._catalogs.load(revision) if revision is not None else None
+
+    def _catalog_candidate(self, plan, *, inferred=()):
+        """Capture raw registrations and the candidate plan's derived points."""
+        from acquirium.replacements import resolve, units
+
+        self._current_refs()
+        previous = self._published_catalog(self.core.engine.snapshot())
+        old_kinds = previous["kinds"] if previous else {}
+        kinds = {
+            ref: ("numeric" if (
+                ref in inferred or (attrs["value_kind"] == UNDECLARED_VALUE_KIND
+                                    and old_kinds.get(ref) == "numeric")
+            ) else attrs["value_kind"])
+            for ref, attrs in self._stream_refs.items()
+            if not attrs["source_id"].startswith(DERIVED_SOURCE_PREFIX)
+        }
+        point_refs = {
+            point: sorted(refs & kinds.keys()) for point, refs in self._point_refs.items()
+            if refs & kinds.keys()
+        }
+        raw_units = {ref: sorted(self._stream_units.get(ref, ()), key=str) for ref in kinds}
+        for template in plan["templates"]:
+            graph = Graph().parse(data="\n".join(template["annotations"]["graph"]), format="nt")
+            for point, ref in graph.subject_objects(HAS_EXTERNAL_REFERENCE):
+                point, ref = str(point), str(ref)
+                point_refs.setdefault(point, []).append(ref)
+                kinds[ref] = str(graph.value(URIRef(ref), ACQUIRIUM_VALUE_KIND))
+                raw_units[ref] = [[str(unit), None] for unit in graph.objects(URIRef(point), HAS_UNIT)]
+        return self._catalogs.stage({
+            "points": point_refs, "kinds": kinds, "raw_units": raw_units,
+            "current": resolve(plan, kinds, view="current"), "raw": resolve(plan, kinds, view="raw"),
+            "units": units(plan),
+        })
 
     # ----- Embedding index methods -----
 
@@ -633,16 +686,27 @@ class Manager:
 
     def resolve_storage_keys(self, uris, *, view="current", epoch=None):
         """Resolve points and stream references against one published plan."""
+        with self.core.pinned_snapshot(epoch) as snapshot:
+            return self._resolve_at(uris, view, snapshot, self._published_catalog(snapshot))
+
+    def _resolve_at(self, uris, view, snapshot, catalog):
+        """Resolve keys with the catalog and data epoch acquired by the caller."""
         from acquirium.replacements import resolve
 
-        self._current_refs()
+        if catalog is None:
+            self._current_refs()
+        points = self._point_refs if catalog is None else catalog["points"]
         result = {}
         for uri in uris:
-            refs = self._point_refs.get(uri, {uri})
+            refs = points.get(uri, (uri,))
             if len(refs) != 1:
                 raise ValueError(f"point {uri!r} has multiple references; select an explicit stream_uri")
             result[uri] = next(iter(refs))
-        plan = self.apps.plan_at(epoch)
+        if catalog is not None and view in ("current", "raw"):
+            return {uri: catalog[view].get(ref, ref) for uri, ref in result.items()}
+        if view == "stored":
+            return result
+        plan = self.apps.plan_at(snapshot.epoch)
         resolved = resolve(plan, result.values(), view=view)
         return {uri: resolved[ref] for uri, ref in result.items()}
 
@@ -654,14 +718,16 @@ class Manager:
             self.core.wait_for(after)
             if epoch is not None and epoch < self.core.epochs_of([after])[0]:
                 raise ValueError("epoch precedes the after receipt")
-        if epoch is None:
-            epoch = self.core.engine.snapshot().epoch
-        stream = self.resolve_storage_keys([uri], view=view, epoch=epoch)[uri]
-        mode = normalize_value_mode(value_mode)
-        if mode == "default":
-            mode = normalize_value_kind(self._reading_value_kind(stream, epoch))
-        return self.core.batches(stream, start=start, end=end, limit=limit, order=order,
-                                 batch_size=batch_size, epoch=epoch, mode=mode)
+        with self.core.pinned_snapshot(epoch) as snapshot:
+            catalog = self._published_catalog(snapshot)
+            stream = self._resolve_at([uri], view, snapshot, catalog)[uri]
+            mode = normalize_value_mode(value_mode)
+            if mode == "default":
+                kind = (catalog["kinds"].get(stream, "numeric") if catalog is not None
+                        else self._reading_value_kind(stream, snapshot.epoch))
+                mode = normalize_value_kind(kind)
+            return self.core.batches(stream, start=start, end=end, limit=limit, order=order,
+                                     batch_size=batch_size, snapshot=snapshot, mode=mode)
 
     def _reading_value_kind(self, stream: str, epoch: int) -> str:
         """Recover a removed output's kind from the plan at the read epoch."""
@@ -687,17 +753,52 @@ class Manager:
 
         if epoch is None:
             snapshot, _ = self.engine_snapshot()
-        else:
-            snapshot = self.core.engine.snapshot(epoch)
-        plan = snapshot.plan()
-        heads = resolve(plan, uris, view="current")
-        bases = resolve(plan, uris, view="raw")
-        stage_units = units(plan)
+            epoch = snapshot.epoch
+        with self.core.pinned_snapshot(epoch) as snapshot:
+            catalog = self._published_catalog(snapshot)
+            if catalog is not None:
+                return self._catalog_stream_views(uris, snapshot, catalog)
+            plan = snapshot.plan()
+            heads = resolve(plan, uris, view="current")
+            bases = resolve(plan, uris, view="raw")
+            stage_units = units(plan)
         streams = {
             uri: {"current": heads[uri], "raw": bases[uri], "unit": stage_units.get(heads[uri])}
             for uri in uris
         }
         return {"epoch": snapshot.epoch, "streams": streams}
+
+    @staticmethod
+    def _catalog_stream_views(uris, snapshot, catalog):
+        """Look up replacement targets and raw units together."""
+        streams, raw_units = {}, {}
+        for uri in uris:
+            head = catalog["current"].get(uri, uri)
+            raw = catalog["raw"].get(uri, uri)
+            streams[uri] = {"current": head, "raw": raw, "unit": catalog["units"].get(head)}
+            raw_units[raw] = catalog["raw_units"].get(raw, [])
+        return {"epoch": snapshot.epoch, "streams": streams, "raw_units": raw_units}
+
+    @semantic_operation
+    def sparql_snapshot(self, query, include_dependencies, stream_columns):
+        """Resolve a semantic query and capture its stream views at one epoch."""
+        if self._catalogs is None:
+            return None
+        self.experiments.publish_queued_metadata()
+        if not self.apps.catch_up():
+            return {"plan_current": False}
+        with self.graph_store.current_query_view() as revision, self.core.pinned_snapshot() as snapshot:
+            if not self.apps.reflects_revision(revision):
+                return {"plan_current": False}
+            catalog = self._published_catalog(snapshot)
+            if catalog is None:
+                return None
+            result = self.graph_store.sparql_query(
+                query, include_dependencies=include_dependencies, wait_for_fresh=True,
+            )
+            columns = [i for i, name in enumerate(result["columns"]) if name in stream_columns]
+            refs = {row[i] for row in result["rows"] for i in columns if row[i] is not None}
+            return {"query": result, "views": self._catalog_stream_views(refs, snapshot, catalog)}
 
     def engine_snapshot(self, *, timeout: float = 30.0):
         """The latest snapshot, once its plan reflects the metadata graph as
@@ -716,10 +817,10 @@ class Manager:
 
     def timeseries_info_batch(self, uris, *, view="current", epoch=None):
         """Resolve and count streams at the requested epoch or the latest snapshot."""
-        snapshot = self.core.engine.snapshot(epoch)
-        keys = self.resolve_storage_keys(uris, view=view, epoch=snapshot.epoch)
-        info = self.core.info(set(keys.values()), snapshot=snapshot)
-        return {uri: info[key] for uri, key in keys.items()}
+        with self.core.pinned_snapshot(epoch) as snapshot:
+            keys = self._resolve_at(uris, view, snapshot, self._published_catalog(snapshot))
+            info = self.core.info(set(keys.values()), snapshot=snapshot)
+            return {uri: info[key] for uri, key in keys.items()}
 
     def timeseries_exists_batch(self, uris: list[str], *, view="current", epoch=None) -> list[str]:
         """The stream or point URIs among ``uris`` that have any row."""
@@ -782,7 +883,13 @@ class Manager:
                     kinds = self._validate_refs(source_id, refs)
                     inferred = {uri for uri in inferred if kinds[uri] == UNDECLARED_VALUE_KIND}
                     kinds.update(dict.fromkeys(inferred, "numeric"))
-                    result = self._submit_readings(source_id, frame, request_id, kinds, replace)
+                    revision = None
+                    if inferred and self._catalogs is not None:
+                        self.apps._settle()
+                        revision = self._catalog_candidate(self.apps.plan_at(), inferred=inferred)
+                    result = self._submit_readings(
+                        source_id, frame, request_id, kinds, replace, catalog_revision=revision,
+                    )
                     if inferred:
                         # Record the inferred kind only after admission succeeds.
                         graph = Graph()
@@ -794,14 +901,15 @@ class Manager:
                     return result
         return self._submit_readings(source_id, frame, request_id, kinds, replace)
 
-    def _submit_readings(self, source_id, frame, request_id, kinds, replace) -> IngestResult:
+    def _submit_readings(self, source_id, frame, request_id, kinds, replace, *, catalog_revision=None) -> IngestResult:
         """Attach the registered kinds so the engine adapter can normalize readings."""
         import polars as pl
 
         frame = frame.with_columns(
             pl.col("stream_uri").replace_strict(kinds, return_dtype=pl.String).alias("value_kind")
         )
-        return self.core.ingest(source_id, request_id or str(uuid.uuid4()), frame, replace=replace)
+        options = {"catalog_revision": catalog_revision} if catalog_revision is not None else {}
+        return self.core.ingest(source_id, request_id or str(uuid.uuid4()), frame, replace=replace, **options)
 
     def _validate_refs(self, source, references):
         """Each registered reference's value kind; unregistered or foreign

@@ -2,11 +2,38 @@
 
 from datetime import datetime, timedelta, timezone
 
+from escapement import Engine
 import pyarrow as pa
 import pytest
 
 from acquirium.internals.models import compute_stream_uri
 from tests.epoch_helpers import epoch_server
+
+
+@pytest.mark.skipif(not hasattr(Engine, "publish_catalog"), reason="needs native catalog publication")
+def test_historical_reads_keep_the_catalog_that_published_their_samples(tmp_path):
+    source = "historical-kind"
+    point = "urn:catalog:point"
+    reference = str(compute_stream_uri(source, "first"))
+    with epoch_server(tmp_path) as (manager, _, acq):
+        acq.register_streams([dict(source_id=source, stream_name="first", property_uri=point)])
+        before = manager.core.wait(manager.insert_timeseries(
+            source_id=source, stream_name="first", rows=[(1000, "Bad")],
+        ).receipt).epoch
+        inferred = manager.core.wait(manager.insert_timeseries(
+            source_id=source, stream_name="first", rows=[(2000, 7)],
+        ).receipt).epoch
+        assert acq.client.timeseries_df(reference, epoch=before)["value"].to_list() == ["Bad"]
+        assert acq.client.timeseries_df(reference, epoch=inferred)["value"].to_list() == [7.0]
+
+        acq.register_streams([dict(source_id=source, stream_name="second", property_uri=point)])
+        assert manager.resolve_storage_keys([point], epoch=before) == {point: reference}
+        with pytest.raises(ValueError, match="multiple references"):
+            manager.resolve_storage_keys([point])
+
+    with epoch_server(tmp_path) as (manager, _, acq):
+        assert manager.resolve_storage_keys([point], epoch=before) == {point: reference}
+        assert acq.client.timeseries_df(reference, epoch=before)["value"].to_list() == ["Bad"]
 
 
 @pytest.mark.parametrize("transport", ["json", "arrow"])

@@ -29,6 +29,7 @@ def _parse_sparql_bindings(
     query: Query,
     *,
     include_dependencies: bool,
+    result: dict | None = None,
 ) -> tuple[
     list[tuple[int, str, str]],          # (nid, property_uri, stream_uri) — unique data bindings
     dict[tuple[int, str, str], list[dict[str, str]]],  # data_key -> list of entity context dicts
@@ -46,7 +47,7 @@ def _parse_sparql_bindings(
         stream_units: mapping from data key to external reference unit URI (or None)
         property_labels: mapping from data key to the point's rdfs:label (or None)
     """
-    res = query.execute(include_dependencies=include_dependencies)
+    res = query.execute(include_dependencies=include_dependencies) if result is None else result
     cols: list[str] = res.get("columns", [])
     rows: list[list[Any]] = res.get("rows", [])
 
@@ -524,9 +525,22 @@ class DataObject:
         if not getattr(qg, "data_nodes", None):
             return cls._empty(qg, cast_value=cast_value, client=query.client)
 
+        # Traversal programs and nearest-place selection still evaluate
+        # several queries on the client. Plain queries can capture one cut.
+        remote_snapshot = getattr(type(query.client), "sparql_snapshot", None)
+        paired = None
+        if remote_snapshot is not None and not any(
+            (getattr(edge, "patterns", None) and edge.value_pairs is None)
+            or (edge.direction is not None and edge.nearest) for edge in qg.edges
+        ):
+            paired = query.client.sparql_snapshot(
+                query.to_sparql(), include_dependencies=include_dependencies,
+                stream_columns=[f"ext{node}" for node in qg.data_nodes],
+            )
         property_stream_uris, entity_context, prop_units, ext_stream_units, property_labels, stream_ids = _parse_sparql_bindings(
             query,
             include_dependencies=include_dependencies,
+            result=paired["query"] if paired is not None else None,
         )
 
         if not property_stream_uris:
@@ -565,13 +579,23 @@ class DataObject:
                 ) else "current"),
             ))
 
-        resolved = query.client.stream_views(sorted({b.stream_uri for b in bindings}))
+        resolved = (paired["views"] if paired is not None
+                    else query.client.stream_views(sorted({b.stream_uri for b in bindings})))
         epoch, streams = resolved["epoch"], resolved["streams"]
         redirected_raw = {
             streams[b.stream_uri]["raw"] for b in bindings
             if b.view == "raw" and streams[b.stream_uri]["raw"] != b.stream_uri
         }
-        raw_units = query.client._stream_units(redirected_raw) if redirected_raw else {}
+        raw_units = {}
+        if "raw_units" in resolved:
+            for ref in redirected_raw:
+                matches = resolved["raw_units"].get(ref, ())
+                if len(matches) > 1:
+                    raise ValueError(f"raw stream {ref!r} has conflicting unit metadata")
+                if matches:
+                    raw_units[ref] = matches[0]
+        elif redirected_raw:
+            raw_units = query.client._stream_units(redirected_raw)
 
         # Prefer the base stream when a chain contributes multiple stages to
         # a context. Each property linked to the chosen stage remains distinct.
