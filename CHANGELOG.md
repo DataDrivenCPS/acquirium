@@ -128,6 +128,10 @@ change in any release.
   read it. Requires the Escapement rolling-window release.
 
 ### Changed
+- Escapement 0.1.3 stores pending reading writes as Arrow IPC to preserve
+  their Float64 bits. Upgrading from Escapement 0.1.2 requires a fresh
+  engine store. Use `acquirium migrate` to copy published raw readings
+  from the old server.
 - **Breaking:** app windows and as-of inputs take durations as
   `datetime.timedelta` values, such as `pd.Timedelta("5m")`, instead of
   integer nanoseconds. `FixedBucket(width, origin=0)`,
