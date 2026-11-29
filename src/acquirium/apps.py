@@ -14,7 +14,6 @@ from graphlib import CycleError, TopologicalSorter
 from hashlib import sha256
 import json
 import logging
-import os
 import re
 import sys
 from uuid import uuid4
@@ -29,6 +28,7 @@ from rdflib import Graph, Literal, RDF, RDFS, URIRef
 
 from acquirium import replacements
 from acquirium.function_runtime import runtime_manifest
+from acquirium.internals.atomic_file import sync_directory, write_atomic
 from acquirium.internals.models import compute_stream_uri, looks_like_uri
 from acquirium.Storage.graph_registry import DERIVED_SOURCE_PREFIX
 from acquirium.Storage.values import normalize_value_kind
@@ -536,20 +536,15 @@ class Apps:
         """Durably retain immutable module bytes under their content hash."""
         digest = sha256(code).hexdigest()
         directory = self.directory / MODULE_DIRECTORY
-        directory.mkdir(exist_ok=True)
+        try:
+            directory.mkdir()
+        except FileExistsError:
+            pass
+        else:
+            sync_directory(directory.parent)
         path = directory / f"{prefix}{digest}.py"
         if not path.exists() or path.read_bytes() != code:
-            temporary = path.with_suffix(".tmp")
-            with temporary.open("wb") as handle:
-                handle.write(code)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, path)
-            descriptor = os.open(directory, os.O_RDONLY)
-            try:
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
+            write_atomic(path, code)
 
     def _source(self, function):
         """Read the declared source at its content hash."""

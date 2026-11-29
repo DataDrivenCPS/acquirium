@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import json
-import os
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+
+from acquirium.internals.atomic_file import sync_directory, write_atomic
 
 
 class StreamCatalogs:
@@ -25,31 +25,11 @@ class StreamCatalogs:
         except FileExistsError:
             pass
         else:
-            self._sync_directory(self.directory.parent)
+            sync_directory(self.directory.parent)
         path = self.directory / f"{revision}.json"
         if not path.exists():
-            temporary = None
-            try:
-                with NamedTemporaryFile(dir=self.directory, delete=False) as handle:
-                    temporary = Path(handle.name)
-                    handle.write(data)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(temporary, path)
-            finally:
-                if temporary is not None:
-                    temporary.unlink(missing_ok=True)
-            self._sync_directory(self.directory)
+            write_atomic(path, data)
         return revision
-
-    @staticmethod
-    def _sync_directory(path):
-        """Persist the directory entries before publishing references to them."""
-        directory = os.open(path, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
 
     @lru_cache(maxsize=8)
     def load(self, revision: str) -> dict:
