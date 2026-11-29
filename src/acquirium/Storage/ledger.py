@@ -20,6 +20,7 @@ from typing import Any
 LEDGER_TABLES = (
     "acquirium_logs",
     "experiment_observation_accepted",
+    "experiment_recordings",
     "experiment_metadata_outbox",
     "experiment_metadata_state",
     "experiment_observations",
