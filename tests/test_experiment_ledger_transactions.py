@@ -7,13 +7,14 @@ failure partway through a write or the order two writers commit in, cannot
 be arranged from a client.
 """
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from acquirium.ExperimentSamples import sample_frame
 from acquirium.Experiments import ExperimentStore
 from acquirium.Storage.metadata_outbox import execute
+from acquirium.internals.models import MAX_REQUEST_ROWS
 from tests.epoch_helpers import all_readings
 
 WHEN = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -261,8 +262,30 @@ def test_finishing_a_run_waits_for_a_recording_in_progress(ledger, monkeypatch):
     assert ledger.runs(study["template_id"])[0]["status"] == "succeeded"
 
 
+def test_recording_without_groups_rejects_oversized_batch_before_admission(ledger, monkeypatch):
+    samples = ledger.store.samples
+    monkeypatch.setattr(type(samples), "supports_groups", False)
+    study = ledger.define("recording request limit")["template_id"]
+    level = ledger.declare(study, "level", "output", "timeseries", {})["variable_id"]
+    run = ledger.start(study, {})["run_id"]
+    rows = [(WHEN + timedelta(microseconds=i), float(i)) for i in range(MAX_REQUEST_ROWS + 1)]
+    accepted = samples.core.engine.status()["accepted"]
+
+    with pytest.raises(ValueError, match=f"at most {MAX_REQUEST_ROWS:,} rows"):
+        ledger.record_batch(run, [{"form": "samples", "variable_id": level, "samples": rows}])
+
+    assert samples.core.engine.status()["accepted"] == accepted
+    assert samples.settled().extent() == []
+    assert ledger.observations(study) == []
+
+    # Repeated keys count once, so this batch fits in one request.
+    rows[-1] = rows[0][0], -1.0
+    [receipt] = ledger.record_batch(run, [{"form": "samples", "variable_id": level, "samples": rows}])
+    assert receipt["accepted"] == accepted + 1
+    assert samples.settled().extent()[0]["count"] == MAX_REQUEST_ROWS
+
+
 def test_grouped_recording_recovers_after_its_samples_are_accepted(ledger, monkeypatch):
-    from datetime import timedelta
     from escapement import Capacity, Refused
 
     samples = ledger.store.samples

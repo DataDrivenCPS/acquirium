@@ -11,6 +11,10 @@ different payload under that ID is refused. The samples in the batch share
 one engine receipt and publish together. Keep the ID when retrying after a
 network interruption.
 
+On engines without grouped writes, a recording can write at most 10,000
+distinct sample keys. An oversized recording is rejected before any samples
+are admitted.
+
 | Item | Description |
 |---|---|
 | [`ExperimentVariable.record`](#experimentvariablerecord) | Record a value of any kind |

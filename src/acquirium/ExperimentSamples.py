@@ -49,16 +49,16 @@ class EscapementSamples:
         self.core.engine.acknowledge_group(source, recording_id, Receipt(sequence))
 
     def write(self, source: str, frame: pl.DataFrame | None) -> int:
-        """Ingest ``frame`` without waiting for it to publish, and return the
-        sequence of the last request Escapement has accepted, which covers
-        the frame and everything written before it."""
+        """Admit all samples in one request and return its sequence.
+
+        The core rejects a frame exceeding the request limit before sending
+        any samples. With no samples, return the current accepted sequence.
+        """
         if frame is None or frame.is_empty():
             return self.core.engine.status()["accepted"]
-        # Resolve repeated keys across the entire frame before splitting it.
+        # The request limit applies to distinct reading keys.
         frame = frame.unique(subset=["stream_uri", "ts"], keep="last", maintain_order=True)
-        for chunk in frame.iter_slices(MAX_REQUEST_ROWS):
-            result = self.core.ingest(source, str(uuid.uuid4()), chunk)
-        return result.receipt.sequence
+        return self.core.ingest(source, str(uuid.uuid4()), frame).receipt.sequence
 
     def wait(self, sequence: int) -> None:
         """Wait until the request at ``sequence`` is published."""
