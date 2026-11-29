@@ -375,6 +375,83 @@ def test_python_redeployment_uses_the_declared_source_bytes(system, tmp_path):
     manager.remove_app(base.name)
 
 
+def test_python_apps_isolate_captured_helpers_and_can_redeploy_stale_runtime(tmp_path, monkeypatch):
+    from contextlib import closing
+    from rdflib import Graph
+
+    from acquirium import apps as compiler
+    from acquirium.Storage import graph_store
+    from acquirium.StreamMetadata import _build_stream_triples
+
+    monkeypatch.setattr(graph_store, "BUNDLED_FILES", ())
+    monkeypatch.setattr(Manager, "_build_embedding_indexes", lambda self: None)
+    source = "helper-source"
+    ref = str(compute_stream_uri(source, "reading"))
+    calculation = tmp_path / "calculation.py"
+    calculation.write_text(
+        "from calculation_gain import GAIN\n"
+        "def measure(frame, context):\n"
+        "    import calculation_gain\n"
+        "    assert GAIN == calculation_gain.GAIN\n"
+        "    return {'out': frame['value'][0] * GAIN}\n",
+    )
+    helpers = {name: tmp_path / f"{name}.py" for name in ("left", "right")}
+    helpers["left"].write_text("GAIN = 2\n")
+    helpers["right"].write_text("GAIN = 3\n")
+    data = tmp_path / "data"
+
+    def declaration(name):
+        return App(name, {"raw": Selection.from_stream(ref)}, {"out": Output()},
+                   PythonFunction.from_file(calculation, "measure", helpers={"calculation_gain": helpers[name]}))
+
+    def write(manager, when, reading):
+        receipt = manager.insert_timeseries(
+            source_id=source, stream_name="reading", rows=[(when, reading)],
+        ).receipt
+        return manager.core.wait(receipt)
+
+    def output(snapshot, name, when):
+        return value(snapshot, output_reference(name, name, "out"), when)
+
+    with closing(Manager(data_dir=data, exact_only=True, engine_workers=1)) as manager:
+        manager.recover_apps()
+        graph = Graph()
+        _build_stream_triples(graph, dict(source_id=source, stream_name="reading", value_kind="numeric"),
+                              {}, {}, lambda *_: True)
+        manager.insert_graph(graph.serialize(format="nt"), format="nt", source_id=source)
+        manager.deploy_app(declaration("left"))
+        manager.deploy_app(declaration("right"))
+        snapshot = write(manager, 1000, 10)
+        assert (output(snapshot, "left", 1000), output(snapshot, "right", 1000)) == (20., 30.)
+        del snapshot
+        if hasattr(manager.core.engine, "activate_modules"):
+            assert not list((data / "app-functions").glob("aq_app_*.py"))
+
+    # Changing a source on disk and restarting still uses each captured helper.
+    helpers["left"].write_text("GAIN = 4\n")
+    right = declaration("right")
+    with closing(Manager(data_dir=data, exact_only=True, engine_workers=1)) as manager:
+        manager.recover_apps()
+        snapshot = write(manager, 2000, 10)
+        assert (output(snapshot, "left", 2000), output(snapshot, "right", 2000)) == (20., 30.)
+        del snapshot
+        manager.deploy_app(declaration("left"))
+        snapshot = manager.core.engine.snapshot()
+        assert (output(snapshot, "left", 2000), output(snapshot, "right", 2000)) == (40., 30.)
+        del snapshot
+
+        # Simulate an artifact compiled with an earlier adapter. Explicit
+        # redeploy of exactly the same declaration refreshes the contract.
+        runtime = compiler.runtime_manifest
+        with monkeypatch.context() as patch:
+            patch.setattr(compiler, "runtime_manifest", lambda deps: {**runtime(deps), "adapter": "older"})
+            failed = manager.deploy_app(right)
+        assert failed["status"] == "failed"
+        assert "redeploy the app" in failed["error"]
+        assert manager.deploy_app(right)["status"] == "active"
+        assert output(manager.core.engine.snapshot(), "right", 2000) == 30.
+
+
 def test_invalid_cycle_keeps_the_previous_plan_and_projection(system):
     manager, http, client = system
     name, group = "invalid-cycle", "urn:tank"

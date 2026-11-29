@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
+import sys
 
 import pandas as pd
 
@@ -75,12 +76,30 @@ class PythonFunction:
     entrypoint: str
     batch: bool = False
     sequential: bool = False
+    helpers: tuple[tuple[str, str, str], ...] = ()
+    dependencies: tuple[str, ...] = ()
 
     @classmethod
-    def from_file(cls, path, entrypoint, *, batch=False, sequential=False):
-        """Record the current source digest for validation when loading the calculation."""
+    def from_file(cls, path, entrypoint, *, batch=False, sequential=False, helpers=None, dependencies=()):
+        """Record the calculation and named helper sources at their current digests.
+
+        Helpers map top-level import names to local Python files. Dependencies
+        names installed distributions whose versions must match the deployment.
+        """
         path = Path(path).resolve()
-        return cls(str(path), sha256(path.read_bytes()).hexdigest(), entrypoint, batch, sequential)
+        captured = []
+        for name, source in sorted((helpers or {}).items()):
+            if not name.isidentifier() or name in sys.stdlib_module_names:
+                raise ValueError(f"invalid helper module name {name!r}")
+            source = Path(source).resolve()
+            captured.append((name, str(source), sha256(source.read_bytes()).hexdigest()))
+        if isinstance(dependencies, str):
+            raise ValueError("dependencies must be a sequence of distribution names")
+        dependencies = tuple(dependencies)
+        if any(not isinstance(name, str) or not name for name in dependencies):
+            raise ValueError("dependencies must be a sequence of distribution names")
+        return cls(str(path), sha256(path.read_bytes()).hexdigest(), entrypoint, batch, sequential,
+                   tuple(captured), tuple(sorted(set(dependencies))))
 
     def to_dict(self):
         """Build the transport spec with execution flags only when enabled."""
@@ -89,4 +108,9 @@ class PythonFunction:
             spec["batch"] = True
         if self.sequential:
             spec["sequential"] = True
+        if self.helpers:
+            spec["helpers"] = [{"name": name, "path": path, "sha256": digest}
+                               for name, path, digest in self.helpers]
+        if self.dependencies:
+            spec["dependencies"] = list(self.dependencies)
         return spec

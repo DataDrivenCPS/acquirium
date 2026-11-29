@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import re
+import sys
 from uuid import uuid4
 from pathlib import Path
 from threading import RLock
@@ -27,6 +28,7 @@ from escapement import EscapementError, Receipt
 from rdflib import Graph, Literal, RDF, RDFS, URIRef
 
 from acquirium import replacements
+from acquirium.function_runtime import runtime_manifest
 from acquirium.internals.models import compute_stream_uri, looks_like_uri
 from acquirium.Storage.graph_registry import DERIVED_SOURCE_PREFIX
 from acquirium.Storage.values import normalize_value_kind
@@ -266,6 +268,23 @@ class App:
             raise ValueError(f"app {self.name!r} requires a PythonFunction. Redeploy built-in apps before upgrading.")
         if function.get("batch") and function.get("sequential"):
             raise ValueError("a Python function can be batch or sequential")
+        helpers = function.get("helpers", ())
+        if not isinstance(helpers, (list, tuple)) or any(
+            not isinstance(helper, dict) or set(helper) != {"name", "path", "sha256"}
+            or not isinstance(helper["name"], str) or not helper["name"].isidentifier()
+            or helper["name"] in sys.stdlib_module_names
+            or not isinstance(helper["path"], str)
+            or not isinstance(helper["sha256"], str)
+            for helper in helpers
+        ):
+            raise ValueError("helpers must name standalone Python module sources")
+        if len({helper["name"] for helper in helpers}) != len(helpers):
+            raise ValueError("a helper module name must be unique")
+        dependencies = function.get("dependencies", ())
+        if not isinstance(dependencies, (list, tuple)) or any(
+            not isinstance(name, str) or not name for name in dependencies
+        ):
+            raise ValueError("dependencies must be a sequence of distribution names")
         items = _input_items(self.inputs)
         if any(not key for key in self.outputs):
             raise ValueError("output port names must be nonempty")
@@ -845,35 +864,50 @@ class Apps:
 
         return context
 
-    def _function(self, declaration, previous):
+    def _function(self, declaration, previous, *, redeploy=False):
+        """Prepare new wrapper bytes or retain an existing artifact on recovery."""
         function = declaration["function"]
         ports = sorted(declaration["outputs"])
         batch = function.get("batch", False)
         replaced = sorted(replacements.claimed_inputs(declaration))
         window = declaration["window"]
+        runtime = None
         if previous is not None:
             old = previous["annotations"]["app"]
-            identity = lambda spec: {key: value for key, value in spec.items() if key != "path"}
+            old_runtime = previous["annotations"].get("runtime")
+
+            def identity(spec):
+                result = {key: value for key, value in spec.items() if key not in ("path", "helpers")}
+                result["helpers"] = sorted((helper["name"], helper["sha256"])
+                                           for helper in spec.get("helpers", ()))
+                return result
+
             if (identity(old["function"]) == identity(function)
                     and all(old[field] == declaration[field] for field in ("outputs", "window"))):
-                return previous["definition"]["function"], []
+                if not redeploy:
+                    return previous["definition"]["function"], [], old_runtime
+                runtime = runtime_manifest(function.get("dependencies", ()))
+                if old_runtime == runtime:
+                    return previous["definition"]["function"], [], old_runtime
 
+        runtime = runtime if runtime is not None else runtime_manifest(function.get("dependencies", ()))
         source = self._source(function)
-        adapter = "_epoch_batch_function" if batch else "_epoch_function"
+        helpers = {helper["name"]: (helper["path"], self._source(helper))
+                   for helper in sorted(function.get("helpers", ()), key=lambda helper: helper["name"])}
         code = (
-            f"from acquirium.functions import {adapter} as __acquirium_adapt\n"
-            f"__file__ = {function['path']!r}\n"
-            f"exec(compile({source!r}, __file__, 'exec'), globals())\n"
-            f"__acquirium_calculate = __acquirium_adapt(globals()[{function['entrypoint']!r}], "
-            f"{window!r}, {ports!r}, {replaced!r})\n"
+            "from acquirium.function_runtime import load_calculation as __acquirium_load\n"
+            f"__acquirium_calculate = __acquirium_load(globals(), {source!r}, {function['path']!r}, "
+            f"{function['entrypoint']!r}, {window!r}, {ports!r}, {replaced!r}, "
+            f"{batch!r}, {runtime!r}, {helpers!r})\n"
         ).encode()
         digest = sha256(code).hexdigest()
         return {
             "module": f"aq_app_{digest}", "name": "__acquirium_calculate",
             "digest": digest, "mode": "vectorized" if batch else "per_window",
-        }, [("", source), ("aq_app_", code)]
+        }, [("", source), *(("", contents) for _, contents in helpers.values()),
+            ("aq_app_", code)], runtime
 
-    def _candidate(self, declarations):
+    def _candidate(self, declarations, *, redeploy=None):
         """Build a candidate plan and the module artifacts needed to activate it."""
         if not declarations:
             return {"templates": [], "instances": [], "bindings": []}, [], self.graph.graph_status()["source_version"]
@@ -904,7 +938,9 @@ class Apps:
         old = {row["id"]: row for row in (self.state["plan"] or {}).get("templates", [])}
         modules = []
         for name, declaration in sorted(declarations.items()):
-            function, artifacts = self._function(declaration, old.get(name))
+            function, artifacts, runtime = self._function(
+                declaration, old.get(name), redeploy=name == redeploy,
+            )
             modules.extend(artifacts)
             window, roles = _window_and_roles(declaration)
             ports = sorted(declaration["outputs"])
@@ -926,6 +962,7 @@ class Apps:
                     "app": declaration,
                     "graph": sorted(metadata[name].serialize(format="nt").splitlines()),
                     "report": report[name],
+                    **({"runtime": runtime} if runtime is not None else {}),
                 },
             })
         return plan, modules, view.revision
@@ -981,9 +1018,9 @@ class Apps:
             else:
                 self.reconcile()
 
-    def _install(self, declarations):
+    def _install(self, declarations, *, redeploy=None):
         """Activate a changed plan and adopt it after the engine publishes it."""
-        plan, modules, revision = self._candidate(declarations)
+        plan, modules, revision = self._candidate(declarations, redeploy=redeploy)
         changed = plan != self.state["plan"]
         catalog_revision = self.catalog(plan) if self.catalog is not None else None
         if changed or catalog_revision != self._catalog_revision:
@@ -1085,7 +1122,7 @@ class Apps:
             definition = _definition(app)
             declarations = dict(self.state["apps"])
             declarations[definition["name"]] = definition
-            self._install(declarations)
+            self._install(declarations, redeploy=definition["name"])
             return self.inspect(definition["name"])
 
     def remove(self, name):
@@ -1102,7 +1139,7 @@ class Apps:
             definition = _definition(app)
             name = definition["name"]
             declarations = {**self.state["apps"], name: definition}
-            plan, _, _ = self._candidate(declarations)
+            plan, _, _ = self._candidate(declarations, redeploy=name)
             preview = self.core.engine.preview(plan)
             template = next(t for t in plan["templates"] if t["id"] == name)
             report = template["annotations"]["report"]
