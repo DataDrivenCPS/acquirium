@@ -106,8 +106,9 @@ See the [experiment reference](experiments/_index.md) for the interface and read
 |---|---|---|
 | driver | a class the server runs on a schedule to ingest data | `PollingIngestDriver` |
 | tick | one scheduled run of a driver | `interval = 10.0` |
-| app | a declaration: inputs selected from the graph, a function and a window; Escapement runs it | `aq.App` |
-| input name | the key of one of an app's inputs; the function's frame labels each row with it in the `input` column, and `ReplacementOutput(of=...)` names an input by it | `inputs={"raw": selection}` |
-| replacement output | an output that continues the measurement an input selects, so reads and consumers of that measurement find it | `aq.ReplacementOutput()` |
+| app | a declaration: input queries, a group, a function and a window; Escapement runs it | `aq.App` |
+| group | the query alias an app's calls are split by: one call per entity, per stream, or `aq.ALL` for one over everything | `group="tank"` |
+| input name | the key of one of an app's input queries; the function's frame labels each row with it in the `input` column | `inputs={"raw": query}` |
+| canonical | the cleaned version of a measurement that reads and other apps see by default, declared with `aq.Canonical`; `view("raw")` reads the original | `aq.Canonical(...)` |
 | graph store | the embedded Oxigraph store holding the model and the ontologies | `data_dir/.oxigraph` |
 | engine store | where Escapement keeps observations, derived values and history | DuckDB file (default) or `postgres://` URL |

@@ -11,13 +11,21 @@ change in any release.
 ## [Unreleased]
 
 ### Removed
+- **Breaking:** `aq.Selection`, `aq.PythonFunction`, `aq.ReplacementOutput`,
+  `Output(on_group=)`, as-of inputs, `target_unit`, batch functions, pandas
+  frames, the `emit`/`empty`/`emit_windows`/`previous_value`/`same_period`
+  helpers, the reserved `group` parameter, `deploy_app`, `remove_app`,
+  `PUT /apps/{name}` and `DELETE /apps/{name}`. A rolling window takes the
+  latest value of a slower input; an `aq.Canonical` with `unit=` converts
+  units; `aq.Canonical` replaces a measurement. `examples/bulk_ingest` loses
+  `--batch`.
 - **Breaking:** Apps use `PythonFunction` for all calculations. On servers
   with older `aq.Native` declarations, redeploy those apps as Python functions
   before upgrading. Use dataframe returns such as `emit(context, value)` on
   the earlier version. Keep the app and output names to keep their stream URIs.
   Functions read each group's parameters from `context["parameters"]`.
 - The legacy materializer and its `check_app()`, `reprocess_app()`, and
-  `app_dag()` interfaces. Preview a deployment with `deploy_app(dry_run=True)`.
+  `app_dag()` interfaces. Preview a deployment with `client.preview(app)`.
   Escapement repairs affected windows as readings or definitions change.
 - Upgrades of experiment ledgers from earlier releases. The ledger schema is
   now a single baseline migration. Earlier stores require a fresh data
@@ -25,9 +33,8 @@ change in any release.
   and legacy DuckDB stores in the data directory.
 - **Breaking:** `acquirium.functions.previous_rows` and
   `context["previous"]["rows"]`. Escapement does not keep a window's input
-  rows; a sequential calculation reads its earlier results with
-  `previous_outputs` or `previous_value`, and stores any input state it
-  needs on an output port.
+  rows; a sequential calculation reads its earlier results from `previous`,
+  and stores any input state it needs on an output port.
 - **Breaking:** the `python_pool_size` server setting and
   `ACQUIRIUM_PYTHON_POOL_SIZE`. `engine_workers` sets the Python worker count.
 - **Breaking:** the `instances`, `desired_plan` and `graph_revision` fields of
@@ -65,40 +72,28 @@ change in any release.
   from `self.config` themselves. A value assigned in `setup()` still wins.
 
 ### Added
-- `Selection.outputs_of()` compiles named dependencies in order. New app
-  SPARQL selections can name derived sources through `depends_on`.
-- Python app declarations can capture standalone helper modules and check
-  the worker runtime and declared dependency versions on load.
-- Per-window app functions can return numbers, strings, or `None` directly
-  under the output name. Acquirium timestamps values at the window output time.
-- Replacement outputs: `aq.ReplacementOutput(of=None, unit=None, label=None)`
-  continues the measurement an input selects instead of describing a new one.
-  Normal reads, and app inputs that select that measurement, return the final
-  stage of the chain of replacements; `view="raw"` returns the original
-  samples and `view="stored"` one stage. A replacement inherits its input's
-  quantity kind, value kind and unit, and may change the unit to a compatible
-  one. Adding or removing the last stage rebinds consumers and recalculates
-  their history. The turbidity tutorial's cleaner replaces the analyser
-  readings, and its alarm reads them.
-- `acquirium.functions` provides the calculation helpers (`emit`, `empty`,
-  `emit_windows`, `previous_value` and the rest), so calculation files no
-  longer import `escapement` directly.
+- An app's function is captured with its whole file, the local modules it
+  imports, and the versions of the installed distributions it imports. The
+  worker checks the runtime and the pinned versions on load.
+- Canonical measurements: `aq.Canonical(name, measurement, function, window,
+  unit=None)` cleans a measurement in place instead of describing a new one.
+  Normal reads, and app inputs whose queries match that measurement, return
+  the last stage of its chain; `view("raw")` returns the original readings and
+  a query naming an app returns that stage. A canonical inherits its
+  measurement's quantity kind, value kind and unit, and `unit=` converts to a
+  compatible one before the function runs. A later stage passes the earlier
+  canonical as its `measurement`. Adding or removing the last stage rebinds
+  consumers and recalculates their history. The turbidity tutorial's cleaner
+  is a canonical, and its alarm reads it.
 - `examples/streaming/alarm_webhook.py`, a short change-feed consumer that posts
   to a webhook when an alarm is raised or cleared.
-- Sequential Python functions:
-  `aq.PythonFunction.from_file(path, entrypoint, sequential=True)` runs once
-  per window in time order with the previous window's outputs as
-  `context["previous"]`, for filters and recursive estimators. Escapement
+- Sequential functions: a function with a third parameter, `previous`, runs
+  once per window in time order, with the previous window's outputs as
+  `previous.value(port)`, for filters and recursive estimators. Escapement
   evaluates runs of windows in one worker call, so a 3,000-window rebuild of
   a simple filter takes about half a second.
   `examples/membrane_monitoring` smooths conductivity, detects its drift with
   a CUSUM, and re-estimates membrane permeability by recursive least squares.
-- As-of inputs: `aq.Selection(..., as_of=max_age_ns)` and
-  `Selection.outputs_of(..., as_of=max_age_ns)` give each window the latest
-  reading of a slower stream at or before its timestamp, within the maximum
-  age, such as an hourly fit applied to every reading. A correction repairs
-  the windows that read it. The membrane example computes a flux residual
-  this way.
 - Text values are back on the Escapement core. Each reading is a number or
   text, stored as its stream's `value_kind`: a fault code such as `"Bad"` on a
   numeric stream is kept as text. `value_mode` takes `numeric`, `text` and
@@ -108,15 +103,12 @@ change in any release.
 - `[server] engine_path` accepts a `postgres://` URL to keep the engine's store
   in PostgreSQL; the tables go in the URL's `search_path` schema.
   `examples/bulk_ingest` takes `--engine-path` to benchmark it.
-- `deploy_app(app, dry_run=True)`, `PUT /apps/{name}?dry_run=true` and
+- `client.preview(*declarations)`, `POST /apps` with `"dry_run": true` and
   `acquirium app deploy --dry-run` report what a deploy would do, per app:
-  operators new, redefined, rebound or unchanged, groups to re-evaluate, input
-  rows read, rows cleared, and apps downstream of a change. Nothing is published
+  its groups and the streams each binds, operators new, redefined, rebound or
+  unchanged, groups to re-evaluate, input rows read, rows cleared, and apps
+  downstream of a change. Nothing is published
   or activated. Uses Escapement `Engine.preview`.
-- Soft-sensor functions can be declared with
-  `PythonFunction.from_file(path, entrypoint, batch=True)` to receive every
-  affected window in one call (Escapement batch functions). `examples/bulk_ingest
-  --batch` runs its six apps this way: 7.6 s instead of 47.1 s.
 - `[server] drain_timeout` (default 10 seconds, `ACQUIRIUM_DRAIN_TIMEOUT`)
   bounds how long shutdown waits for Escapement to publish pending writes. A
   function still running at the deadline is left to the process's exit, and
@@ -126,22 +118,38 @@ change in any release.
   changed rows, compute time).
 - `examples/bulk_ingest`: a CSV backfill through a six-app turbidity chain, with
   throughput, per-app work, and a full recomputation check.
-- `Selection.outputs_of(app, port, combine=False, parameters=None)` selects
-  one output port of an upstream app. Deploy rejects it while that app or port
-  is missing, and removing an upstream app with dependents fails. Output points
-  record `acq:outputPort` and `acq:outputGroup`.
+- Queries find one output port of an app with `.measurement(app=..., port=...)`.
+  Deploy rejects an input naming an app that is not deployed, and removing an
+  upstream app with dependents fails. Output points record `acq:outputPort`
+  and `acq:outputGroup`.
 - App state reports `matches` (streams selected per input) and a warning for
   each input that selected no streams.
-- `Selection(parameters={group: {name: value}})` gives each listed group's
-  operator typed JSON parameters, read as `context["parameters"]`, and selects
-  only the listed groups; skipped groups appear in warnings. Parameters are part
-  of the operator version, so a new value repairs that group's history.
+- `parameters=` and `group_parameters={group: {name: value}}` give each
+  group's operator typed JSON parameters, read as `context["parameters"]`.
+  Parameters are part of the operator version, so a new value repairs that
+  group's history.
 - Apps accept `aq.Rolling(lookback, step, lookahead=timedelta(0), origin=0)`
   windows. Each output at `t` on the fixed grid reads
   `[t - lookback, t + lookahead]` and a correction repairs every window that
   read it. Requires the Escapement rolling-window release.
 
 ### Changed
+- **Breaking:** apps are declared against the query interface.
+  `aq.App(name, group, inputs, outputs, function, window, parameters=,
+  group_parameters=, freshness=)` maps input names to queries, and `group`
+  names the query alias each call is for: an entity, the measurement, or
+  `aq.ALL`. Outputs attach to an entity group with `s223:hasProperty`, link to
+  a measurement group's point through `acq:outputGroup`, and attach to nothing
+  for `aq.ALL`. Each query alias is a column of the function's frame, in place
+  of the JSON `context` column. `function=` takes the Python function itself,
+  `f(frame, context)` or `f(frame, context, previous)`, which returns a dict
+  with every declared port. Its context holds `output_time`, `window_start`,
+  `window_end`, `group` and `parameters`. `client.deploy(*declarations)`,
+  `client.preview(...)` and `client.remove(...)` take several declarations
+  at once and order them by the apps their queries name; the server takes
+  `POST /apps` and `POST /apps/remove`. An input whose streams have different
+  units is rejected; normalize them with an `aq.Canonical` that sets `unit=`.
+  The examples and the apps documentation use the new declarations.
 - **Breaking:** The `current` read view is now `canonical`, the default. Readers
   choose `canonical` or `raw`; a query that names an app or a stream reads that
   stage. `stored` is no longer a public view.
@@ -156,11 +164,10 @@ change in any release.
 - Acquirium requires Escapement 0.2.0 and uses its catalog publication,
   snapshot pinning, module attachment, and grouped writes. The engine
   requires [layout 6 storage](docs/reference/server/storage-migrations.md).
-- **Breaking:** app windows and as-of inputs take durations as
-  `datetime.timedelta` values, such as `pd.Timedelta("5m")`, instead of
-  integer nanoseconds. `FixedBucket(width, origin=0)`,
-  `Rolling(lookback, step, lookahead, origin)`, and `Selection(as_of=...)`
-  replace the `_ns` parameters. Stored Python app declarations keep the same format.
+- **Breaking:** app windows take durations as strings such as `"5m"` or as
+  `datetime.timedelta` values, instead of integer nanoseconds.
+  `FixedBucket(width, origin=0)` and `Rolling(lookback, step, lookahead, origin)`
+  replace the `_ns` parameters.
 - `aq.Query()` no longer needs `client=None` in an actor or app declaration.
 - Plant and property logbook entries use the same SQL store as experiment
   records. Logbook client methods and HTTP endpoints stay available.
@@ -168,11 +175,6 @@ change in any release.
   `escapement-next`.
 - Acquirium requires DuckDB 2.0 (`duckdb>=2.0.0`) for the experiment ledger. An
   new DuckDB ledger uses the 2.0 storage format.
-- **Breaking:** an app's `inputs` map input names to selections,
-  `inputs={"raw": selection}`, or to a list of selections that feed one input.
-  `Selection` no longer takes `role=`, and `Selection.from_query` takes
-  `measurement=` (was `alias=`). The function's frame carries the name in an
-  `input` column (was `role`).
 - `examples/transformation` is a sine-wave polling driver and a Python
   threshold app, deployed from Python or from `[[apps]]` in the config. The
   first-app tutorial builds it step by step.
@@ -199,11 +201,6 @@ change in any release.
 - Reads take readings from Escapement as Arrow batches (`query_arrow`) instead
   of one Python object per reading. Reading 1M numbers over HTTP takes 0.08 s
   instead of 0.41 s. Requires the Escapement Arrow-query release.
-- **Breaking:** soft-sensor functions read the window timestamp as
-  `context["window_ns"]` (was `context["group"]`), and batch frames name the
-  column `window_ns` (was `group`). `escapement.emit`, `empty` and
-  `emit_windows` build output frames, and `context["operator"]["window"]` gives
-  the window sizes. Requires the Escapement function-contract release.
 - Drivers send the requests of a large insert without waiting for each to
   publish; only the last waits. Escapement can then apply many requests in one
   epoch: the bulk-ingest example drops from 102 epochs to 4 (25.5 requests per

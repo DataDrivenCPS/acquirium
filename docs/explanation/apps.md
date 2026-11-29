@@ -36,42 +36,43 @@ This is also why apps cannot choose arbitrary output timestamps or run on a
 clock. If an app could emit whenever it liked, there would be no way to know
 which of its results a given reading had influenced.
 
-## Replacement chains
+## Canonical measurements
 
-A cleaning app can declare an `aq.ReplacementOutput()`. Instead of describing
-a new measurement, its output continues the identity of the one physical stream
-its input selects, with that stream's quantity kind and, unless it converts
-it, unit. A second replacement selects the first one's output and continues
-the identity further. Each stage has at most one replacement, so the chain has
-one final stage.
+A cleaner declared with `aq.Canonical` does not describe a new measurement.
+Its output continues the identity of the measurement its query selects, with
+that measurement's quantity kind and, unless it converts it, unit. A second
+canonical that names the first as its measurement continues the identity
+further. Each stage has at most one successor, so the chain has one last
+stage.
 
-Normal measurement reads select that final stage. `view="raw"` selects the
-original samples. A query that names an app, such as
+Normal measurement reads select that last stage, and `view("raw")` selects
+the original readings. A query that names an app, such as
 `.measurement(app="clean")`, reads that app's stage.
 
-App inputs follow the same authority. An alarm that selects a filter's
-turbidity reads the final stage, so adding a stage moves the alarm to it and
-recalculates its history. The stage being replaced is the exception: a
-replacement binds exactly the stream it selects, which keeps each stage's
-place in the chain explicit. An app that needs the original samples or one
-particular stage asks for `view="raw"` or names that stage's app.
+App inputs follow the same authority. An alarm whose query matches a filter's
+turbidity reads the last stage, so adding a stage moves the alarm to it and
+recalculates its history. The stage being cleaned is the exception: a
+canonical reads exactly the stage before it, which keeps each stage's place in
+the chain explicit. An app that needs the original readings or one particular
+stage asks for `view("raw")` or names that stage's app.
 
-A replacement is a complete maintained result. A filtered reading stays absent;
+A canonical is a complete maintained result. A filtered reading stays absent;
 an empty result does not reveal the original value underneath. Each function
-call returns its calculated series, and Acquirium keeps the result at that
-call's scheduled timestamp. The existing window rules still determine which
-results a late reading repairs.
+call returns its calculated series, and Acquirium keeps the row at that
+call's output time. The window rules still determine which results a late
+reading repairs.
 
 The active plan records the chain. A historical read uses that epoch's chain
-as well as its values. If the final stage fails, its last successful values
+as well as its values. If the last stage fails, its last successful values
 remain stale. A new stage that has never succeeded has no values; it does not
 silently fall back to an earlier stage. See
-[replacement outputs](../reference/apps/outputs.md#replacement-outputs).
+[canonical measurements](../reference/apps/outputs.md#canonical-measurements).
 
 ## Group identity and membership
 
-The input selection decides which streams feed a calculation. Grouped by tank,
-a selection produces one calculation per tank, each with its own output stream.
+The input queries decide which streams feed a calculation, and the group
+decides how they are split. Grouped by tank, an app makes one calculation per
+tank, each with its own output stream.
 That output's identity comes from the app's name, the group and the output
 port, and not from the particular streams that happen to be in the group.
 
@@ -96,11 +97,13 @@ input: the current time, a file that may have changed, a live web service, a
 global variable left over from an earlier call. Everything a function needs
 arrives in its frame and its context.
 
-The same reasoning applies to the code itself. Acquirium saves a copy of the
-calculation file under its content hash when you deploy. Editing the original
-file leaves the running calculation unchanged. To use the edit, rebuild its
-`PythonFunction.from_file(...)` declaration and deploy the app again. Acquirium
-recomputes history with the new code. The source path can stay the same.
+The same reasoning applies to the code itself. When you deploy, Acquirium
+captures the function's whole file, the local modules it imports, and the
+versions of the libraries it uses. Editing the original file leaves the
+running calculation unchanged. Deploying again after an edit recomputes the
+app's history with the new code; deploying the same file again changes
+nothing. Since any edit to the file counts, keep a deploy script that changes
+often in its own file.
 
 ## Published snapshots and failure recovery
 

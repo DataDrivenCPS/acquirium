@@ -62,7 +62,8 @@ The query builder returned by `acq.query()` is described in the [query reference
 | [`Acquirium.insert_log`](logs.md#acquiriuminsert_log) | method | Add a plant log entry |
 | [`Acquirium.read_logs`](logs.md#acquiriumread_logs) | method | Read plant log entries |
 | [`Acquirium.delete_logs`](logs.md#acquiriumdelete_logs) | method | Delete all plant log entries |
-| [`Acquirium.deploy_app`](apps.md) | method | Deploy an app |
+| [`Acquirium.deploy`](apps.md) | method | Deploy apps and canonicals together |
+| [`Acquirium.preview`](apps.md) | method | Report what a deployment would do |
+| [`Acquirium.remove`](apps.md) | method | Remove deployed apps |
 | [`Acquirium.list_apps`](apps.md) | method | List deployed apps |
 | [`Acquirium.inspect_app`](apps.md) | method | Details of one deployed app |
-| [`Acquirium.remove_app`](apps.md) | method | Remove a deployed app |

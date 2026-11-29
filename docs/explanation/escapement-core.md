@@ -64,11 +64,11 @@ epoch is available.
 ## Apps
 
 A deploy compiles every app declaration into one complete plan. Acquirium
-resolves `outputs_of()` links and SPARQL selections with declared dependencies
-in dependency order. Escapement validates the concrete plan and rejects cycles and outputs with two
+runs each input's query against the graph, including the output metadata of
+the apps it names, in dependency order. Escapement validates the concrete plan and rejects cycles and outputs with two
 owners. A dry run estimates the work an activation would trigger.
-[App inputs](../reference/apps/inputs.md#input-selections) describes the
-selection rules and how to preview a change in scope.
+[App inputs](../reference/apps/inputs.md) describes the
+query rules and how to preview a change in scope.
 
 The active plan records the declarations and the output graph. Once the plan
 publishes, Acquirium projects its output metadata into the graph. A restart

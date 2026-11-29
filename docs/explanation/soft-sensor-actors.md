@@ -100,11 +100,12 @@ to a file and keep the file's path in the state.
 
 The actor timestamps each model it publishes, and that timestamp decides
 which readings are run against the new model. Here the model is a single
-coefficient, published to the `permeability` stream. The prediction app reads
-it as an *as-of input*: it uses a model for every reading at or after its
-timestamp, until a newer one arrives. The two-hour limit lets the app keep
-using a recent model while the next fit runs. The same file declares the
-actor and the app:
+coefficient, published to the `permeability` stream. Each second, the
+prediction app takes the latest pressure and the latest coefficient from the
+minute before it, so it uses a model from its timestamp until a newer one
+arrives, and stops once the model is a minute old. The lookback is how long
+the app keeps using a model while the next fit runs. The same file declares
+the actor and the app:
 
 ```{literalinclude} ../../examples/actors/membrane_fit.py
 :language: python
@@ -112,7 +113,8 @@ actor and the app:
 ```
 
 The app reads the actor's output like any other stream, under the source
-`actor:membrane-fit`.
+`actor:membrane-fit`. The server's configuration calls `prediction` with its
+client to build the app's queries.
 
 This actor stamps a model when the fit finishes, so the new model only
 applies to readings from then on. To also run the readings that arrived

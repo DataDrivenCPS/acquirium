@@ -72,32 +72,38 @@ leaves the output empty at that timestamp.
 
 ## Connect the calculation to the stream
 
-In the same Python session, declare the app using the `wave` query you
-just ran.
+In the same Python session, import the function and declare the app using the
+`wave` query you just ran.
 
 ```python
+from examples.transformation.sine_threshold import threshold
+
 app = aq.App(
     name="high-wave",
-    inputs={"wave": aq.Selection.from_query(wave, measurement="wave")},
+    group="wave",
+    inputs={"wave": wave},
     outputs={"high": aq.Output()},
-    function=aq.PythonFunction.from_file(
-        "examples/transformation/sine_threshold.py", "threshold"
-    ),
+    function=threshold,
     window=aq.Pointwise(),
 )
 ```
 
-`Selection.from_query` selects the same sine-wave measurement you read earlier.
-`PythonFunction.from_file` points to the calculation in the separate file.
-The `high` port matches the function's return key. `Pointwise()` runs the
+The input is the same sine-wave query you read earlier. `group="wave"` makes
+one calculation per stream the `wave` alias matches; here there is one. The
+`high` port matches the function's return key. `Pointwise()` runs the
 function at each input timestamp and publishes any result at that same time.
+
+The function must live in a `.py` file, as `threshold` does, rather than be
+typed into the session. Deploying captures that whole file, so the server
+keeps running the calculation after you exit Python, and editing the file
+changes nothing until you deploy again.
 
 ## Deploy and read the output
 
 Deploy the app and query the new stream by app name.
 
 ```python
-client.deploy_app(app)
+client.deploy(app)
 
 high = client.query().measurement(alias="high", app=app.name)
 print(high.dataframe().tail(4))

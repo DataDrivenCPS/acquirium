@@ -2,196 +2,171 @@
 title: App declarations, windows, and functions
 ---
 
+## Declarations
+
+```python
+aq.App(name, group, inputs, outputs, function, window,
+       parameters={}, group_parameters={}, freshness="synchronous")
+aq.Canonical(name, measurement, function, window,
+             parameters={}, group_parameters={}, unit=None)
+```
+
+Both take keyword arguments only.
+
+An `aq.App` derives new measurements. `inputs` maps input names to queries,
+`group` names the query alias that splits the work into calls, and `outputs`
+maps port names to `aq.Output()`. Each call returns one value per port. See
+[App inputs](inputs.md) and [App outputs](outputs.md).
+
+An `aq.Canonical` cleans one measurement in place. `measurement` is a query
+with one measurement, and each stream it matches gets its own calls. The
+function returns the cleaned series, which becomes what every other reader of
+that measurement sees. See [Canonical measurements](outputs.md#canonical-measurements).
+
+`parameters` holds constants for every call, and `group_parameters` maps a
+group's URI to values that override them for that group. Both must be JSON.
+A changed parameter recalculates the history of the groups it reaches.
+
 ## Windows
 
 Window declarations take durations as strings of `<integer><unit>` terms, such
 as `"5m"` or `"1h30m"`, or as `datetime.timedelta` values. The units are `us`,
 `ms`, `s`, `m` (minutes), `h` and `d`, each at most once and largest first;
-months and years are not durations. An origin is a timestamp: a `datetime`, an ISO string, or
-UTC nanoseconds, with the Unix epoch as the default. In a Python function's
-context, durations are `datetime.timedelta` values and timestamps are
-timezone-aware UTC `datetime` values.
+months and years are not durations. An origin is a timestamp: a `datetime`, an
+ISO string, or UTC nanoseconds, with the Unix epoch as the default.
 
-`Pointwise()` supplies readings at one timestamp and emits there. It is the
-default. Asynchronous streams are not automatically forward-filled.
+`aq.Pointwise()` supplies the readings at one timestamp and emits there.
+Readings of different streams are not forward-filled to each other's times.
 
-`FixedBucket(width, origin=0)` supplies a half-open bucket and emits at its
+`aq.FixedBucket(width, origin=0)` supplies a half-open bucket and emits at its
 start. Results can change before or after the bucket ends; there is no wait for
 wall-clock completion.
 
-`Rolling(lookback, step, lookahead="0s", origin=0)` emits at grid points
-`origin + k * step`. At time `t` it reads `[t - lookback, t + lookahead]`, including
-both endpoints. A correction repairs every window that reads the changed time.
-Empty spans produce no results. Overlapping windows reread their shared history.
+`aq.Rolling(lookback, step, lookahead="0s", origin=0)` emits at grid points
+`origin + k * step`. At time `t` it reads `[t - lookback, t + lookahead]`,
+including both endpoints. A correction repairs every window that reads the
+changed time. Empty spans produce no results. Overlapping windows reread their
+shared history.
+
+Every input drives the windows: a reading on any input can create or change
+one. To read the latest value of a slower input, such as a fitted coefficient,
+use a rolling window whose lookback is how old that value may be, and take
+its last row in the function.
 
 Apps do not choose arbitrary output timestamps or run on a wall-clock schedule.
 
-## Python functions
+## Functions
 
-`PythonFunction.from_file(path, entrypoint, *, batch=False, sequential=False, helpers=None, dependencies=())`
-pins a function's file content. The entrypoint has signature `function(frame, context)`.
-The [calculation guide](../../how-to/write-soft-sensors.md#python-functions) walks through one.
+A function is `f(frame, context)`, defined with `def` at the top level of a
+`.py` file. A sequential function takes a third parameter named `previous`.
+Lambdas, nested functions, and functions defined in a REPL or notebook cannot
+be deployed. The [calculation guide](../../how-to/write-soft-sensors.md) walks
+through writing one.
 
-Pass `helpers={"calibration": "calibration.py"}` to capture a standalone
-helper imported as `import calibration`. The helper source is retained with
-the calculation and each app uses its own captured version. Redeploy with a
-new declaration to pick up helper edits. Pass `dependencies=("your-library",)`
-to record additional installed distribution versions. The worker checks these
-alongside the interpreter and standard calculation dependencies. If it reports
-a runtime mismatch, redeploy the app to accept the current runtime.
+### What a function is
 
-For diagrams connecting stream groups, windows, timestamps, and function calls,
-see [Soft sensor inputs](../../explanation/soft-sensor-inputs.md).
+Deploying captures the function's whole file, the local modules it imports,
+and the versions of the installed distributions it imports. That is the
+function's identity: editing any captured file, or upgrading a pinned
+distribution, makes a new identity, and deploying it recomputes the app's
+history. The running app keeps the captured bytes, so moving or deleting the
+originals changes nothing until the next deploy.
 
-### Dataframe type
+Imports are read from the file's syntax, so every `import` statement counts,
+including those inside functions and the `if __name__ == "__main__":` block:
 
-The first parameter's annotation selects the input dataframe:
+- Standard-library modules and Acquirium are part of the runtime.
+- A module beside the file, a module that no distribution owns (one found
+  through `PYTHONPATH`, say), or a distribution installed from a local
+  directory is captured as source, and its own imports are followed.
+- Any other installed distribution has its version pinned. The worker checks
+  the pins when it loads the function; after an upgrade, redeploy the app.
 
-- `frame: pandas.DataFrame`: pandas 2.x, with Arrow-backed columns.
-- `frame: polars.DataFrame`: Polars.
-- No annotation: Polars.
+An import the syntax cannot show, such as `importlib.import_module(name)`, is
+not captured. The app file is run as a top-level module, so it cannot use
+relative imports; its helpers can.
 
-Imports such as `import pandas as pd`, aliases, string annotations, and
-`from __future__ import annotations` work. Acquirium resolves the annotation
-once when a worker loads the function. Other frame annotations are rejected.
-Deployment syntax stays the same.
+Because the whole file is the identity, declarations and functions can share
+a file. Code that changes often without changing results, such as the script
+that deploys the apps, can live in a separate file so editing it does not
+recompute anything.
 
-pandas inputs use `table.to_pandas(types_mapper=pd.ArrowDtype)`. Numeric, text,
-and timestamp columns retain Arrow storage and nulls. Numeric nulls appear as
-`pd.NA`; timestamps have dtype `timestamp[us, tz=UTC][pyarrow]`. Context
-timestamps remain Python datetimes. pandas operations may allocate new buffers
-or convert individual columns; Arrow-backed input does not guarantee that
-every pandas operation is zero-copy.
+### The frame
 
-During a calculation, `empty` and `previous_outputs` use the selected
-library. A returned pandas missing scalar, such as `pd.NA`, clears the port
-like `None`.
-`emit_windows` accepts either library and returns that same
-kind of dataframe. Outside a calculation, helpers default to Polars.
+The first argument is a Polars frame of the window's readings:
 
-An app may return pandas or Polars dataframes, including different types on
-different output ports. Return timestamps in a `time` column; use
-`reset_index()` when a pandas result has a time index. Apps using different
-libraries can feed each other. The [turbidity tutorial](../../tutorials/turbidity.md#cleaning-steps)
-uses a pandas cleaner followed by a Polars alarm.
+| Column | Type | Holds |
+| --- | --- | --- |
+| `time` | `Datetime("us", "UTC")` | The reading's timestamp |
+| `value` | `Float64` | Its number, or null |
+| `text` | `String` | Its text, or null |
+| `input` | `String` | The name of the input that read it |
+| `stream` | `String` | The stream reference it was read from |
+| one per query alias | `String` | The entity or point the row matched through |
 
-### Inputs and outputs
+Each reading has either a `value` or a `text`. A query alias names a column:
+with `.entity("tank", alias="tank").measurement(alias="level")`, each row
+carries its `tank` and `level` URIs. A row whose input query has no such alias
+holds null there. An alias may not reuse one of the five fixed column names.
 
-The input frame has `input`, `stream`, `time`,
-`value`, `text`, and JSON `context` columns. Each reading has either a
-numeric `value` or `text`. Selected graph columns are strings in the row context.
+### The context
 
-`time` is the input sample's timestamp, in UTC microseconds. In Polars its
-type is `Datetime("us", "UTC")`; in pandas it is an Arrow timestamp column.
-It is the timestamp supplied when the sample was inserted. `input` is the
-row's [input name](#inputs), and `stream` identifies the input stream.
+| Key | Holds |
+| --- | --- |
+| `output_time` | The window's output timestamp |
+| `window_start`, `window_end` | The window's half-open bounds |
+| `group` | The group's URI, or the app name for `aq.ALL` |
+| `parameters` | `parameters` merged with the group's `group_parameters` |
 
-The function's context describes the calculation. `output_time` is its output
-timestamp; `window_start` and `window_end` bound the window. `parameters`
-holds the group key and configured parameter values, and `operator` holds its declaration,
-including `operator["window"]`.
+Timestamps are timezone-aware UTC `datetime` values with microsecond
+precision. For `Pointwise()`, `output_time` is the readings' timestamp and the
+window ends one microsecond after it. For `Rolling()`, `output_time` is the
+grid point, and the frame can hold readings before or after it.
 
-`context["operator"]["outputs"]` maps each declared output name to its full
-stream URI for the current group. Acquirium routes the function's results to
-those streams by output name.
+### Results
 
-Context timestamps are timezone-aware Python datetimes. Function timestamps
-and window declarations must align to microseconds; finer values are rejected
-without rounding. All context window bounds are half-open: start included,
-end excluded. For a pointwise window, the end is one microsecond after its
-timestamp. For a rolling window, it is one microsecond after the last included
-timestamp.
-
-Within `operator["window"]`, `width`, `lookback`, `lookahead`, and `step` are
-timedeltas; `origin` is a UTC datetime. Input validity and span bounds are UTC
-datetimes, with `None` for an unbounded validity interval. As-of ages in
-`operator["as_of"]` are timedeltas. The app declaration and deployment reports
-retain the engine's integer representation.
-
-For `Pointwise()`, `output_time` is the input timestamp. For `Rolling()`, it is
-the output's grid point, and the frame can contain samples before or after
-that point, as allowed by the declared window.
-
-Context also lists the declared inputs, including those with no readings. Each
-input's `span_start` and `span_end` describe the part of the window it
-covers, as a half-open span.
-
-Return a mapping keyed by output port. A per-window function can return a
-number or string at `context["output_time"]`. Return `None` or omit a port to
-clear its result for that window.
+An `aq.App` function returns a dict with every declared port. Each value is a
+number, a string for a text port, or `None`, which clears that window's
+result. Acquirium stamps the values at `output_time`.
 
 ```python
 def mean(frame, context):
     return {"mean": frame["value"].mean()}
 ```
 
-Return a dataframe when the result needs multiple rows or explicit timestamps.
-Batch functions always return dataframes. The types below are Polars types.
-Pandas frames use equivalent Arrow types or compatible numeric and
-timezone-aware datetime types.
+A missing or unexpected port fails the calculation, as does a value of the
+wrong kind.
 
-| Column | Type |
-| --- | --- |
-| `time` | `Datetime("us", "UTC")` |
-| `value` | `Float64` |
-| `text` | `String` |
+An `aq.Canonical` function returns a Polars frame with `time` and `value`
+(or `text`): the cleaned series over its window. Only the row at the window's
+`output_time` is kept, so the function can return its whole working series.
+A window with no row at its output time has no canonical reading.
 
-Numeric results set `value` and may omit `text`. Use finite numbers.
-`acquirium.functions.empty()` builds an empty frame. Return the complete
-result for the window, including unchanged rows.
-
-Functions use only their declared inputs and frozen context. Do not query the
-live graph, fetch undeclared history, or depend on wall-clock time. Results must
-be independent of process lifetime and invocation order; mutable globals are
-not persistent calculation state.
-
-### Batch functions
-
-With `batch=True`, one call receives a batch of affected windows. The frame gains a
-`output_time` UTC datetime column, and `context["windows"]` lists their contexts,
-including empty windows. A reading shared by overlapping windows appears once
-per window.
-
-```python
-import polars as pl
-from acquirium.functions import emit_windows
-
-def bucket_mean(frame, context):
-    means = frame.group_by("output_time").agg(pl.col("value").mean())
-    return {"mean": emit_windows(means)}
-```
-
-`emit_windows` accepts `output_time` and `value` or `text` columns.
-Omitting a window removes its old result. A row at an undeclared window timestamp
-fails the computation. Switching batch mode recalculates the app's history. The
-[bulk-ingest example](https://github.com/DataDrivenCPS/acquirium/tree/main/examples/bulk_ingest) compares both modes.
+Functions use only their inputs and context. Do not query the live graph,
+fetch other history, or depend on wall-clock time. Results must not depend on
+process lifetime or call order; mutable globals are not calculation state.
 
 ### Sequential functions
 
-With `sequential=True`, the function runs in time order, once per window.
-`context["previous"]` holds the latest earlier output window's `output_time`
-and the latest reading on each port from that window. Store any input values
-needed by a later window on an output port.
+A function with a third parameter named `previous` runs its windows in time
+order, one group at a time. `previous.output_time` is the latest earlier
+window that returned values, or `None` before the first, and
+`previous.value(port, default=None)` is what it returned on `port`. Those
+returned values are the function's state: whatever it carries forward, it
+returns. A repair continues until the state and outputs stop changing.
 
-`acquirium.functions.previous_value(context, port, default)` reads an earlier output.
-`acquirium.functions.same_period(context, width)` takes a positive
-`datetime.timedelta` and helps restart state at period boundaries. A repair
-continues until state and outputs stop changing.
-`batch=True` does not apply to sequential functions. The
+```python
+def running_total(frame, context, previous):
+    total = previous.value("total", 0.0) + frame["value"].sum()
+    return {"total": total}
+```
+
+To restart state each day, compare `previous.output_time.date()` with
+`context["output_time"].date()`. The
 [membrane-monitoring example](https://github.com/DataDrivenCPS/acquirium/tree/main/examples/membrane_monitoring)
-uses this interface for drift detection and parameter estimation.
-The [daily flow totalizer](https://github.com/DataDrivenCPS/acquirium/blob/main/examples/soft_sensors/transforms.py)
-stores the previous rate on a second port and uses it to integrate the next
-interval. It restarts the carried volume at each UTC day boundary.
+uses sequential functions for drift detection and parameter estimation, and the
+[daily flow totalizer](https://github.com/DataDrivenCPS/acquirium/blob/main/examples/soft_sensors/transforms.py)
+carries its previous rate on a second port.
 
-### As-of inputs
-
-`Selection(..., as_of=max_age)` reads each selected stream's latest reading
-at or before the window timestamp, no older than the maximum age, such as
-`pd.Timedelta("2h")`. It retains
-that reading's own `time`. `outputs_of` accepts the same argument.
-
-An as-of input creates no windows; other inputs determine when to calculate.
-A correction repairs the windows that read the value, up to its next reading or
-maximum age. All selections of one input must use the same age. Changing it
-recalculates history.
+For diagrams connecting groups, windows, timestamps, and function calls, see
+[Soft sensor inputs](../../explanation/soft-sensor-inputs.md).

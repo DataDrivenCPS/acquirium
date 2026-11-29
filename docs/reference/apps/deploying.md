@@ -4,50 +4,45 @@ title: Deploying apps
 
 ## Deployment
 
-`client.deploy_app(app)` creates or updates an app. `list_apps()` lists them;
-`inspect_app(name)` reports its state and compiled operators. Each deployment
-keeps the other apps and validates the full set, rejecting cycles or outputs
-with conflicting owners.
+`client.deploy(*declarations)` creates or updates apps and canonicals
+together. They activate as one plan, ordered so each comes after the apps it
+reads; deploying an app whose query names an undeployed app fails. Each
+deployment keeps the other deployed apps and validates the full set,
+rejecting cycles or outputs with conflicting owners. It returns each app's
+inspection, in the order given, with its input `matches` and `warnings`.
 
-Deployment and inspection report input `matches` and `warnings`. Zero matches
-are valid, for example before a driver registers its streams.
+`client.preview(*declarations)` reports what the same deployment would do
+without changing anything. Each report lists `groups`, the streams each group
+binds per input, and `instances`, each group's change with its estimated
+windows, input rows, and stored output rows that may be replaced or
+retracted. `may_change` flags a dependency that could change the group's
+inputs, and `within_limits` checks the counted work against engine limits.
 
-`deploy_app(app, dry_run=True)` previews work without activating the change.
-Its `instances` entry reports each group's change, estimated windows and input
-rows, and stored output rows that may be replaced or retracted. `may_change`
-flags a dependency that could change the group's inputs. `within_limits`
-checks the counted work against engine limits.
+`client.remove(*declarations_or_names)` removes apps together. An app that
+another remaining app reads cannot be removed alone. Current outputs are
+retracted; historical versions remain, and output ownership stays reserved.
 
-`client.remove_app(name)` removes an app after its dependants are removed. Its
-current outputs are retracted; historical versions remain. Output ownership
-stays reserved. For operating steps and failure recovery, see
-[deploy and inspect apps](../../how-to/check-deploy-apps.md).
+`client.list_apps()` lists the deployed apps and `client.inspect_app(name)`
+reports one app's state and compiled operators. For operating steps and
+failure recovery, see [deploy and inspect apps](../../how-to/check-deploy-apps.md).
 
-### Deployment files
+### What deploying captures
 
-Paths name files available to the server at deployment. `PythonFunction.from_file`
-hashes the calculation and any declared helper sources. Deployment verifies
-the hashes and captures the source. The running app continues to use those
-bytes if the originals change or are removed. Rebuild the declaration and
-redeploy to pick up edits.
+Deploying captures each function's file, the local modules it imports, and
+pins the installed distributions it imports; see
+[What a function is](app-class.md#what-a-function-is). Deploying the same
+declaration again changes nothing. Deploying after editing a captured file,
+or after upgrading a pinned distribution, recalculates that app's history,
+and a preview shows how much work that is. If the worker reports a runtime
+mismatch after an upgrade, redeploy the app to accept the current runtime.
 
-Use `helpers={...}` for standalone local Python modules that the worker
-should import from captured source. Installed libraries come from the worker's
-Python environment. New deployments record the interpreter, Acquirium's
-calculation adapter, and the versions of Acquirium, pandas, Polars, PyArrow,
-and any additional distributions named in `dependencies=(...)`. This checks
-the runtime when a worker loads the calculation. Manage package installation
-and external assets such as models as part of the deployment environment.
-
-After a runtime change, explicitly redeploy the app to record the new
-environment and recompute history. A dry run can show the work involved.
-See [Python functions](app-class.md#python-functions) for the declaration options.
-
-Complete any work spawned by a function before returning.
+Installed libraries come from the worker's Python environment. Manage package
+installation, and external assets such as models, as part of the deployment
+environment. Complete any work a function spawns before it returns.
 
 ### Background refresh
 
-Set `freshness="asynchronous"` on `aq.App` to run an expensive calculation,
+Set `freshness="asynchronous"` on an `aq.App` to run an expensive calculation,
 such as a rolling aggregate over a long history, on Escapement's background
 workers. Apps default to `freshness="synchronous"` and evaluate as part of the
 epoch that changed their inputs.

@@ -4,16 +4,16 @@ title: Write a soft sensor
 
 Use an Acquirium app to keep a derived stream up to date as source data
 arrives or is corrected. The example below calculates a four-second mean
-and publishes an alarm when the mean exceeds a limit. Adapt its input
-selection, window, and outputs to your own streams.
+and publishes an alarm when the mean exceeds a limit. Adapt its queries,
+window, and outputs to your own streams.
 
 If you haven't deployed an app before, start with [Build your first soft
 sensor](../tutorials/advanced/first-app.md).
 
 ## Python functions
 
-Save this as `wave_calculations.py`. Each function returns a mapping from
-output port to result.
+Save this as `wave_calculations.py`. Each function returns a dict with a
+value for every output port.
 
 ```python
 def bucket_mean(frame, context):
@@ -25,13 +25,10 @@ def high_mean(frame, context):
     return {"alarm": value if value is not None and value > 0.5 else None}
 ```
 
-A scalar is stamped at `context["output_time"]`, the timestamp chosen by the
-window. The input frame's `time` column holds the original UTC sample
-timestamps. Returning `None` clears the result for that port and timestamp.
-
-Functions receive Polars by default. Annotate the first parameter with
-`pd.DataFrame` for Arrow-backed pandas. Test a calculation on a small frame
-before deploying it.
+Each value is stamped at `context["output_time"]`, the timestamp chosen by the
+window. The input frame is a Polars frame whose `time` column holds the
+original UTC sample timestamps. Returning `None` clears the result for that
+port and timestamp. Test a calculation on a small frame before deploying it.
 
 ```python
 import polars as pl
@@ -40,10 +37,12 @@ from wave_calculations import bucket_mean
 assert bucket_mean(pl.DataFrame({"value": [0.0, 1.0]}), {}) == {"mean": 0.5}
 ```
 
-The server copies the calculation file when you deploy. Put helpers in that
-file or install them as packages on the server. See the
-[function reference](../reference/apps/app-class.md#python-functions) for
-frame columns, context fields, and dataframe returns.
+Deploying captures the whole file, the local modules it imports, and the
+versions of the libraries it imports. Editing any of them and deploying again
+recalculates the app's history. Keep the code that deploys the apps, which
+may change often, in a separate script or session. See the
+[function reference](../reference/apps/app-class.md#functions) for the frame
+columns and context fields.
 
 ## Choose inputs and windows
 
@@ -51,38 +50,37 @@ To run the examples, [start the sine-wave server](../tutorials/advanced/first-ap
 from the repository root.
 
 In another terminal, start a Python session in the directory containing
-`wave_calculations.py`. Connect to the server, select an input, and deploy.
+`wave_calculations.py`. Connect to the server, write a query, and deploy.
 
 ```python
-from pathlib import Path
-
 import acquirium as aq
-import pandas as pd
+from wave_calculations import bucket_mean, high_mean
 
 client = aq.Acquirium(server_url="127.0.0.1", server_port=8000)
 wave = client.query().measurement(alias="wave", uri="urn:example:sine-wave")
-calculations = Path("wave_calculations.py").resolve()
 mean = aq.App(
     name="wave-mean",
-    inputs={"wave": aq.Selection.from_query(wave, measurement="wave")},
+    group="wave",
+    inputs={"wave": wave},
     outputs={"mean": aq.Output()},
-    function=aq.PythonFunction.from_file(calculations, "bucket_mean"),
-    window=aq.FixedBucket(pd.Timedelta("4s")),
+    function=bucket_mean,
+    window=aq.FixedBucket("4s"),
 )
-client.deploy_app(mean)
+client.deploy(mean)
 print(client.query().measurement(alias="mean", app=mean.name).dataframe().tail())
 ```
 
-The default grouping gives each matched stream its own calculation. Use
-`group` with an entity alias to calculate one result per entity, such as one
-average per tank. For several named inputs or a calibration value that should
-be carried forward, see [app inputs](../reference/apps/inputs.md).
+`group` names the query alias each calculation is for. The measurement's
+alias gives each matched stream its own calculation. An entity alias gives
+one result per entity, such as one average per tank, and `aq.ALL` gives one
+result over everything matched. For several named inputs, see
+[app inputs](../reference/apps/inputs.md).
 
 | Use case | Window | Result timestamp |
 | --- | --- | --- |
 | Convert or check each reading | `aq.Pointwise()` | The sample timestamp |
-| Summarize regular intervals | `aq.FixedBucket(pd.Timedelta("4s"))` | The start of each bucket |
-| Calculate a moving statistic | `aq.Rolling(lookback=pd.Timedelta("4s"), step=pd.Timedelta("2s"))` | Each point on the configured time grid |
+| Summarize regular intervals | `aq.FixedBucket("4s")` | The start of each bucket |
+| Calculate a moving statistic | `aq.Rolling(lookback="4s", step="2s")` | Each point on the configured time grid |
 
 Fixed buckets update as readings arrive. A rolling window can include
 `lookahead` when a result needs later samples, as it does for interpolation.
@@ -90,29 +88,37 @@ A correction revisits each window that reads the affected sample.
 
 ## Chain apps
 
-Use `Selection.outputs_of(app, port)` to reuse one calculation's result in
-another. Deploy the upstream app first. Its output groups carry through to the
-downstream app.
+An app's outputs are measurements like any other. Query for them by app and
+port to reuse one calculation's result in another. Grouped by measurement,
+the mean attaches to the wave's point, so the next query starts there:
 
 ```python
+means = (client.query().measurement(alias="wave", uri="urn:example:sine-wave")
+         .measurement(frm="wave", alias="mean", app="wave-mean", port="mean"))
 high = aq.App(
     name="high-mean",
-    inputs={"mean": aq.Selection.outputs_of(mean, "mean")},
+    group="wave",
+    inputs={"mean": means},
     outputs={"alarm": aq.Output()},
-    function=aq.PythonFunction.from_file(calculations, "high_mean"),
+    function=high_mean,
     window=aq.Pointwise(),
 )
-client.deploy_app(high)
+client.deploy(high)
 print(client.query().measurement(alias="alarm", app=high.name).dataframe().tail())
 ```
+
+An app grouped by an entity attaches its outputs to that entity instead, so
+`.entity(...).measurement(app=..., port=...)` finds them; see
+[where outputs attach](../reference/apps/outputs.md#where-outputs-attach).
+`client.deploy(mean, high)` would deploy both at once, in order.
 
 The alarm stores the mean only where it exceeds 0.5. When a correction takes
 the mean below the threshold, Acquirium retracts that alarm row. To act on
 those changes, use the [streaming change feed](consume-streaming-changes.md).
 
 For a cleaning stage that becomes the default value for an existing
-measurement, use [`ReplacementOutput`](../reference/apps/outputs.md#replacement-outputs).
-Read with `view="raw"` to see the originals. The [turbidity pipeline
+measurement, use [`aq.Canonical`](../reference/apps/outputs.md#canonical-measurements).
+Read with `view("raw")` to see the originals. The [turbidity pipeline
 tutorial](../tutorials/turbidity.md) walks through cleaning, interpolation,
 and a sustained alarm.
 
@@ -128,34 +134,32 @@ def summarize(frame, context):
     return {"mean": values.mean(), "peak": values.max()}
 ```
 
-Use the app name and output label to select one port in a measurement query,
-or `Selection.outputs_of(summary_app, "peak")` to feed the named port to
-another app. The [bulk-ingest example](https://github.com/DataDrivenCPS/acquirium/tree/main/examples/bulk_ingest)
+Query with `app=` and `port=` to feed one port to another app. The
+[bulk-ingest example](https://github.com/DataDrivenCPS/acquirium/tree/main/examples/bulk_ingest)
 chains a gap filler and publishes mean, maximum, and reporting count together.
 
 ## Set parameters by group
 
-Pass a mapping of group IDs to settings as `parameters=` on a selection.
-The function reads those settings from `context["parameters"]`. In the
+`parameters=` sets constants for every group, and `group_parameters=` maps a
+group's URI to values that override them. The function reads the merged
+values from `context["parameters"]`. In the
 [turbidity alarm](../tutorials/turbidity.md#sustained-turbidity-threshold), the
-combined outlet uses a limit of 0.3 NTU for five minutes, while Filter 3 uses
+combined outlet uses a limit of 0.3 NTU for five minutes, while the filters use
 0.5 NTU for fifteen minutes. Both use the same Python function.
 
-Use the exact group IDs from the selection. Groups omitted from the mapping
-are skipped with a deployment warning. Updating a group's parameters and
-redeploying recalculates its stored history. See the
-[group parameter reference](../reference/apps/outputs.md#group-parameters)
-for the mapping syntax and grouping rules.
+Updating a group's parameters and redeploying recalculates its stored
+history. A preview lists the groups, so you can check their URIs:
 
-## Use previous results or batch windows
+```python
+print(client.preview(mean)[0]["groups"])
+```
 
-- For a smoother or running total, set `sequential=True` on
-  `PythonFunction.from_file`. Use `previous_value(context, port, default)` to
-  read a prior output. See [sequential functions](../reference/apps/app-class.md#sequential-functions).
-- For a large backfill, set `batch=True` and group the input by `output_time`.
-  Use `emit_windows` to return results for those times. See
-  [batch functions](../reference/apps/app-class.md#batch-functions) for a mean
-  that processes multiple windows in one call.
+## Carry results forward
+
+For a smoother or running total, give the function a third parameter named
+`previous`. Its windows then run in time order, and
+`previous.value(port, default)` reads the prior window's output. See
+[sequential functions](../reference/apps/app-class.md#sequential-functions).
 
 To preview a change, inspect deployment, or recover a failed app, see
 [App deployment and recovery](check-deploy-apps.md). For diagrams of grouping

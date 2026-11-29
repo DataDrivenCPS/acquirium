@@ -239,7 +239,7 @@ For migration, `POST /insert_timeseries_arrow?stored=true` accepts `number`
 exactly one of them. These writes preserve stored values, including empty
 text, and use the same registered-stream and receipt rules as live ingest.
 
-Timeseries reads accept `view="canonical"` (the last replacement) or `"raw"`
+Timeseries reads accept `view="canonical"` (the last canonical stage) or `"raw"`
 (the chain's original input). `acquirium migrate` also uses the internal
 `"stored"` view, which reads the requested physical stream as is.
 `GET /timeseries` uses query parameters. `/resolve_storage_keys`,
@@ -247,7 +247,7 @@ Timeseries reads accept `view="canonical"` (the last replacement) or `"raw"`
 JSON bodies. Resolution, counts, and readings use the selected epoch. Without
 an explicit epoch, `/timeseries` captures the current one after waiting for
 `after`, if supplied. An explicit epoch must include that receipt. See
-[replacement outputs](../apps/outputs.md#replacement-outputs) and
+[canonical measurements](../apps/outputs.md#canonical-measurements) and
 [historical stream metadata](../../explanation/escapement-core.md#historical-stream-metadata).
 
 `POST /sparql_snapshot` accepts `query`, `include_dependencies` (default
@@ -602,8 +602,8 @@ automatically. See [storage upgrades and backups](storage-migrations.md).
 
 - `GET /apps` lists declarations and their status.
 - `GET /apps/{name}` inspects the declared app and its published operators.
-- `PUT /apps/{name}?dry_run=true` previews a declaration. Without `dry_run`, the request deploys it.
-- `DELETE /apps/{name}` removes an app. Remove any dependants first.
+- `POST /apps` deploys `{"apps": [...]}`, a list of compiled declarations, together. With `"dry_run": true` it previews them instead. The client compiles `aq.App` and `aq.Canonical` into this form.
+- `POST /apps/remove` removes `{"names": [...]}` together. An app another remaining app reads cannot be removed.
 
 See the [app reference](../apps/_index.md) for declaration fields.
 The server reports `pending` while an app activation is publishing.

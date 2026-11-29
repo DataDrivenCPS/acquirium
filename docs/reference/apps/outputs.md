@@ -2,130 +2,111 @@
 title: App outputs
 ---
 
-## Outputs of another app
-
-`Selection.outputs_of(app, port, combine=False)` selects an upstream
-output. By default it preserves the upstream groups. `combine=True` feeds every
-upstream group into one calculation. The upstream app and port must exist before
-deployment, and the upstream app cannot be removed while a deployed app selects it.
-
-Output points also carry `acq:producedBy`, `acq:outputPort`, and `acq:outputGroup`
-for selection through SPARQL.
-
-### Group parameters
-
-A selection's `parameters` maps group IDs to JSON values:
-
-```python
-aq.Selection.outputs_of(fill, "turbidity", parameters={
-    "urn:bulk/loc-2": {"limit": 0.5},
-    "urn:bulk/loc-3": {"limit": 0.3},
-})
-```
-
-Only the listed groups are selected; skipped groups appear in deployment
-warnings. The function reads the values from `context["parameters"]`. A changed
-parameter recalculates that group's history. Two selections giving the same
-group conflicting values for a parameter fail deployment.
-
-Acquirium always includes the selected group key as
-`context["parameters"]["group"]`, including when no settings are configured.
-In Python this key is always a tuple. Grouping by tank gives `(tank_uri,)`;
-grouping by stream gives `(stream_reference_uri,)`;
-`Selection(..., group=None)` gives `(app_name,)`. These keys have one item
-because a selection currently groups by one column. JSON deployment responses
-represent the tuple as an array. The keys in the selection's `parameters`
-mapping remain group ID strings. The name `group` is reserved and cannot be
-configured to a different value.
-
 ## Outputs
 
-`Output(unit=None, quantity_kind=None, label=None, on_group=False, value_kind="numeric")` describes a
-new measurement. The port name is the key in the app's `outputs` mapping and in
-the function's return value.
+`aq.Output(unit=None, quantity_kind=None, label=None, value_kind="numeric")`
+describes a new measurement. The port name is the key in the app's `outputs`
+mapping and in the function's returned dict. A text port sets
+`value_kind="text"`.
 
-`on_group=True` attaches the output point to its group using `s223:hasProperty`.
-The group must be a URI. Queries can then find the derived measurement through
-the entity it describes, alongside its source measurements.
+Each group gets its own output stream per port. Its reference depends on the
+app name, the group, and the port, so a group whose membership changes keeps
+its output; the whole stored history follows the current membership. See
+[Derived stream updates](../../explanation/apps.md). Derived source IDs are
+reserved as `derived:<app-name>`.
 
-Output references depend on app name, group, and port. Changing the group's
-membership keeps that identity. Derived source IDs are reserved as
-`derived:<app-name>`. Membership applies to the whole stored history; see
-[Derived stream updates](../../explanation/apps.md).
+## Where outputs attach
 
-### Replacement outputs
+An output's point is linked to the group it was calculated for, so a query
+finds it the way it found the inputs:
 
-`ReplacementOutput(of=None, unit=None, label=None)` continues the measurement
-an input selects, instead of describing a new one. Reads and other apps'
-inputs that select that measurement then find the replacement's values.
+| Grouped by | The output point | Find it with |
+| --- | --- | --- |
+| An entity | is a property of the entity (`s223:hasProperty`) | `.entity(...).measurement(app=..., port=...)` |
+| A measurement | links to the source point (`acq:outputGroup`) | `.measurement(alias="t", ...).measurement(frm="t", app=..., port=...)` |
+| `aq.ALL` | attaches to nothing | `.measurement(app=..., port=...)` |
+
+An entity group must be a URI. Every output point also carries
+`acq:producedBy` (the app name) and `acq:outputPort` (the port).
 
 ```python
-aq.App(
+counts = aq.App(name="counts", group="turbidity", inputs={"turbidity": turbidity}, ...)
+
+# Each analyser's count, found from the analyser's point.
+found = (client.query().measurement(alias="turbidity", quantity_kind=TURBIDITY)
+         .measurement(frm="turbidity", alias="count", app="counts", port="count"))
+```
+
+A query like `found` can be another app's input: grouped by `"turbidity"`, it
+gets one call per analyser with that analyser's count. The measurement the
+chain starts from locates the output and is not read itself.
+
+An app that another app reads must be deployed before it, or with it, and
+cannot be removed while the reader is deployed.
+
+## Canonical measurements
+
+An `aq.Canonical` makes its cleaned series the canonical version of the
+measurement its query selects. Ordinary reads of that measurement, and apps
+whose queries match it, then see the canonical values, whenever they were
+deployed.
+
+```python
+cleaner = aq.Canonical(
     name="turbidity-clean",
-    inputs={"raw": aq.Selection.from_query(turbidity, measurement="turbidity", group="location")},
-    outputs={"turbidity": aq.ReplacementOutput()},
-    ...
+    measurement=client.query().measurement(alias="turbidity", quantity_kind=TURBIDITY),
+    function=calculations.clean,
+    window=aq.Rolling(lookback="5m", step="1m", lookahead="5m"),
 )
 ```
 
-`of` names the input replaced; it may be omitted when the app has one input.
-That input must select exactly one physical stream per group and must drive
-execution, rather than use `as_of`. The replacement inherits the input's
-quantity kind and value kind. It inherits the unit too, unless `unit` names
-another unit of the same dimension; a cleaner can convert degrees Fahrenheit to
-Celsius, but not to NTU. Reads and consumers then see the new unit, and a
-consumer's `target_unit` converts from it. A replacement is not attached to its
-group; it is found through the measurement it replaces.
+Each stream the query matches gets its own calls, and the group is the
+stream's point, so `group_parameters` are keyed by point URI. The function
+returns the cleaned series as a frame; only its row at the output time is
+kept, and a window without one has no canonical reading.
 
-One input can have one replacement. A second replacement app selects the first
-one's output and replaces it in turn, without naming the original input. An
-ordinary diagnostic output may branch from any stage.
+The canonical inherits its measurement's quantity kind and value kind. It
+inherits the unit too, unless `unit=` names another unit of the same
+dimension: each stream is converted to that unit before the function sees it,
+and readers then see the new unit. A canonical can convert degrees Fahrenheit
+to Celsius, but not to NTU. Converting streams that arrive in different units
+to one unit lets an `aq.App` read them as one input.
 
-```text
-raw ──replaced by──> cleaned ──replaced by──> filled
-                        └──> diagnostic
-```
-
-The function returns the complete series it calculated over its input frame,
-including unchanged rows that should survive. Acquirium selects rows at the
-call's `output_time`, or at the scheduled times in a batch call. The declared
-window still determines which timestamps the app maintains. An empty selected
-result retracts that timestamp; it does not fall back to raw data. Other output
-ports retain their normal timestamp checks.
-
-Read methods accept `view`:
-
-- `canonical` follows the chain to its final stage. This is the default for
-  normal measurement queries and direct stream reads.
-- `raw` follows the chain to its original input.
+A later stage passes the earlier canonical as its `measurement`. Each stage
+reads the one before it, and everyone else reads the last:
 
 ```python
-measurement.dataframe()                # Final replacement stage.
-measurement.dataframe(view="raw")      # Original samples.
-client.query().measurement(app="clean").dataframe()  # This particular stage.
+calibrated = aq.Canonical(name="calibrate", measurement=cleaner,
+                          function=calibrate, window=aq.Pointwise())
 ```
 
-Queries restricted by `app` or an explicit `ref` read exactly that stage.
-Normal discovery collapses replacement stages into one logical measurement per
-query node and entity context. An explicit `view` overrides the query default.
-App input selections take the same `view`, as `Selection(..., view=...)` or
-`Selection.from_query(..., view=...)`. Unset, a query selection binds
-`canonical`: each matched identity binds the chain's final stage, once per
-group, however many of its stages the query matched. `raw` binds the original
-input. `Selection.outputs_of` binds exactly the stream selected, because it
-names one stage. An input that a replacement replaces always binds the stream
-it selects, and rejects an explicit `view`; that is how chain stages are
-ordered. An input that would follow the
-chain to its own app's output is rejected.
+```text
+raw ──> turbidity-clean ──> calibrate      (what readers see)
+```
 
-Adding a stage at the end of a chain rebinds every `canonical` selection of that
-identity and recalculates its history, as any other input change does.
-Removing the last stage rebinds them to the stage before it.
+A measurement has one chain. A second canonical of the same measurement fails
+deployment. Removing the last stage makes the stage before it canonical again;
+a stage another stage reads cannot be removed alone.
 
-The active plan chooses the final stage. If it fails, its last successful
+### Reading stages
+
+Reads take a view. `canonical` is the default and follows the chain to its
+last stage; `raw` reads the original readings:
+
+```python
+measurement.dataframe()                       # The last stage.
+measurement.view("raw").dataframe()           # The original readings.
+client.stream("turbidity-analysers", "filter-3").dataframe(view="raw")
+client.query().measurement(app="turbidity-clean").dataframe()  # This stage.
+```
+
+A query that names an app, a stream, or a point reads exactly that stage.
+Normal discovery collapses the stages into one logical measurement per query
+node and entity context. An app input reads the same way: canonical by
+default, the original readings with `.view("raw")`, and an exact stage when
+its query names one.
+
+The active plan chooses the last stage. If it fails, its last successful
 values remain visible with the app's stale status. A new stage that has never
-succeeded has no values. A successful empty result is authoritative too. Raw
-and earlier stages remain explicitly readable. Removing a middle stage
-requires rebinding the stage that replaces it, and any `stored` selection of
-it; removing the last stage exposes its input.
+succeeded has no values, and a successful empty result is authoritative too.
 Historical reads resolve the chain from the plan active at their epoch.

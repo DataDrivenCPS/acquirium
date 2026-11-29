@@ -23,12 +23,14 @@ The script loads a small plant model with three filters and a combined outlet.
 Each location sends two readings per minute for 25 minutes. Filter 3 has a high
 period, a fault code, a missing minute, and a spike. [Plot of the sample readings](../images/turbidity-readings.svg)
 
-## Deploy the cleaner
+## Declare the cleaner
 
-After registering the plant, the script selects turbidity measurements and
-groups them by location. Each location has a maximum distance from the local
-median for rejecting spikes. The rolling window steps once per minute.
-`ReplacementOutput()` makes the cleaned values the default for each analyser.
+After registering the plant, the script queries the turbidity measurements
+and the location each one measures. The cleaner is an `aq.Canonical`: its
+cleaned values become the default for each analyser, so every later read of
+that measurement sees them. Each analyser gets its own calls, and its point is
+its group, so the combined outlet's tighter limit for rejecting spikes is
+keyed by its point. The rolling window steps once per minute.
 
 ```{literalinclude} ../../examples/turbidity/run.py
 :language: python
@@ -40,22 +42,23 @@ median for rejecting spikes. The rolling window steps once per minute.
 ## Cleaning steps
 
 For each output minute, the cleaner sees five minutes of analyser readings on
-either side. The `pd.DataFrame` annotation asks Acquirium for a pandas frame.
-The `value` column holds numbers, and text fault codes have no numeric value.
-The function drops faults and spikes, averages by minute, and interpolates
-gaps between valid minutes. The app publishes the result for its output minute.
+either side, as a Polars frame. The `value` column holds numbers, and text
+fault codes have no numeric value. The function drops faults and spikes,
+averages by minute, and interpolates gaps between valid minutes. It returns
+that whole series, and the canonical keeps the row at its output minute.
 
 ```{literalinclude} ../../examples/turbidity/calculations.py
 :language: python
 :pyobject: clean
 ```
 
-## Deploy the alarm
+## Declare and deploy the alarm
 
-The alarm uses the same measurement query, which now selects the cleaned
-values. Its settings give each location a limit and duration.
-`Output(on_group=True)` attaches the result to the location so you can query
-for a filter's alarm.
+The alarm uses the same query, and reads the cleaned values. `group="location"`
+makes one call per location, and the alarm's output attaches to that location,
+so you can query for a filter's alarm. Its parameters give every location a
+limit and duration, with a lower limit and shorter duration for the combined
+outlet. `client.deploy` deploys the cleaner and the alarm together.
 
 ```{literalinclude} ../../examples/turbidity/run.py
 :language: python
@@ -82,7 +85,7 @@ Once both apps are deployed, the script inserts the sample readings.
 Filter 3 stays above the limit from 00:02 through 00:20. The cleaner fills the
 gap at 00:10, so the alarm is on for five minutes, from 00:16 through 00:20.
 To inspect the original analyser samples alongside the cleaned values, see
-[reading replacement outputs](../reference/apps/outputs.md#replacement-outputs).
+[reading stages](../reference/apps/outputs.md#reading-stages).
 
 ## Late readings and alarm recalculation
 

@@ -4,10 +4,11 @@ title: Apps and engine status
 
 | Method | Result |
 | --- | --- |
-| `deploy_app(declaration, dry_run=False)` | Deploy an `App`, or preview the work with `dry_run=True` |
+| `deploy(*declarations)` | Deploy `aq.App` and `aq.Canonical` declarations together, in dependency order |
+| `preview(*declarations)` | Report the groups, streams and work a deployment would involve, changing nothing |
+| `remove(*declarations_or_names)` | Retract apps' current outputs; an app another reads is removed with it |
 | `list_apps()` | List declarations and published operators |
 | `inspect_app(name)` | Report selected streams, warnings and failures for one app |
-| `remove_app(name)` | Retract an app's current outputs after dependants are removed |
 | `engine_status()` | Report publication progress, capacity and failures |
 | `engine_snapshot()` | Capture a published epoch and active plan |
 | `retry_engine()` | Request another attempt for failed operators |

@@ -45,22 +45,17 @@ A reading's sample timestamp is the time that reading represents.
             A1       A2                    B1       B2
 ```
 
-This query finds the tanks and their raw temperature streams:
+This query finds the tanks and their raw temperature measurements:
 
 ```python
-selection_query = """
-PREFIX watr: <https://watermetadata.org/ontology/watr#>
-PREFIX s223: <http://data.ashrae.org/standard223#>
-PREFIX ref: <https://brickschema.org/schema/Brick/ref#>
-PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
-SELECT ?stream ?tank WHERE {
-    ?tank a watr:Tank ; s223:hasProperty ?point .
-    ?point rdfs:label "Raw temperature" ; ref:hasExternalReference ?stream .
-}
-"""
+temperatures = (
+    client.query()
+    .entity("https://watermetadata.org/ontology/watr#Tank", alias="tank")
+    .measurement(alias="temperature", label="Raw temperature")
+)
 ```
 
-The query returns these stream/tank pairs, with URIs shortened for display:
+It matches these stream/tank pairs, with URIs shortened for display:
 
 | stream | tank |
 | --- | --- |
@@ -72,14 +67,15 @@ The query returns these stream/tank pairs, with URIs shortened for display:
 A group is a set of streams processed together. A time window selects readings
 by their sample timestamps.
 
-Each row pairs a probe's stream with its tank. With `group="tank"`, Acquirium
-groups A1 and A2 under tank A. It groups B1 and B2 under tank B.
+Each row pairs a probe's stream with its tank. With `group="tank"`, naming
+the query's tank alias, Acquirium groups A1 and A2 under tank A. It groups B1
+and B2 under tank B.
 
 ### Python function
 
 `frame` is a Polars dataframe containing the readings for one group and time
 window. `context` is a dictionary describing that group and window, including
-the timestamp for the result. A scalar returned for a port becomes a reading
+the timestamp for the result. A value returned for a port becomes a reading
 at that timestamp.
 
 The function computes the mean and peak of `frame["value"]`.
@@ -108,20 +104,20 @@ shows how to register both.
 
 ```python
 import acquirium as aq
-import pandas as pd
+from temperature_functions import mean, summarize
 
-MINUTE = pd.Timedelta("1m")
-summary_function = aq.PythonFunction.from_file("temperature_functions.py", "summarize")
+MINUTE = "1m"
 
 by_tank = aq.App(
     name="tank-temperature-summary",
-    inputs={"temperature": aq.Selection(selection_query, group="tank")},
+    group="tank",
+    inputs={"temperature": temperatures},
     # Declare the two outputs that summarize() returns.
     outputs={"mean": aq.Output(), "peak": aq.Output()},
-    function=summary_function,
+    function=summarize,
     window=aq.FixedBucket(MINUTE),  # One non-overlapping minute per result.
 )
-client.deploy_app(by_tank)
+client.deploy(by_tank)
 ```
 
 The app declares its outputs in `outputs`. Here it declares `mean` and `peak`;
@@ -166,8 +162,7 @@ The probes are registered under source `"input-demo"` with local names
 
 ```python
 # Supply the time of the sample, even though it reaches the server later.
-sample_time = pd.Timestamp("2026-01-01T10:00:40Z")
-client.insert_timeseries("input-demo", "a2", [(sample_time, 26.0)])
+client.insert_timeseries("input-demo", "a2", [("2026-01-01T10:00:40Z", 26.0)])
 ```
 
 The `Z` sets the time zone to UTC. A timestamp of
@@ -214,16 +209,16 @@ A2  10:00:10  24                              │
 not included: tank B's readings, or A1's reading at 10:01:10
 ```
 
-The input frame has six columns. Four are shown below. `time` contains
+The input frame has seven columns. Five are shown below. `time` contains
 each reading's sample timestamp as a UTC datetime with microsecond precision.
-Stream URIs are abbreviated. Sort by time if the calculation requires ordered readings.
+URIs are abbreviated. Sort by time if the calculation requires ordered readings.
 
-| input | stream | time | value |
-| --- | --- | --- | ---: |
-| temperature | A1 | 2026-01-01 10:00:10 UTC | 20.0 |
-| temperature | A1 | 2026-01-01 10:00:40 UTC | 22.0 |
-| temperature | A2 | 2026-01-01 10:00:10 UTC | 24.0 |
-| temperature | A2 | 2026-01-01 10:00:40 UTC | 26.0 |
+| time | value | input | stream | tank |
+| --- | ---: | --- | --- | --- |
+| 2026-01-01 10:00:10 UTC | 20.0 | temperature | A1 | A |
+| 2026-01-01 10:00:40 UTC | 22.0 | temperature | A1 | A |
+| 2026-01-01 10:00:10 UTC | 24.0 | temperature | A2 | A |
+| 2026-01-01 10:00:40 UTC | 26.0 | temperature | A2 | A |
 
 The last row is the new reading; the other three were already stored.
 
@@ -231,9 +226,9 @@ The last row is the new reading; the other three were already stored.
 `"temperature"`, the key it has in the app's `inputs`. Filter these columns to
 select particular inputs.
 
-The remaining columns are `text` and `context`.
-Here, `text` is null. Each row's
-`context` contains JSON metadata from the selection, including its tank.
+Each alias in the input query becomes a column: `tank` holds the tank the row
+was matched through, and `temperature`, not shown, holds the probe's point.
+The remaining column is `text`, which is null here.
 
 ### Function context
 
@@ -241,35 +236,22 @@ Acquirium passes `context` as the function's second argument. It tells the
 function which window it is processing and provides the group's parameters.
 The function can use these details to decide how to process the readings.
 
-This call is for **tank A**, whose group ID is `urn:input-demo:tank-a`.
-Its window is 10:00:00 through 10:01:00. The timestamp values in `context`
-are timezone-aware Python datetimes. Written with `aq.to_timestamp`, they are:
+This call is for **tank A**, whose URI is `urn:input-demo:tank-a`. Its
+window is 10:00:00 through 10:01:00. The timestamp values in `context` are
+timezone-aware Python datetimes:
 
 ```python
 {
-    "output_time": pd.Timestamp("2026-01-01T10:00:00Z"),
-    "window_start": pd.Timestamp("2026-01-01T10:00:00Z"),
-    "window_end": pd.Timestamp("2026-01-01T10:01:00Z"),
-    "parameters": {
-        "group": ("urn:input-demo:tank-a",),  # The group key: tank A.
-    },
+    "output_time": datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc),
+    "window_start": datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc),
+    "window_end": datetime(2026, 1, 1, 10, 1, tzinfo=timezone.utc),
+    "group": "urn:input-demo:tank-a",  # The group: tank A.
+    "parameters": {},
 }
 ```
 
-Acquirium adds the group key to `parameters` automatically. It is always a
-tuple. Here it contains the tank URI from the selection's `tank` column:
-
-```python
-context["parameters"]["group"]  # ("urn:input-demo:tank-a",)
-```
-
-The trailing comma makes this a tuple with one item. To read the tank URI:
-
-```python
-tank, = context["parameters"]["group"]
-```
-
-Any settings configured for this group also appear in `parameters`.
+The app's `parameters`, merged with any `group_parameters` for tank A, appear
+in `parameters`.
 
 The one-minute bucket includes 10:00:00 and excludes 10:01:00. A sample exactly
 at 10:01:00 belongs to the next bucket.
@@ -279,7 +261,7 @@ at 10:01:00 belongs to the next bucket.
 Acquirium calls `summarize(frame, context)`. The function calculates a mean
 of 23 and a peak of 26 from `[20, 22, 24, 26]`.
 
-Acquirium creates one reading per scalar result at
+Acquirium creates one reading per returned value at
 `context["output_time"]`, which is 10:00:00 for this bucket.
 
 ```text
@@ -400,14 +382,15 @@ B2 ─► its call ─► B2 mean = 35
 ```python
 per_probe = aq.App(
     name="probe-means",
-    inputs={"temperature": aq.Selection(selection_query, group="stream")},
+    group="temperature",
+    inputs={"temperature": temperatures},
     outputs={"mean": aq.Output()},
-    function=aq.PythonFunction.from_file("temperature_functions.py", "mean"),
+    function=mean,
     window=aq.FixedBucket(MINUTE),
 )
 ```
 
-The group ID is the input stream itself. A1's frame has just its two rows,
+Grouping by the measurement's alias makes the group each probe's point. A1's frame has just its two rows,
 `[20, 22]`. The other probes' readings go to separate calls.
 
 ### One-to-many: mean and peak per probe
@@ -422,9 +405,10 @@ Repeat independently for A2, B1, and B2.
 ```python
 per_probe_summary = aq.App(
     name="probe-summaries",
-    inputs={"temperature": aq.Selection(selection_query, group="stream")},
+    group="temperature",
+    inputs={"temperature": temperatures},
     outputs={"mean": aq.Output(), "peak": aq.Output()},
-    function=summary_function,
+    function=summarize,
     window=aq.FixedBucket(MINUTE),
 )
 ```
@@ -446,15 +430,15 @@ B2 ─┘
 ```python
 overall = aq.App(
     name="overall-temperature",
-    inputs={"temperature": aq.Selection(selection_query, group=None)},
+    group=aq.ALL,
+    inputs={"temperature": temperatures},
     outputs={"mean": aq.Output()},
-    function=aq.PythonFunction.from_file("temperature_functions.py", "mean"),
+    function=mean,
     window=aq.FixedBucket(MINUTE),
 )
 ```
 
-Here `group=None` on `aq.Selection` puts every selected stream in one
-app-wide group. Its frame contains all eight readings, so the overall mean is
+Here `group=aq.ALL` puts every matched stream in one app-wide group. Its frame contains all eight readings, so the overall mean is
 28. Every observation has equal weight; a probe reporting more often would
 contribute more rows.
 
@@ -481,43 +465,17 @@ Grouping by tank and declaring just `mean` would instead produce two streams,
 one per tank. The function itself does not need a Polars `group_by("tank")`:
 Acquirium has already separated the calls by tank.
 
-## Query API selections
+## Sequential functions
 
-The same grouping choice is available through `Selection.from_query`:
-
-```python
-temperatures = client.query().entity("https://watermetadata.org/ontology/watr#Tank", alias="tank").measurement(
-    alias="temperature", label="Raw temperature"
-)
-# Each matched stream gets its own calculation.
-separate = aq.Selection.from_query(temperatures, measurement="temperature")
-# All matched probes belonging to the same tank enter the same calculation.
-together = aq.Selection.from_query(temperatures, measurement="temperature", group="tank")
-```
-
-There is one naming detail to watch: omitting `group` from `from_query`
-keeps streams separate. Passing `group=None` to the lower-level `Selection`
-constructor combines them. The examples above spell out the grouping choice.
-
-## Function execution modes
-
-Everything above uses the ordinary interface: one call for one group's time
-window. Two optional modes change how those calls are delivered:
-
-| Mode | What the function receives | When it helps |
-| --- | --- | --- |
-| Default | One group's readings for one window. | Start here for most calculations. |
-| `batch=True` | Several affected windows of one group together. An added `output_time` column assigns each row to a window. | Processing a large backfill with Polars. |
-| `sequential=True` | One window at a time in timestamp order, with earlier results in `context["previous"]`. | A running total or filter that uses its previous result. |
-
-Neither mode changes which streams belong to a group. In batch mode, a sample
-used by overlapping windows appears once for each window it contributes to.
-The extra `output_time` column tells you which result that copy is for; its
-`time` still records the sample's own time. For a sequential function,
-earlier output timestamps remain distinct from the current output timestamp.
+Everything above calls the function once per group and window, in any order.
+A function with a third parameter named `previous` runs one window at a time
+in timestamp order, and `previous` holds the group's results from the window
+before. That suits a running total or filter that uses its previous result.
+It does not change which streams belong to a group, and earlier output
+timestamps remain distinct from the current one.
 
 For runnable calculations, continue with
 [Write a soft sensor](../how-to/write-soft-sensors.md). For every frame
-column and option, see the [app reference](../reference/apps/app-class.md#python-functions).
+column and option, see the [app reference](../reference/apps/app-class.md#functions).
 [Derived stream updates](apps.md) explains what happens when an old
 reading, a group membership, or a function changes.
