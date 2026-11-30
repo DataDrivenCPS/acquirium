@@ -8,8 +8,11 @@ The Python client covers all of these; use the raw endpoints when scripting
 against the server directly.
 
 Timestamps are ISO 8601 strings (e.g. `2026-01-01T00:00:00Z`). Errors return
-HTTP 400 with a JSON body `{"detail": "<message>"}`. Unknown drivers, apps,
-and experiment runs return 404.
+a JSON body `{"detail": "<message>"}`. A bad request returns 400. Unknown
+drivers, apps, and experiment runs return 404. On the readings, engine and
+experiment endpoints, a server that is busy or cannot reach its database
+returns 503 with `Retry-After`, which the Python client retries, and a server
+fault returns 500.
 
 The server does not check who sends a request. To require an access token,
 place a reverse proxy in front of it. The Python client sends its `token` as

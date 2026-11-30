@@ -159,6 +159,9 @@ change in any release.
   recorded an inferred kind. Declare `value_kind="text"` for text streams.
   `acquirium migrate` registers a legacy stream that held text with
   `value_kind="text"`.
+- Experiment endpoints map errors as the readings endpoints do: a bad
+  request is still 400, a busy server or a database failure is 503, which the
+  client retries, and a server fault is 500 instead of 400.
 - Stream registration runs on the server, in one request to the new
   `POST /streams/register`. The server checks the whole call before writing,
   so a conflict changes nothing, then applies the writes under one lock and

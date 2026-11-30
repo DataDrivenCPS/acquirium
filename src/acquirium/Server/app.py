@@ -53,12 +53,13 @@ View = Literal["canonical", "raw", "stored"]
 
 
 def _engine_http_error(error: Exception) -> HTTPException:
-    """Bad input is the client's to fix (400). A full inbox, or an engine or
-    database failure, may clear, so clients retry it (503). Anything else is a
-    server bug (500)."""
+    """Bad input is the client's to fix (400); validation raises ``ValueError``,
+    ``TypeError`` or ``LookupError``. A full inbox, or an engine or database
+    failure, may clear, so clients retry it (503). Anything else is a server
+    bug (500)."""
     if isinstance(error, (Capacity, Closed, Fault, Timeout, OSError)):
         return HTTPException(status_code=503, detail=str(error), headers={"Retry-After": "1"})
-    if isinstance(error, (ValueError, KeyError, NotFound, Refused)):
+    if isinstance(error, (ValueError, TypeError, LookupError, NotFound, Refused)):
         return HTTPException(status_code=400, detail=str(error))
     log.exception("engine request failed")
     return HTTPException(status_code=500, detail=str(error))
@@ -173,20 +174,16 @@ class ExperimentUsageRequest(BaseModel):
     run_ids: list[str] | None = None
 
 def define_experiment(request: ExperimentTemplateRequest):
-    try: return app.state.manager.experiments.define(request.name)
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
+    return app.state.manager.experiments.define(request.name)
 
 def sync_experiment_metadata():
-    try: return app.state.manager.experiments.sync_metadata_graph()
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
+    return app.state.manager.experiments.sync_metadata_graph()
 
 def declare_experiment_variable(template_id: str, request: ExperimentVariableRequest):
-    try: return app.state.manager.experiments.declare(template_id, request.label, request.role, request.kind, request.metadata)
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
+    return app.state.manager.experiments.declare(template_id, request.label, request.role, request.kind, request.metadata)
 
 def declare_experiment_variables(template_id: str, request: list[ExperimentVariableRequest]):
-    try: return app.state.manager.experiments.declare_batch(template_id, [item.model_dump() for item in request])
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
+    return app.state.manager.experiments.declare_batch(template_id, [item.model_dump() for item in request])
 
 def list_experiment_studies(name: str | None = None):
     return app.state.manager.experiments.studies(name=name)
@@ -213,8 +210,7 @@ def _experiment_metadata_filter(value: str | None) -> dict[str, Any] | None:
     return parsed
 
 def start_experiment(template_id: str, request: ExperimentStartRequest):
-    try: return app.state.manager.experiments.start(template_id, request.metadata)
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
+    return app.state.manager.experiments.start(template_id, request.metadata)
 
 def list_experiments(
     template_id: str,
@@ -223,18 +219,13 @@ def list_experiments(
     started_before: datetime | None = None,
     metadata: str | None = None,
 ):
-    try:
-        ledger = app.state.manager.experiments
-        items = ledger.runs(
-            template_id,
-            status=status,
-            started_after=started_after,
-            started_before=started_before,
-            metadata=_experiment_metadata_filter(metadata),
-        )
-        return items
-    except Exception as error:
-        raise HTTPException(status_code=400, detail=str(error))
+    return app.state.manager.experiments.runs(
+        template_id,
+        status=status,
+        started_after=started_after,
+        started_before=started_before,
+        metadata=_experiment_metadata_filter(metadata),
+    )
 
 def get_experiment(run_id: str):
     try:
@@ -246,19 +237,13 @@ def query_experiments(template_id: str, request: ExperimentSelectionRequest):
     filters = request.model_dump(exclude_none=True)
     if "metadata" in filters:
         filters["metadata"] = _experiment_metadata_filter(filters["metadata"])
-    try:
-        ledger = app.state.manager.experiments
-        return ledger.runs(template_id, **filters)
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
+    return app.state.manager.experiments.runs(template_id, **filters)
 
 def query_experiment_observations(template_id: str, request: ExperimentObservationSelectionRequest):
     filters = request.model_dump(exclude_none=True)
     if "metadata" in filters:
         filters["metadata"] = _experiment_metadata_filter(filters["metadata"])
-    try:
-        ledger = app.state.manager.experiments
-        return ledger.observations(template_id, **filters)
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
+    return app.state.manager.experiments.observations(template_id, **filters)
 
 def list_experiment_observations(
     template_id: str,
@@ -270,21 +255,16 @@ def list_experiment_observations(
     metadata: str | None = None,
     kind: str | None = None,
 ):
-    try:
-        ledger = app.state.manager.experiments
-        items = ledger.observations(
-            template_id,
-            run_id=run_id,
-            variable_id=variable_id,
-            kind=kind,
-            status=status,
-            started_after=started_after,
-            started_before=started_before,
-            metadata=_experiment_metadata_filter(metadata),
-        )
-        return items
-    except Exception as error:
-        raise HTTPException(status_code=400, detail=str(error))
+    return app.state.manager.experiments.observations(
+        template_id,
+        run_id=run_id,
+        variable_id=variable_id,
+        kind=kind,
+        status=status,
+        started_after=started_after,
+        started_before=started_before,
+        metadata=_experiment_metadata_filter(metadata),
+    )
 
 def observe_experiment_variable(run_id: str, variable_id: str, request: ExperimentObservationRequest):
     observation = ExperimentBatchObservationRequest(variable_id=variable_id, **request.model_dump())
@@ -302,10 +282,8 @@ def observe_experiment_batch(run_id: str, request: list[ExperimentBatchObservati
             items.append(item)
         return app.state.manager.experiments.observe_batch(run_id, items)
     except KeyError: raise HTTPException(status_code=404, detail="unknown experiment run or variable")
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
 
 # A full inbox fails before the observations commit, so a retry is safe.
-@_engine_errors
 def record_experiment_batch(
     run_id: str, request: list[ExperimentRecordEntry],
     recording_id: Annotated[str | None, Header(alias="X-Acquirium-Recording-Id")] = None,
@@ -315,31 +293,23 @@ def record_experiment_batch(
         return app.state.manager.experiments.record_batch(run_id, entries, recording_id=recording_id)
     except KeyError:
         raise HTTPException(status_code=404, detail="unknown experiment run or variable")
-    except TypeError as error:
-        raise HTTPException(status_code=400, detail=str(error))
 
 def annotate_experiment_stream(run_id: str, request: ExperimentStreamAnnotationRequest):
     try:
         return app.state.manager.experiments.annotate_stream(
             run_id, request.stream_uri, request.start, request.end, request.metadata)
     except KeyError: raise HTTPException(status_code=404, detail="unknown experiment run")
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
 
 def close_experiment_stream_annotation(annotation_id: str, request: ExperimentStreamAnnotationCloseRequest):
     try: return app.state.manager.experiments.close_stream_annotation(annotation_id, request.end)
     except KeyError: raise HTTPException(status_code=404, detail="unknown stream annotation")
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
 
 def list_experiment_stream_annotations(
     run_id: str | None = None, template_id: str | None = None, stream_uri: str | None = None,
     start: datetime | None = None, end: datetime | None = None,
 ):
-    try:
-        ledger = app.state.manager.experiments
-        items = ledger.stream_annotations(
-            run_id=run_id, template_id=template_id, stream_uri=stream_uri, start=start, end=end)
-        return items
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
+    return app.state.manager.experiments.stream_annotations(
+        run_id=run_id, template_id=template_id, stream_uri=stream_uri, start=start, end=end)
 
 async def attach_experiment_file(run_id: str, variable_id: str, request: Request):
     try:
@@ -347,7 +317,6 @@ async def attach_experiment_file(run_id: str, variable_id: str, request: Request
         # multipart/form-data API for a single artifact.
         return app.state.manager.experiments.attach_file(run_id, variable_id, unquote(request.headers.get("X-Filename", "attachment")), request.headers.get("Content-Type"), await request.body())
     except KeyError: raise HTTPException(status_code=404, detail="unknown experiment run or variable")
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
 
 def get_experiment_artifact(digest: str):
     try: artifact = app.state.manager.experiments.artifact(digest)
@@ -357,12 +326,10 @@ def get_experiment_artifact(digest: str):
                     headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"})
 
 def finish_experiment(run_id: str, request: ExperimentFinishRequest):
-    try: return app.state.manager.experiments.finish(run_id, "succeeded")
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
+    return app.state.manager.experiments.finish(run_id, "succeeded")
 
 def fail_experiment(run_id: str, request: ExperimentFinishRequest):
-    try: return app.state.manager.experiments.finish(run_id, "failed", request.error)
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
+    return app.state.manager.experiments.finish(run_id, "failed", request.error)
 
 def delete_experiments(request: ExperimentDeleteRequest):
     try: return app.state.manager.experiments.delete_runs(request.run_ids)
@@ -659,33 +626,35 @@ app = FastAPI(title="Acquirium API", version="0.1", lifespan=lifespan)
 
 # The client facade owns the pleasant Study/Experiment vocabulary. These
 # stable endpoint names stay deliberately storage-oriented and small.
-app.post("/experiments/templates")(define_experiment)
-app.post("/experiments/metadata/sync")(sync_experiment_metadata)
-app.get("/experiments/templates")(list_experiment_studies)
-app.get("/experiments/templates/lookup")(get_experiment_study)
-app.post("/experiments/templates/{template_id}/variables")(declare_experiment_variable)
-app.post("/experiments/templates/{template_id}/variables/batch")(declare_experiment_variables)
-app.get("/experiments/templates/{template_id}/variables")(list_experiment_variables)
-app.post("/experiments/templates/{template_id}/runs")(start_experiment)
-app.get("/experiments/templates/{template_id}/runs")(list_experiments)
-app.post("/experiments/templates/{template_id}/runs/query")(query_experiments)
-app.get("/experiments/templates/{template_id}/observations")(list_experiment_observations)
-app.post("/experiments/templates/{template_id}/observations/query")(query_experiment_observations)
-app.get("/experiments/runs/{run_id}")(get_experiment)
-app.post("/experiments/runs/{run_id}/variables/{variable_id}/observations")(observe_experiment_variable)
-app.post("/experiments/runs/{run_id}/observations/batch")(observe_experiment_batch)
-app.post("/experiments/runs/{run_id}/record")(record_experiment_batch)
-app.post("/experiments/runs/{run_id}/stream-annotations")(annotate_experiment_stream)
-app.get("/experiments/stream-annotations")(list_experiment_stream_annotations)
-app.post("/experiments/stream-annotations/{annotation_id}/close")(close_experiment_stream_annotation)
-app.post("/experiments/runs/{run_id}/variables/{variable_id}/file")(attach_experiment_file)
-app.get("/experiments/artifacts/{digest}")(get_experiment_artifact)
-app.post("/experiments/runs/{run_id}/finish")(finish_experiment)
-app.post("/experiments/runs/{run_id}/fail")(fail_experiment)
-app.post("/experiments/runs/delete")(delete_experiments)
-app.post("/experiments/templates/{template_id}/delete")(delete_experiment_study)
-app.post("/experiments/clear")(clear_experiments)
-app.post("/experiments/usage")(experiment_usage)
+# Each maps its errors like the engine routes: bad input is 400, a full
+# inbox or a database failure 503, anything else 500.
+app.post("/experiments/templates")(_engine_errors(define_experiment))
+app.post("/experiments/metadata/sync")(_engine_errors(sync_experiment_metadata))
+app.get("/experiments/templates")(_engine_errors(list_experiment_studies))
+app.get("/experiments/templates/lookup")(_engine_errors(get_experiment_study))
+app.post("/experiments/templates/{template_id}/variables")(_engine_errors(declare_experiment_variable))
+app.post("/experiments/templates/{template_id}/variables/batch")(_engine_errors(declare_experiment_variables))
+app.get("/experiments/templates/{template_id}/variables")(_engine_errors(list_experiment_variables))
+app.post("/experiments/templates/{template_id}/runs")(_engine_errors(start_experiment))
+app.get("/experiments/templates/{template_id}/runs")(_engine_errors(list_experiments))
+app.post("/experiments/templates/{template_id}/runs/query")(_engine_errors(query_experiments))
+app.get("/experiments/templates/{template_id}/observations")(_engine_errors(list_experiment_observations))
+app.post("/experiments/templates/{template_id}/observations/query")(_engine_errors(query_experiment_observations))
+app.get("/experiments/runs/{run_id}")(_engine_errors(get_experiment))
+app.post("/experiments/runs/{run_id}/variables/{variable_id}/observations")(_engine_errors(observe_experiment_variable))
+app.post("/experiments/runs/{run_id}/observations/batch")(_engine_errors(observe_experiment_batch))
+app.post("/experiments/runs/{run_id}/record")(_engine_errors(record_experiment_batch))
+app.post("/experiments/runs/{run_id}/stream-annotations")(_engine_errors(annotate_experiment_stream))
+app.get("/experiments/stream-annotations")(_engine_errors(list_experiment_stream_annotations))
+app.post("/experiments/stream-annotations/{annotation_id}/close")(_engine_errors(close_experiment_stream_annotation))
+app.post("/experiments/runs/{run_id}/variables/{variable_id}/file")(_engine_errors(attach_experiment_file))
+app.get("/experiments/artifacts/{digest}")(_engine_errors(get_experiment_artifact))
+app.post("/experiments/runs/{run_id}/finish")(_engine_errors(finish_experiment))
+app.post("/experiments/runs/{run_id}/fail")(_engine_errors(fail_experiment))
+app.post("/experiments/runs/delete")(_engine_errors(delete_experiments))
+app.post("/experiments/templates/{template_id}/delete")(_engine_errors(delete_experiment_study))
+app.post("/experiments/clear")(_engine_errors(clear_experiments))
+app.post("/experiments/usage")(_engine_errors(experiment_usage))
 
 
 @app.middleware("http")
