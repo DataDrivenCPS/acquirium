@@ -987,13 +987,9 @@ class Apps:
             old = previous["annotations"]["app"]
             old_runtime = previous["annotations"]["runtime"]
 
-            def identity(spec):
-                result = {key: value for key, value in spec.items() if key not in ("path", "helpers")}
-                result["helpers"] = sorted((helper["name"], helper["sha256"])
-                                           for helper in spec.get("helpers", ()))
-                return result
-
-            if (identity(old["function"]) == identity(function) and _roles(old) == roles
+            same_function = (PythonFunction.from_dict(old["function"]).identity()
+                             == PythonFunction.from_dict(function).identity())
+            if (same_function and _roles(old) == roles
                     and all(old[field] == declaration[field] for field in ("kind", "outputs", "window"))):
                 if not redeploy:
                     return previous["definition"]["function"], [], old_runtime

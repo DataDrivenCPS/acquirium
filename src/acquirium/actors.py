@@ -253,10 +253,8 @@ class Actor:
         from acquirium.ObjectCodecs import codec_path
 
         cls = type(self)
-        function = capture(cls)
         return {
-            "function": function.to_dict() | {"path": None},
-            "helpers": sorted((name, digest) for name, _, digest in function.helpers),
+            "function": capture(cls).identity(),
             "inputs": {label: str(value) if isinstance(value, Stream) else value.to_sparql()
                        for label, value in sorted(self.bindings.items())},
             "outputs": {port: spec.to_dict() for port, spec in sorted(cls.outputs.items())},

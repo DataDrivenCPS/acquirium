@@ -1,4 +1,5 @@
 """What an app class's identity captures: its file, local imports, and pins."""
+from dataclasses import replace
 from hashlib import sha256
 import importlib.util
 import sys
@@ -38,6 +39,12 @@ def test_the_whole_file_local_modules_and_installed_versions_are_captured(tmp_pa
     assert [name for name, _, _ in function.helpers] == ["helper", "shapes", "shapes.square"]
     # Imports inside methods and the __main__ block count too.
     assert set(function.dependencies) == {"numpy", "pandas", "polars"}
+    # Moving the files keeps the identity; changing a helper does not.
+    moved = replace(function, path="/elsewhere/capture_app.py",
+                    helpers=tuple((name, f"/elsewhere/{name}.py", digest) for name, _, digest in function.helpers))
+    assert moved.identity() == function.identity()
+    edited = replace(function, helpers=((*function.helpers[0][:2], "0" * 64), *function.helpers[1:]))
+    assert edited.identity() != function.identity()
 
 
 def test_classes_without_a_file_of_their_own_are_rejected(tmp_path):

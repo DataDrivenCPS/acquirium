@@ -143,6 +143,15 @@ class PythonFunction:
             tuple(dependencies),
         )
 
+    def identity(self):
+        """The spec without file paths: what decides whether the calculation
+        changed. Moving a file without changing its contents keeps it."""
+        spec = self.to_dict()
+        spec.pop("path")
+        if self.helpers:
+            spec["helpers"] = sorted((name, digest) for name, _, digest in self.helpers)
+        return spec
+
     def to_dict(self):
         """Build the transport spec, listing optional fields only when set."""
         spec = {"kind": "python", "path": self.path, "sha256": self.sha256, "entrypoint": self.entrypoint}
