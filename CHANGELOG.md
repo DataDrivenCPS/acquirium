@@ -169,7 +169,8 @@ change in any release.
   `acq:outputScope`, and attach to nothing without `for_each`. The context
   holds `output_time`, `window_start`, `window_end`, `scope` and `parameters`.
   Instances are declared at module level with `aq.Query()` and installed
-  from `[[apps]]`, whose `spec` names an instance or a list of them. A query
+  from `[[apps]]`, whose `spec` names an instance or a list of them. `spec`
+  is an entry's only key; an entry with any other key fails the reload. A query
   built without a client keeps text such as `entity("pump")` or
   `quantity_kind="power"` until the server resolves it at install, or
   `client.preview` with the caller's client (`Query.bind`). An input whose streams

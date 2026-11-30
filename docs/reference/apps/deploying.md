@@ -16,10 +16,8 @@ spec = "apps/turbidity.py:apps"
 spec = "apps/pumps.py:pump_efficiency"
 ```
 
-A relative path is relative to the configuration file. The name can also be a
-function `f(client, parameters)` that returns instances, for the rare
-declaration that needs the server's client; it receives the entry's other
-keys as `parameters`.
+A relative path is relative to the configuration file. `spec` is an entry's
+only key: constants such as limits belong in the declaring file.
 
 The server installs the configured apps when it starts, and `aq.init` waits
 for that before it returns. After editing the configuration or a captured

@@ -48,8 +48,8 @@ class Counter(aq.Actor):
         return aq.Transition(self.state + 1, {"count": [(tick.scheduled_at, self.state + 1)]})
 
 
-def counters(client, parameters):
-    return [Counter(name=name) for name in parameters["names"]]
+counters = [Counter(name="a"), Counter(name="b")]
+single = Counter(name="a")
 '''
 
 
@@ -200,7 +200,7 @@ def test_reconcile_starts_restarts_and_removes_actors(tmp_path):
 def test_reload_installs_nothing_when_an_entry_fails(tmp_path):
     path = actor_file(tmp_path)
     config = {"__config_dir": str(tmp_path), "actors": [
-        {"spec": f"{path.name}:counters", "names": ["a"]},
+        {"spec": f"{path.name}:single"},
         {"spec": f"{path.name}:missing"},
     ]}
     manager, actors, client = Mock(), Mock(), Mock()
@@ -211,9 +211,18 @@ def test_reload_installs_nothing_when_an_entry_fails(tmp_path):
     client.register_streams.assert_not_called()
 
 
-def test_reload_passes_parameters_and_registers_outputs(tmp_path):
+def test_reload_refuses_entry_keys_besides_spec(tmp_path):
     path = actor_file(tmp_path)
-    config = {"__config_dir": str(tmp_path), "actors": [{"spec": f"{path.name}:counters", "names": ["a", "b"]}]}
+    config = {"__config_dir": str(tmp_path), "actors": [{"spec": f"{path.name}:single", "limit": 3}]}
+    manager, actors, client = Mock(), Mock(), Mock()
+    with pytest.raises(ValueError, match=r"unknown key\(s\) limit"):
+        deployment.reload(manager, actors, config, client)
+    actors.reconcile.assert_not_called()
+
+
+def test_reload_installs_listed_instances_and_registers_outputs(tmp_path):
+    path = actor_file(tmp_path)
+    config = {"__config_dir": str(tmp_path), "actors": [{"spec": f"{path.name}:counters"}]}
     manager, actors, client = Mock(), Mock(), Mock()
     actors.reconcile.return_value = {"added": ["a", "b"]}
     result = deployment.reload(manager, actors, config, client)

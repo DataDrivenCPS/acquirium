@@ -1,9 +1,8 @@
 """Install the configuration's apps and actors: the only way to deploy.
 
 The ``[[apps]]`` and ``[[actors]]`` entries of the server's configuration
-state what should run. Each entry's ``spec = "file.py:target"`` names an
-instance, a list of instances, or a factory ``target(client, parameters)``
-that returns them; the entry's other keys are the factory's parameters.
+state what should run. Each entry's ``spec = "file.py:target"`` names a
+module-level instance or a list of them; ``spec`` is an entry's only key.
 Queries declared with ``aq.Query()`` can name classes and quantity kinds by
 text; ``load`` resolves them with the server's client.
 
@@ -37,13 +36,21 @@ def _entries(config, section):
         spec = entry.get("spec")
         if not isinstance(spec, str) or not spec:
             raise ValueError(f"each [[{section}]] entry needs a spec = \"file.py:target\"")
+        # Constants belong in the declaring file; a key here would be ignored.
+        if extra := sorted(entry.keys() - {"spec"}):
+            raise ValueError(
+                f"[[{section}]] {spec}: unknown key(s) {', '.join(extra)}; "
+                "an entry only names its instances with spec"
+            )
     return entries
 
 
 def load(config, client, section, kinds):
-    """Build the declarations ``[[section]]`` lists, as instances of ``kinds``.
+    """The declarations ``[[section]]`` lists, as instances of ``kinds``.
 
-    Raises on the first entry that cannot be loaded or built, naming it.
+    Each is bound to ``client``, the server's own, so text in its queries is
+    resolved. Raises on the first entry that cannot be loaded or bound,
+    naming it.
     """
     directory = Path(config.get("__config_dir", Path.cwd()))
     found = []
@@ -51,12 +58,10 @@ def load(config, client, section, kinds):
         spec = entry["spec"]
         try:
             target = load_app_target(spec, base_dir=directory)
-            parameters = {key: value for key, value in entry.items() if key != "spec"}
-            result = target if isinstance(target, kinds) else target(client, parameters) if callable(target) else target
-            items = [result] if isinstance(result, kinds) else list(result or [])
-            if any(not isinstance(item, kinds) for item in items):
+            items = [target] if isinstance(target, kinds) else target
+            if not isinstance(items, (list, tuple)) or any(not isinstance(item, kinds) for item in items):
                 names = " or ".join(kind.__name__ for kind in kinds)
-                raise ValueError(f"must name {names} instances, a list of them, or a factory returning them")
+                raise ValueError(f"must name a module-level {names} instance or a list of them")
             # Queries declared with aq.Query() name classes and quantity
             # kinds by text; resolve them once here, with the server's
             # client, before anything compiles or compares them.
