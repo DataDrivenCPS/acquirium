@@ -15,6 +15,7 @@ from acquirium.Drivers.Driver import (
     IngestDriver,
     PollingIngestDriver,
     UndeclaredStreamError,
+    _json_observations,
 )
 
 
@@ -425,14 +426,21 @@ class BooleanDriver(PollingIngestDriver):
         pass
 
 
-def test_a_boolean_is_sent_as_a_number_unless_the_stream_is_text(tmp_path) -> None:
+def test_a_boolean_is_sent_as_a_boolean_for_the_server_to_store_by_kind(tmp_path) -> None:
+    """The server stores it as 1.0 on a numeric stream and "True" on a text
+    one (see test_booleans_follow_the_stream_kind)."""
     driver = make_driver(BooleanDriver, tmp_path)
     ts = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    # Mixed with numbers, the values go as JSON, which keeps the booleans.
     driver.add("running", True, ts)
     driver.add("running", 3.5, ts)
     driver.add("alarm", False, ts)
     frame = driver.normalize_observations(driver._pending_frame(driver._pending))
-    assert frame["value"].to_list() == ["1.0", "3.5", "False"]
+    assert frame["value"].to_list() == [True, 3.5, False]
+    assert _json_observations(frame) == {
+        "running": [(1704067200000000000, True), (1704067200000000000, 3.5)],
+        "alarm": [(1704067200000000000, False)]}
 
+    # A column of booleans stays a Boolean Arrow column.
     typed = pl.DataFrame({"ts": [ts, ts], "stream_name": ["running", "alarm"], "value": [True, True]})
-    assert driver.normalize_observations(typed)["value"].to_list() == ["1.0", "True"]
+    assert driver.normalize_observations(typed).schema["value"] == pl.Boolean

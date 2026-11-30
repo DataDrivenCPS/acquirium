@@ -159,6 +159,9 @@ change in any release.
   recorded an inferred kind. Declare `value_kind="text"` for text streams.
   `acquirium migrate` registers a legacy stream that held text with
   `value_kind="text"`.
+- Drivers send booleans as booleans, and the server stores each by its
+  stream's kind. A boolean a driver sends to a text stream that another
+  registration declared is now stored as "True" instead of 1.0.
 - Driver specs and the WaterTAP `watertap_build_spec`,
   `watertap_solve_spec` and `watertap_change_inputs_spec` load files as
   `[[apps]]` entries do. A file name must be a Python module name, and a file

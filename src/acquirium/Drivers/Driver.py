@@ -69,10 +69,12 @@ if TYPE_CHECKING:
 
 
 def _value_column(col: "pl.Series") -> "pl.Expr":
-    """Keep native column types and preserve Python integers for the JSON path.
+    """Keep native column types and preserve Python integers and booleans for the JSON path.
 
-    An Object column containing integers stays typed when a single Arrow
-    dtype cannot carry its values. The upload then uses JSON numbers.
+    An Object column containing integers or booleans stays typed when a single
+    Arrow dtype cannot carry its values. The upload then uses JSON numbers
+    and booleans, and the server stores a boolean by its stream's kind: 1.0
+    or 0.0 on a numeric stream, "True" or "False" on a text one.
     """
     import math
     from numbers import Integral
@@ -81,13 +83,13 @@ def _value_column(col: "pl.Series") -> "pl.Expr":
     name = col.name
     if col.dtype in (pl.Int128, getattr(pl, "UInt128", None)):
         return pl.lit(pl.Series(name, col.to_list(), dtype=pl.Object))
-    if col.dtype.is_numeric():
+    if col.dtype.is_numeric() or col.dtype == pl.Boolean:
         return pl.col(name)
-    if col.dtype == pl.Boolean:
-        return pl.col(name).cast(pl.Utf8).str.to_titlecase()
     if col.dtype == pl.Object:
         values = col.to_list()
         present = [v for v in values if v is not None]
+        if any(isinstance(v, bool) for v in present):
+            return pl.col(name)
         integers = [v for v in present if isinstance(v, Integral) and not isinstance(v, bool)]
         if integers:
             if len(integers) == len(present) and all(-(2**63) <= v < 2**63 for v in integers):
@@ -110,7 +112,9 @@ def _json_observations(frame: "pl.DataFrame") -> dict:
 
     streams = {}
     for name, timestamp, value in frame.select("stream_name", pl.col("ts").dt.epoch("ns"), "value").iter_rows():
-        if isinstance(value, Integral):
+        if isinstance(value, bool):
+            pass
+        elif isinstance(value, Integral):
             value = int(value)
         elif isinstance(value, float):
             value = value if math.isfinite(value) else None
@@ -384,8 +388,8 @@ class IngestDriver(Driver):
         to the graph just before the next insert, so streams always exist before
         their observations do.
 
-        When ``value_kind`` is omitted, the server infers it from the stream's
-        values: the stream is numeric once it receives a numeric value.
+        A stream declared without ``value_kind`` is numeric; declare
+        ``value_kind="text"`` for a stream of words such as states.
         Repeating an identical declaration is a no-op; changing any metadata
         for an existing identity raises an error, even after registration.
 
@@ -661,7 +665,6 @@ class IngestDriver(Driver):
             columns.insert(0, "source_id")
         df = observations.select(columns).drop_nulls(subset=["ts", "stream_name"])
 
-        df = self._booleans_as_text(df)
         exprs = [
             self.to_timestamp(df["ts"]).alias("ts"),
             pl.col("stream_name").cast(pl.Utf8),
@@ -670,42 +673,6 @@ class IngestDriver(Driver):
         if "source_id" in df.columns:
             exprs.insert(0, pl.col("source_id").cast(pl.Utf8))
         return df.with_columns(exprs).drop_nulls(subset=["ts"])
-
-    def _booleans_as_text(self, df: "pl.DataFrame") -> "pl.DataFrame":
-        """Spell the booleans of ``value`` the way the server stores them.
-
-        Values travel as text. A boolean is the number 1 or 0, so it is sent
-        as "1.0"/"0.0", which a numeric stream stores as a
-        number. A stream declared with ``value_kind="text"`` keeps
-        "True"/"False".
-        """
-        import polars as pl
-
-        from acquirium.Storage.values import normalize_value_kind
-
-        dtype = df["value"].dtype
-        if dtype == pl.Object:
-            if not any(isinstance(v, bool) for v in df["value"].to_list()):
-                return df
-        elif dtype != pl.Boolean:
-            return df
-
-        with self._declaration_lock:
-            text_streams = {
-                key for key, meta in self._declarations.items()
-                if normalize_value_kind(meta.get("value_kind")) == "text"
-            }
-        sources = (
-            df["source_id"].to_list() if "source_id" in df.columns
-            else [self.source_id] * len(df)
-        )
-        values = [
-            value if not isinstance(value, bool)
-            else str(value) if (str(source), str(name)) in text_streams
-            else str(float(value))
-            for source, name, value in zip(sources, df["stream_name"].to_list(), df["value"].to_list())
-        ]
-        return df.with_columns(pl.Series("value", values, dtype=pl.Object))
 
     def to_timestamp(
         self,
