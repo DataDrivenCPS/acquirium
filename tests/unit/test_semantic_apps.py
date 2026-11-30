@@ -710,7 +710,7 @@ def test_explicit_output_chain_compiles_when_its_first_source_appears(source_gra
                               depends_on=(name,))
 
     # Until the source appears, the first app waits, and so does every app after it.
-    plan, _, _, report = apps._candidate(declarations)
+    plan, *_, report = apps._candidate(declarations)
     assert not plan["instances"]
     assert {report[name]["instances"][0]["status"] for name in declarations} == {"waiting"}
     source_graph.insert_graph(

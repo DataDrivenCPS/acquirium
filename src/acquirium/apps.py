@@ -977,7 +977,13 @@ class Apps:
         return context
 
     def _function(self, declaration, previous, *, redeploy=False):
-        """Prepare new wrapper bytes or retain an existing artifact on recovery."""
+        """Return ``(function, sources, wrappers, runtime)`` for one app.
+
+        ``sources`` are the calculation and helper bytes to retain;
+        ``wrappers`` are the generated modules to hand the engine, as
+        ``publish_catalog`` takes them. An unchanged app keeps its published
+        function and needs neither.
+        """
         function = declaration["function"]
         # The worker checks each port's results against its value kind and
         # builds each input's frame from its role.
@@ -996,10 +1002,10 @@ class Apps:
             if (same_function and _roles(old) == roles
                     and all(old[field] == declaration[field] for field in ("kind", "outputs", "window"))):
                 if not redeploy:
-                    return previous["definition"]["function"], [], old_runtime
+                    return previous["definition"]["function"], [], [], old_runtime
                 runtime = runtime_manifest(function.get("dependencies", ()))
                 if old_runtime == runtime:
-                    return previous["definition"]["function"], [], old_runtime
+                    return previous["definition"]["function"], [], [], old_runtime
 
         runtime = runtime if runtime is not None else runtime_manifest(function.get("dependencies", ()))
         source = self._source(function)
@@ -1012,17 +1018,21 @@ class Apps:
             f"{sequential!r}, {runtime!r}, {helpers!r})\n"
         ).encode()
         digest = sha256(code).hexdigest()
+        module = f"aq_app_{digest}"
+        file = str((self.directory / MODULE_DIRECTORY / f"{module}.py").absolute())
         return {
-            "module": f"aq_app_{digest}", "name": "__acquirium_calculate",
+            "module": module, "name": "__acquirium_calculate",
             "digest": digest, "mode": "per_window",
-        }, [("", source), *(("", contents) for _, contents in helpers.values()),
-            ("aq_app_", code)], runtime
+        }, [source, *(contents for _, contents in helpers.values())], \
+            [(module, digest, file, False, code)], runtime
 
     def _candidate(self, declarations, *, redeploy=()):
-        """Build a candidate plan, the module artifacts it needs, and its compile report."""
+        """Return ``(plan, sources, wrappers, revision, report)``: a candidate
+        plan, the module bytes it needs (see ``_function``), the graph
+        revision it was compiled at, and its compile report."""
         if not declarations:
             empty = {"templates": [], "instances": [], "bindings": []}
-            return empty, [], self.graph.graph_status()["source_version"], {}
+            return empty, [], [], self.graph.graph_status()["source_version"], {}
         apps = {name: Declaration.from_dict(declaration) for name, declaration in declarations.items()}
         desired = {_source_id(name) for name in declarations}
         sources = self.graph.app_sources() | desired
@@ -1031,12 +1041,13 @@ class Apps:
             plan, metadata, report = self._compile(declarations, apps, view)
 
         old = {row["id"]: row for row in (self.state["plan"] or {}).get("templates", [])}
-        modules = []
+        sources, wrappers = [], []
         for name, declaration in sorted(declarations.items()):
-            function, artifacts, runtime = self._function(
+            function, app_sources, app_wrappers, runtime = self._function(
                 declaration, old.get(name), redeploy=name in redeploy,
             )
-            modules.extend(artifacts)
+            sources += app_sources
+            wrappers += app_wrappers
             window, roles = _window_and_roles(declaration)
             ports = sorted(declaration["outputs"])
             if declaration["function"].get("sequential"):
@@ -1060,7 +1071,7 @@ class Apps:
                     "runtime": runtime,
                 },
             })
-        return plan, modules, view.revision, report
+        return plan, sources, wrappers, view.revision, report
 
     def _adopt(self, plan, revision=None):
         """Project a published plan's declarations and metadata back into Acquirium."""
@@ -1115,7 +1126,7 @@ class Apps:
         ``strict`` refuses a plan that would leave an instance ambiguous,
         as installing a configuration does; a graph change only reports it.
         """
-        plan, modules, revision, report = self._candidate(declarations, redeploy=redeploy)
+        plan, sources, wrappers, revision, report = self._candidate(declarations, redeploy=redeploy)
         if strict:
             ambiguous = [line for name in sorted(report) for line in _warnings(report[name])
                          if "several measurements" in line]
@@ -1124,17 +1135,10 @@ class Apps:
         changed = plan != self.state["plan"]
         catalog_revision = self.catalog(plan)
         if changed or catalog_revision != self._catalog_revision:
-            supplied = []
-            for prefix, code in modules:
-                if prefix:
-                    digest = sha256(code).hexdigest()
-                    name = f"{prefix}{digest}"
-                    file = str((self.directory / MODULE_DIRECTORY / f"{name}.py").absolute())
-                    supplied.append((name, digest, file, False, code))
-                else:
-                    self._artifact(code)
+            for code in sources:
+                self._artifact(code)
             receipt = self.core.publish_catalog(uuid4().hex, catalog_revision, plan if changed else None,
-                                                modules=supplied)
+                                                modules=wrappers)
             self._pending = receipt, revision
             self._settle()
         else:
@@ -1225,7 +1229,7 @@ class Apps:
                 "kept": sorted(declarations.keys() & installed),
             }
             if dry_run:
-                plan, _, _, report = self._candidate(declarations, redeploy=set(declarations))
+                plan, *_, report = self._candidate(declarations, redeploy=set(declarations))
                 return summary | {"apps": self._previews(plan, report, declarations)}
             self._install(declarations, redeploy=set(declarations), strict=True)
             # One snapshot for every app's report.
@@ -1242,7 +1246,7 @@ class Apps:
             self._settle()
             definitions = self._definitions(apps)
             declarations = {**self.state["apps"], **definitions}
-            plan, _, _, report = self._candidate(declarations, redeploy=set(definitions))
+            plan, *_, report = self._candidate(declarations, redeploy=set(definitions))
             return self._previews(plan, report, definitions)
 
     def _previews(self, plan, report, names):
