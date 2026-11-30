@@ -217,16 +217,18 @@ class Query:
         return f"{base}_{i}"
 
     def _default_alias(self, g: QueryGraph, cls: Any) -> Optional[str]:
-        """Default node alias: the class text as given; a CURIE for a class
-        URI (local name when no prefix is bound); None -> numeric fallback."""
+        """Default node alias: the class text as given, or a class URI's
+        local name; None -> numeric fallback.
+
+        It never depends on the client, so a query declared with
+        ``aq.Query()`` in an app file names its columns as the same query
+        built with a client does.
+        """
         if cls is None:
             return None
         s = str(cls)
         if isinstance(cls, URIRef) or _is_uri(s):
-            try:
-                name = self.client.compact_uri(s)
-            except Exception:
-                name = s.split("#")[-1].rsplit("/", 1)[-1]
+            name = s.split("#")[-1].rsplit("/", 1)[-1]
         else:
             name = s
         return self._unique_alias(g, name)
@@ -318,6 +320,9 @@ class Query:
         CURIE also stands for the URI it expands to; anything else is kept
         as given."""
         if isinstance(value, str) and not _is_uri(value) and ":" in value:
+            if self.client is None:
+                # Expanded when the query is bound, as a client would here.
+                return [value, _placeholder(curie=value, optional=True)]
             try:
                 return [value, self.client.expand_uri(value)]
             except Exception:
@@ -1559,6 +1564,9 @@ class Query:
             try:
                 return client.expand_uri(request["curie"])
             except Exception as e:
+                # An id that only looks like a CURIE matches as given.
+                if request.get("optional"):
+                    return request["curie"]
                 raise ValueError(f"{request['error']}: {e}") from e
         if "record" in request:
             # Siblings share one joint call, so each disambiguates the others.

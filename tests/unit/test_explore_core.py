@@ -268,7 +268,7 @@ class TestAliasing:
         b = q().entity(CLS_A)
         assert b.query_graph.aliases_reverse[0] == "TypeA"  # no client -> no CURIE
 
-    def test_default_alias_text_and_curie(self):
+    def test_default_alias_text_and_local_name(self):
         from unittest.mock import MagicMock
         client = MagicMock()
         client.resolve.return_value = CLS_A
@@ -276,7 +276,8 @@ class TestAliasing:
         b = Query(client=client).entity("tank")
         assert b.query_graph.aliases_reverse[0] == "tank"      # the text as given
         b2 = Query(client=client).entity(CLS_A)
-        assert b2.query_graph.aliases_reverse[0] == "test:TypeA"  # CURIE
+        # The local name, not the client's CURIE, so a query without a client agrees.
+        assert b2.query_graph.aliases_reverse[0] == "TypeA"
 
     def test_default_alias_uniquified(self):
         b = q().entity(CLS_A).entity(CLS_A)
@@ -597,6 +598,18 @@ class TestUnresolvedText:
         with pytest.raises(ValueError, match="Invalid URI or CURIE 'nope:x' for parameter 'uri'"):
             q().entity(uri="nope:x").bind(_Resolver())
         assert q().entity(uri="test:x1").bind(_Resolver()).query_graph.nodes[0].constraints["instance_uri"] == INST
+
+    def test_an_id_curie_expands_when_bound_and_otherwise_matches_as_given(self):
+        query = q().entity(CLS_B, alias="b").where(id="test:x1")
+        assert query.unresolved == ("test:x1",)
+        (node,) = query.bind(_Resolver()).query_graph.nodes.values()
+        assert node.constraints["attrs"]["id"] == ["test:x1", INST]
+        # A value that only looks like a CURIE is kept as it is.
+        (node,) = q().entity(CLS_B, alias="b").where(id="pump:1").bind(_Resolver()).query_graph.nodes.values()
+        assert node.constraints["attrs"]["id"] == ["pump:1", "pump:1"]
+
+    def test_a_class_uri_names_its_node_by_local_name_with_or_without_a_client(self):
+        assert list(q().entity("urn:test#Pump").query_graph.aliases) == ["Pump"]
 
     def test_uris_need_no_binding(self):
         query = q().entity(CLS_A, alias="a").measurement(alias="m")

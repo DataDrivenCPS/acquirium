@@ -166,6 +166,12 @@ change in any release.
   measurement named by `stream=` follows the canonical stage, as one named by
   point already did; before, a client read of it returned that exact stream.
   `.view("raw")` reads the original readings, now in actor inputs too.
+- **Breaking:** a query node given a class URI and no `alias=` is named by
+  the URI's local name (`Pump`), as a query declared with `aq.Query()`
+  already was; before, a query built with a client used its CURIE
+  (`s223:Pump`). In an `aq.Query()`, a `where(id=...)` value that looks like
+  a CURIE now also matches the URI it expands to once the server installs
+  the query, as it does in a query built with a client.
 - Installing the configuration, at startup or with `acquirium reload`,
   resolves the text in its queries and registers actor outputs in process,
   instead of through a client of the server's own HTTP API.
