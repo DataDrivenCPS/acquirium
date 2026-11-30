@@ -75,8 +75,8 @@ and, with `localhost`, pays that delay every time.
 
 Each `[[apps]]` entry names the app instances for the server to install, and
 each `[[actors]]` entry an actor instance to start, for example
-`spec = "turbidity_alarm.py:alarm"`. Keys other than `spec` are parameters
-for a factory. The server installs them at startup and on `acquirium reload`,
+`spec = "turbidity_alarm.py:alarm"`, naming a module-level instance or list
+of instances. The server installs them at startup and on `acquirium reload`,
 all or nothing. See [installing apps](../apps/deploying.md) and the
 [actor reference](../actors.md#actors-configuration).
 

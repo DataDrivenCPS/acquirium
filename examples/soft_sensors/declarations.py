@@ -1,14 +1,12 @@
 """Tank means, the hottest tank in the plant, and a high-temperature alarm.
 
-The classes define the calculations; ``apps`` binds them to the plant model.
-Each tank mean collects that tank's probes, and its output attaches to the
-tank. The plant's hottest-tank app collects those means through the
-tank-to-plant relationship, and the alarm reads the hottest value of the
-same plant. ``acquirium.toml`` installs the three with one ``[[apps]]``
-entry, whose ``threshold`` reaches ``apps`` as a parameter.
+The classes define the calculations, and the instances at the end bind them
+to the plant model. Each tank mean collects that tank's probes, and its
+output attaches to the tank. The plant's hottest-tank app collects those
+means through the tank-to-plant relationship, and the alarm reads the
+hottest value of the same plant. ``acquirium.toml`` installs ``apps``.
 """
 
-import math
 from pathlib import Path
 
 import acquirium as aq
@@ -28,6 +26,7 @@ UNIT = "http://qudt.org/vocab/unit/DEG_C"
 QUANTITY = "http://qudt.org/vocab/quantitykind/Temperature"
 BUCKET = "10s"
 BUCKET_NS = 10_000_000_000  # The streaming producer aligns integer timestamps to it.
+THRESHOLD = 27.0  # The alarm limit in Celsius.
 
 
 class TankMean(aq.App):
@@ -82,26 +81,22 @@ def register(client):
     client.insert_graph_file(DIRECTORY / "metadata.ttl", source_id="soft-sensor-layout")
 
 
-def apps(client, parameters):
-    """The three app instances; ``parameters["threshold"]`` is the alarm limit in Celsius."""
-    threshold = parameters.get("threshold", 27.0)
-    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(threshold):
-        raise ValueError("threshold must be a finite number in Celsius")
-    tanks = client.query().entity(TANK, alias="tank")
-    plants = client.query().entity(PLANT_CLASS, alias="plant")
-    mean = TankMean(
-        name=MEAN, for_each=tanks,
-        # Every probe of each tank.
-        inputs={"temperature": tanks.measurement(alias="probe", data_source=SOURCE)},
-    )
-    hottest = HottestTank(
-        name=HOTTEST, for_each=plants,
-        # Each tank's mean, with the plant the tank is part of.
-        inputs={"mean": tanks.related(PLANT_CLASS, alias="plant", via=[PART_OF])
-                .measurement(frm="tank", alias="mean", app=MEAN, port="mean")},
-    )
-    alarm = HighTemperature(
-        name=ALARM, for_each=plants, inputs={"hottest": hottest.output("hottest")},
-        parameters={"threshold": float(threshold)},
-    )
-    return [mean, hottest, alarm]
+tanks = aq.Query().entity(TANK, alias="tank")
+plants = aq.Query().entity(PLANT_CLASS, alias="plant")
+mean = TankMean(
+    name=MEAN, for_each=tanks,
+    # Every probe of each tank.
+    inputs={"temperature": tanks.measurement(alias="probe", data_source=SOURCE)},
+)
+hottest = HottestTank(
+    name=HOTTEST, for_each=plants,
+    # Each tank's mean, with the plant the tank is part of.
+    inputs={"mean": tanks.related(PLANT_CLASS, alias="plant", via=[PART_OF])
+            .measurement(frm="tank", alias="mean", app=MEAN, port="mean")},
+)
+alarm = HighTemperature(
+    name=ALARM, for_each=plants, inputs={"hottest": hottest.output("hottest")},
+    parameters={"threshold": THRESHOLD},
+)
+
+apps = [mean, hottest, alarm]

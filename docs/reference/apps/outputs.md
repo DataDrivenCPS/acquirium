@@ -31,7 +31,7 @@ An entity scope must be a URI. Every output point also carries
 `acq:outputScope` (the scope).
 
 ```python
-analysers = client.query().measurement(alias="turbidity", quantity_kind=TURBIDITY)
+analysers = aq.Query().measurement(alias="turbidity", quantity_kind=TURBIDITY)
 counts = Counts(name="counts", for_each=analysers, inputs={"turbidity": analysers})
 
 # Each analyser's count, found from the analyser's point.
@@ -63,11 +63,8 @@ class TurbidityClean(aq.Canonical):
         return readings.select("time", "value").filter(pl.col("value") >= 0)
 
 
-def cleaner(client, parameters):
-    return TurbidityClean(
-        name="turbidity-clean",
-        measurement=client.query().measurement(alias="turbidity", quantity_kind=TURBIDITY),
-    )
+turbidity = aq.Query().measurement(alias="turbidity", quantity_kind=TURBIDITY)
+cleaner = TurbidityClean(name="turbidity-clean", measurement=turbidity)
 ```
 
 Each stream the query matches is its own instance, and its scope is the
@@ -86,8 +83,7 @@ A later stage passes the earlier canonical's `output()` as its `measurement`.
 Each stage reads the one before it, and everyone else reads the last:
 
 ```python
-clean = TurbidityClean(name="turbidity-clean", measurement=turbidity)
-calibrated = Calibrate(name="calibrate", measurement=clean.output())
+calibrated = Calibrate(name="calibrate", measurement=cleaner.output())
 ```
 
 ```text

@@ -1,8 +1,8 @@
 """Turbidity cleaning and the sustained-turbidity alarm for the turbidity tutorial.
 
-The two classes are the calculations; ``apps`` binds them to the plant
-model's turbidity measurements. ``acquirium.toml`` in this folder installs
-what ``apps`` returns.
+The two classes are the calculations, and the instances below bind them to
+the plant model's turbidity measurements. ``acquirium.toml`` in this folder
+installs ``apps``.
 """
 
 from datetime import timedelta
@@ -62,35 +62,30 @@ class TurbidityAlarm(aq.App):
         return {"alarm": 1 if sustained else 0}
 
 
-def apps(client, parameters):
-    """The cleaner, one instance per analyser, and the alarm, one per location."""
-    # Start cleaner
-    # Find the turbidity measurements and their plant locations.
-    turbidity = (
-        client.query()
-        .measurement(alias="turbidity", quantity_kind=TURBIDITY)
-        .context(alias="location")
-    )
-    # The cleaned series becomes the canonical version of each analyser's measurement.
-    cleaner = TurbidityClean(
-        name="turbidity-clean",
-        measurement=turbidity,
-        # The largest acceptable deviation from the local median, tighter
-        # for the combined outlet. Each analyser's point is its scope.
-        parameters={"threshold": 1.0},
-        scope_parameters={"urn:turbidity:combined-turbidity": {"threshold": 0.5}},
-    )
-    # End cleaner
+# Start cleaner
+# Find the turbidity measurements and their plant locations.
+turbidity = aq.Query().measurement(alias="turbidity", quantity_kind=TURBIDITY).context(alias="location")
+# The cleaned series becomes the canonical version of each analyser's measurement.
+cleaner = TurbidityClean(
+    name="turbidity-clean",
+    measurement=turbidity,
+    # The largest acceptable deviation from the local median, tighter for
+    # the combined outlet. Each analyser's point is its scope.
+    parameters={"threshold": 1.0},
+    scope_parameters={"urn:turbidity:combined-turbidity": {"threshold": 0.5}},
+)
+# End cleaner
 
-    # Start alarm
-    # The same query reads the cleaned values, one instance per location.
-    alarm = TurbidityAlarm(
-        name="turbidity-alarm",
-        for_each=turbidity,
-        inputs={"turbidity": turbidity},
-        parameters={"limit_ntu": 0.5, "sustained_minutes": 15},
-        # The combined outlet uses a lower limit and shorter duration.
-        scope_parameters={"urn:turbidity:combined": {"limit_ntu": 0.3, "sustained_minutes": 5}},
-    )
-    # End alarm
-    return [cleaner, alarm]
+# Start alarm
+# The same query reads the cleaned values, one instance per location.
+alarm = TurbidityAlarm(
+    name="turbidity-alarm",
+    for_each=turbidity,
+    inputs={"turbidity": turbidity},
+    parameters={"limit_ntu": 0.5, "sustained_minutes": 15},
+    # The combined outlet uses a lower limit and shorter duration.
+    scope_parameters={"urn:turbidity:combined": {"limit_ntu": 0.3, "sustained_minutes": 5}},
+)
+# End alarm
+
+apps = [cleaner, alarm]

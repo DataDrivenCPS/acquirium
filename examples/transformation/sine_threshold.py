@@ -21,7 +21,6 @@ class Threshold(aq.App):
         return {"high": value if value is not None and value > 0.5 else None}
 
 
-def high_wave(client, parameters):
-    """One instance for the sine wave, whose output attaches to its point."""
-    wave = client.query().measurement(alias="wave", uri="urn:example:sine-wave")
-    return Threshold(name="high-wave", for_each=wave, inputs={"wave": wave})
+wave = aq.Query().measurement(alias="wave", uri="urn:example:sine-wave")
+# One instance for the sine wave; its output attaches to the wave's point.
+high_wave = Threshold(name="high-wave", for_each=wave, inputs={"wave": wave})

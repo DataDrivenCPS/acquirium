@@ -31,10 +31,10 @@ Read these files in order:
 
 - [metadata.ttl](metadata.ttl): the skids and the class of each point.
 - [declarations.py](declarations.py): the three sequential app classes and
-  the residual, then registration and the `apps` factory: one query per
-  measurement class, one instance per skid, and the parameters: the
-  smoothing time constant, each skid's drift target, allowance and limit, and
-  the fit's forgetting factor.
+  the residual, registration, and the instances: one query per measurement
+  class, one instance per skid, and the parameters: the smoothing time
+  constant, each skid's drift target, allowance and limit, and the fit's
+  forgetting factor.
 - [acquirium.toml](acquirium.toml): the `[[apps]]` entry that installs them.
 - [run.py](run.py): simulated readings, a late spike, its deletion, and a late
   flux reading.
@@ -45,8 +45,8 @@ The simulated skid 1 fouls: its permeability falls from 3.0 by
 forgetting factor of 0.8 per hourly window implies. The drift alarm raises
 about half an hour after the rise. Skid 2 holds steady.
 
-The residual app queries the permeability estimate by app and port and
-reads it through a rolling window that looks back two hours and steps every
+The residual app reads the permeability instance of the same skid
+(`permeability.output("permeability")`) through a rolling window that looks back two hours and steps every
 five minutes. Each five-minute reading takes the latest estimate at or before
 it, and none once the estimate is more than two hours old, so a stalled fit
 is not applied indefinitely. A residual is written at each time with both

@@ -26,9 +26,9 @@ period, a fault code, a missing minute, and a spike. [Plot of the sample reading
 ## The calculations and their instances
 
 `examples/turbidity/calculations.py` holds two classes, which say what to
-calculate, and an `apps` factory, which binds them to the plant model. The
-folder's `acquirium.toml` lists the factory, so the server installs both apps
-when the script starts it:
+calculate, and an instance of each, which binds it to the plant model. The
+folder's `acquirium.toml` lists the file's `apps`, the two instances, so the
+server installs both when the script starts it:
 
 ```{literalinclude} ../../examples/turbidity/acquirium.toml
 :language: toml
@@ -36,8 +36,8 @@ when the script starts it:
 
 ## Declare the cleaner
 
-The factory queries the turbidity measurements and the location each one
-measures. The cleaner is an `aq.Canonical`: its cleaned values become the
+The `turbidity` query finds the turbidity measurements and the location each
+one measures. The cleaner is an `aq.Canonical`: its cleaned values become the
 default for each analyser, so every later read of that measurement sees them.
 Each analyser is its own instance, and its point is its scope, so the combined
 outlet's tighter limit for rejecting spikes is keyed by its point.
@@ -46,7 +46,6 @@ outlet's tighter limit for rejecting spikes is keyed by its point.
 :language: python
 :start-after: Start cleaner
 :end-before: End cleaner
-:dedent: 4
 ```
 
 ## Cleaning steps
@@ -76,7 +75,6 @@ the cleaner's output, so the server installs the cleaner first.
 :language: python
 :start-after: Start alarm
 :end-before: End alarm
-:dedent: 4
 ```
 
 ## Sustained turbidity threshold

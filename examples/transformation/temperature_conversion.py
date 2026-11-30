@@ -23,9 +23,8 @@ class FahrenheitToCelsius(aq.App):
         return {"celsius": (frame["value"][0] - 32) * 5 / 9}
 
 
-def fahrenheit_to_celsius(client, parameters):
-    """One instance per Fahrenheit measurement; each output is scoped by its point."""
-    temperature = client.query().measurement(alias="temperature", unit=FAHRENHEIT)
-    return FahrenheitToCelsius(
-        name="fahrenheit-to-celsius", for_each=temperature, inputs={"temperature": temperature},
-    )
+temperature = aq.Query().measurement(alias="temperature", unit=FAHRENHEIT)
+# One instance per Fahrenheit measurement; each output is scoped by its point.
+fahrenheit_to_celsius = FahrenheitToCelsius(
+    name="fahrenheit-to-celsius", for_each=temperature, inputs={"temperature": temperature},
+)

@@ -23,12 +23,8 @@ class WattsToKilowatts(aq.App):
         return {"power": None if watts is None else watts / 1000}
 
 
-def pump_power_kw(acq, parameters):
-    # One instance per pump, reading that pump's power. The app's own
-    # outputs, which this query would also match, are left out.
-    pumps = acq.query().entity("pump", alias="pump")
-    return WattsToKilowatts(
-        name="pump-power-kw",
-        for_each=pumps,
-        inputs={"power": pumps.measurement(alias="power", quantity_kind="power")},
-    )
+# One instance per pump, reading that pump's power. The app's own outputs,
+# which this query would also match, are left out.
+pumps = aq.Query().entity("https://watermetadata.org/ontology/watr#Pump", alias="pump")
+power = pumps.measurement(alias="power", quantity_kind="http://qudt.org/vocab/quantitykind/Power")
+pump_power_kw = WattsToKilowatts(name="pump-power-kw", for_each=pumps, inputs={"power": power})

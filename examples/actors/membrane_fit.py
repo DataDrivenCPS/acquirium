@@ -69,11 +69,10 @@ class PredictFlux(aq.App):
         return {"flux": pressure[-1] * permeability[-1]}
 
 
-def prediction(client, parameters):
-    return PredictFlux(
-        name="predict-membrane-flux",
-        inputs={
-            "pressure": client.stream("membrane", "pressure"),
-            "permeability": client.stream("actor:membrane-fit", "permeability"),
-        },
-    )
+prediction = PredictFlux(
+    name="predict-membrane-flux",
+    inputs={
+        "pressure": aq.Stream.from_source("membrane", "pressure"),
+        "permeability": aq.Stream.from_source(fit.source_id, "permeability"),
+    },
+)

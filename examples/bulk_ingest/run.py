@@ -24,7 +24,7 @@ import acquirium as aq
 from acquirium.apps import output_reference
 from acquirium.internals.models import compute_stream_uri
 
-from .chain import MAX_GAP, SOURCE, SUSTAINED_MINUTES, THRESHOLDS_NTU, raw_turbidity
+from .chain import MAX_GAP, SOURCE, SUSTAINED_MINUTES, THRESHOLDS_NTU, TURBIDITY
 from .chain import MINUTE as MINUTE_NS
 
 DIRECTORY = Path(__file__).resolve().parent
@@ -174,7 +174,8 @@ def run(args):
     client = aq.init(write_config(root, incoming, args.engine_path), timeout=180)
     try:
         started = time.monotonic()
-        wait_for(lambda: len(raw_turbidity(client).data().bindings) == len(LOCATIONS),
+        turbidity = client.query().measurement(alias="turbidity", quantity_kind=TURBIDITY, data_source=SOURCE)
+        wait_for(lambda: len(turbidity.data().bindings) == len(LOCATIONS),
                  60, "driver did not register the turbidity points")
 
         def installed():

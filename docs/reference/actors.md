@@ -86,9 +86,7 @@ spec = "turbidity_alarm.py:alarm"
 ```
 
 `spec` is `file_or_module:name`. Relative file paths resolve against the
-directory of `acquirium.toml`. `name` is an `aq.Actor` instance, or a
-function `factory(client, parameters)` that returns one. Every key other than
-`spec` is passed to the factory as a parameter.
+directory of `acquirium.toml`. `name` is a module-level `aq.Actor` instance.
 
 At startup the server registers each actor's output streams, then starts the
 actor. `acquirium reload` installs exactly the configured actors together with

@@ -66,25 +66,27 @@ frame columns and context fields.
 ## Bind the classes to streams
 
 A class says what to calculate. An instance says which streams each input
-reads and which entity or measurement it runs for. Add a factory that builds
-the instances to the end of `wave_calculations.py`:
+reads and which entity or measurement it runs for. Add the instances to the
+end of `wave_calculations.py`:
 
 ```python
-def apps(client, parameters):
-    wave = client.query().measurement(alias="wave", uri="urn:example:sine-wave")
-    mean = BucketMean(name="wave-mean", for_each=wave, inputs={"wave": wave})
-    high = HighMean(
-        name="high-mean", for_each=wave,
-        inputs={"mean": mean.output("mean")},
-        parameters={"limit": parameters.get("limit", 0.5)},
-    )
-    return [mean, high]
+wave = aq.Query().measurement(alias="wave", uri="urn:example:sine-wave")
+mean = BucketMean(name="wave-mean", for_each=wave, inputs={"wave": wave})
+high = HighMean(
+    name="high-mean", for_each=wave,
+    inputs={"mean": mean.output("mean")},
+    parameters={"limit": 0.5},
+)
+apps = [mean, high]
 ```
+
+`aq.Query()` builds a query without a client; the server runs it when it
+installs the apps.
 
 `for_each` names what each instance is for: one instance per match of the
 query's last node. A query that ends at a measurement, as here, gives one
 instance per stream. One that ends at an entity, such as
-`client.query().entity("tank", alias="tank")`, gives one per tank. Without
+`aq.Query().entity(TANK, alias="tank")`, gives one per tank. Without
 `for_each`, the app has one instance. See [scopes](../reference/apps/inputs.md#scopes).
 
 | Use case | Window | Result timestamp |
@@ -100,14 +102,12 @@ A correction revisits each window that reads the affected sample.
 ## Install the apps
 
 [Start the sine-wave server](../tutorials/advanced/first-app.md#start-the-server)
-from the repository root. Then list the factory in
-`examples/transformation/acquirium.toml`. Keys other than `spec` reach the
-factory as `parameters`:
+from the repository root. Then list `apps` in
+`examples/transformation/acquirium.toml`:
 
 ```toml
 [[apps]]
 spec = "wave_calculations.py:apps"
-limit = 0.5
 ```
 
 Install it on the running server, and read the results:
@@ -187,13 +187,15 @@ combined outlet uses a limit of 0.3 NTU for five minutes, while the filters use
 0.5 NTU for fifteen minutes. Both use the same class.
 
 Changing a parameter and reloading recalculates the history of the instances
-it reaches. Preview a change before you reload; the report lists every
+it reaches. Preview a change before you edit the file; the report lists every
 instance's scope, so you can check the URIs to key `scope_parameters` by:
 
 ```python
-from wave_calculations import apps
+from wave_calculations import HighMean, mean, wave
 
-for report in client.preview(*apps(client, {"limit": 0.6})):
+higher = HighMean(name="high-mean", for_each=wave, inputs={"mean": mean.output("mean")},
+                  parameters={"limit": 0.6})
+for report in client.preview(mean, higher):
     print(report["name"], [(i["scope"], i["work"]["change"]) for i in report["instances"]])
 ```
 
@@ -201,6 +203,10 @@ for report in client.preview(*apps(client, {"limit": 0.6})):
 wave-mean [('urn:example:sine-wave', 'unchanged')]
 high-mean [('urn:example:sine-wave', 'redefined')]
 ```
+
+Editing the file changes every class in it, so a reload after editing the
+limit there recalculates `wave-mean` too. Keep the instances in a file of
+their own, importing the classes, when you change them often.
 
 ## Carry results forward
 

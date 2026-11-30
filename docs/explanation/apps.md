@@ -81,7 +81,7 @@ scope and the output port, and not from the particular streams that happen to
 match.
 
 The server runs the queries again whenever the plant model changes. A new
-tank gains an instance without anyone rerunning the configuration's factory.
+tank gains an instance without anyone editing the declaration.
 An instance whose input matches nothing waits; one whose single-stream input
 matches several streams is an error, because choosing one of them silently
 would make the result depend on the order of a query. A collection input

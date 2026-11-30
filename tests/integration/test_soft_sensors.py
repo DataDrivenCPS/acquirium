@@ -33,13 +33,12 @@ HIGHEST = output_reference(HOTTEST, PLANT, "hottest")
 ALARM_STREAM = output_reference(ALARM, PLANT, "alarm")
 
 
-def configure(directory, spec, *, server="", **parameters):
+def configure(directory, spec, *, server=""):
     """Write acquirium.toml with one [[apps]] entry and return its path."""
     config = directory / "acquirium.toml"
-    entry = "".join(f"{key} = {json.dumps(value)}\n" for key, value in parameters.items())
     config.write_text(
         f'[server]\ndata_dir = "data"\nexact_only = true\n{server}\n'
-        f'[[apps]]\nspec = {json.dumps(str(spec))}\n{entry}'
+        f'[[apps]]\nspec = {json.dumps(str(spec))}\n'
     )
     return config
 
@@ -117,8 +116,11 @@ def test_semantic_python_chain_repairs_the_discovered_outputs(tmp_path):
             HIGHEST: [(-10, 18), (0, 23), (10, 22.5)],
             ALARM_STREAM: [],
         })
-        # Updating the alarm parameter also evaluates previously published windows.
-        configure(tmp_path, DIRECTORY / "declarations.py:apps", threshold=22)
+        # Lowering the alarm threshold, in a copy of the file, also evaluates
+        # previously published windows.
+        lowered = tmp_path / "lowered_declarations.py"
+        lowered.write_text((DIRECTORY / "declarations.py").read_text().replace("THRESHOLD = 27.0", "THRESHOLD = 22.0"))
+        configure(tmp_path, f"{lowered}:apps")
         assert client.reload()["apps"]["kept"] == sorted([ALARM, HOTTEST, MEAN])
         assert_outputs(client, {ALARM_STREAM: [(0, 23), (10, 22.5)]})
     finally:
@@ -138,16 +140,15 @@ class RollingMean(aq.App):
         return {{"mean": inputs["temperature"]["value"].mean()}}
 
 
-def apps(client, parameters):
-    tanks = client.query().entity("urn:soft-sensors:Tank", alias="tank")
-    probes = tanks.measurement(alias="probe", data_source="{SOURCE}")
-    return RollingMean(name="{MEAN}", for_each=tanks, inputs={{"temperature": probes}})
+tanks = aq.Query().entity("urn:soft-sensors:Tank", alias="tank")
+probes = tanks.measurement(alias="probe", data_source="{SOURCE}")
+mean = RollingMean(name="{MEAN}", for_each=tanks, inputs={{"temperature": probes}})
 '''
 
 
 def test_rolling_app_repairs_overlapping_windows_through_restart(tmp_path):
     (tmp_path / "rolling_mean.py").write_text(ROLLING)
-    config = configure(tmp_path, "rolling_mean.py:apps")
+    config = configure(tmp_path, "rolling_mean.py:mean")
     client = aq.init(config, timeout=180)
     try:
         # Three readings fall on the grid. The 10 s window includes both endpoints.

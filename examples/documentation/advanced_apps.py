@@ -29,6 +29,6 @@ try:
 
     # Preview shows what installing a changed declaration would do, without
     # installing it: here, the same app, so nothing is recalculated.
-    print(acq.preview(pump_power_kw(acq, {})))
+    print(acq.preview(pump_power_kw))
 finally:
     aq.shutdown()

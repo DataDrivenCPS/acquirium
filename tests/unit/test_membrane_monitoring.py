@@ -95,7 +95,7 @@ def test_sequential_apps_match_a_full_recomputation_after_late_data(system):
     manager, _, client = system
     engine = manager.core.engine
     register(client)
-    assert all(state["status"] == "active" for state in deploy(manager, *apps(client, {})))
+    assert all(state["status"] == "active" for state in deploy(manager, *apps))
     observations = readings(hours=12)
 
     def submit(label, streams):

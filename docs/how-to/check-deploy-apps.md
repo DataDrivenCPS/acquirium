@@ -18,14 +18,14 @@ how much history the change would recompute. Edit `BucketMean` in
     window = aq.Rolling(lookback="4s", step="2s")
 ```
 
-Then, in a new Python session, preview the instances the factory builds:
+Then, in a new Python session, preview the file's instances:
 
 ```python
 import acquirium as aq
 from wave_calculations import apps
 
 client = aq.Acquirium(server_url="127.0.0.1", server_port=8000)
-for report in client.preview(*apps(client, {"limit": 0.5})):
+for report in client.preview(*apps):
     print(report["name"], report["warnings"])
     for instance in report["instances"]:
         print(" ", instance["scope"], instance["status"], instance["work"])
@@ -114,9 +114,8 @@ class Ratio(aq.App):
         return {"ratio": 1 / inputs["wave"]["value"][0]}
 
 
-def wave_ratio(client, parameters):
-    wave = client.query().measurement(alias="wave", uri="urn:example:sine-wave")
-    return Ratio(name="wave-ratio", for_each=wave, inputs={"wave": wave})
+wave = aq.Query().measurement(alias="wave", uri="urn:example:sine-wave")
+wave_ratio = Ratio(name="wave-ratio", for_each=wave, inputs={"wave": wave})
 ```
 
 List it in `acquirium.toml` and reload:

@@ -24,9 +24,8 @@ class Calibrate(aq.Canonical):
         return readings.select("time", pl.col("value") + 0.1)
 
 
-def calibrate(client, parameters):
-    """A second stage after the cleaner, selected by the cleaner's name."""
-    return Calibrate(name="calibrate", measurement=client.query().measurement(app="turbidity-clean"))
+# A second stage after the cleaner, selected by the cleaner's name.
+calibrate = Calibrate(name="calibrate", measurement=aq.Query().measurement(app="turbidity-clean"))
 '''
 
 

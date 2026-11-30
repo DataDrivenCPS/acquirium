@@ -3,7 +3,7 @@
 The first three take ``previous``, so their windows run in event-time order
 and each call sees the latest earlier window's results. Those results are
 the calculation's state: whatever it carries forward, it returns.
-``acquirium.toml`` installs the four apps that ``apps`` returns.
+``acquirium.toml`` installs the four instances in ``apps``.
 """
 
 import math
@@ -148,26 +148,19 @@ class Residual(aq.App):
         return {"expected": expected, "residual": flux.mean() - expected}
 
 
-def apps(client, parameters):
-    """One instance of each app per membrane skid."""
-    skids = client.query().entity("urn:membrane:MembraneSkid", alias="skid")
+# One instance of each app per membrane skid, reading the skid's points by class.
+skids = aq.Query().entity("urn:membrane:MembraneSkid", alias="skid")
+conductivity = skids.measurement(alias="conductivity", type="urn:membrane:PermeateConductivity")
+flux = skids.measurement(alias="flux", type="urn:membrane:PermeateFlux")
+tmp = skids.measurement(alias="tmp", type="urn:membrane:TransmembranePressure")
 
-    def measured(kind):
-        """The skid's point of class ``kind``."""
-        return skids.measurement(alias=kind, type=f"urn:membrane:{kind}")
+smoothed = Smoothed(name=SMOOTHED, for_each=skids, inputs={"conductivity": conductivity}, parameters=SMOOTHING)
+drift = Drift(name=DRIFT, for_each=skids, inputs={"conductivity": conductivity}, scope_parameters=DRIFT_LIMITS)
+permeability = Permeability(name=PERMEABILITY, for_each=skids, inputs={"flux": flux, "tmp": tmp}, parameters=FIT)
+residual = Residual(
+    name=RESIDUAL, for_each=skids,
+    # The estimate from the same skid's permeability instance.
+    inputs={"flux": flux, "tmp": tmp, "permeability": permeability.output("permeability")},
+)
 
-    conductivity = measured("PermeateConductivity")
-    flux, tmp = measured("PermeateFlux"), measured("TransmembranePressure")
-    return [
-        Smoothed(name=SMOOTHED, for_each=skids, inputs={"conductivity": conductivity}, parameters=SMOOTHING),
-        Drift(name=DRIFT, for_each=skids, inputs={"conductivity": conductivity}, scope_parameters=DRIFT_LIMITS),
-        Permeability(name=PERMEABILITY, for_each=skids, inputs={"flux": flux, "tmp": tmp}, parameters=FIT),
-        Residual(
-            name=RESIDUAL, for_each=skids,
-            inputs={
-                "flux": flux, "tmp": tmp,
-                # The estimate by app and port, attached to the same skid.
-                "permeability": skids.measurement(alias="permeability", app=PERMEABILITY, port="permeability"),
-            },
-        ),
-    ]
+apps = [smoothed, drift, permeability, residual]

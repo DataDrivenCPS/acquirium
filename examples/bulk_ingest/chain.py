@@ -9,10 +9,9 @@
                      -> bulk-plant-turbidity-alarms  locations in sustained alarm
 
 The classes are the calculations; each app's identity is this whole file.
-``soft_sensors`` binds them to the plant: the per-location apps have one
-instance per location and attach their outputs there, so the next app's
-query finds them through the location. The run script's configuration
-installs them with one ``[[apps]]`` entry.
+The instances at the end bind them to the plant: the per-location apps have
+one instance per location and read the previous app's instance at the same
+location. The run script's configuration installs ``soft_sensors``.
 """
 
 from datetime import timedelta
@@ -155,36 +154,28 @@ class PlantAlarms(aq.App):
         return {"locations": None if values.is_empty() else values.sum()}
 
 
-def raw_turbidity(client):
-    """The analysers' turbidity, with the location each one measures."""
-    return (client.query().measurement(alias="turbidity", quantity_kind=TURBIDITY, data_source=SOURCE)
-            .context(alias="location"))
+# The analysers' turbidity, with the location each one measures.
+raw_turbidity = (aq.Query().measurement(alias="turbidity", quantity_kind=TURBIDITY, data_source=SOURCE)
+                 .context(alias="location"))
 
+snap = SnapToMinute(name="bulk-turbidity-snap", for_each=raw_turbidity, inputs={"turbidity": raw_turbidity})
+fill = FillGaps(name="bulk-turbidity-fill", for_each=raw_turbidity, inputs={"snapped": snap.output("turbidity")})
+# The plant-wide apps read every location's output.
+plant = PlantTurbidity(
+    name="bulk-plant-turbidity",
+    inputs={"filled": aq.Query().measurement(alias="filled", app=fill.name, port="turbidity")},
+)
+high = HighTurbidity(
+    name="bulk-turbidity-high", for_each=raw_turbidity, inputs={"filled": fill.output("turbidity")},
+    scope_parameters={location: {"threshold": ntu} for location, ntu in THRESHOLDS_NTU.items()},
+)
+sustained = SustainedHighTurbidity(
+    name="bulk-turbidity-sustained", for_each=raw_turbidity, inputs={"high": high.output("alarm")},
+    scope_parameters={location: {"sustained_minutes": minutes} for location, minutes in SUSTAINED_MINUTES.items()},
+)
+plant_alarms = PlantAlarms(
+    name="bulk-plant-turbidity-alarms",
+    inputs={"sustained": aq.Query().measurement(alias="sustained", app=sustained.name, port="alarm")},
+)
 
-def soft_sensors(client, parameters):
-    locations = raw_turbidity(client)
-
-    def at_location(app, port):
-        """An earlier app's output at each location; it attached there."""
-        return client.query().measurement(alias=port, app=app, port=port).context(alias="location")
-
-    def everywhere(app, port):
-        return client.query().measurement(alias=port, app=app, port=port)
-
-    return [
-        SnapToMinute(name="bulk-turbidity-snap", for_each=locations, inputs={"turbidity": locations}),
-        FillGaps(name="bulk-turbidity-fill", for_each=locations,
-                 inputs={"snapped": at_location("bulk-turbidity-snap", "turbidity")}),
-        PlantTurbidity(name="bulk-plant-turbidity", inputs={"filled": everywhere("bulk-turbidity-fill", "turbidity")}),
-        HighTurbidity(name="bulk-turbidity-high", for_each=locations,
-                      inputs={"filled": at_location("bulk-turbidity-fill", "turbidity")},
-                      scope_parameters={location: {"threshold": ntu} for location, ntu in THRESHOLDS_NTU.items()}),
-        SustainedHighTurbidity(
-            name="bulk-turbidity-sustained", for_each=locations,
-            inputs={"high": at_location("bulk-turbidity-high", "alarm")},
-            scope_parameters={location: {"sustained_minutes": minutes}
-                              for location, minutes in SUSTAINED_MINUTES.items()},
-        ),
-        PlantAlarms(name="bulk-plant-turbidity-alarms",
-                    inputs={"sustained": everywhere("bulk-turbidity-sustained", "alarm")}),
-    ]
+soft_sensors = [snap, fill, plant, high, sustained, plant_alarms]

@@ -101,7 +101,7 @@ def test_python_chain_repairs_history_and_recovers_without_source_files(tmp_path
         register(system, "conversion")
         point = "urn:conversion:point"
         # The example has one instance per Fahrenheit measurement, keyed by its point.
-        example = temperature_conversion.fahrenheit_to_celsius(client, {})
+        example = temperature_conversion.fahrenheit_to_celsius
         # Run the copy, so the test can remove its file before restarting.
         declaration = Declaration.from_dict({
             **example.to_dict(), "function": captured(module, "FahrenheitToCelsius").to_dict(),

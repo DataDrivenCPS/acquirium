@@ -9,6 +9,6 @@ uv run --locked python -m examples.turbidity.run
 The [tutorial](../../docs/tutorials/turbidity.md) explains the two apps and
 shows the output before and after late readings arrive.
 
-- [calculations.py](calculations.py) defines the cleaner and alarm classes, and the `apps` factory that binds them to the plant.
-- [acquirium.toml](acquirium.toml) lists that factory, so the server installs both apps.
+- [calculations.py](calculations.py) defines the cleaner and alarm classes, and an instance of each that binds it to the plant.
+- [acquirium.toml](acquirium.toml) lists those instances, so the server installs both apps.
 - [run.py](run.py) starts a temporary server with that configuration, loads the plant and the sample data, and compares the alarm snapshots.

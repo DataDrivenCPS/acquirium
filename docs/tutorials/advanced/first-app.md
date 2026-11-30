@@ -76,14 +76,15 @@ same time.
 ## Connect the calculation to the stream
 
 The class says what to calculate, not which streams to read. An instance
-binds it to the plant. The same file builds one with a factory:
+binds it to the plant. The same file creates one:
 
 ```{literalinclude} ../../../examples/transformation/sine_threshold.py
 :language: python
-:pyobject: high_wave
+:start-at: wave = aq.Query()
 ```
 
-The `wave` query is the one you just ran. `for_each=wave` makes one instance
+The `wave` query is the one you just ran, built with `aq.Query()` instead of
+`client.query()`: the server runs it when it installs the app. `for_each=wave` makes one instance
 per stream the query matches; here there is one. `inputs` binds the class's
 `wave` label to that same query.
 
@@ -94,9 +95,9 @@ until you install it again.
 
 ## Install and read the output
 
-The server installs the apps its configuration lists. Add the factory to the
-end of `examples/transformation/acquirium.toml`; the path is relative to
-that file:
+The server installs the apps its configuration lists. Add the `high_wave`
+instance to the end of `examples/transformation/acquirium.toml`; the path is
+relative to that file:
 
 ```toml
 [[apps]]

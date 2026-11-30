@@ -5,8 +5,8 @@ title: Installing apps
 ## The configuration lists the apps
 
 The server installs the apps and canonicals its configuration lists, and only
-those. Each `[[apps]]` entry names a spec, `path/to/module.py:target`; its other
-keys are parameters for a factory:
+those. Each `[[apps]]` entry names a spec, `path/to/module.py:name`, where
+`name` is a module-level app or canonical instance, or a list of them:
 
 ```toml
 [[apps]]
@@ -14,13 +14,12 @@ spec = "apps/turbidity.py:apps"
 
 [[apps]]
 spec = "apps/pumps.py:pump_efficiency"
-gravity = 9.81
 ```
 
-The target is an app or canonical instance, a list of them, or a factory
-`target(client, parameters)` that returns one of those. A factory receives a
-client of the server and the entry's other keys, as a dict. A relative path is
-relative to the configuration file.
+A relative path is relative to the configuration file. The name can also be a
+function `f(client, parameters)` that returns instances, for the rare
+declaration that needs the server's client; it receives the entry's other
+keys as `parameters`.
 
 The server installs the configured apps when it starts, and `aq.init` waits
 for that before it returns. After editing the configuration or a captured
@@ -53,7 +52,7 @@ import acquirium as aq
 from turbidity import apps
 
 client = aq.init()
-for report in client.preview(*apps(client, {})):
+for report in client.preview(*apps):
     for instance in report["instances"]:
         print(report["name"], instance["scope"], instance["status"])
 ```

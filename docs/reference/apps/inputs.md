@@ -13,8 +13,8 @@ new matching equipment joins the app and moved equipment moves with it.
 
 An input can also be bound to:
 
-- a named stream, `client.stream("source", "name")`, which every instance
-  reads;
+- a named stream, `aq.Stream.from_source("source", "name")`, which every
+  instance reads;
 - another app's output, `upstream.output("port")`. See
   [Reading another app's output](#reading-another-apps-output).
 
@@ -29,7 +29,7 @@ own outputs, even when its query would match them.
 match of that node is a scope, and gets its own instance:
 
 - A query that ends at an entity, such as
-  `client.query().entity("tank", alias="tank")`, gives one instance per tank.
+  `aq.Query().entity(TANK, alias="tank")`, gives one instance per tank.
   Its outputs attach to the tank.
 - A query that ends at a measurement gives one instance per point. Its
   outputs attach to the point's entity.
@@ -67,9 +67,8 @@ class PlantMean(aq.App):
         return {"mean": inputs["level"]["value"].mean()}
 
 
-def plant_mean(client, parameters):
-    tanks = client.query().entity("tank", alias="tank")
-    return PlantMean(name="plant-mean", inputs={"level": tanks.measurement(alias="level")})
+tanks = aq.Query().entity("https://watermetadata.org/ontology/watr#Tank", alias="tank")
+plant_mean = PlantMean(name="plant-mean", inputs={"level": tanks.measurement(alias="level")})
 ```
 
 Each row of the `level` frame has a `tank` and a `level` column with the URIs
@@ -130,28 +129,27 @@ class Calibrate(aq.App):
         return {"corrected": reading.item() * gain[-1]}
 
 
-def apps(client, parameters):
-    readings = (
-        client.query()
-        .measurement(stream=client.stream(source="lab", name="reading"), alias="reading")
-        .context(alias="probe")
-    )
-    gains = (
-        client.query()
-        .measurement(stream=client.stream(source="lab", name="gain"), alias="gain")
-        .context(alias="probe")
-    )
-    # One instance per probe: each query ends at the probe.
-    calibration = GainAverage(name="calibration", for_each=gains, inputs={"gain": gains})
-    calibrated = Calibrate(
-        name="calibrated", for_each=readings,
-        inputs={"reading": readings, "gain": calibration.output("gain")},
-    )
-    return [calibration, calibrated]
+readings = (
+    aq.Query()
+    .measurement(stream=aq.Stream.from_source("lab", "reading"), alias="reading")
+    .context(alias="probe")
+)
+gains = (
+    aq.Query()
+    .measurement(stream=aq.Stream.from_source("lab", "gain"), alias="gain")
+    .context(alias="probe")
+)
+# One instance per probe: each query ends at the probe.
+calibration = GainAverage(name="calibration", for_each=gains, inputs={"gain": gains})
+calibrated = Calibrate(
+    name="calibrated", for_each=readings,
+    inputs={"reading": readings, "gain": calibration.output("gain")},
+)
+apps = [calibration, calibrated]
 ```
 
 Both apps are scoped by probe, so each `calibrated` instance reads the gain of
-the `calibration` instance for the same probe. List the factory in
+the `calibration` instance for the same probe. List `apps` in
 `acquirium.toml`:
 
 ```toml
@@ -159,9 +157,9 @@ the `calibration` instance for the same probe. List the factory in
 spec = "lab.py:apps"
 ```
 
-Once the streams and the probe are registered, run `acquirium reload` (or
-`client.reload()`) to give the apps their instances. Then add one gain and two
-readings, and read the corrected output:
+Run `acquirium reload` (or `client.reload()`) to install them. Once the
+streams and the probe are registered, each app has an instance for the probe.
+Add one gain and two readings, and read the corrected output:
 
 ```python
 client.insert_timeseries("lab", "gain", [("2026-01-01T00:00:00Z", 2)])
@@ -210,6 +208,4 @@ HighTurbidity(
 
 The calculation reads the merged values from `context["parameters"]`. A
 changed value recalculates the history of the instances it reaches. Both
-mappings must be JSON. The factory's own `parameters` argument holds the
-`[[apps]]` entry's other keys, for values that decide which instances it
-builds or what it passes to them.
+mappings must be JSON.

@@ -126,8 +126,8 @@ the actor and the app:
 ```
 
 The app reads the actor's output like any other stream, under the source
-`actor:membrane-fit`. The server's configuration calls `prediction` with its
-client to build the app's instance, after it registers the actor's outputs.
+`actor:membrane-fit`, the actor's `source_id`. The server installs
+`prediction` after it registers the actor's outputs.
 
 This actor stamps a model when the fit finishes, so the new model only
 applies to readings from then on. To also run the readings that arrived

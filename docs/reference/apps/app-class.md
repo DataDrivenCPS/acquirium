@@ -25,23 +25,28 @@ class PumpEfficiency(aq.App):
         return {"efficiency": flow * head * context["parameters"]["gravity"] / power}
 
 
-def pump_efficiency(client, parameters):
-    pumps = client.query().entity("pump", alias="pump")
-    return PumpEfficiency(
-        name="pump-efficiency",
-        for_each=pumps,
-        inputs={
-            "flow": pumps.measurement(alias="flow", quantity_kind="VolumeFlowRate"),
-            "head": pumps.measurement(alias="head", quantity_kind="Length"),
-            "power": pumps.measurement(alias="power", quantity_kind="Power"),
-        },
-        parameters={"gravity": 9.81},
-        scope_parameters={"urn:plant/P2": {"gravity": 9.8}},
-    )
+QK = "http://qudt.org/vocab/quantitykind/"
+pumps = aq.Query().entity("https://watermetadata.org/ontology/watr#Pump", alias="pump")
+pump_efficiency = PumpEfficiency(
+    name="pump-efficiency",
+    for_each=pumps,
+    inputs={
+        "flow": pumps.measurement(alias="flow", quantity_kind=QK + "VolumeFlowRate"),
+        "head": pumps.measurement(alias="head", quantity_kind=QK + "Length"),
+        "power": pumps.measurement(alias="power", quantity_kind=QK + "Power"),
+    },
+    parameters={"gravity": 9.81},
+    scope_parameters={"urn:plant/P2": {"gravity": 9.8}},
+)
 ```
 
-The configuration installs the instance that `pump_efficiency` returns. See
-[Installing apps](deploying.md).
+An `[[apps]]` entry with `spec = "pumps.py:pump_efficiency"` installs the
+instance. See [Installing apps](deploying.md).
+
+A declaration builds its queries with `aq.Query()`, which has no client: the
+server runs them when it installs the app. Without a client, a query names
+classes, quantity kinds and units by URI; text names such as `"pump"` are
+resolved by a client, in `client.query()`.
 
 ### Class attributes
 
@@ -67,7 +72,7 @@ Both take keyword arguments only.
 
 - `name` identifies the app. It uses letters, digits, `_`, `.` and `-`.
 - `inputs` binds every declared label to a query, a named stream such as
-  `client.stream("source", "name")`, or another app's output,
+  `aq.Stream.from_source("source", "name")`, or another app's output,
   `upstream.output("port")`. See [App inputs](inputs.md).
 - `for_each` is a query whose last node is the entity or measurement each
   instance is for. Without it, the app has one instance. See
@@ -146,10 +151,10 @@ An import the syntax cannot show, such as `importlib.import_module(name)`, is
 not captured. The file is run as a top-level module, so it cannot use relative
 imports; its helpers can.
 
-Because the whole file is the identity, the factory that builds instances can
-share a file with the classes. Code that changes often without changing
-results, such as the queries that bind them, can live in a separate file, so
-editing it does not recompute anything.
+Because the whole file is the identity, the instances can share a file with
+the classes, and editing an instance there recomputes the classes' history
+too. To keep them apart, declare the instances in another file that imports
+the classes, and list that file in `[[apps]]`.
 
 ### Input frames
 

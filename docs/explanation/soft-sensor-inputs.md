@@ -48,7 +48,7 @@ A reading's sample timestamp is the time that reading represents.
 These queries find the tanks, and each tank's raw temperature measurements:
 
 ```python
-tanks = client.query().entity("https://watermetadata.org/ontology/watr#Tank", alias="tank")
+tanks = aq.Query().entity("https://watermetadata.org/ontology/watr#Tank", alias="tank")
 temperatures = tanks.measurement(alias="temperature", label="Raw temperature")
 ```
 
@@ -100,18 +100,14 @@ class TankSummary(aq.App):
         return {"mean": values.mean(), "peak": values.max()}
 
 
-def by_tank(client, parameters):
-    tanks = client.query().entity("https://watermetadata.org/ontology/watr#Tank", alias="tank")
-    return TankSummary(
-        name="tank-temperature-summary",
-        for_each=tanks,
-        inputs={"temperature": tanks.measurement(alias="temperature", label="Raw temperature")},
-    )
+tanks = aq.Query().entity("https://watermetadata.org/ontology/watr#Tank", alias="tank")
+temperatures = tanks.measurement(alias="temperature", label="Raw temperature")
+by_tank = TankSummary(name="tank-temperature-summary", for_each=tanks, inputs={"temperature": temperatures})
 ```
 
 ### App instance
 
-`by_tank` builds the instance, and the server's configuration installs it:
+`by_tank` is the instance, and the server's configuration installs it:
 
 ```toml
 [[apps]]
