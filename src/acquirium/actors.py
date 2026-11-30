@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from functools import cached_property
 from typing import Generic, TypeVar
@@ -258,7 +258,7 @@ class Actor:
             "function": capture(cls).identity(),
             "inputs": {label: str(value) if isinstance(value, Stream) else value.to_sparql()
                        for label, value in sorted(self.bindings.items())},
-            "outputs": {port: spec.to_dict() for port, spec in sorted(cls.outputs.items())},
+            "outputs": {port: asdict(spec) for port, spec in sorted(cls.outputs.items())},
             "timers": dict(sorted(self.timer_ns.items())),
             "codec": None if cls.state_codec is None else codec_path(cls.state_codec),
         }

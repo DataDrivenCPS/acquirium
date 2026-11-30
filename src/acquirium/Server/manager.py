@@ -17,7 +17,7 @@ from rdflib.namespace import NamespaceManager
 from acquirium.Storage.graph_store import OxigraphGraphStore
 
 from acquirium.core import Core, IngestResult
-from acquirium.apps import MODULE_DIRECTORY, Apps
+from acquirium.apps import MODULE_DIRECTORY, Apps, output_point
 from acquirium.Storage.graph_store import select_values
 from acquirium.Storage.graph_registry import DERIVED_SOURCE_PREFIX, EXPERIMENT_SOURCE_PREFIX, METADATA_SOURCE_ID
 from acquirium.Storage.ledger import is_postgres, open_ledger
@@ -375,12 +375,11 @@ class Manager:
         }
         raw_units = {ref: sorted(self._stream_units.get(ref, ()), key=str) for ref in kinds}
         for template in plan["templates"]:
-            graph = Graph().parse(data="\n".join(template["annotations"]["graph"]), format="nt")
-            for point, ref in graph.subject_objects(HAS_EXTERNAL_REFERENCE):
-                point, ref = str(point), str(ref)
-                point_refs.setdefault(point, []).append(ref)
-                kinds[ref] = str(graph.value(URIRef(ref), ACQUIRIUM_VALUE_KIND))
-                raw_units[ref] = [[str(unit), None] for unit in graph.objects(URIRef(point), HAS_UNIT)]
+            for record in template["annotations"]["outputs"]:
+                ref = record["stream"]
+                point_refs.setdefault(output_point(ref), []).append(ref)
+                kinds[ref] = record["value_kind"]
+                raw_units[ref] = [[record["unit"], None]] if record["unit"] else []
         raw = resolve(plan, kinds, view="raw")
         # A replacement inherits its source's kind at the same inference cut.
         # The ordinary app refresh can project that change back into RDF later.

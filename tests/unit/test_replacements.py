@@ -102,13 +102,13 @@ def test_selection_views_roundtrip_and_default_by_selection_kind():
     stage = Selection(output_query("clean", CANONICAL_PORT), scope="scope", upstream="clean",
                       upstream_port=CANONICAL_PORT)
     both = replace(reader, inputs={**reader.inputs, "stage": stage})
-    declarations = {"clean": app.to_dict(), "reader": both.to_dict()}
+    declarations = {"clean": app, "reader": both}
     assert replacements.input_views(declarations) == {
         ("clean", CANONICAL_INPUT): "stored", ("reader", "turbidity"): "canonical", ("reader", "stage"): "stored",
     }
     claimed = replace(app, inputs={CANONICAL_INPUT: replace(measurement, view="canonical")})
     with pytest.raises(ValueError, match="binds the stream it selects"):
-        replacements.input_views({"clean": claimed.to_dict()})
+        replacements.input_views({"clean": claimed})
 
 
 def test_plan_resolution_and_corrupt_cycles():

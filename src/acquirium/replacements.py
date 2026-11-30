@@ -17,12 +17,6 @@ VIEWS = ("canonical", "raw")
 STORAGE_VIEWS = (*VIEWS, "stored")
 
 
-def claimed_inputs(declaration):
-    """Each replacement output of an app declaration, mapped to the input it replaces."""
-    return {port: spec["replaces"] for port, spec in declaration["outputs"].items()
-            if spec.get("replaces") is not None}
-
-
 def annotation(instance, key):
     """One entry of the replacement metadata on a plan instance."""
     return (instance.get("annotations") or {}).get(key, {})
@@ -42,9 +36,9 @@ def input_views(declarations):
     """
     views = {}
     for name, declaration in declarations.items():
-        claimed = set(claimed_inputs(declaration).values())
-        for item in declaration["inputs"]:
-            role, view = item["input"], item.get("view")
+        claimed = set(declaration.claimed().values())
+        for role, selection in declaration.inputs.items():
+            view = selection.view
             if role in claimed:
                 if view is not None:
                     raise ValueError(
@@ -53,7 +47,7 @@ def input_views(declarations):
                     )
                 view = "stored"
             elif view is None:
-                view = "stored" if item.get("upstream") else "canonical"
+                view = "stored" if selection.upstream else "canonical"
             if views.setdefault((name, role), view) != view:
                 raise ValueError(f"app {name!r} input {role!r} is read through different views")
     return views
@@ -98,7 +92,7 @@ def resolve_claims(instances, bindings, declarations, streams, compatible):
     for instance in instances:
         name = instance["template"]
         inputs = bindings[name, instance["key"]]
-        for port, role in claimed_inputs(declarations[name]).items():
+        for port, role in declarations[name].claimed().items():
             refs = {item["stream"] for item in inputs if item["role"] == role}
             if len(refs) != 1:
                 raise ValueError(f"app {name!r} replacement input {role!r} must select exactly one stream per instance")
@@ -107,7 +101,7 @@ def resolve_claims(instances, bindings, declarations, streams, compatible):
                 raise ValueError(f"stream {source!r} has competing replacements: {claims[source]} and {name}.{port}")
             claims[source] = f"{name}.{port}"
             ref = instance["outputs"][port]
-            sources[ref] = (source, declarations[name]["outputs"][port].get("unit"), name, port)
+            sources[ref] = (source, declarations[name].outputs[port].unit, name, port)
 
     resolved = {}
 

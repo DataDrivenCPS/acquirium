@@ -233,9 +233,8 @@ def test_app_declaration_rejects_sub_microsecond_windows():
     from acquirium.apps import Declaration, Output, Selection
 
     window = FixedBucket(pd.Timedelta(1001, "ns"))
-    app = Declaration(name="precision", inputs={"in": Selection("SELECT ?stream WHERE {}")},
-                      outputs={"mean": Output()}, function=PythonFunction("calculation.py", "0" * 64, "Mean"),
-                      window=window)
     with pytest.raises(ValueError, match="microsecond precision"):
-        app.to_dict()
+        Declaration(name="precision", inputs={"in": Selection("SELECT ?stream WHERE {}")},
+                    outputs={"mean": Output()}, function=PythonFunction("calculation.py", "0" * 64, "Mean"),
+                    window=window)
     assert FixedBucket(delta(seconds=1)).to_dict()["width_ns"] == 10**9

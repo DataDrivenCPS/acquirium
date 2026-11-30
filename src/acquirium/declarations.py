@@ -159,8 +159,8 @@ def _query_selection(query, what, *, scope_alias, exclude_app, target_unit=None,
 def _scope_selection(query, what):
     """Compile a ``for_each`` query: its focus node's matches are the scopes.
 
-    Returns the selection, the scope alias, and whether the scope is a
-    measurement point (``"point"``) or an entity (``"entity"``).
+    Returns the selection, the scope alias, and whether outputs attach to
+    the scope: they do to an entity, and not to a measurement point.
     """
     if not isinstance(query, _query_type()):
         raise TypeError(f"{what} must be a query such as aq.Query().entity(...)")
@@ -174,7 +174,7 @@ def _scope_selection(query, what):
         query.to_sparql(), scope=f"v{focus}",
         depends_on=tuple(sorted(_apps_named(query))),
     )
-    return selection, graph.aliases_reverse[focus], "point" if focus in graph.data_nodes else "entity"
+    return selection, graph.aliases_reverse[focus], focus not in graph.data_nodes
 
 
 @dataclass(frozen=True)
@@ -312,6 +312,10 @@ class App:
         return OutputRef(self, port)
 
     def to_dict(self) -> dict:
+        """The declaration's JSON form, as a client sends it."""
+        return self.declaration().to_dict()
+
+    def declaration(self) -> Declaration:
         """Compile to the server's declaration form."""
         cls = type(self)
         parameters = positional_parameters(getattr(cls, "calculate", None), f"{cls.__name__}.calculate")
@@ -320,7 +324,7 @@ class App:
                 f"{cls.__name__}.calculate must take (self, inputs, context), "
                 "or (self, inputs, context, previous) to run sequentially"
             )
-        scope, scope_alias, attach = None, None, "none"
+        scope, scope_alias, attach = None, None, False
         if self.for_each is not None:
             scope, scope_alias, attach = _scope_selection(self.for_each, f"{self.name}: for_each")
         selections = {}
@@ -340,7 +344,7 @@ class App:
             function=capture(cls, sequential=len(parameters) == 4), window=cls.window,
             scope=scope, collections=tuple(cls.collection_inputs), freshness=cls.freshness,
             parameters=self.parameters, scope_parameters=self.scope_parameters, attach=attach,
-        ).to_dict()
+        )
 
 
 class Canonical:
@@ -400,6 +404,10 @@ class Canonical:
         return {CANONICAL_PORT: value_at(self.calculate(readings, context), context["output_time"])}
 
     def to_dict(self) -> dict:
+        """The declaration's JSON form, as a client sends it."""
+        return self.declaration().to_dict()
+
+    def declaration(self) -> Declaration:
         """Compile to the server's declaration form: an app whose one port
         replaces its one input, with one instance per measurement matched or
         per upstream instance."""
@@ -424,5 +432,5 @@ class Canonical:
             outputs={CANONICAL_PORT: Replacement(of=CANONICAL_INPUT, unit=self.unit)},
             function=capture(cls), window=cls.window,
             parameters=self.parameters, scope_parameters=self.scope_parameters,
-        ).to_dict()
+        )
 

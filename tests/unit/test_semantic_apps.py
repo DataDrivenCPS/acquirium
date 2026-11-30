@@ -23,7 +23,7 @@ def test_list_settles_pending_removal_before_selecting_app_names(tmp_path):
     core.engine.epochs_of.return_value = [2]
     graph.project_app_sources.return_value = (1, 2)
     apps = Apps(core, graph, tmp_path, Mock())
-    apps.state["apps"] = {"removed": {}}
+    apps.state["apps"] = {"removed": Mock()}
     apps._pending = (object(), 1)
 
     assert apps.list() == []
@@ -627,7 +627,7 @@ def test_output_attachment_rejects_literal_scopes_without_changing_active_plan(s
         {"mean": Output()},
         captured(app_calculations.__file__, "Mean"),
         scope=Selection('SELECT ?scope WHERE { BIND("tank" AS ?scope) }', scope="scope"),
-        attach="entity",
+        attach=True,
     )
     previous = manager.core.engine.snapshot().plan()
     response = http.post("/apps/preview", json={"apps": [declaration.to_dict()]})
@@ -704,7 +704,7 @@ def test_explicit_output_chain_compiles_when_its_first_source_appears(source_gra
     for number in reversed(range(10)):
         name = f"chain-{number}"
         app = App(name, {"input": selection}, {"mean": Output()}, calculation)
-        declarations[name] = app.to_dict()
+        declarations[name] = app
         selection = Selection(output_query(name, "mean"), scope="scope", upstream=name, upstream_port="mean",
                               depends_on=(name,))
 
@@ -722,7 +722,7 @@ def test_explicit_output_chain_compiles_when_its_first_source_appears(source_gra
         output_reference(f"chain-{number}", f"chain-{number}", "mean") for number in range(1, 10)
     ] + ["urn:chain:raw"]
 
-    declarations["chain-9"] = App("chain-9", {"input": selection}, {"mean": Output()}, calculation).to_dict()
+    declarations["chain-9"] = App("chain-9", {"input": selection}, {"mean": Output()}, calculation)
     with pytest.raises(ValueError, match="app dependency cycle"):
         apps._candidate(declarations)
 
@@ -900,7 +900,7 @@ def test_preview_reports_the_work_of_an_install_without_making_it(system):
     same, = preview(declaration)["instances"]
     assert same["work"]["windows"] == same["work"]["output_rows"] == 0
 
-    missing = App("dry-run-missing", {}, {"mean": Output()}, declaration.function)
+    missing = App("dry-run-missing", {"raw": stream_input("urn:dry-run")}, {"mean": Output()}, declaration.function)
     dependent = App("dry-run-dependent", {"mean": outputs_of(missing, "mean")}, {"mean": Output()},
                     declaration.function)
     response = http.post("/apps/preview", json={"apps": [dependent.to_dict()]})

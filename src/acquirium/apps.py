@@ -162,10 +162,9 @@ class Output:
     label: str | None = None
     value_kind: str = "numeric"
 
-    def to_dict(self):
+    def __post_init__(self):
         if self.value_kind != normalize_value_kind(self.value_kind):
             raise ValueError("output value_kind must be 'numeric' or 'text'")
-        return asdict(self)
 
 
 @dataclass(frozen=True)
@@ -182,10 +181,6 @@ class Replacement:
     label: str | None = None
 
 
-# What an app's outputs attach to, set by its scope: the scope entity
-# (s223:hasProperty), the scope's point (only acq:outputScope, which every
-# output carries), or nothing, for an app without for_each.
-ATTACHMENTS = ("entity", "point", "none")
 # The single input and port of every canonical.
 CANONICAL_INPUT = "measurement"
 CANONICAL_PORT = "canonical"
@@ -228,13 +223,20 @@ def _window_from_dict(window):
 
 @dataclass(frozen=True, kw_only=True)
 class Declaration:
-    """The compiler's form of an app, as the server stores and recompiles it.
+    """An app as the server compiles, stores and recompiles it.
 
-    ``aq.App`` and ``aq.Canonical`` instances produce this form with
-    ``to_dict``; a canonical is an app whose one port is a ``Replacement`` of
-    its one input. The server rebuilds it with ``from_dict`` and validates
-    it again. ``inputs`` maps each input label to its selection, and
-    ``collections`` lists the labels that accept more than one stream.
+    This is the only form the compiler works with: ``aq.App`` and
+    ``aq.Canonical`` build one with ``declaration()``, a client sends its
+    ``to_dict`` form, and the plan annotation stores that form, which
+    ``from_dict`` reads back. Building one validates it. A canonical is an
+    app whose one port is a ``Replacement`` of its one input.
+
+    ``inputs`` maps each input label to its selection, and ``collections``
+    lists the labels that accept more than one stream. An app with ``scope``
+    (its ``for_each``) has one instance per scope URI; ``attach`` hangs its
+    outputs on that scope entity with ``s223:hasProperty``. A scope that is
+    a measurement point is not attached to: every output names its scope
+    with ``acq:outputScope`` either way.
     """
 
     name: str
@@ -249,9 +251,9 @@ class Declaration:
     # Constants for every instance, and per-scope overrides keyed by scope URI.
     parameters: Mapping[str, Any] = field(default_factory=dict)
     scope_parameters: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
-    attach: str = "none"
+    attach: bool = False
 
-    def to_dict(self):
+    def __post_init__(self):
         if not is_simple_name(self.name) or not self.outputs:
             raise ValueError(
                 "apps require a simple name (letters, digits, _, ., -) and declared outputs"
@@ -260,11 +262,9 @@ class Declaration:
             raise ValueError("window must be aq.Pointwise(), aq.FixedBucket(...) or aq.Rolling(...)")
         if self.freshness not in ("synchronous", "asynchronous"):
             raise ValueError("app freshness must be 'synchronous' or 'asynchronous'")
-        if self.attach not in ATTACHMENTS:
-            raise ValueError(f"attach must be one of {ATTACHMENTS}")
         if not isinstance(self.function, PythonFunction):
             raise ValueError(f"app {self.name!r} requires a PythonFunction")
-        function = self.function.to_dict()
+        self.function.to_dict()
         if not isinstance(self.inputs, Mapping) or not self.inputs:
             raise ValueError("an app declares at least one input")
         for label, selection in self.inputs.items():
@@ -283,43 +283,50 @@ class Declaration:
             if (len(self.inputs) != 1 or len(self.outputs) != 1 or replaced != list(self.inputs)
                     or self.collections):
                 raise ValueError("a replacement port replaces its app's one input, which is not a collection")
-            if function.get("sequential") or self.scope is not None or self.freshness != "synchronous":
+            if self.function.sequential or self.scope is not None or self.freshness != "synchronous":
                 raise ValueError("an app with a replacement port is synchronous, not sequential, and has no for_each")
-        outputs = {port: {"replaces": spec.of, "unit": spec.unit, "label": spec.label}
-                   if isinstance(spec, Replacement) else spec.to_dict()
-                   for port, spec in self.outputs.items()}
-        if (self.scope is None) != (self.attach == "none"):
-            raise ValueError("an app attaches its outputs exactly when it has a for_each scope")
+        if not isinstance(self.attach, bool):
+            raise ValueError("attach is True or False")
+        if self.attach and self.scope is None:
+            raise ValueError("an app attaches its outputs only to a for_each scope")
         if self.scope is not None:
             _check_selection(self.scope, "for_each")
             if self.scope.scope is None:
                 raise ValueError("a for_each selection names its scope column")
-        parameters = _json_parameters(self.parameters, "parameters")
+        _json_parameters(self.parameters, "parameters")
         if not isinstance(self.scope_parameters, Mapping):
             raise ValueError("scope_parameters map scope URIs to parameters")
-        scope_parameters = {
-            str(scope): _json_parameters(values, f"scope_parameters[{scope!r}]")
-            for scope, values in self.scope_parameters.items()
-        }
+        for scope, values in self.scope_parameters.items():
+            _json_parameters(values, f"scope_parameters[{scope!r}]")
         window = self.window.to_dict()
         if any(value % 1000 for key, value in window.items() if key.endswith("_ns")):
             raise ValueError("app windows must have microsecond precision")
+
+    def claimed(self):
+        """Each replacement port, mapped to the input it replaces."""
+        return {port: spec.of for port, spec in self.outputs.items() if isinstance(spec, Replacement)}
+
+    def to_dict(self):
+        """The JSON form a client sends and the plan annotation stores."""
         return dict(
             name=self.name,
             scope=None if self.scope is None else _selection_dict(self.scope),
             inputs=[{"input": label, "collection": label in self.collections, **_selection_dict(selection)}
                     for label, selection in self.inputs.items()],
-            outputs=outputs,
-            function=function,
-            window=window,
+            outputs={port: {"replaces": spec.of, "unit": spec.unit, "label": spec.label}
+                     if isinstance(spec, Replacement) else asdict(spec)
+                     for port, spec in self.outputs.items()},
+            function=self.function.to_dict(),
+            window=self.window.to_dict(),
             freshness=self.freshness,
-            parameters=parameters,
-            scope_parameters=scope_parameters,
+            parameters=dict(self.parameters),
+            scope_parameters={str(scope): dict(values) for scope, values in self.scope_parameters.items()},
             attach=self.attach,
         )
 
     @classmethod
     def from_dict(cls, data):
+        """Read the ``to_dict`` form back, validating it."""
         required = {"name", "scope", "inputs", "outputs", "function", "window", "freshness",
                     "parameters", "scope_parameters", "attach"}
         if not isinstance(data, Mapping) or set(data) != required:
@@ -333,7 +340,7 @@ class Declaration:
             if label in inputs:
                 raise ValueError(f"input {label!r} is declared twice")
             inputs[label] = _selection_from_dict(item)
-        declaration = cls(
+        return cls(
             name=data["name"],
             inputs=inputs,
             outputs={key: _output_from_dict(item) for key, item in data["outputs"].items()},
@@ -346,8 +353,6 @@ class Declaration:
             scope_parameters=data["scope_parameters"],
             attach=data["attach"],
         )
-        declaration.to_dict()
-        return declaration
 
 
 def _output_from_dict(item):
@@ -365,58 +370,93 @@ def _scoped(declarations, name):
     per upstream instance. Any other app has one instance.
     """
     declaration = declarations[name]
-    if declaration["scope"] is not None:
+    if declaration.scope is not None:
         return True
-    if not replacements.claimed_inputs(declaration):
+    if not declaration.claimed():
         return False
-    (item,) = declaration["inputs"]
-    return _scoped(declarations, item["upstream"]) if item.get("upstream") else True
+    (selection,) = declaration.inputs.values()
+    return _scoped(declarations, selection.upstream) if selection.upstream else True
 
 
 def _roles(declaration):
     """What the worker needs to build each input frame: collection or not, and its aliases."""
-    return {item["input"]: {"collection": item["collection"],
-                            "aliases": [alias for alias, _ in item["aliases"]]}
-            for item in declaration["inputs"]}
+    return {label: {"collection": label in declaration.collections,
+                    "aliases": [alias for alias, _ in selection.aliases]}
+            for label, selection in declaration.inputs.items()}
 
 
-def _output_metadata(rdf, name, scope, port, reference, spec, attach, resolved=None):
-    """Graph metadata for one output stream and its point.
+def _output_records(declaration, instances, resolved):
+    """One record per output stream of an app's instances, as the plan
+    annotation stores them and ``output_graph`` and the stream catalog read
+    them.
 
-    Every output point names its app, port and scope (``acq:outputScope``).
-    An app scoped by entity also attaches it to that entity; see
-    ``ATTACHMENTS``. A replacement's point carries the unit, quantity kind
-    and value kind it inherited, and is not attached to anything: reads and
-    queries of the measurement it replaces already reach it.
+    A record holds the stream, its scope and port, its unit, quantity kind,
+    value kind and label, and whether it attaches to the scope entity. A
+    replacement takes its unit, quantity kind and value kind from
+    ``resolved``, the metadata it inherited, and is not attached to
+    anything: reads and queries of the measurement it replaces reach it.
     """
-    if isinstance(spec, Replacement):
-        resolved = resolved or {}
-        unit, quantity_kind = resolved.get("unit"), resolved.get("quantity_kind")
-        value_kind, on_scope = resolved.get("value_kind", "numeric"), False
-    else:
-        unit, quantity_kind = spec.unit, spec.quantity_kind
-        value_kind, on_scope = spec.value_kind, attach == "entity"
-    ref, point = URIRef(reference), URIRef(f"{reference}__point")
-    rdf.add((ref, ACQUIRIUM_SOURCE_ID, Literal(_source_id(name))))
-    rdf.add((ref, ACQUIRIUM_REF_NAME, Literal(canonical_json([scope, port]))))
-    rdf.add((ref, ACQUIRIUM_VALUE_KIND, Literal(value_kind)))
-    rdf.add((point, RDF.type, VIRTUAL_POINT))
-    rdf.add((point, RDF.type, S223.Property))
-    if value_kind == "numeric" and unit and quantity_kind:
-        rdf.add((point, RDF.type, S223.QuantifiableProperty))
-    rdf.add((point, HAS_EXTERNAL_REFERENCE, ref))
-    rdf.add((point, PRODUCED_BY, Literal(name)))
-    rdf.add((point, OUTPUT_PORT, Literal(port)))
-    rdf.add((point, OUTPUT_SCOPE, URIRef(scope) if looks_like_uri(scope) else Literal(scope)))
-    if on_scope:
-        if not looks_like_uri(scope):
-            raise ValueError(f"app {name!r} attaches outputs to its scope, so scope {scope!r} must be a URI")
-        rdf.add((URIRef(scope), S223.hasProperty, point))
-    rdf.add((point, RDFS.label, Literal(spec.label or f"{name} {port}")))
-    if unit:
-        rdf.add((point, HAS_UNIT, URIRef(unit)))
-    if quantity_kind:
-        rdf.add((point, HAS_QUANTITY_KIND, URIRef(quantity_kind)))
+    records = []
+    for instance in instances:
+        scope = instance["key"]
+        for port, spec in sorted(declaration.outputs.items()):
+            stream = instance["outputs"][port]
+            if isinstance(spec, Replacement):
+                inherited = resolved.get(stream) or {}
+                unit, quantity_kind = inherited.get("unit"), inherited.get("quantity_kind")
+                value_kind, attach = inherited.get("value_kind", "numeric"), False
+            else:
+                unit, quantity_kind = spec.unit, spec.quantity_kind
+                value_kind, attach = spec.value_kind, declaration.attach
+            if attach and not looks_like_uri(scope):
+                raise ValueError(
+                    f"app {declaration.name!r} attaches outputs to its scope, so scope {scope!r} must be a URI"
+                )
+            records.append({
+                "stream": stream, "scope": scope, "port": port,
+                "unit": unit and str(unit), "quantity_kind": quantity_kind and str(quantity_kind),
+                "value_kind": value_kind, "label": spec.label or f"{declaration.name} {port}",
+                "attach": attach,
+            })
+    return records
+
+
+def output_point(stream):
+    """The virtual point of an app output stream."""
+    return f"{stream}__point"
+
+
+def output_graph(name, records):
+    """The graph metadata of app ``name``'s output records.
+
+    Each stream names its source and value kind, and its point names the
+    app, port and scope (``acq:outputScope``), with the unit and quantity
+    kind it has. A record that attaches also hangs the point on its scope
+    entity with ``s223:hasProperty``.
+    """
+    rdf = Graph()
+    for record in records:
+        ref, point = URIRef(record["stream"]), URIRef(output_point(record["stream"]))
+        scope, unit, quantity_kind = record["scope"], record["unit"], record["quantity_kind"]
+        rdf.add((ref, ACQUIRIUM_SOURCE_ID, Literal(_source_id(name))))
+        rdf.add((ref, ACQUIRIUM_REF_NAME, Literal(canonical_json([scope, record["port"]]))))
+        rdf.add((ref, ACQUIRIUM_VALUE_KIND, Literal(record["value_kind"])))
+        rdf.add((point, RDF.type, VIRTUAL_POINT))
+        rdf.add((point, RDF.type, S223.Property))
+        if record["value_kind"] == "numeric" and unit and quantity_kind:
+            rdf.add((point, RDF.type, S223.QuantifiableProperty))
+        rdf.add((point, HAS_EXTERNAL_REFERENCE, ref))
+        rdf.add((point, PRODUCED_BY, Literal(name)))
+        rdf.add((point, OUTPUT_PORT, Literal(record["port"])))
+        rdf.add((point, OUTPUT_SCOPE, URIRef(scope) if looks_like_uri(scope) else Literal(scope)))
+        if record["attach"]:
+            rdf.add((URIRef(scope), S223.hasProperty, point))
+        rdf.add((point, RDFS.label, Literal(record["label"])))
+        if unit:
+            rdf.add((point, HAS_UNIT, URIRef(unit)))
+        if quantity_kind:
+            rdf.add((point, HAS_QUANTITY_KIND, URIRef(quantity_kind)))
+    return rdf
 
 
 def output_reference(app: str, scope: str, port: str) -> str:
@@ -429,15 +469,18 @@ def _operator_id(app: str, scope: str) -> str:
     return f"{app}:{_digest(scope)}"
 
 
-def _definition(app) -> dict[str, Any]:
-    """An app's validated declaration, from a declaration object or its dict form."""
-    if hasattr(app, "to_dict"):
-        app = app.to_dict()
-    return Declaration.from_dict(app).to_dict()
+def _definition(app) -> Declaration:
+    """An app's declaration, from an ``aq.App`` or ``aq.Canonical``, a
+    ``Declaration``, or the dict form a client sends."""
+    if isinstance(app, Declaration):
+        return app
+    if hasattr(app, "declaration"):
+        return app.declaration()
+    return Declaration.from_dict(app)
 
 
 def _window_and_roles(declaration):
-    spec = declaration["window"]
+    spec = declaration.window.to_dict()
     if spec["kind"] == "pointwise":
         window = {"anchors": {"instant": {}}, "body": "point"}
     elif spec["kind"] == "fixed":
@@ -451,8 +494,7 @@ def _window_and_roles(declaration):
             "body": "point",
         }
     reach = {"span": {"before": spec.get("lookback_ns", 0), "after": spec.get("lookahead_ns", 0)}}
-    roles = {item["input"]: {"reach": reach, "driving": True, "reads": "bound"}
-             for item in declaration["inputs"]}
+    roles = {label: {"reach": reach, "driving": True, "reads": "bound"} for label in declaration.inputs}
     return window, roles
 
 
@@ -602,18 +644,18 @@ class Apps:
                     "instance per scope, but this app has no for_each; select those outputs with a "
                     "query and bind it to a collection input"
                 )
-            declared = declarations[upstream]["outputs"][port]
+            declared = declarations[upstream].outputs[port]
             rows = []
             for scope, ports in outputs[upstream].items():
                 stream = ports[port]
                 # A canonical stage has one binding per instance; it passes
                 # on that binding's aliases and unit.
                 upstream_rows = bindings.get((upstream, scope), [])
-                aliases, unit = {}, declared.get("unit")
+                aliases, unit = {}, declared.unit
                 if len(upstream_rows) == 1:
                     aliases = json.loads(upstream_rows[0]["context"])["aliases"]
                     unit = unit or units.get((upstream, upstream_rows[0]["role"], upstream_rows[0]["stream"]))
-                rows.append((scope if scoped else None, stream, aliases, unit, f"{stream}__point"))
+                rows.append((scope if scoped else None, stream, aliases, unit, output_point(stream)))
             return rows
         result = graph.query_with_sources(selection.query, candidate_sources(selection.depends_on))
         columns = result.get("columns", [])
@@ -644,7 +686,7 @@ class Apps:
 
     def _scopes(self, name, declaration, candidate_sources, graph):
         """The distinct scope URIs an app's ``for_each`` selection enumerates."""
-        selection = _selection_from_dict(declaration["scope"])
+        selection = declaration.scope
         result = graph.query_with_sources(selection.query, candidate_sources(selection.depends_on))
         columns = result.get("columns", [])
         if selection.scope not in columns:
@@ -652,7 +694,7 @@ class Apps:
         index = columns.index(selection.scope)
         return sorted({str(row[index]) for row in result.get("rows", []) if row[index] is not None})
 
-    def _compile(self, declarations, apps, graph):
+    def _compile(self, declarations, graph):
         """Resolve declared scopes and inputs against the graph into a plan.
 
         Apps compile in dependency order, so a query that names another app
@@ -660,28 +702,28 @@ class Apps:
         reference can link to the instances before it. Each binding's
         context holds the aliases its query row matched, which a collection
         frame shows as columns, and a canonical's unit conversion. Returns
-        the plan of ready instances, their output metadata, and a report of
-        every instance, ready or not.
+        the plan of ready instances, each app's output records (see
+        ``_output_records``), and a report of every instance, ready or not.
         """
         dependencies = {name: set() for name in sorted(declarations)}
         for name, declaration in declarations.items():
-            selections = list(declaration["inputs"])
-            if declaration["scope"] is not None:
-                selections.append({"input": "for_each", **declaration["scope"]})
-            for item in selections:
-                upstream, port = item.get("upstream"), item.get("upstream_port")
-                for dependency in item.get("depends_on", ()):
+            selections = dict(declaration.inputs)
+            if declaration.scope is not None:
+                selections["for_each"] = declaration.scope
+            for label, selection in selections.items():
+                upstream, port = selection.upstream, selection.upstream_port
+                for dependency in selection.depends_on:
                     if dependency not in declarations:
                         raise ValueError(
-                            f"app {name!r} input {item['input']!r} reads app {dependency!r}, "
+                            f"app {name!r} input {label!r} reads app {dependency!r}, "
                             "which is not configured; list both in [[apps]]"
                         )
                     dependencies[name].add(dependency)
                 if upstream is None:
                     continue
-                if port not in declarations.get(upstream, {}).get("outputs", {}):
+                if upstream not in declarations or port not in declarations[upstream].outputs:
                     raise ValueError(
-                        f"app {name!r} input {item['input']!r} needs output {port!r} "
+                        f"app {name!r} input {label!r} needs output {port!r} "
                         f"of app {upstream!r}, which is not configured"
                     )
                 dependencies[name].add(upstream)
@@ -692,9 +734,9 @@ class Apps:
 
         plan = {"templates": [], "instances": [], "bindings": []}
         bindings = {}
-        outputs = {name: {} for name in apps}
+        outputs = {name: {} for name in declarations}
         metadata = {}
-        instances_by_app = {name: [] for name in apps}
+        instances_by_app = {name: [] for name in declarations}
 
         def candidate_sources(names):
             """Build output RDF after the named predecessor instances exist."""
@@ -708,13 +750,14 @@ class Apps:
                     ancestors.update(earlier)
                 instances = [row for row in plan["instances"] if row["template"] in ancestors]
                 resolved = {}
-                if any(replacements.claimed_inputs(declarations[name]) for name in missing):
+                if any(declarations[name].claimed() for name in missing):
                     streams = self._replacement_metadata(instances, bindings, declarations, graph)
                     resolved, _ = replacements.resolve_claims(
                         instances, bindings, declarations, streams, self._compatible_units,
                     )
                 for name in missing:
-                    metadata[name] = self._output_graph(apps[name], instances_by_app[name], resolved)
+                    metadata[name] = output_graph(
+                        name, _output_records(declarations[name], instances_by_app[name], resolved))
             return {_source_id(name): metadata[name] for name in names}
 
         # The selection and unit behind each bound input, so a rebound input
@@ -722,9 +765,9 @@ class Apps:
         # each binding matched, for preview and inspection.
         selected, units, matched = {}, {}, {}
         for name in order:
-            app, declaration = apps[name], declarations[name]
+            declaration = declarations[name]
             scoped_rows, shared_rows = {}, []
-            for role, selection in app.inputs.items():
+            for role, selection in declaration.inputs.items():
                 conversion = (
                     self._conversions(selection.target_unit) if selection.target_unit else None
                 )
@@ -745,7 +788,7 @@ class Apps:
                     (shared_rows if scope is None else scoped_rows.setdefault(scope, [])).append(
                         (row, conversion, found))
                     units[name, role, stream] = unit
-            if declaration["scope"] is not None:
+            if declaration.scope is not None:
                 keys = self._scopes(name, declaration, candidate_sources, graph)
             elif _scoped(declarations, name):
                 # A replacement: one instance per measurement its input
@@ -765,8 +808,8 @@ class Apps:
                     selected.setdefault((name, key, row["role"], row["stream"]), conversion)
                     matched[(name, key, row["role"], row["stream"])] = found
                 bindings[name, key] = rows
-                parameters = {**declaration["parameters"], **declaration["scope_parameters"].get(key, {})}
-                ports = {port: output_reference(name, key, port) for port in sorted(app.outputs)}
+                parameters = {**declaration.parameters, **declaration.scope_parameters.get(key, {})}
+                ports = {port: output_reference(name, key, port) for port in sorted(declaration.outputs)}
                 outputs[name][key] = ports
                 instance = {
                     "template": name, "key": key, "outputs": ports,
@@ -777,7 +820,7 @@ class Apps:
 
         plan["instances"].sort(key=lambda row: (row["template"], row["key"]))
         streams = {}
-        if any(map(replacements.claimed_inputs, declarations.values())):
+        if any(declaration.claimed() for declaration in declarations.values()):
             streams = self._replacement_metadata(plan["instances"], bindings, declarations, graph)
         views = replacements.input_views(declarations)
 
@@ -811,16 +854,15 @@ class Apps:
         for name in instances_by_app:
             instances_by_app[name] = [row for row in instances_by_app[name]
                                       if (row["template"], row["key"]) in installed]
-        metadata = {
-            name: self._output_graph(app, instances_by_app[name], resolved) for name, app in apps.items()
-        }
+        records = {name: _output_records(declaration, instances_by_app[name], resolved)
+                   for name, declaration in declarations.items()}
         report = {}
-        for name in apps:
+        for name in declarations:
             items = []
             for key in sorted(outputs[name]):
                 status, problems = statuses.get((name, key), ("ready", {}))
                 inputs = {}
-                for role in apps[name].inputs:
+                for role in declarations[name].inputs:
                     rows = [row for row in bindings[name, key] if row["role"] == role]
                     inputs[role] = {
                         "status": problems.get(role, "bound"),
@@ -829,7 +871,7 @@ class Apps:
                     }
                 items.append({"scope": key, "status": status, "inputs": inputs})
             report[name] = {"instances": items}
-        return plan, metadata, report
+        return plan, records, report
 
     @staticmethod
     def _readiness(plan, bindings, declarations):
@@ -843,8 +885,6 @@ class Apps:
         """
         owner = {ref: (row["template"], row["key"]) for row in plan["instances"]
                  for ref in row["outputs"].values()}
-        collections = {name: {item["input"] for item in declaration["inputs"] if item["collection"]}
-                       for name, declaration in declarations.items()}
         statuses, changed = {}, True
         while changed:
             changed = False
@@ -856,11 +896,11 @@ class Apps:
                     continue
                 counts = Counter(item["role"] for item in rows)
                 problems = {}
-                for item in declarations[row["template"]]["inputs"]:
-                    role = item["input"]
+                declaration = declarations[row["template"]]
+                for role in declaration.inputs:
                     if counts[role] == 0:
                         problems[role] = "waiting"
-                    elif counts[role] > 1 and role not in collections[row["template"]]:
+                    elif counts[role] > 1 and role not in declaration.collections:
                         problems[role] = "ambiguous"
                 if problems:
                     status = "ambiguous" if "ambiguous" in problems.values() else "waiting"
@@ -880,7 +920,7 @@ class Apps:
         found = {}
         for row in bindings:
             name, role = row["template"], row["role"]
-            if replacements.claimed_inputs(declarations[name]):
+            if declarations[name].claimed():
                 continue
             unit = units.get((name, role, row["stream"]))
             if unit:
@@ -893,16 +933,6 @@ class Apps:
                     f"app {name!r} input {role!r} reads streams in different units for {scope} ({listed}); "
                     "normalize them with an aq.Canonical that sets unit="
                 )
-
-    @staticmethod
-    def _output_graph(app, instances, resolved):
-        """Project an app's candidate output points without changing the live graph."""
-        graph = Graph()
-        for instance in instances:
-            for port, spec in app.outputs.items():
-                ref = instance["outputs"][port]
-                _output_metadata(graph, app.name, instance["key"], port, ref, spec, app.attach, resolved.get(ref))
-        return graph
 
     def _compatible_units(self, before, after):
         """Whether a replacement may express its input's values in another unit."""
@@ -919,10 +949,12 @@ class Apps:
         for instance in instances:
             name, scope = instance["template"], instance["key"]
             declaration = declarations[name]
-            claimed = replacements.claimed_inputs(declaration)
-            for port, spec in declaration["outputs"].items():
+            claimed = declaration.claimed()
+            for port, spec in declaration.outputs.items():
                 if port not in claimed:
-                    streams[instance["outputs"][port]] = spec
+                    streams[instance["outputs"][port]] = {
+                        "unit": spec.unit, "quantity_kind": spec.quantity_kind, "value_kind": spec.value_kind,
+                    }
             roles = set(claimed.values())
             sources.update(row["stream"] for row in bindings[name, scope] if row["role"] in roles)
         missing = sources - streams.keys()
@@ -984,24 +1016,21 @@ class Apps:
         ``publish_catalog`` takes them. An unchanged app keeps its published
         function and needs neither.
         """
-        function = declaration["function"]
+        function = declaration.function.to_dict()
         # The worker checks each port's results against its value kind (None
         # for a replacement, which keeps numbers and text) and builds each
         # input's frame from its role.
-        ports = {port: None if "replaces" in spec else spec["value_kind"]
-                 for port, spec in sorted(declaration["outputs"].items())}
+        ports = {port: None if isinstance(spec, Replacement) else spec.value_kind
+                 for port, spec in sorted(declaration.outputs.items())}
         roles = _roles(declaration)
-        sequential = function.get("sequential", False)
-        window = declaration["window"]
+        sequential = declaration.function.sequential
+        window = declaration.window.to_dict()
         runtime = None
         if previous is not None:
-            old = previous["annotations"]["app"]
+            old = Declaration.from_dict(previous["annotations"]["app"])
             old_runtime = previous["annotations"]["runtime"]
-
-            same_function = (PythonFunction.from_dict(old["function"]).identity()
-                             == PythonFunction.from_dict(function).identity())
-            if (same_function and _roles(old) == roles
-                    and all(old[field] == declaration[field] for field in ("outputs", "window"))):
+            if (old.function.identity() == declaration.function.identity() and _roles(old) == roles
+                    and old.outputs == declaration.outputs and old.window.to_dict() == window):
                 if not redeploy:
                     return previous["definition"]["function"], [], [], old_runtime
                 runtime = runtime_manifest(function.get("dependencies", ()))
@@ -1034,12 +1063,11 @@ class Apps:
         if not declarations:
             empty = {"templates": [], "instances": [], "bindings": []}
             return empty, [], [], self.graph.graph_status()["source_version"], {}
-        apps = {name: Declaration.from_dict(declaration) for name, declaration in declarations.items()}
         desired = {_source_id(name) for name in declarations}
         sources = self.graph.app_sources() | desired
         with self.graph.selection_snapshot(sources) as view:
             view.stage({source: Graph() for source in sources - desired})
-            plan, metadata, report = self._compile(declarations, apps, view)
+            plan, records, report = self._compile(declarations, view)
 
         old = {row["id"]: row for row in (self.state["plan"] or {}).get("templates", [])}
         sources, wrappers = [], []
@@ -1050,8 +1078,8 @@ class Apps:
             sources += app_sources
             wrappers += app_wrappers
             window, roles = _window_and_roles(declaration)
-            ports = sorted(declaration["outputs"])
-            if declaration["function"].get("sequential"):
+            ports = sorted(declaration.outputs)
+            if declaration.function.sequential:
                 previous_role = "__acquirium_previous"
                 while previous_role in roles:
                     previous_role += "_"
@@ -1063,11 +1091,11 @@ class Apps:
                 "id": name,
                 "definition": {
                     "function": function, "window": window, "roles": roles,
-                    "ports": ports, "freshness": apps[name].freshness,
+                    "ports": ports, "freshness": declaration.freshness,
                 },
                 "annotations": {
-                    "app": declaration,
-                    "graph": sorted(metadata[name].serialize(format="nt").splitlines()),
+                    "app": declaration.to_dict(),
+                    "outputs": records[name],
                     "report": report[name],
                     "runtime": runtime,
                 },
@@ -1075,14 +1103,14 @@ class Apps:
         return plan, sources, wrappers, view.revision, report
 
     def _adopt(self, plan, revision=None):
-        """Project a published plan's declarations and metadata back into Acquirium."""
+        """Project a published plan's declarations and output metadata back into Acquirium."""
         declarations, sources, report = {}, {}, {}
         for template in plan["templates"]:
             name, annotation = template["id"], template["annotations"]
             if not annotation or "app" not in annotation:
                 raise ValueError(f"template {name!r} has no Acquirium declaration")
-            declarations[name] = annotation["app"]
-            sources[_source_id(name)] = Graph().parse(data="\n".join(annotation["graph"]), format="nt")
+            declarations[name] = Declaration.from_dict(annotation["app"])
+            sources[_source_id(name)] = output_graph(name, annotation["outputs"])
             report[name] = annotation["report"]
         before, after = self.graph.project_app_sources(sources)
         self.state = {"apps": declarations, "plan": plan}
@@ -1202,7 +1230,7 @@ class Apps:
 
     def _definitions(self, apps):
         definitions = [_definition(app) for app in apps]
-        names = [definition["name"] for definition in definitions]
+        names = [definition.name for definition in definitions]
         duplicates = sorted(name for name, count in Counter(names).items() if count > 1)
         if duplicates:
             raise ValueError(f"two declarations are named {', '.join(map(repr, duplicates))}")
@@ -1348,7 +1376,7 @@ class Apps:
             else:
                 status = "active"
             result.append({
-                "name": name, "definition": definition, "status": status,
+                "name": name, "definition": definition.to_dict(), "status": status,
                 "active_plan": active_plan, "freshness": spec["freshness"],
                 "error": error or "\n".join(dict.fromkeys(errors)) or None,
                 "stale": bool(failures), "failures": failures,

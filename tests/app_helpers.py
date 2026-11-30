@@ -49,7 +49,7 @@ def declaration(name, inputs, outputs, function, window=None, *, scope=None, **o
     """
     if isinstance(scope, str):
         scope = fixed_scope(scope)
-    options.setdefault("attach", "none" if scope is None else "entity")
+    options.setdefault("attach", scope is not None)
     return Declaration(name=name, inputs=inputs, outputs=outputs, function=function,
                        window=window or Pointwise(), scope=scope, **options)
 
@@ -59,17 +59,19 @@ def stream_input(ref):
     return Selection(stream_query(ref))
 
 
-def _dict(app):
-    return app if isinstance(app, dict) else app.to_dict()
+def _declaration(app):
+    if isinstance(app, Declaration):
+        return app
+    return Declaration.from_dict(app) if isinstance(app, dict) else app.declaration()
 
 
 def deploy(manager, *apps):
     """Install ``apps`` beside the installed ones and return their inspections."""
     declarations = dict(manager.apps.state["apps"])
     names = []
-    for app in map(_dict, apps):
-        declarations[app["name"]] = app
-        names.append(app["name"])
+    for app in map(_declaration, apps):
+        declarations[app.name] = app
+        names.append(app.name)
     manager.apply_apps(list(declarations.values()))
     return [manager.apps.inspect(name) for name in names]
 
