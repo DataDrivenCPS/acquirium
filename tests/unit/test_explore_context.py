@@ -149,9 +149,17 @@ class TestContextBuilder:
         (edge,) = [e for e in b.query_graph.edges if e.relation]
         assert edge.source_id == b.query_graph.aliases["m"]
 
-    def test_unknown_via_name_without_client_raises(self):
-        with pytest.raises((ValueError, AttributeError)):
-            q().measurement().context(CLS.Pump, via="nonsense words")
+    def test_unknown_via_name_without_client_raises_when_bound(self):
+        # Without a client the text waits for bind, which raises as resolving would have.
+        query = q().measurement().context(CLS.Pump, via="nonsense words")
+        assert query.unresolved == ("nonsense words",)
+
+        class Nothing:
+            def resolve(self, *args, **kwargs):
+                return None
+
+        with pytest.raises(ValueError, match="neither a registered relation"):
+            query.bind(Nothing())
 
     def test_via_predicate_uri(self):
         b = q().measurement().context(CLS.Pump, via="^urn:x#of")

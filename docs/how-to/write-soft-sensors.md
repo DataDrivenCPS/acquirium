@@ -80,13 +80,13 @@ high = HighMean(
 apps = [mean, high]
 ```
 
-`aq.Query()` builds a query without a client; the server runs it when it
-installs the apps.
+`aq.Query()` builds a query without a client; the server resolves any text in
+it, such as `"tank"`, and runs it when it installs the apps.
 
 `for_each` names what each instance is for: one instance per match of the
 query's last node. A query that ends at a measurement, as here, gives one
 instance per stream. One that ends at an entity, such as
-`aq.Query().entity(TANK, alias="tank")`, gives one per tank. Without
+`aq.Query().entity("tank", alias="tank")`, gives one per tank. Without
 `for_each`, the app has one instance. See [scopes](../reference/apps/inputs.md#scopes).
 
 | Use case | Window | Result timestamp |

@@ -1002,3 +1002,30 @@ def test_conversions_resolve_each_unit_once():
     assert sorted(resolved) == ["degC", "degF"]
     with pytest.raises(ValueError, match="incompatible"):
         convert("psi")
+
+
+def test_text_in_a_declared_query_is_resolved_with_the_installing_client(tmp_path):
+    from acquirium.declarations import bind_queries
+
+    path = tmp_path / "text_apps.py"
+    path.write_text(
+        "import acquirium as aq\n\n"
+        "class Copy(aq.App):\n"
+        "    inputs = ('level',)\n    outputs = {'level': aq.Output()}\n    window = aq.Pointwise()\n\n"
+        "    def calculate(self, inputs, context):\n        return {'level': inputs['level']['value'].first()}\n\n"
+        "tanks = aq.Query().entity('tank', alias='tank')\n"
+        "copy = Copy(name='copy', for_each=tanks, inputs={'level': tanks.measurement(alias='level')})\n"
+    )
+    module = load(path)
+
+    class Resolver:
+        def resolve(self, text, kind=None, **_):
+            return {"tank": "urn:test#Tank"}.get(text)
+
+    # Compiling without a client would bind nothing; it refuses instead.
+    with pytest.raises(ValueError, match="for_each names 'tank', which only a client can resolve"):
+        module.copy.to_dict()
+    compiled = bind_queries(module.copy, Resolver()).to_dict()
+    assert "<urn:test#Tank>" in compiled["scope"]["query"]
+    assert all("<urn:test#Tank>" in item["query"] for item in compiled["inputs"])
+    assert module.copy.for_each.unresolved == ("tank",)

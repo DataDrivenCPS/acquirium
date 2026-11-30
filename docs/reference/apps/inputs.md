@@ -29,7 +29,7 @@ own outputs, even when its query would match them.
 match of that node is a scope, and gets its own instance:
 
 - A query that ends at an entity, such as
-  `aq.Query().entity(TANK, alias="tank")`, gives one instance per tank.
+  `aq.Query().entity("tank", alias="tank")`, gives one instance per tank.
   Its outputs attach to the tank.
 - A query that ends at a measurement gives one instance per point. Its
   outputs attach to the point's entity.
@@ -67,7 +67,7 @@ class PlantMean(aq.App):
         return {"mean": inputs["level"]["value"].mean()}
 
 
-tanks = aq.Query().entity("https://watermetadata.org/ontology/watr#Tank", alias="tank")
+tanks = aq.Query().entity("tank", alias="tank")
 plant_mean = PlantMean(name="plant-mean", inputs={"level": tanks.measurement(alias="level")})
 ```
 

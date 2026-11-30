@@ -21,6 +21,7 @@ installing it.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, replace
 from typing import Any, Mapping
 
@@ -84,6 +85,38 @@ def _apps_named(query):
     return names
 
 
+def _resolved(query, what):
+    """Refuse a query whose text was never resolved; see ``bind_queries``."""
+    if query.unresolved:
+        names = ", ".join(repr(text) for text in query.unresolved)
+        raise ValueError(
+            f"{what} names {names}, which only a client can resolve; the server resolves them "
+            "when it installs the app, and client.preview does with your client"
+        )
+
+
+def bind_queries(declaration, client):
+    """A copy of an app, canonical or actor whose queries resolve their text with ``client``.
+
+    Queries declared with ``aq.Query()`` keep texts such as ``"pump"``
+    unresolved (see ``Query.bind``). The server calls this with its own
+    client for each configured declaration before compiling it, and
+    ``client.preview`` calls it with the caller's. Queries that name
+    everything by URI are kept as they are. ``client`` is an
+    ``AcquiriumClient``.
+    """
+    def bound(value):
+        return value.bind(client) if isinstance(value, _query_type()) and value.unresolved else value
+
+    result = copy.copy(declaration)
+    if hasattr(result, "bindings"):
+        result.bindings = {label: bound(value) for label, value in result.bindings.items()}
+    for attribute in ("for_each", "measurement"):
+        if hasattr(result, attribute):
+            setattr(result, attribute, bound(getattr(result, attribute)))
+    return result
+
+
 def _query_selection(query, what, *, scope_alias, exclude_app, target_unit=None, scope_measurement=False):
     """Compile one input query.
 
@@ -91,6 +124,7 @@ def _query_selection(query, what, *, scope_alias, exclude_app, target_unit=None,
     None for an input that binds to every instance; ``scope_measurement``
     scopes by the measurement itself, as a canonical does.
     """
+    _resolved(query, what)
     graph = query.query_graph
     node, dropped = _measurement(query, what)
     if scope_measurement:
@@ -129,7 +163,8 @@ def _scope_selection(query, what):
     measurement point (``"point"``) or an entity (``"entity"``).
     """
     if not isinstance(query, _query_type()):
-        raise TypeError(f"{what} must be a query such as client.query().entity(...)")
+        raise TypeError(f"{what} must be a query such as aq.Query().entity(...)")
+    _resolved(query, what)
     graph = query.query_graph
     focus = graph.current_pointer
     dropped = _dropped(graph)
@@ -253,7 +288,7 @@ class App:
                 f"missing {missing}" if missing else "", f"unknown {unknown}" if unknown else "") if part)
             raise ValueError(f"{name}: inputs= binds exactly the declared labels ({detail})")
         if for_each is not None and not isinstance(for_each, _query_type()):
-            raise TypeError(f"{name}: for_each= is a query such as client.query().entity(...)")
+            raise TypeError(f"{name}: for_each= is a query such as aq.Query().entity(...)")
         self.name = name
         self.for_each = for_each
         self.bindings = dict(inputs)

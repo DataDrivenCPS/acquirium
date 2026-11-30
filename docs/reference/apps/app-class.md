@@ -25,15 +25,14 @@ class PumpEfficiency(aq.App):
         return {"efficiency": flow * head * context["parameters"]["gravity"] / power}
 
 
-QK = "http://qudt.org/vocab/quantitykind/"
-pumps = aq.Query().entity("https://watermetadata.org/ontology/watr#Pump", alias="pump")
+pumps = aq.Query().entity("pump", alias="pump")
 pump_efficiency = PumpEfficiency(
     name="pump-efficiency",
     for_each=pumps,
     inputs={
-        "flow": pumps.measurement(alias="flow", quantity_kind=QK + "VolumeFlowRate"),
-        "head": pumps.measurement(alias="head", quantity_kind=QK + "Length"),
-        "power": pumps.measurement(alias="power", quantity_kind=QK + "Power"),
+        "flow": pumps.measurement(alias="flow", quantity_kind="volume flow rate"),
+        "head": pumps.measurement(alias="head", quantity_kind="length"),
+        "power": pumps.measurement(alias="power", quantity_kind="power"),
     },
     parameters={"gravity": 9.81},
     scope_parameters={"urn:plant/P2": {"gravity": 9.8}},
@@ -43,10 +42,10 @@ pump_efficiency = PumpEfficiency(
 An `[[apps]]` entry with `spec = "pumps.py:pump_efficiency"` installs the
 instance. See [Installing apps](deploying.md).
 
-A declaration builds its queries with `aq.Query()`, which has no client: the
-server runs them when it installs the app. Without a client, a query names
-classes, quantity kinds and units by URI; text names such as `"pump"` are
-resolved by a client, in `client.query()`.
+A declaration builds its queries with `aq.Query()`, which has no client. Text
+such as `"pump"` or `quantity_kind="power"` is resolved when the server
+installs the app, and by your client in `client.preview`, so a name that
+matches nothing fails the reload or the preview rather than the import.
 
 ### Class attributes
 

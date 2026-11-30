@@ -25,6 +25,6 @@ class WattsToKilowatts(aq.App):
 
 # One instance per pump, reading that pump's power. The app's own outputs,
 # which this query would also match, are left out.
-pumps = aq.Query().entity("https://watermetadata.org/ontology/watr#Pump", alias="pump")
-power = pumps.measurement(alias="power", quantity_kind="http://qudt.org/vocab/quantitykind/Power")
+pumps = aq.Query().entity("pump", alias="pump")
+power = pumps.measurement(alias="power", quantity_kind="power")
 pump_power_kw = WattsToKilowatts(name="pump-power-kw", for_each=pumps, inputs={"power": power})

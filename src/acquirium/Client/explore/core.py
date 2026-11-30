@@ -18,9 +18,11 @@ be kept side by side::
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+import json
+from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING
+from urllib.parse import quote, unquote
 
 import polars as pl
 from rdflib import URIRef
@@ -55,6 +57,40 @@ def _is_uri(text: Any) -> bool:
     return isinstance(text, str) and (
         text.startswith("urn:") or text.startswith("http://") or text.startswith("https://")
     )
+
+
+# Text such as ``entity("pump")`` resolves through a client, which a query
+# declared in an app or actor file (``aq.Query()``) does not have: the server
+# imports that file to install it, and every calculation worker imports it
+# again. Without a client, each such text becomes a placeholder IRI that
+# carries the request to resolve it. The query graph keeps its shape, so a
+# declaration can check its nodes and aliases, and ``Query.bind`` swaps the
+# placeholders for a client's answers before the query is compiled for use.
+_UNRESOLVED = "urn:acquirium:unresolved:"
+
+
+def _placeholder(**request: Any) -> str:
+    """A placeholder IRI holding ``request``; see ``Query._answer``."""
+    return _UNRESOLVED + quote(json.dumps(request, sort_keys=True, separators=(",", ":")), safe="")
+
+
+def _map_strings(value: Any, swap: Callable[[str], str]) -> Any:
+    """``value`` with ``swap`` applied to every string in it.
+
+    Walks the query graph's frozen dataclasses, dicts, lists and tuples, where
+    a placeholder may sit in a node constraint, an attribute filter, an
+    expression, or an edge's predicates.
+    """
+    if isinstance(value, str):
+        return swap(value)
+    if is_dataclass(value) and not isinstance(value, type):
+        return replace(value, **{f.name: _map_strings(getattr(value, f.name), swap)
+                                 for f in fields(value) if f.init})
+    if isinstance(value, dict):
+        return {key: _map_strings(item, swap) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return type(value)(_map_strings(item, swap) for item in value)
+    return value
 
 
 def _iso(v: "datetime | str | None") -> "str | None":
@@ -114,9 +150,19 @@ class Query:
         """Coerce a class/predicate input to a URI: passthrough or text-resolve."""
         if isinstance(value, URIRef) or _is_uri(value):
             return str(value)
-        uri = self.client.resolve(str(value), kind, min_score=RESOLVE_MIN_SCORE)
+        return self._resolve_one(str(value), kind, f"Could not resolve {value!r} as {kind}")
+
+    def _resolve_one(self, text: str, kind: str, error: str) -> str:
+        """Resolve one text of ``kind``, raising ``error`` when nothing matches.
+
+        Without a client the text is kept as a placeholder, and ``error`` is
+        raised by ``bind`` instead.
+        """
+        if self.client is None:
+            return _placeholder(text=text, kind=kind, error=error)
+        uri = self.client.resolve(text, kind, min_score=RESOLVE_MIN_SCORE)
         if uri is None:
-            raise ValueError(f"Could not resolve {value!r} as {kind}")
+            raise ValueError(error)
         return uri
 
     def _normalize_instance_uri(self, uri: str | URIRef | None, *, param: str = "uri") -> str | None:
@@ -126,10 +172,13 @@ class Query:
         if isinstance(uri, URIRef) or _is_uri(uri):
             return str(uri)
         if isinstance(uri, str):
+            error = f"Invalid URI or CURIE '{uri}' for parameter '{param}'"
+            if self.client is None:
+                return _placeholder(curie=uri, error=error)
             try:
                 return self.client.expand_uri(uri)
             except Exception as e:
-                raise ValueError(f"Invalid URI or CURIE '{uri}' for parameter '{param}': {e}")
+                raise ValueError(f"{error}: {e}")
         raise ValueError(
             f"{param} must be a URI (urn:..., http://..., https://...) "
             f"or a CURIE 'prefix:local' with a bound prefix"
@@ -195,13 +244,10 @@ class Query:
         if not core:
             raise ValueError("related: empty via predicate")
         if not _is_uri(core):
-            resolved = self.client.resolve(core, "predicate", min_score=RESOLVE_MIN_SCORE)
-            if resolved is None:
-                raise ValueError(
-                    f"related: could not resolve via predicate {core!r} "
-                    f"(pass 'any', a predicate URI/text, or a list of predicates)"
-                )
-            core = resolved
+            core = self._resolve_one(core, "predicate", (
+                f"related: could not resolve via predicate {core!r} "
+                f"(pass 'any', a predicate URI/text, or a list of predicates)"
+            ))
         pred_uri = f"^{core}" if inverted else core
         program = ((((pred_uri, None),),), True),
         return program, 3
@@ -249,13 +295,19 @@ class Query:
         value; URIs pass through as strings."""
         record = {k: (str(v), attr.kind) for k, (attr, v) in items.items()
                   if not (attr.literal or isinstance(v, URIRef) or _is_uri(v))}
-        found = self.client.resolve(record, min_score=RESOLVE_MIN_SCORE) if record else {}
+        offline = self.client is None
+        found = {} if offline or not record else self.client.resolve(record, min_score=RESOLVE_MIN_SCORE)
         out: Dict[str, Any] = {}
         for k, (attr, v) in items.items():
+            error = f"Could not resolve {v!r} as {attr.kind} for attribute {attr.name!r}"
             if k not in record:
                 out[k] = v if attr.literal else str(v)
+            elif offline:
+                # Each placeholder carries the whole record, so ``bind``
+                # resolves the siblings jointly, as a client would here.
+                out[k] = _placeholder(record=record, key=k, error=error)
             elif found.get(k) is None:
-                raise ValueError(f"Could not resolve {v!r} as {attr.kind} for attribute {attr.name!r}")
+                raise ValueError(error)
             else:
                 out[k] = found[k]
         return out
@@ -779,13 +831,10 @@ class Query:
             if not core:
                 raise ValueError("context: empty via predicate")
             if not _is_uri(core):
-                resolved = self.client.resolve(core, "predicate", min_score=RESOLVE_MIN_SCORE)
-                if resolved is None:
-                    raise ValueError(
-                        f"context: {via!r} is neither a registered relation "
-                        f"({', '.join(RELATIONS)}) nor a resolvable predicate"
-                    )
-                core = resolved
+                core = self._resolve_one(core, "predicate", (
+                    f"context: {via!r} is neither a registered relation "
+                    f"({', '.join(RELATIONS)}) nor a resolvable predicate"
+                ))
             return ((((f"^{core}" if inverted else core), None),),), "context"
         if isinstance(via, (list, tuple)) and via and all(isinstance(c, tuple) for c in via):
             return tuple(via), "context"
@@ -1460,6 +1509,67 @@ class Query:
 
     def to_sparql(self) -> str:
         return compile_sparql(self.query_graph, self.registry)
+
+    @property
+    def unresolved(self) -> tuple:
+        """The texts this query still names, built without a client; see ``bind``."""
+        texts: list = []
+
+        def note(text: str) -> str:
+            core = text[1:] if text.startswith("^") else text
+            if core.startswith(_UNRESOLVED):
+                request = json.loads(unquote(core[len(_UNRESOLVED):]))
+                texts.append(request.get("text") or request.get("curie") or request["record"][request["key"]][0])
+            return text
+
+        _map_strings(self.query_graph, note)
+        return tuple(dict.fromkeys(texts))
+
+    def bind(self, client: "AcquiriumClient") -> "Query":
+        """This query on ``client``, with every text it was built with resolved.
+
+        A query built with ``aq.Query()`` keeps texts such as
+        ``entity("pump")`` unresolved, since it has no client. The server
+        binds each configured app's and actor's queries with its own client
+        when it installs them, and ``client.preview`` binds with the caller's.
+        Raises the same ``ValueError`` the builder would have raised with a
+        client, when a text matches nothing.
+        """
+        answers: Dict[str, str] = {}
+        records: Dict[str, dict] = {}
+
+        def swap(text: str) -> str:
+            inverted = text.startswith("^")
+            core = text[1:] if inverted else text
+            if not core.startswith(_UNRESOLVED):
+                return text
+            if core not in answers:
+                answers[core] = self._answer(json.loads(unquote(core[len(_UNRESOLVED):])), client, records)
+            return f"^{answers[core]}" if inverted else answers[core]
+
+        return Query(client=client, query_graph=_map_strings(self.query_graph, swap),
+                     selected_view=self.selected_view)
+
+    @staticmethod
+    def _answer(request: dict, client: "AcquiriumClient", records: Dict[str, dict]) -> str:
+        """Resolve one placeholder's request, as the builder would have."""
+        if "curie" in request:
+            try:
+                return client.expand_uri(request["curie"])
+            except Exception as e:
+                raise ValueError(f"{request['error']}: {e}") from e
+        if "record" in request:
+            # Siblings share one joint call, so each disambiguates the others.
+            key = json.dumps(request["record"], sort_keys=True)
+            if key not in records:
+                records[key] = client.resolve({name: tuple(item) for name, item in request["record"].items()},
+                                              min_score=RESOLVE_MIN_SCORE)
+            found = records[key].get(request["key"])
+        else:
+            found = client.resolve(request["text"], request["kind"], min_score=RESOLVE_MIN_SCORE)
+        if found is None:
+            raise ValueError(request["error"])
+        return found
 
     def execute(self, include_dependencies: bool = True) -> dict:
         """Execute the compiled SPARQL against the metadata graph (cached).

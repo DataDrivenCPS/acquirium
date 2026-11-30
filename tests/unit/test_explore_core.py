@@ -544,3 +544,61 @@ class TestDisplay:
         html = Query(client=self._client(["urn:t#a1"])).entity(CLS_A, alias="a")._repr_html_()
         assert html.startswith("<pre>Query\n  a: entity, TypeA\n1 match:</pre>")
         assert "<table" in html and "t:a1" in html
+
+
+class _Resolver:
+    """Answers text resolution the way a client would, and counts the calls."""
+
+    TEXTS = {"pump": "urn:test#Pump", "part of": "urn:test#partOf"}
+    FIELDS = {"power": "urn:test#Power", "W": "urn:test#Watt"}
+
+    def __init__(self):
+        self.calls = []
+
+    def resolve(self, query, kind=None, *, min_score=0.5, **_):
+        self.calls.append(query)
+        if isinstance(query, dict):
+            return {name: self.FIELDS.get(text) for name, (text, _) in query.items()}
+        return self.TEXTS.get(query)
+
+    def expand_uri(self, text):
+        if text == "test:x1":
+            return INST
+        raise ValueError(f"Cannot expand {text!r}")
+
+
+class TestUnresolvedText:
+    """A query built without a client keeps its text until ``bind``."""
+
+    def test_text_is_kept_and_bound_later(self):
+        query = (q().entity("pump", alias="pump").related(CLS_B, alias="b", via=["^part of"])
+                 .measurement(frm="pump", alias="power", quantity_kind="power", unit="W"))
+        assert query.unresolved == ("pump", "part of", "power", "W")
+        assert query.query_graph.aliases["pump"] == 0  # the shape is already there
+
+        resolver = _Resolver()
+        bound = query.bind(resolver)
+        assert bound.unresolved == () and bound.client is resolver
+        sparql = bound.to_sparql()
+        for uri in ("urn:test#Pump", "urn:test#Power", "urn:test#Watt"):
+            assert f"<{uri}>" in sparql
+        assert "^urn:test#partOf" in str(bound.query_graph.edges)
+        # Sibling attribute values resolve in one joint call, as with a client.
+        assert [call for call in resolver.calls if isinstance(call, dict)] == [
+            {"quantity_kind_0": ("power", "quantity_kind"), "unit_0": ("W", "unit")},
+        ]
+        assert query.unresolved  # bind returns a new query
+
+    def test_bind_raises_what_the_builder_would_have(self):
+        with pytest.raises(ValueError, match="Could not resolve 'pmup' as class"):
+            q().entity("pmup").bind(_Resolver())
+        with pytest.raises(ValueError, match="Could not resolve 'watts' as unit for attribute 'unit'"):
+            q().measurement(unit="watts").bind(_Resolver())
+        with pytest.raises(ValueError, match="Invalid URI or CURIE 'nope:x' for parameter 'uri'"):
+            q().entity(uri="nope:x").bind(_Resolver())
+        assert q().entity(uri="test:x1").bind(_Resolver()).query_graph.nodes[0].constraints["instance_uri"] == INST
+
+    def test_uris_need_no_binding(self):
+        query = q().entity(CLS_A, alias="a").measurement(alias="m")
+        assert query.unresolved == ()
+        assert query.bind(_Resolver()).to_sparql() == query.to_sparql()

@@ -13,7 +13,7 @@ from rdflib import URIRef
 
 from acquirium.Client.explore.core import Query
 from acquirium.Client.explore.expr import AttrProxy
-from acquirium.declarations import App, Canonical, install_order
+from acquirium.declarations import App, Canonical, bind_queries, install_order
 from acquirium.internals._names import accepts_old_names, new_names
 from acquirium.Client.client import AcquiriumClient, CAPACITY_RETRY_S, DEFAULT_HEALTH_REQUEST_TIMEOUT
 from acquirium.Client.streams import Stream
@@ -419,7 +419,9 @@ class Acquirium:
         the order the declarations were given.
         """
         ordered = install_order(declarations)
-        result = self.client.preview_apps([declaration.to_dict() for declaration in ordered])
+        # Resolve text in queries declared with aq.Query(), as the server will.
+        result = self.client.preview_apps([bind_queries(declaration, self.client).to_dict()
+                                           for declaration in ordered])
         by_name = {report["name"]: report for report in result["apps"]}
         return [by_name[declaration.name] for declaration in declarations]
 

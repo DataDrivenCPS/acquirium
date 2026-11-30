@@ -169,7 +169,10 @@ change in any release.
   `acq:outputScope`, and attach to nothing without `for_each`. The context
   holds `output_time`, `window_start`, `window_end`, `scope` and `parameters`.
   Instances are declared at module level with `aq.Query()` and installed
-  from `[[apps]]`, whose `spec` names an instance or a list of them. An input whose streams
+  from `[[apps]]`, whose `spec` names an instance or a list of them. A query
+  built without a client keeps text such as `entity("pump")` or
+  `quantity_kind="power"` until the server resolves it at install, or
+  `client.preview` with the caller's client (`Query.bind`). An input whose streams
   have different units is rejected; normalize them with an `aq.Canonical`
   that sets `unit=`. The examples and the apps documentation use classes.
 - **Breaking:** actors are classes. A subclass of `aq.Actor` declares

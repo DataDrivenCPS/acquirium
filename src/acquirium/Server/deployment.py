@@ -4,6 +4,8 @@ The ``[[apps]]`` and ``[[actors]]`` entries of the server's configuration
 state what should run. Each entry's ``spec = "file.py:target"`` names an
 instance, a list of instances, or a factory ``target(client, parameters)``
 that returns them; the entry's other keys are the factory's parameters.
+Queries declared with ``aq.Query()`` can name classes and quantity kinds by
+text; ``load`` resolves them with the server's client.
 
 ``reload`` reads the entries, builds every declaration, and installs exactly
 that set: apps and actors no longer listed are removed. It is all or
@@ -21,6 +23,7 @@ from pathlib import Path
 from threading import Lock
 
 from acquirium.Server.config import load_app_target
+from acquirium.declarations import bind_queries
 
 log = logging.getLogger(__name__)
 _reloading = Lock()
@@ -54,6 +57,10 @@ def load(config, client, section, kinds):
             if any(not isinstance(item, kinds) for item in items):
                 names = " or ".join(kind.__name__ for kind in kinds)
                 raise ValueError(f"must name {names} instances, a list of them, or a factory returning them")
+            # Queries declared with aq.Query() name classes and quantity
+            # kinds by text; resolve them once here, with the server's
+            # client, before anything compiles or compares them.
+            items = [bind_queries(item, client.client) for item in items]
         except Exception as error:
             raise ValueError(f"[[{section}]] {spec}: {error}") from error
         found.extend(items)
