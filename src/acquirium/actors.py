@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import cached_property
-from typing import Generic, Literal, TypeVar
+from typing import Generic, TypeVar
 
 from escapement import Snapshot
 import polars as pl
@@ -14,7 +14,7 @@ import pyarrow as pa
 
 from acquirium.Client.explore.core import Query
 from acquirium.Client.streams import Stream
-from acquirium.app_spec import duration, duration_ns, is_simple_name
+from acquirium.app_spec import duration_ns, is_simple_name
 from acquirium.core import time_ns
 
 State = TypeVar("State")
@@ -212,7 +212,7 @@ class Actor:
             raise TypeError(f"{cls.__name__}.outputs maps port names to aq.Output()")
         if not isinstance(cls.timers, Mapping) or not cls.timers:
             raise ValueError("an actor needs at least one positive timer interval")
-        intervals = {}
+        timer_ns = {}
         for timer, interval in cls.timers.items():
             if not isinstance(timer, str) or not timer:
                 raise ValueError("actor timers must have nonempty names")
@@ -221,13 +221,14 @@ class Actor:
                 raise ValueError("an actor needs at least one positive timer interval")
             if ns % 1000:
                 raise ValueError("actor timer intervals must have microsecond precision")
-            intervals[timer] = duration(ns)
+            timer_ns[timer] = ns
         if cls.state_codec is not None:
             from acquirium.ObjectCodecs import codec_path
             codec_path(cls.state_codec)
         self.name = name
         self.bindings = bindings
-        self.intervals = intervals
+        # Each timer's period in nanoseconds, the unit the scheduler counts in.
+        self.timer_ns = timer_ns
         self.state = None
 
     def __repr__(self):
@@ -258,7 +259,6 @@ class Actor:
             "inputs": {label: str(value) if isinstance(value, Stream) else value.to_sparql()
                        for label, value in sorted(self.bindings.items())},
             "outputs": {port: spec.to_dict() for port, spec in sorted(cls.outputs.items())},
-            "timers": {timer: duration_ns(interval, "timer interval")
-                       for timer, interval in sorted(self.intervals.items())},
+            "timers": dict(sorted(self.timer_ns.items())),
             "codec": None if cls.state_codec is None else codec_path(cls.state_codec),
         }

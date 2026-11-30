@@ -5,16 +5,16 @@ Durable readings, catalog publication, and execution live in Escapement.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import polars as pl
 import pyarrow as pa
-from escapement import Engine, NotFound, Receipt, Refused
+from escapement import Engine, Receipt, Refused
 
 from acquirium.internals.models import MAX_REQUEST_ROWS
+from acquirium.internals.timestamps import UTC_EPOCH
 from acquirium.Storage.values import split_values
 
 SCHEMA = pa.schema(
@@ -27,7 +27,6 @@ SCHEMA = pa.schema(
 # Text and coalesced reads return the value column as strings.
 TEXT_SCHEMA = SCHEMA.set(1, pa.field("value", pa.string()))
 END_OF_EPOCH = 2**64 - 1
-_UTC_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 @dataclass(frozen=True)
@@ -117,7 +116,7 @@ def time_ns(value: int | datetime | str | None) -> int | None:
     if isinstance(value, datetime):
         if value.tzinfo is None:
             value = value.replace(tzinfo=timezone.utc)
-        micros = (value - _UTC_EPOCH) // timedelta(microseconds=1)
+        micros = (value - UTC_EPOCH) // timedelta(microseconds=1)
         # Timestamp subclasses such as pandas.Timestamp can carry sub-microsecond precision.
         value = micros * 1000 + getattr(value, "nanosecond", 0)
     if not -(2**63) <= value < 2**63:
@@ -188,16 +187,6 @@ class Core:
         # Escapement prunes to the last ``history_epochs`` published epochs
         # after each publication, never past a pinned snapshot or open read.
         self.engine = Engine.open(path, history_epochs=history_epochs, **settings)
-
-    @contextmanager
-    def pinned_snapshot(self, epoch=None):
-        """Keep a published epoch readable throughout a handler's work.
-
-        Leaving the block does not release the pin: Escapement holds it for
-        as long as the snapshot object is referenced, so callers that must
-        release it promptly drop their reference (``del snapshot``).
-        """
-        yield self.engine.pinned_snapshot(epoch)
 
     def ingest(self, source: str, request_id: str, frame: pl.DataFrame, *, replace=()) -> IngestResult:
         """Submit ``stream_uri``, timezone-aware ``ts`` and ``value`` rows, or rows
@@ -305,9 +294,6 @@ class Core:
         """The described streams whose maintenance is behind at ``snapshot``."""
         return [item for item in snapshot.describe(streams) if item["behind"] is not None]
 
-    def plan_at(self, epoch=None):
-        return self.engine.snapshot(epoch).plan()
-
     def batches(
         self,
         stream: str,
@@ -317,21 +303,17 @@ class Core:
         limit=None,
         order="asc",
         batch_size=10_000,
-        epoch=None,
         mode="numeric",
         snapshot=None,
     ):
-        """Stream a half-open time range from one published epoch.
+        """Stream a half-open time range from ``snapshot``, or the latest one.
 
         The row limit applies after value-mode filtering. Even an empty
         result yields a batch so Arrow readers receive the requested schema.
         """
         lo, hi = _read_range(start, end, limit, order, batch_size, mode)
-        try:
-            if snapshot is None:
-                snapshot = self.engine.snapshot(epoch)
-        except NotFound as error:
-            raise ValueError("epoch is not published") from error
+        if snapshot is None:
+            snapshot = self.engine.snapshot()
 
         def pages():
             # Escapement filters by value kind before the limit, so one read

@@ -16,10 +16,9 @@ committed state.
 
 from collections import Counter, deque
 from collections.abc import Mapping
-from contextlib import ExitStack, nullcontext
+from contextlib import nullcontext
 from dataclasses import dataclass
 import shutil
-from datetime import datetime, timedelta, timezone
 import json
 import logging
 from math import isfinite
@@ -40,9 +39,10 @@ from acquirium.Client.explore.attributes import Attr, Registry
 from acquirium.Client.explore.core import Query
 from acquirium.Client.explore.typed import result_datatypes
 from acquirium.Client.streams import Stream
-from acquirium.app_spec import duration_ns
+from acquirium.app_spec import duration
 from acquirium.core import Core, time_ns
 from acquirium.internals.models import compute_stream_uri
+from acquirium.internals.timestamps import datetime_from_ns
 from acquirium.Storage.graph_store import OxigraphGraphStore, sparql_results_to_rows
 from acquirium.Storage.values import typed_value_series
 
@@ -50,7 +50,6 @@ log = logging.getLogger(__name__)
 SECOND = 1_000_000_000
 STATE_DIRECTORY = "actor-state"
 DEFAULT_MAX_STATE_BYTES = 64 * 1024 * 1024
-EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 @dataclass(frozen=True)
@@ -324,11 +323,11 @@ class ActorSupervisor:
         except Exception:
             log.exception("%s stopped", actor.source_id)
 
-    def _input_snapshot(self, actor: Actor, pins: ExitStack, previous: _ActorBindings | None,
+    def _input_snapshot(self, actor: Actor, previous: _ActorBindings | None,
                         known_attributes: dict[str, Attr], *, track_changes: bool) -> InputSnapshot:
         """Pin a data epoch and reuse semantic bindings while the graph revision holds."""
         if all(isinstance(value, Stream) for value in actor.bindings.values()):
-            snapshot = pins.enter_context(self.core.pinned_snapshot())
+            snapshot = self.core.engine.pinned_snapshot()
             return InputSnapshot(snapshot, {
                 name: _BoundInput((str(stream),)) for name, stream in actor.bindings.items()
             })
@@ -336,7 +335,7 @@ class ActorSupervisor:
         # Pin data once the inferred graph is fresh. Release the graph lock
         # before calling user code, while keeping the data epoch pinned.
         with self.graph.current_query_view() as revision:
-            snapshot = pins.enter_context(self.core.pinned_snapshot())
+            snapshot = self.core.engine.pinned_snapshot()
             if previous is not None and previous.revision == revision:
                 return InputSnapshot(snapshot, previous.inputs, revision)
             registry = _ActorRegistry(self._query_client, known_attributes)
@@ -369,8 +368,8 @@ class ActorSupervisor:
         # Pending requests from the previous server can contain the last checkpoint.
         if not self._wait_for_publication(self.core.engine.status()["accepted"], halt):
             return
-        with self.core.pinned_snapshot() as snapshot:
-            saved = _load_checkpoint(snapshot, checkpoint)
+        snapshot = self.core.engine.pinned_snapshot()
+        saved = _load_checkpoint(snapshot, checkpoint)
         del snapshot
         if saved is None:
             # Encoding up front stores a codec's bytes, so the first callback
@@ -385,8 +384,7 @@ class ActorSupervisor:
         # last shutdown are deleted here.
         checkpoints.retain(saved)
 
-        periods = {name: duration_ns(interval, "timer interval")
-                   for name, interval in actor.intervals.items()}
+        periods = actor.timer_ns
         now = clock_ns()
         deadlines = {name: (now // period + 1) * period for name, period in periods.items()}
         due = deque()
@@ -407,73 +405,72 @@ class ActorSupervisor:
                 for scheduled, name in due:
                     deadlines[name] = scheduled + periods[name]
 
-            with ExitStack() as pins:
-                try:
-                    if timer_turn:
-                        # Give a due timer a turn with the bindings just delivered.
-                        # Keep any wakeup for a newer graph revision pending.
-                        timer_turn = False
-                        snapshot = InputSnapshot(
-                            pins.enter_context(self.core.pinned_snapshot()), previous.inputs, previous.revision,
-                        )
-                    else:
-                        wake.clear()
-                        snapshot = self._input_snapshot(
-                            actor, pins, previous, known_attributes, track_changes=graph_handler is not None,
-                        )
-                except Closed:
-                    raise
-                except Exception:
-                    log.exception("%s failed to resolve its input snapshot", actor.source_id)
-                    if due:
-                        due.popleft()
-                    continue
+            try:
+                if timer_turn:
+                    # Give a due timer a turn with the bindings just delivered.
+                    # Keep any wakeup for a newer graph revision pending.
+                    timer_turn = False
+                    snapshot = InputSnapshot(
+                        self.core.engine.pinned_snapshot(), previous.inputs, previous.revision,
+                    )
+                else:
+                    wake.clear()
+                    snapshot = self._input_snapshot(
+                        actor, previous, known_attributes, track_changes=graph_handler is not None,
+                    )
+            except Closed:
+                raise
+            except Exception:
+                log.exception("%s failed to resolve its input snapshot", actor.source_id)
+                if due:
+                    due.popleft()
+                continue
 
-                change = message = None
-                description = "message dispatch"
-                try:
-                    if snapshot.graph_revision is not None:
-                        if graph_handler is not None:
-                            change = _graph_change(previous, snapshot)
-                        previous = _ActorBindings(snapshot.graph_revision, snapshot._inputs)
-                    timers = dict(committed_timers)
-                    if change is not None:
-                        timer_turn = bool(due)
-                        callback, message = graph_handler, change
-                        # Timer request IDs end in a numeric scheduled time.
-                        request_id = f"graph-change:{change.new_revision}:transition"
-                        description = f"graph change {change.old_revision} to {change.new_revision}"
-                    elif due:
-                        scheduled, name = due.popleft()
-                        if scheduled <= timers.get(name, -1):
-                            continue
-                        scheduled_at = EPOCH + timedelta(microseconds=scheduled // 1000)
-                        callback = actor.on_timer
-                        message = TimerFired(name, scheduled_at, actor.intervals[name], snapshot)
-                        timers[name] = scheduled
-                        request_id = f"{name}:{scheduled}"
-                        description = f"timer {name} at {scheduled_at}"
-                    else:
+            change = message = None
+            description = "message dispatch"
+            try:
+                if snapshot.graph_revision is not None:
+                    if graph_handler is not None:
+                        change = _graph_change(previous, snapshot)
+                    previous = _ActorBindings(snapshot.graph_revision, snapshot._inputs)
+                timers = dict(committed_timers)
+                if change is not None:
+                    timer_turn = bool(due)
+                    callback, message = graph_handler, change
+                    # Timer request IDs end in a numeric scheduled time.
+                    request_id = f"graph-change:{change.new_revision}:transition"
+                    description = f"graph change {change.old_revision} to {change.new_revision}"
+                elif due:
+                    scheduled, name = due.popleft()
+                    if scheduled <= timers.get(name, -1):
                         continue
-
-                    # A codec's state is decoded once and reused while
-                    # callbacks succeed; JSON state is decoded every time,
-                    # so the callback always gets its own copy.
-                    state = reuse[0] if reuse is not None else checkpoints.restore(saved)[0]
-                    reuse = None
-                    actor.state = state
-                    transition = callback(message)
-                    if not isinstance(transition, Transition):
-                        raise TypeError("actor callbacks must return a Transition")
-                    next_saved = checkpoints.encode(transition.state, timers)
-                    frame = _prepare(actor, transition, checkpoint, next_saved)
-                except Closed:
-                    raise
-                except Exception:
-                    log.exception("%s failed on %s", actor.source_id, description)
+                    scheduled_at = datetime_from_ns(scheduled)
+                    callback = actor.on_timer
+                    message = TimerFired(name, scheduled_at, duration(periods[name]), snapshot)
+                    timers[name] = scheduled
+                    request_id = f"{name}:{scheduled}"
+                    description = f"timer {name} at {scheduled_at}"
+                else:
                     continue
-                finally:
-                    del snapshot, change, message
+
+                # A codec's state is decoded once and reused while
+                # callbacks succeed; JSON state is decoded every time,
+                # so the callback always gets its own copy.
+                state = reuse[0] if reuse is not None else checkpoints.restore(saved)[0]
+                reuse = None
+                actor.state = state
+                transition = callback(message)
+                if not isinstance(transition, Transition):
+                    raise TypeError("actor callbacks must return a Transition")
+                next_saved = checkpoints.encode(transition.state, timers)
+                frame = _prepare(actor, transition, checkpoint, next_saved)
+            except Closed:
+                raise
+            except Exception:
+                log.exception("%s failed on %s", actor.source_id, description)
+                continue
+            finally:
+                del snapshot, change, message
 
             if self._commit(actor, request_id, frame, halt):
                 # The next callback starts from the last published checkpoint.

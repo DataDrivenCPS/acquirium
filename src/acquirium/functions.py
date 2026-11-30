@@ -37,13 +37,14 @@ This module is part of the worker's runtime identity (see
 ``function_runtime.runtime_manifest``): changing it requires reinstalling apps with ``acquirium reload``.
 """
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 import json
 from numbers import Real
 
 import polars as pl
 
-_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+from acquirium.internals.timestamps import datetime_from_ns
+
 _TIME = pl.Datetime("us", "UTC")
 SCHEMA = {
     "time": _TIME,
@@ -91,8 +92,7 @@ def _datetime(ns, *, boundary=False):
     # microsecond-aligned readings, both select exactly the same samples.
     if not boundary and ns % 1000:
         raise ValueError("app timestamps must have microsecond precision")
-    us = -(-ns // 1000) if boundary else ns // 1000
-    return _EPOCH + timedelta(microseconds=us)
+    return datetime_from_ns(ns, round_up=boundary)
 
 
 def _readings(frame, inputs):

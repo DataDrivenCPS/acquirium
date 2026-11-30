@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 
+from acquirium.Storage.ledger import sql_timestamp
 from acquirium.Storage.metadata_outbox import execute
 from acquirium.Storage.migrations import Migration, migrate
 from acquirium.internals.models import LogEntry, TimeIntervalModel
@@ -18,13 +19,6 @@ def _create_logbook(conn):
             PRIMARY KEY (property_uri, timestamp)
         )
     """)
-
-
-def _utc_naive(value: datetime) -> datetime:
-    """Convert to the database's naive UTC representation."""
-    if value.tzinfo is not None:
-        return value.astimezone(timezone.utc).replace(tzinfo=None)
-    return value
 
 
 def _utc(value: datetime | None) -> datetime | None:
@@ -58,9 +52,9 @@ class Logbook:
             """,
                 [
                     log.property_uri,
-                    _utc_naive(log.timestamp),
-                    _utc_naive(start) if start is not None else None,
-                    _utc_naive(end) if end is not None else None,
+                    sql_timestamp(log.timestamp),
+                    sql_timestamp(start) if start is not None else None,
+                    sql_timestamp(end) if end is not None else None,
                     log.message,
                 ],
             )
@@ -81,10 +75,10 @@ class Logbook:
         if log_time_interval is not None:
             if log_time_interval.start is not None:
                 clauses.append("timestamp >= ?")
-                params.append(_utc_naive(log_time_interval.start))
+                params.append(sql_timestamp(log_time_interval.start))
             if log_time_interval.end is not None:
                 clauses.append("timestamp <= ?")
-                params.append(_utc_naive(log_time_interval.end))
+                params.append(sql_timestamp(log_time_interval.end))
         if obs_time_interval is not None:
             start, end = obs_time_interval.start, obs_time_interval.end
             if start is not None and end is not None:
@@ -93,13 +87,13 @@ class Logbook:
                 clauses.append(
                     "observed_start < ? AND (observed_end IS NULL OR observed_end > ?)"
                 )
-                params.extend((_utc_naive(end), _utc_naive(start)))
+                params.extend((sql_timestamp(end), sql_timestamp(start)))
             elif start is not None:
                 clauses.append("observed_end > ?")
-                params.append(_utc_naive(start))
+                params.append(sql_timestamp(start))
             elif end is not None:
                 clauses.append("observed_start < ?")
-                params.append(_utc_naive(end))
+                params.append(sql_timestamp(end))
         where = " AND ".join(clauses)
         with self.ledger._own_conn() as conn:
             rows = execute(

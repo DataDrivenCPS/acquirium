@@ -27,15 +27,11 @@ def test_arrow_batches_pin_the_epoch_before_iteration_until_close(tmp_path, monk
         _build_stream_triples(graph, dict(source_id=source, stream_name=name, value_kind="numeric"),
                               {}, {}, lambda *_: True)
         manager.insert_graph(graph.serialize(format="nt"), format="nt", source_id=source)
-        original = manager.core.wait(manager.insert_timeseries(
-            source_id=source, stream_name=name, rows=[(1_000, 1), (2_000, 2)],
-        ).receipt).epoch
+        original = manager.core.wait(manager.insert_timeseries_batch(source, {name: [(1_000, 1), (2_000, 2)]}).receipt).epoch
 
         # Leave the response unstarted while another write supersedes the old epoch.
         with closing(manager.timeseries_batch(ref, epoch=original, batch_size=1)) as batches:
-            latest = manager.core.wait(manager.insert_timeseries(
-                source_id=source, stream_name=name, rows=[(1_000, 3)],
-            ).receipt).epoch
+            latest = manager.core.wait(manager.insert_timeseries_batch(source, {name: [(1_000, 3)]}).receipt).epoch
             deadline = time.monotonic() + 5
             while manager.core.engine.status()["retention"] < original:
                 assert time.monotonic() < deadline
@@ -45,9 +41,7 @@ def test_arrow_batches_pin_the_epoch_before_iteration_until_close(tmp_path, monk
 
         # Closing an unfinished response releases the retention lease. The
         # engine prunes as epochs publish, so the next write frees that history.
-        manager.core.wait(manager.insert_timeseries(
-            source_id=source, stream_name=name, rows=[(2_000, 4)],
-        ).receipt)
+        manager.core.wait(manager.insert_timeseries_batch(source, {name: [(2_000, 4)]}).receipt)
         deadline = time.monotonic() + 5
         while manager.core.engine.status()["retention"] < latest:
             assert time.monotonic() < deadline
@@ -76,13 +70,12 @@ def test_historical_reads_keep_the_catalog_that_published_their_samples(tmp_path
         empty_epoch = manager.core.engine.snapshot().epoch
         manager.recover_apps()
         register(manager, "first")
-        before = manager.core.wait(manager.insert_timeseries(
-            source_id=source, stream_name="first", rows=[(1000, 6)],
-        ).receipt).epoch
-        later = dict(source_id=source, stream_name="first", rows=[(2000, 7)], request_id="later")
-        receipt = manager.insert_timeseries(**later).receipt
+        before = manager.core.wait(manager.insert_timeseries_batch(source, {"first": [(1000, 6)]}).receipt).epoch
+        receipt = manager.insert_timeseries_batch(source, {"first": [(2000, 7)]}, request_id="later").receipt
         after = manager.core.wait(receipt).epoch
-        assert manager.insert_timeseries(**later).receipt.sequence == receipt.sequence
+        # The same request ID returns the first receipt.
+        again = manager.insert_timeseries_batch(source, {"first": [(2000, 7)]}, request_id="later").receipt
+        assert again.sequence == receipt.sequence
         assert values(manager, before) == [6.0]
         assert values(manager, after) == [6.0, 7.0]
         selection = manager.sparql_snapshot(f"SELECT ?stream WHERE {{ BIND(<{reference}> AS ?stream) }}",

@@ -331,8 +331,7 @@ def test_python_reinstall_uses_the_declared_source_bytes(system, tmp_path):
         return App(base.name, base.inputs, base.outputs, captured(path, "Calculate"), scope="urn:tank")
 
     def write(value, request_id):
-        receipt = manager.insert_timeseries(source_id="content-hash", stream_name="temperature",
-            rows=[(1000, value)], request_id=request_id).receipt
+        receipt = manager.insert_timeseries_batch("content-hash", {"temperature": [(1000, value)]}, request_id=request_id).receipt
         return manager.core.wait(receipt)
 
     def version():
@@ -409,9 +408,7 @@ def test_python_apps_isolate_captured_helpers_and_can_reinstall_stale_runtime(tm
         return App(name, {"raw": stream_input(ref)}, {"out": Output()}, captured(calculations[name], "Measure"))
 
     def write(manager, when, reading):
-        receipt = manager.insert_timeseries(
-            source_id=source, stream_name="reading", rows=[(when, reading)],
-        ).receipt
+        receipt = manager.insert_timeseries_batch(source, {"reading": [(when, reading)]}).receipt
         return manager.core.wait(receipt)
 
     def output(snapshot, name, when):
@@ -508,7 +505,7 @@ def test_activation_failure_and_later_writes_can_be_retried_across_restart(tmp_p
             flag.touch()
             failed, = deploy(manager, declaration)
             assert failed["status"] == "failed" and "sensor offline" in failed["error"]
-            assert any(row["annotations"]["app"] == declaration.to_dict() for row in manager.core.plan_at()["templates"])
+            assert any(row["annotations"]["app"] == declaration.to_dict() for row in manager.core.engine.snapshot().plan()["templates"])
             accepted = manager.core.engine.status()["accepted"]
             manager.apps.refresh()
             assert manager.core.engine.status()["accepted"] == accepted
@@ -674,9 +671,7 @@ def test_outputs_chain_by_port_pair_by_scope_and_guard_dependencies(system):
     same, combined = deploy(manager, downstream("ports-same"), combined)
     assert active(same)[0]["inputs"]["mean"]["status"] == "bound" and not same["warnings"]
     snapshot = manager.core.wait(
-        manager.insert_timeseries(
-            source_id="ports", stream_name="temperature", rows=[(5000, 7)], request_id="one"
-        ).receipt
+        manager.insert_timeseries_batch("ports", {"temperature": [(5000, 7)]}, request_id="one").receipt
     )
     # The scoped reader keeps the upstream scope; the unscoped one is keyed by its name.
     assert value(snapshot, output_reference("ports-same", "urn:tank", "mean"), 5000) == 7
@@ -731,9 +726,7 @@ def test_explicit_output_chain_compiles_when_its_first_source_appears(source_gra
 def test_parameters_are_constants_with_per_scope_overrides(system, tmp_path):
     manager, _, _ = system
     ref = register(system, "parameters")
-    manager.core.wait(manager.insert_timeseries(
-        source_id="parameters", stream_name="temperature", rows=[(5000, 12)], request_id="parameters",
-    ).receipt)
+    manager.core.wait(manager.insert_timeseries_batch("parameters", {"temperature": [(5000, 12)]}, request_id="parameters").receipt)
     module = tmp_path / "scaled.py"
     module.write_text(
         "class Scaled:\n"
@@ -775,10 +768,7 @@ def test_context_names_the_scope(system, tmp_path, scope, sequential):
     manager, _, _ = system
     source = f"scope-context-{'scoped' if scope else 'unscoped'}-{int(sequential)}"
     ref = register(system, source)
-    manager.core.wait(manager.insert_timeseries(
-        source_id=source, stream_name="temperature", rows=[(1000, 20), (2000, 22)],
-        request_id=source,
-    ).receipt)
+    manager.core.wait(manager.insert_timeseries_batch(source, {"temperature": [(1000, 20), (2000, 22)]}, request_id=source).receipt)
     module = tmp_path / "identity.py"
     module.write_text(
         "class Identify:\n"
@@ -807,10 +797,7 @@ def test_a_chain_repairs_corrections_and_deletions(system, tmp_path):
     manager, _, client = system
     source = "repairs"
     ref = register(system, source)
-    manager.core.wait(manager.insert_timeseries(
-        source_id=source, stream_name="temperature", rows=[(1000, 10), (2000, 20)],
-        request_id="initial",
-    ).receipt)
+    manager.core.wait(manager.insert_timeseries_batch(source, {"temperature": [(1000, 10), (2000, 20)]}, request_id="initial").receipt)
     module = tmp_path / "calculations.py"
     module.write_text(
         "class Total:\n"
@@ -832,8 +819,7 @@ def test_a_chain_repairs_corrections_and_deletions(system, tmp_path):
         snapshot = manager.core.engine.snapshot()
         assert [value(snapshot, out, t) for t in (1000, 2000)] == [20, 40]
         # A correction at one time repairs only that time downstream.
-        receipt = manager.insert_timeseries(source_id=source, stream_name="temperature",
-            rows=[(1000, 5)], request_id="corrected").receipt
+        receipt = manager.insert_timeseries_batch(source, {"temperature": [(1000, 5)]}, request_id="corrected").receipt
         snapshot = manager.core.wait(receipt)
         assert [value(snapshot, out, t) for t in (1000, 2000)] == [10, 40]
         # Clearing the source retracts the whole chain.
@@ -858,9 +844,7 @@ def test_a_flow_totalizer_repairs_every_later_volume(system):
     deploy(manager, App(name, {"flow": stream_input(ref)}, {"volume": Output(), "rate": Output()}, function))
 
     def insert(rows, request_id):
-        manager.core.wait(manager.insert_timeseries(
-            source_id="flow-totalizer", stream_name="temperature", rows=rows, request_id=request_id,
-        ).receipt)
+        manager.core.wait(manager.insert_timeseries_batch("flow-totalizer", {"temperature": rows}, request_id=request_id).receipt)
 
     def volumes(*hours):
         snapshot = manager.core.engine.snapshot()
@@ -880,12 +864,7 @@ def test_preview_reports_the_work_of_an_install_without_making_it(system):
     manager, http, client = system
     ref = register(system, "dry-run")
     manager.core.wait(
-        manager.insert_timeseries(
-            source_id="dry-run",
-            stream_name="temperature",
-            rows=[(8000, 12), (9000, 14)],
-            request_id="dry-run",
-        ).receipt
+        manager.insert_timeseries_batch("dry-run", {"temperature": [(8000, 12), (9000, 14)]}, request_id="dry-run").receipt
     )
     declaration = mean("dry-run-mean", ref)
 
@@ -937,9 +916,7 @@ def test_engine_snapshot_waits_for_the_plan_to_catch_up_with_the_graph(system):
     )
     manager.insert_graph(f"<{ref}> <urn:catch-up> <urn:room:A> .", source_id="catch-up-groups")
     deploy(manager, declaration)
-    manager.core.wait(manager.insert_timeseries(
-        source_id="catch-up", stream_name="temperature", rows=[(4000, 7)], request_id="one",
-    ).receipt)
+    manager.core.wait(manager.insert_timeseries_batch("catch-up", {"temperature": [(4000, 7)]}, request_id="one").receipt)
     moved = output_reference(declaration.name, "urn:room:B", "mean")
     # The graph moves the stream, as any graph write does before the apps
     # that read it install a plan; nothing has refreshed them yet.
@@ -972,7 +949,7 @@ def test_startup_refuses_an_engine_plan_without_acquirium_annotations(tmp_path):
         apps = Apps(core, graph=None, directory=tmp_path, catalog=Mock())
         with pytest.raises(ValueError, match="no Acquirium declaration"):
             apps.recover()
-        assert len(core.plan_at()["templates"]) == 1
+        assert len(core.engine.snapshot().plan()["templates"]) == 1
     finally:
         core.close()
 

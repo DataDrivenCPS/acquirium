@@ -12,7 +12,7 @@ import logging
 from threading import Lock, RLock
 import pyoxigraph as ox
 from time import perf_counter
-from rdflib import Graph, Literal, RDF, URIRef
+from rdflib import Graph, RDF, URIRef
 from rdflib.namespace import NamespaceManager
 from acquirium.Storage.graph_store import OxigraphGraphStore
 
@@ -677,8 +677,8 @@ class Manager:
 
     def resolve_storage_keys(self, uris, *, view="canonical", epoch=None):
         """Resolve points and stream references against one published catalog."""
-        with self.core.pinned_snapshot(epoch) as snapshot:
-            return self._resolve_at(uris, view, self._catalogs.at(snapshot))
+        snapshot = self.core.engine.pinned_snapshot(epoch)
+        return self._resolve_at(uris, view, self._catalogs.at(snapshot))
 
     @staticmethod
     def _resolve_at(uris, view, catalog):
@@ -707,18 +707,18 @@ class Manager:
             if epoch is not None and epoch < self.core.epochs_of([after])[0]:
                 raise ValueError("epoch precedes the after receipt")
         def pinned_batches():
-            with self.core.pinned_snapshot(epoch) as snapshot:
-                catalog = self._catalogs.at(snapshot)
-                stream = self._resolve_at([uri], view, catalog)[uri]
-                mode = normalize_value_mode(value_mode)
-                if mode == "default":
-                    mode = normalize_value_kind(catalog["kinds"].get(stream, "numeric"))
-                batches = self.core.batches(stream, start=start, end=end, limit=limit, order=order,
-                                            batch_size=batch_size, snapshot=snapshot, mode=mode)
-                # Resolve and validate before HTTP sends its headers. The
-                # pin then belongs to the iterator until exhaustion or close.
-                yield
-                yield from batches
+            snapshot = self.core.engine.pinned_snapshot(epoch)
+            catalog = self._catalogs.at(snapshot)
+            stream = self._resolve_at([uri], view, catalog)[uri]
+            mode = normalize_value_mode(value_mode)
+            if mode == "default":
+                mode = normalize_value_kind(catalog["kinds"].get(stream, "numeric"))
+            batches = self.core.batches(stream, start=start, end=end, limit=limit, order=order,
+                                        batch_size=batch_size, snapshot=snapshot, mode=mode)
+            # Resolve and validate before HTTP sends its headers. The
+            # pin then belongs to the iterator until exhaustion or close.
+            yield
+            yield from batches
 
         batches = pinned_batches()
         next(batches)
@@ -729,8 +729,8 @@ class Manager:
         if epoch is None:
             snapshot, _ = self.engine_snapshot()
             epoch = snapshot.epoch
-        with self.core.pinned_snapshot(epoch) as snapshot:
-            return self._catalog_stream_views(uris, snapshot, self._catalogs.at(snapshot))
+        snapshot = self.core.engine.pinned_snapshot(epoch)
+        return self._catalog_stream_views(uris, snapshot, self._catalogs.at(snapshot))
 
     @staticmethod
     def _catalog_stream_views(uris, snapshot, catalog):
@@ -749,7 +749,8 @@ class Manager:
         self.experiments.publish_queued_metadata()
         if not self.apps.catch_up():
             return {"plan_current": False}
-        with self.graph_store.current_query_view() as revision, self.core.pinned_snapshot() as snapshot:
+        with self.graph_store.current_query_view() as revision:
+            snapshot = self.core.engine.pinned_snapshot()
             if not self.apps.reflects_revision(revision):
                 return {"plan_current": False}
             catalog = self._catalogs.at(snapshot)
@@ -777,18 +778,15 @@ class Manager:
 
     def timeseries_info_batch(self, uris, *, view="canonical", epoch=None):
         """Resolve and count streams at the requested epoch or the latest snapshot."""
-        with self.core.pinned_snapshot(epoch) as snapshot:
-            keys = self._resolve_at(uris, view, self._catalogs.at(snapshot))
-            info = self.core.info(set(keys.values()), snapshot=snapshot)
-            return {uri: info[key] for uri, key in keys.items()}
+        snapshot = self.core.engine.pinned_snapshot(epoch)
+        keys = self._resolve_at(uris, view, self._catalogs.at(snapshot))
+        info = self.core.info(set(keys.values()), snapshot=snapshot)
+        return {uri: info[key] for uri, key in keys.items()}
 
     def timeseries_exists_batch(self, uris: list[str], *, view="canonical", epoch=None) -> list[str]:
         """The stream or point URIs among ``uris`` that have any row."""
         info = self.timeseries_info_batch(uris, view=view, epoch=epoch)
         return sorted(uri for uri, stats in info.items() if stats["row_count"])
-
-    def insert_timeseries(self, *, source_id, stream_name, rows, request_id=None) -> IngestResult:
-        return self.insert_timeseries_batch(source_id, {stream_name: rows}, request_id=request_id)
 
     def insert_timeseries_batch(self, source_id, streams, *, request_id=None, replace=()) -> IngestResult:
         """Upsert ``{stream_name: rows}`` in one request; each stream named in

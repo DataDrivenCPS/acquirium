@@ -148,7 +148,7 @@ def server(tmp_path_factory):
             dict(source_id="apps-api", stream_name="t2", property_uri=f"{T}p2", unit=NTU, quantity_kind=TURBIDITY),
         ])
         for name, rows in (("t1", [(0, 1.0), (MINUTE, 3.0)]), ("t2", [(0, 5.0), (MINUTE, 7.0)])):
-            manager.core.wait(manager.insert_timeseries(source_id="apps-api", stream_name=name, rows=rows).receipt)
+            manager.core.wait(manager.insert_timeseries_batch("apps-api", {name: rows}).receipt)
         try:
             yield manager, client, module
         finally:
@@ -326,7 +326,7 @@ def test_canonical_units_convert_before_the_calculation(system):
     client.register_streams([dict(source_id="apps-api", stream_name="temp", property_uri=f"{T}temp",
                                   unit=DEG_C, quantity_kind=TEMPERATURE)])
     client.insert_graph(f"<{T}heater> a <{T}Heater> ; <{S223}hasProperty> <{T}temp> .", source_id="apps-api-heater")
-    manager.core.wait(manager.insert_timeseries(source_id="apps-api", stream_name="temp", rows=[(0, 100.0)]).receipt)
+    manager.core.wait(manager.insert_timeseries_batch("apps-api", {"temp": [(0, 100.0)]}).receipt)
     temperature = client.query().entity(f"{T}Heater", alias="heater").measurement(alias="temperature")
     install(manager, module.PlusOne(name="fahrenheit", measurement=temperature, unit=DEG_F))
     ref = str(compute_stream_uri("apps-api", "temp"))

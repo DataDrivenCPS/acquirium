@@ -32,6 +32,7 @@ from escapement import Capacity, Refused
 from acquirium.internals.atomic_file import is_sha256
 from acquirium.internals.models import compute_stream_uri
 from acquirium.Storage.graph_registry import EXPERIMENT_SOURCE_PREFIX
+from acquirium.Storage.ledger import sql_timestamp
 from acquirium.Storage.migrations import EXPERIMENT_MIGRATIONS, migrate
 from acquirium.Storage.metadata_outbox import enqueue, execute
 from acquirium.ExperimentSamples import sample_frame
@@ -60,9 +61,6 @@ logger = logging.getLogger("acquirium.experiments")
 # The former answers when Acquirium learned something; the latter answers when
 # the outside-world event happened.
 def _now() -> datetime: return datetime.now(UTC)
-def _database_timestamp(value: datetime | str) -> datetime:
-    """Store UTC wall time consistently in SQL TIMESTAMP columns."""
-    return timestamp(value).replace(tzinfo=None)
 def _json(value: Any) -> str:
     try: return json.dumps(value, sort_keys=True, default=str, allow_nan=False)
     except (TypeError, ValueError) as error: raise ValueError("experiment values must be JSON serializable, without NaN or infinity") from error
@@ -236,7 +234,7 @@ class ExperimentStore:
             # than once. The name therefore identifies a reusable declaration.
             row = self._execute(conn, "SELECT template_id, created_at FROM experiment_templates WHERE name=?", [name]).fetchone()
             if row: return {"template_id": row[0], "name": name, "created_at": row[1]}
-            self._execute(conn, "INSERT INTO experiment_templates VALUES (?, ?, ?)", [item["template_id"], item["name"], _database_timestamp(item["created_at"])])
+            self._execute(conn, "INSERT INTO experiment_templates VALUES (?, ?, ?)", [item["template_id"], item["name"], sql_timestamp(item["created_at"])])
             self._queue_metadata(conn, update)
         return item
     def declare(self, template_id: str, label: str, role: str, kind: str, metadata: dict[str, Any]) -> dict[str, Any]:
@@ -255,7 +253,7 @@ class ExperimentStore:
                     # Prepare again so it is compared rather than reinserted.
                     continue
                 for item, update in pending:
-                    self._execute(conn, "INSERT INTO experiment_variables VALUES (?, ?, ?, ?, ?, ?)", [item["variable_id"], template_id, item["label"], item["role"], item["kind"], _database_timestamp(item["created_at"])])
+                    self._execute(conn, "INSERT INTO experiment_variables VALUES (?, ?, ?, ?, ?, ?)", [item["variable_id"], template_id, item["label"], item["role"], item["kind"], sql_timestamp(item["created_at"])])
                     self._queue_metadata(conn, update)
             return result
 
@@ -300,7 +298,7 @@ class ExperimentStore:
         with self.store._lock, self.store._write_conn() as conn:
             if self._execute(conn, "SELECT 1 FROM experiment_templates WHERE template_id=?", [template_id]).fetchone() is None:
                 raise KeyError(template_id)
-            self._execute(conn, "INSERT INTO experiment_runs (run_id,template_id,status,started_at) VALUES (?,?,?,?)", [run["run_id"], template_id, "running", _database_timestamp(run["started_at"])])
+            self._execute(conn, "INSERT INTO experiment_runs (run_id,template_id,status,started_at) VALUES (?,?,?,?)", [run["run_id"], template_id, "running", sql_timestamp(run["started_at"])])
             self._queue_metadata(conn, update)
         return run
     def observe(self, run_id: str, variable_id: str, *, value: Any = None, occurred_at: datetime | None = None, artifact_digest: str | None = None, stream_uri: str | None = None, interval: tuple[datetime,datetime] | None = None, key: tuple | list | None = None) -> dict[str, Any]:
@@ -544,7 +542,7 @@ class ExperimentStore:
             for offset, item in enumerate(batch.observations):
                 if item.attachment is not None:
                     self._store_artifact(conn, item.artifact_digest, *item.attachment, recorded)
-                self._execute(conn, "INSERT INTO experiment_observations (run_id, variable_id, sequence, recorded_at, occurred_at, value_json, artifact_digest, stream_uri, range_start, range_end, key_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [run_id, item.variable_id, sequence + offset, _database_timestamp(recorded), _database_timestamp(item.occurred_at) if item.occurred_at else None, _json(item.value) if item.value is not None else None, item.artifact_digest, item.stream_uri, _database_timestamp(item.interval[0]) if item.interval else None, _database_timestamp(item.interval[1]) if item.interval else None, _json(item.key) if item.key is not None else None])
+                self._execute(conn, "INSERT INTO experiment_observations (run_id, variable_id, sequence, recorded_at, occurred_at, value_json, artifact_digest, stream_uri, range_start, range_end, key_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [run_id, item.variable_id, sequence + offset, sql_timestamp(recorded), sql_timestamp(item.occurred_at) if item.occurred_at else None, _json(item.value) if item.value is not None else None, item.artifact_digest, item.stream_uri, sql_timestamp(item.interval[0]) if item.interval else None, sql_timestamp(item.interval[1]) if item.interval else None, _json(item.key) if item.key is not None else None])
                 if item.accepted is not None:
                     self._execute(conn, "INSERT INTO experiment_observation_accepted VALUES (?, ?, ?)", [run_id, sequence + offset, item.accepted])
                 receipt = {"sequence": sequence + offset, "recorded_at": recorded}
@@ -597,7 +595,7 @@ class ExperimentStore:
         # Identical bytes are stored once, under the first name they arrived with.
         if self._execute(conn, "SELECT 1 FROM experiment_artifacts WHERE digest=?", [digest]).fetchone():
             return
-        self._execute(conn, "INSERT INTO experiment_artifacts VALUES (?, ?, ?, ?, ?)", [digest, artifact["filename"], artifact.get("media_type"), len(data), _database_timestamp(recorded)])
+        self._execute(conn, "INSERT INTO experiment_artifacts VALUES (?, ?, ?, ?, ?)", [digest, artifact["filename"], artifact.get("media_type"), len(data), sql_timestamp(recorded)])
         for seq, start in enumerate(range(0, len(data), ARTIFACT_CHUNK_BYTES)):
             self._execute(conn, "INSERT INTO experiment_artifact_chunks VALUES (?, ?, ?)", [digest, seq, data[start:start + ARTIFACT_CHUNK_BYTES]])
 
@@ -616,7 +614,7 @@ class ExperimentStore:
         update = self.metadata_graph.fields_update(run_uri(run_id), {"status": status, "finished_at": finished})
         with self.store._lock, self.store._write_conn() as conn:
             self._active(conn, run_id)
-            self._execute(conn, "UPDATE experiment_runs SET status=?, finished_at=?, error_json=? WHERE run_id=?", [status, _database_timestamp(finished), _json(error) if error else None, run_id])
+            self._execute(conn, "UPDATE experiment_runs SET status=?, finished_at=?, error_json=? WHERE run_id=?", [status, sql_timestamp(finished), _json(error) if error else None, run_id])
             self._queue_metadata(conn, update)
         return {"run_id": run_id, "status": status, "finished_at": finished}
     def attach_file(self, run_id: str, variable_id: str, filename: str, media_type: str | None, data: bytes) -> dict[str, Any]:
@@ -662,9 +660,9 @@ class ExperimentStore:
                 INSERT INTO experiment_observations
                 (run_id, variable_id, sequence, recorded_at, value_json, stream_uri, range_start, range_end)
                 VALUES (?, NULL, ?, ?, ?, ?, ?, ?)
-                """, [run_id, sequence, _database_timestamp(recorded), None, stream_uri,
-                      _database_timestamp(start_at),
-                      _database_timestamp(end_at) if end_at is not None else None])
+                """, [run_id, sequence, sql_timestamp(recorded), None, stream_uri,
+                      sql_timestamp(start_at),
+                      sql_timestamp(end_at) if end_at is not None else None])
             item = {"annotation_id": f"{run_id}:{sequence}", "run_id": run_id,
                     "template_id": row[0], "stream_uri": stream_uri, "range_start": start_at,
                     "range_end": end_at, "metadata": metadata, "created_at": recorded}
@@ -690,7 +688,7 @@ class ExperimentStore:
                 raise ValueError("stream annotation is already closed")
             if end_at < timestamp(row[0]):
                 raise ValueError("annotation end must be at or after start")
-            self._execute(conn, "UPDATE experiment_observations SET range_end=? WHERE run_id=? AND sequence=?", [_database_timestamp(end_at), run_id, int(sequence_text)])
+            self._execute(conn, "UPDATE experiment_observations SET range_end=? WHERE run_id=? AND sequence=?", [sql_timestamp(end_at), run_id, int(sequence_text)])
             self._queue_metadata(conn, update)
         return {"annotation_id": annotation_id, "range_end": end_at}
 
@@ -706,10 +704,10 @@ class ExperimentStore:
                 clauses.append(clause); parameters.append(value)
         if start is not None:
             clauses.append("(o.range_end IS NULL OR o.range_end>=?)")
-            parameters.append(_database_timestamp(start))
+            parameters.append(sql_timestamp(start))
         if end is not None:
             clauses.append("o.range_start<=?")
-            parameters.append(_database_timestamp(end))
+            parameters.append(sql_timestamp(end))
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self.store._own_conn() as conn:
             rows = self._execute(conn, f"""
@@ -810,7 +808,7 @@ class ExperimentStore:
         ):
             if value is not None:
                 clauses.append(condition)
-                parameters.append(_database_timestamp(value) if "started_at" in condition else value)
+                parameters.append(sql_timestamp(value) if "started_at" in condition else value)
         with self.store._own_conn() as conn:
             rows = self._execute(
                 conn,
@@ -883,7 +881,7 @@ class ExperimentStore:
         ):
             if value is not None:
                 clauses.append(condition)
-                parameters.append(_database_timestamp(value) if "started_at" in condition else value)
+                parameters.append(sql_timestamp(value) if "started_at" in condition else value)
         with self.store._own_conn() as conn:
             rows = self._execute(
                 conn,

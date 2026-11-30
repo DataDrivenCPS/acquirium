@@ -16,7 +16,6 @@ from collections.abc import Callable, Collection, Iterable, Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
 from itertools import islice
 from threading import Lock, local
 from time import monotonic, sleep
@@ -29,6 +28,7 @@ from urllib3.exceptions import HTTPError as TransportError
 from acquirium.Client.client import AcquiriumClient
 from acquirium.Storage.graph_registry import DERIVED_SOURCE_PREFIX, EXPERIMENT_SOURCE_PREFIX
 from acquirium.internals.models import MAX_REQUEST_ROWS, compute_stream_uri
+from acquirium.internals.timestamps import datetime_from_ns
 
 
 _STREAMS = """
@@ -51,7 +51,6 @@ ORDER BY ?uri
 """
 _VALUE_MODES = ("numeric", "text")
 _MAX_WINDOWS = 8
-_UTC_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 # Answers from a proxy or from a server that is restarting or full. The
 # client already resends 503s for writes; reads and checks surface them here.
 _TRANSIENT_STATUS = frozenset({502, 503, 504})
@@ -169,10 +168,8 @@ class _Window:
         start = self.start // 1_000
         end = self.end // 1_000 + 1
         return {
-            "start": (_UTC_EPOCH + timedelta(microseconds=start)).isoformat()
-            if start * 1_000 >= -(2**63) else None,
-            "end": (_UTC_EPOCH + timedelta(microseconds=end)).isoformat()
-            if end * 1_000 < 2**63 else None,
+            "start": datetime_from_ns(self.start).isoformat() if start * 1_000 >= -(2**63) else None,
+            "end": datetime_from_ns(self.end + 1_000).isoformat() if end * 1_000 < 2**63 else None,
         }
 
 

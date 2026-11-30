@@ -202,9 +202,8 @@ def test_timer_queries_keep_the_initial_graph_bindings_metadata_and_readings(tmp
 
     def write(manager, probe, request_id, value):
         """Publish a reading in the test window and a sentinel at its excluded end."""
-        manager.core.wait(manager.insert_timeseries(
-            source_id="probes", stream_name=probe, request_id=request_id,
-            rows=[(1000, value), (2000, 99)],
+        manager.core.wait(manager.insert_timeseries_batch(
+            "probes", {probe: [(1000, value), (2000, 99)]}, request_id=request_id,
         ).receipt)
 
     def assign(manager, moving_tank, calibration_version):
@@ -325,9 +324,7 @@ def test_actor_handles_relevant_graph_changes_before_using_new_bindings(tmp_path
             for probe in ("first", "second")
         ])
         for probe, value in (("first", 10), ("second", 20)):
-            manager.core.wait(manager.insert_timeseries(
-                source_id="probes", stream_name=probe, rows=[(1000, value)], request_id=probe,
-            ).receipt)
+            manager.core.wait(manager.insert_timeseries_batch("probes", {probe: [(1000, value)]}, request_id=probe).receipt)
 
         def assign(probe, version):
             """Assign the tank's probe and return the updated graph revision."""

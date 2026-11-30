@@ -9,7 +9,7 @@ import pandas as pd
 import polars as pl
 import pyarrow as pa
 import pytest
-from escapement import Closed, Refused
+from escapement import Closed, NotFound, Refused
 
 from acquirium.core import Core, SCHEMA, time_ns, times_ns
 from tests.epoch_helpers import plan, readings, value
@@ -60,10 +60,10 @@ def test_epoch_arrow_transport_preserves_selected_limits_and_pinned_reads(epoch_
     assert table.schema == SCHEMA
     assert table["ts"].cast(pa.int64()).to_pylist() == [3003, 1001]
     assert table["value"].to_pylist() == [3, 1]
-    historical = pa.Table.from_batches(list(core.batches("urn:sensor", epoch=old.epoch)))
+    historical = pa.Table.from_batches(list(core.batches("urn:sensor", snapshot=core.engine.snapshot(old.epoch))))
     assert historical["value"].to_pylist() == [1, 3]
-    assert next(core.batches("urn:sensor", mode="text", epoch=old.epoch))["value"].to_pylist() == ["Bad"]
-    assert next(core.batches("urn:sensor", epoch=latest.epoch))["value"].to_pylist() == [99]
+    assert next(core.batches("urn:sensor", mode="text", snapshot=core.engine.snapshot(old.epoch)))["value"].to_pylist() == ["Bad"]
+    assert next(core.batches("urn:sensor", snapshot=core.engine.snapshot(latest.epoch)))["value"].to_pylist() == [99]
     # Metadata counts both value kinds at the same historical epoch.
     assert core.info(["urn:none", "urn:sensor"], snapshot=old) == {
         "urn:none": {"row_count": 0, "earliest": None, "latest": None},
@@ -74,8 +74,8 @@ def test_epoch_arrow_transport_preserves_selected_limits_and_pinned_reads(epoch_
         },
     }
     assert next(core.batches("urn:none")).num_rows == 0
-    with pytest.raises(ValueError, match="not published"):
-        core.batches("urn:sensor", epoch=latest.epoch + 1)
+    with pytest.raises(NotFound):
+        core.engine.snapshot(latest.epoch + 1)
 
 
 def test_epoch_arrow_transport_repairs_and_follows_versions(epoch_core, tmp_path):
@@ -127,7 +127,7 @@ def test_restart_preserves_retry_identity_and_enforces_retention(tmp_path):
         with pytest.raises(Refused):
             core.ingest("gateway", "one", frame([1001], [21]))
         with pytest.raises(Refused, match="retention"):
-            core.batches("urn:sensor", epoch=before)
+            core.engine.snapshot(before)
         with pytest.raises(Refused, match="retention"):
             core.engine.snapshot().versions(after=before)
 
@@ -144,7 +144,7 @@ def test_configured_retention_advances_and_drops_expired_history(tmp_path):
             time.sleep(0.02)
         assert value(core.engine.snapshot(), "urn:sensor", 1001) == 2
         with pytest.raises(Refused, match="retention"):
-            core.batches("urn:sensor", epoch=first)
+            core.engine.snapshot(first)
         with pytest.raises(Refused, match="ordinals"):
             core.changes(epoch=latest)
         assert core.changes(epoch=latest, ordinal=2**64 - 1)["changes"] == []

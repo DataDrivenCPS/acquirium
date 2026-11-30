@@ -186,8 +186,7 @@ def system(runtime, request):
 def put(system, rows, request="data"):
     """Write turbidity readings and return the published snapshot."""
     manager, _, _, _, source, _, _ = system
-    return manager.core.wait(manager.insert_timeseries(
-        source_id=source, stream_name="ntu", rows=rows, request_id=request).receipt)
+    return manager.core.wait(manager.insert_timeseries_batch(source, {"ntu": rows}, request_id=request).receipt)
 
 
 def values(client, ref, **kwargs):
@@ -349,8 +348,7 @@ def test_replacements_inherit_metadata_and_may_change_to_a_compatible_unit(syste
     client.register_streams([dict(source_id=source, stream_name="temperature", property_uri=point,
                                   unit=DEG_F, quantity_kind="http://qudt.org/vocab/quantitykind/Temperature")])
     ref = str(compute_stream_uri(source, "temperature"))
-    manager.core.wait(manager.insert_timeseries(source_id=source, stream_name="temperature",
-                                               rows=[(0, 68.), (1_000, 212.)], request_id="temperature").receipt)
+    manager.core.wait(manager.insert_timeseries_batch(source, {"temperature": [(0, 68.), (1_000, 212.)]}, request_id="temperature").receipt)
     before = client.query().measurement(alias="t", uri=point).data()
     module = system[3]
     to_celsius = canonical("celsius", ref, captured(module, "Celsius"), unit=DEG_C)
@@ -471,8 +469,7 @@ def test_removed_text_output_keeps_its_historical_read_kind(system, kind, functi
     manager, _, client, module, source, _, _ = system
     client.register_streams([dict(source_id=source, stream_name="state", value_kind="text")])
     ref = str(compute_stream_uri(source, "state"))
-    manager.core.wait(manager.insert_timeseries(source_id=source, stream_name="state",
-                                               rows=[(0, "running")], request_id="state").receipt)
+    manager.core.wait(manager.insert_timeseries_batch(source, {"state": [(0, "running")]}, request_id="state").receipt)
     if kind == "canonical":
         app = canonical("state-clean", ref, captured(module, function))
     else:

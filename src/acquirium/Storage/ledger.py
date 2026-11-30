@@ -14,8 +14,18 @@ from __future__ import annotations
 
 import threading
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+
+def sql_timestamp(value: datetime | str) -> datetime:
+    """``value`` as the naive UTC datetime both ledgers keep in TIMESTAMP
+    columns. A value without a zone is taken as UTC; text is parsed as
+    ``acquirium.to_timestamp`` does."""
+    from acquirium.ExperimentValues import timestamp
+
+    return timestamp(value).replace(tzinfo=None)
 
 # Dropped by ``recreate``, dependents first.
 LEDGER_TABLES = (
