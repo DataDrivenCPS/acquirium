@@ -247,6 +247,10 @@ class ExperimentMetadata:
         )
         self._on_publish = on_publish
         self._generation_checked = False
+        # Whether apps must be reconciled for a delivered update: set by a
+        # delivery, cleared once on_publish succeeds. Starts set, so the first
+        # read after startup reconciles whatever an earlier process delivered.
+        self._reconcile_due = True
 
     def enqueue(self, conn, update):
         enqueue(conn, update)
@@ -283,7 +287,7 @@ class ExperimentMetadata:
         with self.store._own_conn() as conn:
             pending = execute(conn, "SELECT version, update_text FROM experiment_metadata_outbox ORDER BY version").fetchall()
         if not pending:
-            return
+            return False
         graph = self.writer.graph_store
         operations = [json.loads(row[1]) for row in pending]
         target = graph.source_graph_uri("experiments")
@@ -312,15 +316,18 @@ class ExperimentMetadata:
             marks = ",".join("?" for _ in versions)
             execute(conn, f"DELETE FROM experiment_metadata_outbox WHERE version IN ({marks})", versions)
             execute(conn, "UPDATE experiment_metadata_state SET published_version=greatest(published_version, ?)", [max(versions)])
+        return True
 
     def sync(self, *, reconcile=True):
         """Drain committed metadata updates and reconcile apps under the same lock."""
         with self.lock:
-            self._publish_pending()
+            if self._publish_pending():
+                self._reconcile_due = True
             # Retry reconciliation even when an earlier delivery was acknowledged
             # before app compilation failed. No SQL transaction is open here.
             if reconcile and self._on_publish is not None:
                 self._on_publish()
+                self._reconcile_due = False
             return {"ok": True, "unpublished": []}
 
     @contextmanager
@@ -337,7 +344,17 @@ class ExperimentMetadata:
             return read_documents(self.writer.graph_store, subjects)
 
     def publish(self):
-        # General queries drain the same durable queue as experiment reads.
+        """Drain the queue before a general graph read, as experiment reads do.
+
+        With nothing queued and no reconciliation left to retry, the read
+        skips the delivery lock, which an app install can hold for seconds.
+        The check reads the outbox without the lock: an update enqueued
+        after it belongs to a write that had not committed when the read began.
+        """
+        if not self._reconcile_due:
+            with self.store._own_conn() as conn:
+                if execute(conn, "SELECT 1 FROM experiment_metadata_outbox LIMIT 1").fetchone() is None:
+                    return
         try:
             self.sync()
         except Exception:
