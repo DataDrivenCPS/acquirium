@@ -38,9 +38,7 @@ PREFIX qudt: <http://qudt.org/schema/qudt/>
 SELECT DISTINCT ?uri ?source_id ?stream_name ?property_uri ?value_kind ?unit ?quantity_kind
 WHERE {
     ?uri acq:sourceId ?source_id ; acq:refName ?stream_name .
-    OPTIONAL { ?uri acq:valueKind ?declared_kind . }
-    OPTIONAL { ?uri acq:inferredValueKind ?inferred_kind . }
-    BIND(COALESCE(?declared_kind, ?inferred_kind) AS ?value_kind)
+    OPTIONAL { ?uri acq:valueKind ?value_kind . }
     OPTIONAL { ?uri qudt:hasUnit ?ref_unit . }
     OPTIONAL {
         ?property_uri ref:hasExternalReference ?uri .
@@ -643,8 +641,9 @@ def migrate_readings(
             return uri, retry(f"Reading the value kind of {uri}", lambda: _infer_numeric_kind(source_client, uri))
 
         for uri, numeric in run(untyped, probe_kind):
-            if numeric:
-                legacy_streams[uri].value_kind = "numeric"
+            # An unstated kind means numeric here, so a legacy text stream
+            # must say so.
+            legacy_streams[uri].value_kind = "numeric" if numeric else "text"
 
         registrations = []
         changed_streams = 0

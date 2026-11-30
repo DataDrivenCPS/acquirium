@@ -90,7 +90,7 @@ def test_migration_merges_with_live_readings_and_refuses_conflicts(tmp_path, mon
     client = aq.init(data_dir=tmp_path, exact_only=True, timeout=60)
     try:
         def replay_later(value):
-            """Seed a destination row without going through value-kind inference."""
+            """Seed a destination row with a stored number."""
             frame = pl.DataFrame({"stream_name": ["zz-later"], "ts": [at],
                                   "number": [value], "text": [None]}, schema_overrides={"text": pl.String})
             client.client.insert_timeseries_arrow("gateway", frame.to_arrow(), stored=True)
@@ -126,8 +126,8 @@ def test_migration_merges_with_live_readings_and_refuses_conflicts(tmp_path, mon
         client.insert_timeseries("live", "other", [(at, 100.0)])
         wave = client.stream("gateway", "temperature")
         later = client.stream("gateway", "zz-later")
-        assert later.dataframe().is_empty()
-        assert later.dataframe(value_mode="numeric").rows() == [(at, 30.0)]
+        # Registered without a kind, the destination stream is numeric.
+        assert later.dataframe().rows() == [(at, 30.0)]
 
         # Detect a one-ULP conflict in the next source batch before filling the gap.
         conflict_at, exact = numeric[2]

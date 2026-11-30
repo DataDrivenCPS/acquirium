@@ -675,7 +675,7 @@ class IngestDriver(Driver):
         """Spell the booleans of ``value`` the way the server stores them.
 
         Values travel as text. A boolean is the number 1 or 0, so it is sent
-        as "1.0"/"0.0", which a numeric or undeclared stream stores as a
+        as "1.0"/"0.0", which a numeric stream stores as a
         number. A stream declared with ``value_kind="text"`` keeps
         "True"/"False".
         """
@@ -693,7 +693,7 @@ class IngestDriver(Driver):
         with self._declaration_lock:
             text_streams = {
                 key for key, meta in self._declarations.items()
-                if normalize_value_kind(meta.get("value_kind") or "numeric") == "text"
+                if normalize_value_kind(meta.get("value_kind")) == "text"
             }
         sources = (
             df["source_id"].to_list() if "source_id" in df.columns

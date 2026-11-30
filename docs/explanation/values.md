@@ -22,10 +22,9 @@ It decides where a value goes:
 - An insert skips missing values (`None`) and blank strings. It also skips text such as `"NaN"` or `"inf"` when writing a numeric stream.
 
 You do not have to give the value kind.
-A stream registered without `value_kind` holds text until it receives its first number.
-From then on it is a numeric stream.
+A stream registered without `value_kind` is numeric.
 
-Pass `"value_kind": "text"` or `"value_kind": "numeric"` to `register_streams()` to set the kind yourself.
+Pass `"value_kind": "text"` to `register_streams()` for a stream whose values are text.
 This is useful for a status stream that carries "1" next to "ON" and should stay text.
 
 **Note:** The value kind applies to the values inserted after it is set.
@@ -33,8 +32,8 @@ Values that are already stored are not moved to the other column.
 
 ## Choosing what is read
 
-The stream below is registered without a value kind.
-It becomes numeric with its first value, so "13.0" is stored as a number and "Bad" is stored as text.
+The stream below is registered without a value kind, so it is numeric:
+"13.0" is stored as a number and "Bad" is stored as text.
 
 ```python
 from datetime import datetime, timezone

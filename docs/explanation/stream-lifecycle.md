@@ -114,13 +114,14 @@ An insert goes through these steps in the server:
 - Rows are identified by stream and timestamp. A row that already exists is overwritten.
 - The rows of one request are written in one transaction.
 
-When the `value_kind` was not given, the stream becomes numeric when it receives its first numeric value.
-Until then its values are read as text:
+When the `value_kind` was not given, the stream is numeric.
+A numeric stream keeps a value that is not a number, such as a fault code, as text:
 
 ```python
-first = acq.insert_timeseries("lab", "feed-temp", [(datetime(2026, 1, 1, 0, tzinfo=timezone.utc), "n/a")])
-text_epoch = acq.wait(first["receipts"][0])["epoch"]
-acq.insert_timeseries("lab", "feed-temp", [(datetime(2026, 1, 1, 1, tzinfo=timezone.utc), 21.5)])
+acq.insert_timeseries("lab", "feed-temp", [
+    (datetime(2026, 1, 1, 0, tzinfo=timezone.utc), "n/a"),
+    (datetime(2026, 1, 1, 1, tzinfo=timezone.utc), 21.5),
+])
 
 acq.stream("lab", "feed-temp").dataframe()
 ```
@@ -135,10 +136,10 @@ shape: (1, 2)
 └─────────────────────────┴───────┘
 ```
 
-The default read now returns only numbers. The earlier `"n/a"` is still
-available through `dataframe(value_mode="text")` or a default read at
-`dataframe(epoch=text_epoch)`. `value_mode="coalesce"` returns every reading
-as text. See [Values](values.md) for the read modes.
+The default read returns only numbers. The `"n/a"` is available through
+`dataframe(value_mode="text")`, and `value_mode="coalesce"` returns every
+reading as text. Declare `value_kind="text"` for a stream whose values are
+text. See [Values](values.md) for the read modes.
 
 Since rows are overwritten by stream and timestamp, running an import twice does not duplicate anything.
 `replace=True` goes further and makes the stream contain exactly the rows of the call (see [1 - Inserting Data](../tutorials/inserting-data.md#inserting-the-same-data-twice)).

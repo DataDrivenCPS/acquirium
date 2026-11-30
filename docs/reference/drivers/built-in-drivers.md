@@ -236,7 +236,7 @@ Subscribes to MQTT topics and inserts the messages. The topics are not listed in
 | `mqtt_client_id` | `str` | Generated from the deployment, source, and broker | Explicit MQTT session identity |
 | `mqtt_receive_maximum` | `int` | `65535` | Maximum unacknowledged deliveries the broker can send at once |
 | `mqtt_session_expiry` | `int` | `604800` (7 days) | Seconds the broker keeps the session after disconnect |
-| `mqtt_value_kind` | `str` | `"text"` | Value kind of streams whose graph node does not state one: `"numeric"` or `"text"` |
+| `mqtt_value_kind` | `str` | `"numeric"` | Value kind of streams whose graph node does not state one: `"numeric"` or `"text"` |
 
 The generated client ID stays stable across restarts of the same data directory.
 The deployment identifier is saved in `drivers/mqtt-deployment.id`. If you

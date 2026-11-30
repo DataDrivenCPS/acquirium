@@ -16,7 +16,7 @@ The three methods share these rules:
 - A timestamp is a `datetime`, an integer of UTC nanoseconds, or an ISO 8601 date such as `2026-01-01`, optionally followed by `T` or a space and a time to minutes, seconds, or up to nine fractional digits, and optionally an offset such as `Z`, `+02:00` or `-0530`. Other text, such as `2026/01/01`, is rejected before any request is sent.
 - A timestamp without a time zone is taken as UTC.
 - A value is a number, a string or `None`. Numeric-looking strings become numbers in a numeric stream. Other text is preserved and available through `value_mode="text"` or `"coalesce"`. A text stream stores numbers as text.
-- A stream registered without a `value_kind` becomes numeric when it receives its first number. Booleans count as numbers and travel as `1.0` or `0.0` on numeric streams, and as `"True"` or `"False"` on text streams.
+- A stream registered without a `value_kind` is numeric. Booleans count as numbers and travel as `1.0` or `0.0` on numeric streams, and as `"True"` or `"False"` on text streams.
 - A response includes `rows_inserted` and one item in `receipts` per request. By default the client waits up to 30 seconds for publication. Pass `wait=0` for durable acceptance, then call `acq.wait(receipt)` to wait for publication.
 - Pass a stable `request_id` to retry the same payload. Escapement deduplicates requests within its retry window. The client retries requests refused with HTTP 503 for up to `retry_for` seconds (60 by default).
 

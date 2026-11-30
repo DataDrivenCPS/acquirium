@@ -23,30 +23,20 @@ _INEXACT_INTEGER = "integer reading cannot be represented exactly as Float64"
 _MIXED_VALUE = pl.Struct({"rendered": pl.String, "integer": pl.Int64})
 
 
-# Kind of a stream registered without a ``value_kind``. It reads as text and
-# becomes numeric when its first numeric value is inserted.
-UNDECLARED_VALUE_KIND = "undeclared"
-
-
 def normalize_value_kind(value_kind: Any = None) -> Literal["numeric", "text"]:
-    """Resolve declaration aliases to the effective kind used for values."""
+    """Resolve declaration aliases to the kind used for values.
+
+    A stream that states no kind is numeric. A numeric stream still keeps a
+    value that is not a number, such as a fault code, as text.
+    """
     if value_kind is None:
-        return "text"
+        return "numeric"
     value = str(value_kind).strip().lower()
-    if value in {"", "unknown", UNDECLARED_VALUE_KIND}:
-        return "text"
-    if value in {"numeric", "number", "float", "int", "integer"}:
+    if value in {"", "unknown", "numeric", "number", "float", "int", "integer"}:
         return "numeric"
     if value in {"text", "string", "str", "status", "state"}:
         return "text"
     raise ValueError(f"value_kind must be 'numeric' or 'text', got {value_kind!r}")
-
-
-def stored_value_kind(value_kind: Any = None) -> str:
-    """The kind kept for a stream: the declared one, or ``"undeclared"``."""
-    if value_kind is None or str(value_kind).strip().lower() in {"", "unknown", UNDECLARED_VALUE_KIND}:
-        return UNDECLARED_VALUE_KIND
-    return normalize_value_kind(value_kind)
 
 
 def normalize_value_mode(value_mode: Any = None) -> ValueMode:
@@ -81,35 +71,6 @@ def _split_scalar(value: Any, *, numeric: bool) -> tuple[float | None, str | Non
     if isinstance(value, (float, Decimal)) and not math.isfinite(value):
         return None, None
     return None, str(value)
-
-
-def streams_with_numeric_values(df: pl.DataFrame) -> set[str]:
-    """The ``stream_uri`` values of *df* that have at least one numeric ``value``.
-
-    A value is numeric when a numeric stream would store it as a number:
-    finite numbers and strings that parse as one.
-    """
-    if df.is_empty():
-        return set()
-    dtype = df.schema["value"]
-    value = pl.col("value")
-    if dtype == _MIXED_VALUE:
-        value, dtype = value.struct.field("rendered"), pl.String
-    if dtype == pl.String:
-        numeric = value.str.strip_chars().cast(pl.Float64, strict=False).is_finite()
-    elif dtype.is_numeric() or isinstance(dtype, pl.Decimal):
-        numeric = value.cast(pl.Float64).is_finite()
-    elif dtype == pl.Boolean:
-        numeric = value.is_not_null()
-    elif dtype == pl.Null:
-        return set()
-    else:
-        return {
-            uri
-            for uri, item in zip(df["stream_uri"].to_list(), df["value"].to_list())
-            if isinstance(item, int) or _split_scalar(item, numeric=True)[0] is not None
-        }
-    return set(df.filter(numeric)["stream_uri"].unique().to_list())
 
 
 def typed_value_series(values: list[Any]) -> pl.Series:

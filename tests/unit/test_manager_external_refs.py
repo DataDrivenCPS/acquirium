@@ -53,7 +53,7 @@ def test_sync_stream_refs_accepts_standalone_reference_without_property_uri():
     count = mgr._sync_stream_refs_from_graph()
 
     assert count == 1
-    assert mgr._stream_refs[str(stream_uri)]["value_kind"] == "undeclared"
+    assert mgr._stream_refs[str(stream_uri)]["value_kind"] == "numeric"
     assert mgr._point_refs == {}
 
 

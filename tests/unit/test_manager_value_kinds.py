@@ -77,18 +77,18 @@ def test_historical_reads_keep_the_catalog_that_published_their_samples(tmp_path
         manager.recover_apps()
         register(manager, "first")
         before = manager.core.wait(manager.insert_timeseries(
-            source_id=source, stream_name="first", rows=[(1000, "Bad")],
+            source_id=source, stream_name="first", rows=[(1000, 6)],
         ).receipt).epoch
-        numeric = dict(source_id=source, stream_name="first", rows=[(2000, 7)], request_id="infer")
-        receipt = manager.insert_timeseries(**numeric).receipt
-        inferred = manager.core.wait(receipt).epoch
-        assert manager.insert_timeseries(**numeric).receipt.sequence == receipt.sequence
-        assert values(manager, before) == ["Bad"]
-        assert values(manager, inferred) == [7.0]
+        later = dict(source_id=source, stream_name="first", rows=[(2000, 7)], request_id="later")
+        receipt = manager.insert_timeseries(**later).receipt
+        after = manager.core.wait(receipt).epoch
+        assert manager.insert_timeseries(**later).receipt.sequence == receipt.sequence
+        assert values(manager, before) == [6.0]
+        assert values(manager, after) == [6.0, 7.0]
         selection = manager.sparql_snapshot(f"SELECT ?stream WHERE {{ BIND(<{reference}> AS ?stream) }}",
                                             True, {"stream"})
         assert [[str(value) for value in row] for row in selection["query"]["rows"]] == [[reference]]
-        assert selection["views"]["epoch"] >= inferred
+        assert selection["views"]["epoch"] >= after
 
         register(manager, "second")
         assert manager.resolve_storage_keys([point], epoch=empty_epoch) == {point: point}
@@ -99,7 +99,7 @@ def test_historical_reads_keep_the_catalog_that_published_their_samples(tmp_path
     with closing(Manager(data_dir=tmp_path, exact_only=True)) as manager:
         manager.recover_apps()
         assert manager.resolve_storage_keys([point], epoch=before) == {point: reference}
-        assert values(manager, before) == ["Bad"]
+        assert values(manager, before) == [6.0]
 
 
 @pytest.mark.parametrize("transport", ["json", "arrow"])
@@ -209,7 +209,7 @@ def test_numeric_ingest_rejects_inexact_integers_before_admission(tmp_path, tran
         assert text.dataframe()["value"].to_list() == [str(inexact)]
 
 
-def test_read_modes_use_declared_and_inferred_stream_kinds(own_acquirium):
+def test_read_modes_use_the_declared_kind_and_default_to_numeric(own_acquirium):
     acq = own_acquirium
     source = "kind-late"
     registration = {"source_id": source, "stream_name": "late"}
@@ -220,12 +220,12 @@ def test_read_modes_use_declared_and_inferred_stream_kinds(own_acquirium):
     at = datetime(2026, 11, 1, tzinfo=timezone.utc)
     stream = acq.stream(source, "late")
     later = at + timedelta(seconds=1)
-    # The declared text stream stringifies numbers. The other stream starts with a fault code.
+    # The declared text stream stringifies numbers. The other stream states no
+    # kind, so it is numeric: its fault code is kept, but only as text.
     acq.insert_timeseries_batch(source, {"mode": [(at, "AUTO"), (later, 3)], "late": [(at, "Bad")]})
     assert acq.stream(source, "mode").dataframe()["value"].to_list() == ["AUTO", "3"]
-    assert stream.dataframe()["value"].to_list() == ["Bad"]
+    assert stream.dataframe()["value"].to_list() == []
 
-    # The first numeric value changes the default view while the fault code remains readable.
     acq.insert_timeseries(source, "late", [(later, " 70.5 ")])
     acq.register_streams([registration])
     assert stream.dataframe()["value"].to_list() == [70.5]

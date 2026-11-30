@@ -22,10 +22,7 @@ from acquirium.Storage.graph_store import select_values
 from acquirium.Storage.graph_registry import DERIVED_SOURCE_PREFIX, EXPERIMENT_SOURCE_PREFIX, METADATA_SOURCE_ID
 from acquirium.Storage.ledger import is_postgres, open_ledger
 from acquirium.Storage.logbook import Logbook
-from acquirium.Storage.values import (
-    UNDECLARED_VALUE_KIND, normalize_value_kind, normalize_value_mode,
-    stored_value_kind, streams_with_numeric_values, typed_value_series,
-)
+from acquirium.Storage.values import normalize_value_kind, normalize_value_mode, typed_value_series
 from acquirium.Experiments import ExperimentStore
 from acquirium.ExperimentSamples import EscapementSamples
 from acquirium.internals.atomic_file import ensure_directory
@@ -316,9 +313,7 @@ class Manager:
         WHERE {{
           ?ref_node <{ACQUIRIUM_SOURCE_ID}> ?source_id .
           ?ref_node <{ACQUIRIUM_REF_NAME}> ?stream_name .
-          OPTIONAL {{ ?ref_node <{ACQUIRIUM_VALUE_KIND}> ?declared_kind . }}
-          OPTIONAL {{ ?ref_node <{INFERRED_VALUE_KIND}> ?inferred_kind . }}
-          BIND(COALESCE(?declared_kind, ?inferred_kind) AS ?value_kind)
+          OPTIONAL {{ ?ref_node <{ACQUIRIUM_VALUE_KIND}> ?value_kind . }}
           OPTIONAL {{
             ?point <{HAS_EXTERNAL_REFERENCE}> ?ref_node .
             OPTIONAL {{ ?point <{HAS_UNIT}> ?property_unit . }}
@@ -354,7 +349,7 @@ class Manager:
                     f"source_id={sid!r}, stream_name={name!r}"
                 )
             try:
-                kind = stored_value_kind(value_kind)
+                kind = normalize_value_kind(value_kind)
             except ValueError as error:
                 raise ValueError(f"stream {ref}: {error}") from error
             stream_refs[ref] = {"source_id": sid, "stream_name": name, "value_kind": kind}
@@ -366,18 +361,13 @@ class Manager:
         self._refs_revision = revision
         return len(stream_refs)
 
-    def _catalog_candidate(self, plan, *, inferred=()):
+    def _catalog_candidate(self, plan):
         """Capture raw registrations and the candidate plan's derived points."""
         from acquirium.replacements import resolve, units
 
         self._current_refs()
-        old_kinds = self._catalogs.at(self.core.engine.snapshot())["kinds"]
         kinds = {
-            ref: ("numeric" if (
-                ref in inferred or (attrs["value_kind"] == UNDECLARED_VALUE_KIND
-                                    and old_kinds.get(ref) == "numeric")
-            ) else attrs["value_kind"])
-            for ref, attrs in self._stream_refs.items()
+            ref: attrs["value_kind"] for ref, attrs in self._stream_refs.items()
             if not attrs["source_id"].startswith(DERIVED_SOURCE_PREFIX)
         }
         point_refs = {
@@ -843,45 +833,11 @@ class Manager:
         import polars as pl
         refs = set(frame["stream_uri"].unique().to_list()) | set(replace)
         kinds = self._validate_refs(source_id, refs)
-        undeclared = [uri for uri, kind in kinds.items() if kind == UNDECLARED_VALUE_KIND]
-        if undeclared:
-            observed = frame.filter(pl.col("stream_uri").is_in(undeclared))
-            inferred = streams_with_numeric_values(observed)
-            if inferred:
-                # A first numeric observation changes registration metadata.
-                # Serialize that transition with other graph edits.
-                with self.apps.lock:
-                    # Registrations may have changed while acquiring the lock.
-                    kinds = self._validate_refs(source_id, refs)
-                    inferred = {uri for uri in inferred if kinds[uri] == UNDECLARED_VALUE_KIND}
-                    kinds.update(dict.fromkeys(inferred, "numeric"))
-                    revision = None
-                    if inferred:
-                        self.apps._settle()
-                        revision = self._catalog_candidate(self.apps.state["plan"], inferred=inferred)
-                    result = self._submit_readings(
-                        source_id, frame, request_id, kinds, replace, catalog_revision=revision,
-                    )
-                    if inferred:
-                        # Record the inferred kind only after admission succeeds.
-                        graph = Graph()
-                        for uri in inferred:
-                            graph.add((URIRef(uri), INFERRED_VALUE_KIND, Literal("numeric")))
-                        self.graph_store.insert_graph(
-                            graph, graph_uri=self.graph_store.source_graph_uri(source_id),
-                        )
-                    return result
-        return self._submit_readings(source_id, frame, request_id, kinds, replace)
-
-    def _submit_readings(self, source_id, frame, request_id, kinds, replace, *, catalog_revision=None) -> IngestResult:
-        """Attach the registered kinds so the engine adapter can normalize readings."""
-        import polars as pl
-
+        # Attach the registered kinds so the engine adapter can normalize readings.
         frame = frame.with_columns(
             pl.col("stream_uri").replace_strict(kinds, return_dtype=pl.String).alias("value_kind")
         )
-        options = {"catalog_revision": catalog_revision} if catalog_revision is not None else {}
-        return self.core.ingest(source_id, request_id or str(uuid.uuid4()), frame, replace=replace, **options)
+        return self.core.ingest(source_id, request_id or str(uuid.uuid4()), frame, replace=replace)
 
     def _validate_refs(self, source, references):
         """Each registered reference's value kind; unregistered or foreign

@@ -59,7 +59,6 @@ from acquirium.internals.internals_namespaces import (
     ACQUIRIUM_SOURCE_ID,
     ACQUIRIUM_REF_NAME,
     ACQUIRIUM_VALUE_KIND,
-    INFERRED_VALUE_KIND,
     HAS_EXTERNAL_REFERENCE,
     HAS_UNIT,
     HAS_QUANTITY_KIND,
@@ -930,9 +929,7 @@ class Apps:
             SELECT ?stream ?value_kind ?unit ?quantity_kind WHERE {{
                 VALUES ?stream {{ {refs} }}
                 ?stream <{ACQUIRIUM_SOURCE_ID}> ?source .
-                OPTIONAL {{ ?stream <{ACQUIRIUM_VALUE_KIND}> ?declared_kind . }}
-                OPTIONAL {{ ?stream <{INFERRED_VALUE_KIND}> ?inferred_kind . }}
-                BIND(COALESCE(?declared_kind, ?inferred_kind) AS ?value_kind)
+                OPTIONAL {{ ?stream <{ACQUIRIUM_VALUE_KIND}> ?value_kind . }}
                 OPTIONAL {{ ?point <{HAS_EXTERNAL_REFERENCE}> ?stream .
                     OPTIONAL {{ ?point <{HAS_UNIT}> ?point_unit . }}
                     OPTIONAL {{ ?point <{HAS_QUANTITY_KIND}> ?quantity_kind . }}

@@ -58,7 +58,7 @@ Keys of a stream dictionary:
 - `source_id` (`str`, required): name of the source the stream belongs to, such as a driver or a file.
 - `stream_name` (`str`): name of the stream within its `source_id`. The pair identifies the stream.
 - `property_uri` (`str`, optional): URI of the property in the graph that this stream measures. When omitted, Acquirium generates a property for the stream and marks it `is_disconnected`. See [Streams without a property](#streams-without-a-property).
-- `value_kind` (`str`, optional): `"numeric"` or `"text"`. When omitted, the kind is inferred from the values: the stream becomes numeric once it receives a numeric value, and is read as text until then.
+- `value_kind` (`str`, optional): `"numeric"` or `"text"`. When omitted, the stream is numeric; a value that is not a number is still kept as text.
 - `label` (`str`, optional): readable name, written on the property. A generated property without a label gets the `stream_name`. Registering again with a `label` replaces the one this source wrote. Registering again without one keeps it.
 - `unit`, `quantity_kind`, `medium`, `substance` (`str` or `URIRef`, optional): a URI is used as given. Plain text such as `"L/min"` is matched to a URI, as [`resolve_property_metadata`](metadata.md#acquiriumresolve_property_metadata) does. Text that matches nothing is skipped with a `UserWarning`.
 - `data_source` (`str`, optional): a tag written on the property. Queries can filter on it.

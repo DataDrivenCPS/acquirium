@@ -152,6 +152,13 @@ change in any release.
   read it. Requires the Escapement rolling-window release.
 
 ### Changed
+- A stream registered without a `value_kind` is numeric, as is an MQTT
+  stream when `mqtt_value_kind` is not set. A numeric stream still keeps
+  values that are not numbers, such as fault codes, as text. Before, such a
+  stream read as text until its first number arrived, and the server then
+  recorded an inferred kind. Declare `value_kind="text"` for text streams.
+  `acquirium migrate` registers a legacy stream that held text with
+  `value_kind="text"`.
 - **Breaking:** apps are classes. A subclass of `aq.App` declares `inputs`
   (labels that read exactly one stream), `collection_inputs` (labels that read
   every match), `outputs`, `window` and `freshness`, and defines

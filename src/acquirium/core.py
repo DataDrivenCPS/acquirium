@@ -199,8 +199,7 @@ class Core:
         """
         yield self.engine.pinned_snapshot(epoch)
 
-    def ingest(self, source: str, request_id: str, frame: pl.DataFrame, *, replace=(),
-               catalog_revision=None) -> IngestResult:
+    def ingest(self, source: str, request_id: str, frame: pl.DataFrame, *, replace=()) -> IngestResult:
         """Submit ``stream_uri``, timezone-aware ``ts`` and ``value`` rows, or rows
         with ``operation`` ``"delete"``. Each value is stored as its row's
         ``value_kind`` (numeric when absent; see ``split_values``).
@@ -221,7 +220,7 @@ class Core:
         if not deleted.any():
             # split_values keeps row order, so the usual all-upsert request
             # needs no row index to restore it.
-            return self._write_readings(source, request_id, split_values(frame), replace, catalog_revision)
+            return self._write_readings(source, request_id, split_values(frame), replace)
         frame = frame.with_row_index("_row")
         rows = pl.concat([
             frame.filter(deleted).select(
@@ -232,7 +231,7 @@ class Core:
                 "_row", "stream_uri", "ts", "operation", "value", "value_kind"
             )),
         ]).sort("_row").drop("_row")
-        return self._write_readings(source, request_id, rows, replace, catalog_revision)
+        return self._write_readings(source, request_id, rows, replace)
 
     def ingest_stored(self, source: str, request_id: str, frame: pl.DataFrame) -> IngestResult:
         """Replay a typed reading, preserving its stored number or text verbatim."""
@@ -254,7 +253,7 @@ class Core:
         if not isinstance(dtype, pl.Datetime) or dtype.time_zone is None:
             raise ValueError("ts must be a timezone-aware datetime column")
 
-    def _write_readings(self, source, request_id, rows, replace, catalog_revision=None):
+    def _write_readings(self, source, request_id, rows, replace):
         # A row with neither a number nor text deletes the key.
         rows = latest_per_key(rows)
         count = rows.height - rows["operation"].eq("delete").sum()
@@ -262,9 +261,7 @@ class Core:
             pl.col("stream_uri").alias("stream"), pl.col("ts").alias("time"), "number", "text"
         ).to_arrow()
         deletes = [(stream, None, None) for stream in replace]
-        receipt = self.engine.write(
-            source, request_id, payload, deletes=deletes, catalog_revision=catalog_revision,
-        )
+        receipt = self.engine.write(source, request_id, payload, deletes=deletes)
         return IngestResult(receipt, count)
 
     def activate(self, request_id: str, plan, *, modules=()):
