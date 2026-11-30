@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from uuid import uuid4
 from unittest.mock import MagicMock
 
 import pytest
@@ -80,7 +81,8 @@ def _write_mapping(tmp_path: Path) -> Path:
 
 
 def _write_module(tmp_path: Path) -> Path:
-    path = tmp_path / "dummy_watertap.py"
+    """Write the model functions under a module name no other test uses."""
+    path = tmp_path / f"dummy_watertap_{uuid4().hex}.py"
     path.write_text(MODULE_TEXT)
     return path
 

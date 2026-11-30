@@ -159,6 +159,10 @@ change in any release.
   recorded an inferred kind. Declare `value_kind="text"` for text streams.
   `acquirium migrate` registers a legacy stream that held text with
   `value_kind="text"`.
+- Driver specs and the WaterTAP `watertap_build_spec`,
+  `watertap_solve_spec` and `watertap_change_inputs_spec` load files as
+  `[[apps]]` entries do. A file name must be a Python module name, and a file
+  named like an installed module is refused instead of shadowing it.
 - Experiment endpoints map errors as the readings endpoints do: a bad
   request is still 400, a busy server or a database failure is 503, which the
   client retries, and a server fault is 500 instead of 400.

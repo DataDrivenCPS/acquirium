@@ -43,16 +43,21 @@ from acquirium.Storage.ledger import is_postgres
 _logger = logging.getLogger("acquirium.config")
 
 
-def load_app_target(spec: str, *, base_dir: Path | None = None) -> object:
+def load_target(spec: str, *, base_dir: Path | None = None, reload_modules: bool = True) -> object:
     """Load a configured target from a ``module_or_file:target`` spec.
 
+    Apps, actors, drivers and WaterTAP model functions are all loaded here.
+    A relative file resolves against ``base_dir``, or the working directory.
+
     A file spec imports by its stem, without shadowing an installed module
-    or reusing a same-named file from another directory. A module that is
-    already imported runs again, so a reload sees the file as it is now;
-    the modules it imports in turn are not reloaded.
+    or reusing a same-named file from another directory, and runs the file
+    again on every call, so a reload sees it as it is now. A module spec
+    that is already imported runs again too, unless ``reload_modules`` is
+    false: drivers name built-in modules whose classes must stay the same
+    objects. The modules a target imports in turn are not reloaded.
     """
     if ":" not in spec:
-        raise ValueError("app spec must be module_or_file:target")
+        raise ValueError(f"spec must be module_or_file:target, got {spec!r}")
     module_part, target_name = spec.rsplit(":", 1)
     file_path = Path(module_part)
     is_file = "/" in module_part or file_path.suffix == ".py" or file_path.exists()
@@ -62,10 +67,10 @@ def load_app_target(spec: str, *, base_dir: Path | None = None) -> object:
         if not file_path.is_absolute():
             file_path = ((base_dir or Path.cwd()) / file_path).resolve()
         if not file_path.is_file():
-            raise ValueError(f"app file not found: {module_part}")
+            raise ValueError(f"file not found: {module_part}")
         module_name = file_path.stem
         if not module_name.isidentifier():
-            raise ValueError(f"app file name must be a Python module name: {file_path.name}")
+            raise ValueError(f"file name must be a Python module name: {file_path.name}")
         # A file stem must identify this file, without shadowing installed
         # modules or reusing a same-named file from another directory.
         importlib.invalidate_caches()
@@ -75,7 +80,7 @@ def load_app_target(spec: str, *, base_dir: Path | None = None) -> object:
             found = False
         origin = getattr(found, "origin", None)
         if found is not None and (origin is None or Path(origin).resolve() != file_path):
-            raise ValueError(f"app file {file_path} would import as {module_name!r}, which is already "
+            raise ValueError(f"file {file_path} would import as {module_name!r}, which is already "
                              f"{origin or 'another module'}; rename the file or install it as a package")
         module_dir = str(file_path.parent)
         if module_dir not in sys.path:
@@ -84,11 +89,17 @@ def load_app_target(spec: str, *, base_dir: Path | None = None) -> object:
         module = _run_file(module_name, file_path)
     else:
         module = sys.modules.get(module_part)
-        module = importlib.import_module(module_part) if module is None else importlib.reload(module)
+        try:
+            if module is None:
+                module = importlib.import_module(module_part)
+            elif reload_modules:
+                module = importlib.reload(module)
+        except ModuleNotFoundError as error:
+            raise ValueError(f"could not import module {module_part!r}: {error}") from error
     try:
         return getattr(module, target_name)
     except AttributeError as error:
-        raise ValueError(f"app target {target_name!r} was not found in {module.__name__!r}") from error
+        raise ValueError(f"{target_name!r} was not found in {module.__name__!r}") from error
 
 
 def _run_file(name, path):

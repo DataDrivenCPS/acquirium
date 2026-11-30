@@ -353,8 +353,8 @@ Note that relative paths in these keys are resolved against the working director
 spec                  = "acquirium.Drivers.BuiltInDrivers.watertap:WaterTAPDriver"
 interval              = 60.0
 watertap_mapping_path = "models/ro/watertap-mapping.json"
-watertap_build_spec   = "models/ro/build-and-solve.py:build"
-watertap_solve_spec   = "models/ro/build-and-solve.py:solve"
+watertap_build_spec   = "models/ro/build_and_solve.py:build"
+watertap_solve_spec   = "models/ro/build_and_solve.py:solve"
 ```
 
 ## `SystemMetricsDriver`

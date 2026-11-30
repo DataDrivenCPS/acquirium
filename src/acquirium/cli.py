@@ -25,13 +25,10 @@ Subcommands:
 """
 
 from collections import Counter
-import importlib
-import importlib.util
 import inspect
 import json
 import os
 import signal
-import sys
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Iterator, Optional
@@ -68,8 +65,8 @@ def _import_driver_class(
 ) -> type[Driver]:
     """Resolve a ``path/to/file.py:ClassName`` or ``my.module:ClassName`` spec to a Driver subclass.
 
-    A file spec's directory is added to ``sys.path`` so the file's sibling
-    modules resolve.
+    Loads with ``load_target``: a file spec's directory is searched after
+    installed modules, so the file's sibling modules resolve.
 
     Raises ``ValueError`` on any resolution failure so callers in background
     threads see a real exception rather than a silent ``SystemExit``.
@@ -81,32 +78,10 @@ def _import_driver_class(
             f"driver spec must include a class name (e.g. my_driver.py:MyDriver), got {driver_spec!r}"
         )
 
-    path_part, class_name = driver_spec.rsplit(":", 1)
+    from acquirium.Server.config import load_target
 
-    is_file = "/" in path_part or path_part.endswith(".py") or Path(path_part).exists()
-    if is_file:
-        file_path = Path(path_part)
-        if not file_path.is_absolute():
-            file_path = ((base_dir or Path.cwd()) / file_path).resolve()
-        if not file_path.exists():
-            raise ValueError(f"driver file not found: {path_part}")
-        spec = importlib.util.spec_from_file_location("_acquirium_driver_module", file_path)
-        if spec is None or spec.loader is None:
-            raise ValueError(f"could not load file: {path_part}")
-        source_dir = str(file_path.parent)
-        if source_dir not in sys.path:
-            sys.path.insert(0, source_dir)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)  # type: ignore[union-attr]
-    else:
-        try:
-            mod = importlib.import_module(path_part)
-        except ModuleNotFoundError as exc:
-            raise ValueError(f"could not import module '{path_part}': {exc}") from exc
-
-    cls = getattr(mod, class_name, None)
-    if cls is None:
-        raise ValueError(f"'{class_name}' not found in {path_part}")
+    class_name = driver_spec.rsplit(":", 1)[1]
+    cls = load_target(driver_spec, base_dir=base_dir, reload_modules=False)
     if not (inspect.isclass(cls) and issubclass(cls, _Driver) and cls is not _Driver):
         raise ValueError(f"'{class_name}' is not a Driver subclass")
     return cls

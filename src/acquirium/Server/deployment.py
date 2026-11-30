@@ -21,7 +21,7 @@ import logging
 from pathlib import Path
 from threading import Lock
 
-from acquirium.Server.config import load_app_target
+from acquirium.Server.config import load_target
 from acquirium.declarations import bind_queries
 
 log = logging.getLogger(__name__)
@@ -57,7 +57,7 @@ def load(config, client, section, kinds):
     for entry in _entries(config, section):
         spec = entry["spec"]
         try:
-            target = load_app_target(spec, base_dir=directory)
+            target = load_target(spec, base_dir=directory)
             items = [target] if isinstance(target, kinds) else target
             if not isinstance(items, (list, tuple)) or any(not isinstance(item, kinds) for item in items):
                 names = " or ".join(kind.__name__ for kind in kinds)

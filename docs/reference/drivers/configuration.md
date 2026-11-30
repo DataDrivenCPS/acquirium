@@ -94,6 +94,8 @@ The server uses them as the address its drivers connect back to. The commands `a
 
 A value is read as a file when the part before the colon contains `/`, ends with `.py`, or is an existing path. The class must be a subclass of [`Driver`](base-classes.md#driver).
 
+A file is imported under its name without `.py`, as `[[apps]]` files are, so the name must be a valid Python module name, such as `tank_driver.py`. A file named like an installed module, or like a file with the same name in another directory that the server already loaded, is refused; rename it.
+
 Note that the server imports the class. The file or module must exist on the machine where the server runs.
 
 ## Driver status

@@ -15,7 +15,7 @@ from acquirium.core import Core
 from acquirium.internals.models import compute_stream_uri
 from acquirium.Server import deployment
 from acquirium.Server.actors import ActorSupervisor, checkpoint_stream
-from acquirium.Server.config import load_app_target
+from acquirium.Server.config import load_target
 from tests.epoch_helpers import readings
 
 ACTORS = '''
@@ -79,7 +79,7 @@ def checkpoint(core, actor):
 
 def test_codec_state_is_stored_beside_its_checkpoint_and_resumes(tmp_path):
     path = actor_file(tmp_path)
-    Bag = load_app_target(f"{path}:Bag")
+    Bag = load_target(f"{path}:Bag")
     store = tmp_path / "actor-state" / "bag"
     with closing(Core(tmp_path / "actor.duckdb")) as core:
         actors = ActorSupervisor(core, directory=tmp_path)
@@ -117,7 +117,7 @@ def test_codec_state_is_stored_beside_its_checkpoint_and_resumes(tmp_path):
 
 
 def test_a_checkpoint_from_other_library_versions_stops_the_actor(tmp_path, monkeypatch, caplog):
-    Bag = load_app_target(f"{actor_file(tmp_path)}:Bag")
+    Bag = load_target(f"{actor_file(tmp_path)}:Bag")
     with closing(Core(tmp_path / "actor.duckdb")) as core:
         actors = ActorSupervisor(core, directory=tmp_path)
         actors.start(Bag(name="bag"))
@@ -141,7 +141,7 @@ def test_a_checkpoint_from_other_library_versions_stops_the_actor(tmp_path, monk
 
 
 def test_a_state_over_the_size_limit_is_not_committed(tmp_path, caplog):
-    Bag = load_app_target(f"{actor_file(tmp_path)}:Bag")
+    Bag = load_target(f"{actor_file(tmp_path)}:Bag")
     with closing(Core(tmp_path / "actor.duckdb")) as core:
         # An empty frozenset pickles under the limit; one member does not fit.
         actors = ActorSupervisor(core, directory=tmp_path, max_state_bytes=len(pickle.dumps(frozenset(), protocol=5)))
@@ -157,7 +157,7 @@ def test_a_state_over_the_size_limit_is_not_committed(tmp_path, caplog):
 
 def test_reconcile_starts_restarts_and_removes_actors(tmp_path):
     path = actor_file(tmp_path)
-    Counter = load_app_target(f"{path}:Counter")
+    Counter = load_target(f"{path}:Counter")
     with closing(Core(tmp_path / "actor.duckdb")) as core:
         actors = ActorSupervisor(core, directory=tmp_path)
         try:
@@ -180,7 +180,7 @@ def test_reconcile_starts_restarts_and_removes_actors(tmp_path):
             # Editing the file restarts a from its committed count.
             count = wait_for(core, "a", "count", 2)[-1]
             path.write_text(ACTORS + "\n# edited\n")
-            Edited = load_app_target(f"{path}:Counter")
+            Edited = load_target(f"{path}:Counter")
             assert actors.reconcile([Edited(name="a")])["changed"] == ["a"]
             assert actors.workers["a"] is not first
             counts = wait_for(core, "a", "count", int(count) + 2)
