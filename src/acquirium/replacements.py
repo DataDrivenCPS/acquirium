@@ -15,6 +15,9 @@ from acquirium.Storage.values import normalize_value_kind
 # resolve "stored", which is internal (see the module doc).
 VIEWS = ("canonical", "raw")
 STORAGE_VIEWS = (*VIEWS, "stored")
+# The views a query selects with Query.view: "exact" reads the stage the
+# query names, which input_view turns into "stored".
+QUERY_VIEWS = (*VIEWS, "exact")
 
 
 def annotation(instance, key):
@@ -27,24 +30,20 @@ def _instances(plan):
 
 
 def input_view(view, *, exact=False):
-    """The stage a measurement is read at: one rule for client reads, app
-    inputs and actor inputs.
+    """The stage a measurement is read at: one rule for client query reads,
+    app inputs and actor inputs. Returns a storage view.
 
-    A view the reader selected wins: ``"raw"`` for the original readings.
-    Otherwise an ``exact`` measurement reads the stage it names
-    (``"stored"``): a query measurement that names an app (``app=``, see
-    ``names_app``), an upstream app's ``output(port)``, and the input a
-    replacement continues. Anything else, whether found by discovery or
-    named by stream or point, reads ``"canonical"``, the chain's final
-    stage, so a canonical added later reaches it.
+    By default a measurement reads ``"canonical"``, the chain's final stage,
+    however the query found it, even by naming an app, a stream or a point,
+    so a canonical added later reaches every reader. ``.view("raw")`` reads
+    the original readings, and ``.view("exact")`` the stage the query
+    matched (``"stored"``). ``exact`` inputs always bind the stage they
+    name: an upstream app's ``output(port)``, and the input a replacement
+    continues.
     """
-    return view or ("stored" if exact else "canonical")
-
-
-def names_app(node):
-    """Whether a query's measurement node names an app with ``app=``, which
-    pins that app's own stage."""
-    return "app" in node.filters or any("app" in expr.attributes() for expr in node.exprs)
+    if exact or view == "exact":
+        return "stored"
+    return view or "canonical"
 
 
 def input_views(declarations):
@@ -59,9 +58,7 @@ def input_views(declarations):
     for name, declaration in declarations.items():
         claimed = set(declaration.claimed().values())
         for role, selection in declaration.inputs.items():
-            # A replacement binds the stream it selects; a query naming an
-            # app already selects it exactly ("stored").
-            if role in claimed and selection.view not in (None, "stored"):
+            if role in claimed and selection.view is not None:
                 raise ValueError(
                     f"app {name!r} replacement input {role!r} binds the stream it selects; "
                     f"it cannot use view {selection.view!r}"

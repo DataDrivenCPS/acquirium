@@ -110,6 +110,6 @@ See the [experiment reference](experiments/_index.md) for the interface and read
 | instance | one binding of an app to one scope, with its inputs and outputs | `inspect_app(name)["app"]["instances"]` |
 | scope | what an app instance is for: a match of the `for_each` query's last node, or the app itself without one | `for_each=tanks` |
 | input label | a name the app class declares in `inputs` or `collection_inputs`; each instance binds it, and `calculate` receives its frame under it | `inputs = ("raw",)` |
-| canonical | the cleaned version of a measurement that reads and other apps see by default, declared with a subclass of `aq.Canonical`; `view("raw")` reads the original | `class Clean(aq.Canonical)` |
+| canonical | the cleaned version of a measurement that reads and other apps see by default, declared with a subclass of `aq.Canonical`; `view("raw")` reads the original, and `view("exact")` the stage a query names | `class Clean(aq.Canonical)` |
 | graph store | the embedded Oxigraph store holding the model and the ontologies | `data_dir/.oxigraph` |
 | engine store | where Escapement keeps observations, derived values and history | DuckDB file (default) or `postgres://` URL |

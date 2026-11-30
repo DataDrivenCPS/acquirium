@@ -48,7 +48,7 @@ def test_live_ingest_through_plan_changes_stays_coherent_across_restart(tmp_path
     total = App(
         "total",
         # One instance over every group's mean.
-        {"input": Selection(output_query(mean.name, "mean"), view="stored", depends_on=(mean.name,))},
+        {"input": Selection(output_query(mean.name, "mean"), view="exact", depends_on=(mean.name,))},
         {"total": Output()},
         captured(app_calculations.__file__, "Total"),
         collections=("input",),

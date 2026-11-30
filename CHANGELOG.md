@@ -83,7 +83,7 @@ change in any release.
   cleans a measurement in place instead of describing a new one.
   Normal reads, and app inputs whose queries match that measurement, return
   the last stage of its chain; `view("raw")` returns the original readings and
-  a query naming an app returns that stage. A canonical inherits its
+  `view("exact")` the stage a query names. A canonical inherits its
   measurement's quantity kind, value kind and unit, and `unit=` converts to a
   compatible one before `calculate` runs. A later stage passes the earlier
   canonical's `output()` as its `measurement`. Adding or removing the last stage rebinds
@@ -160,12 +160,13 @@ change in any release.
   `acquirium migrate` registers a legacy stream that held text with
   `value_kind="text"`.
 - **Breaking:** one rule decides which stage a measurement is read at, for
-  client reads, app inputs and actor inputs. A query measurement that names
-  an app (`app=`) reads that app's own stage, as `upstream.output()` does;
-  before, an app input followed a canonical installed on top of it. A
-  measurement named by `stream=` follows the canonical stage, as one named by
-  point already did; before, a client read of it returned that exact stream.
-  `.view("raw")` reads the original readings, now in actor inputs too.
+  client query reads, app inputs and actor inputs. A query reads the
+  canonical stage however it names the measurement, so a canonical added
+  later reaches every reader. `Query.view("exact")` reads the stage the query
+  names, such as an intermediate app's own output, and `view("raw")` the
+  original readings, now in actor inputs too. Before, a client query that
+  named an app (`app=`) or a stream (`stream=`) read exactly that stage, and
+  actors ignored the view.
 - **Breaking:** a query node given a class URI and no `alias=` is named by
   the URI's local name (`Pump`), as a query declared with `aq.Query()`
   already was; before, a query built with a client used its CURIE

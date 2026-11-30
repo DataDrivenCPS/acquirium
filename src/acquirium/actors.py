@@ -31,10 +31,9 @@ class _BoundInput:
     streams: tuple[str, ...]
     metadata: pl.DataFrame | None = None
     match_key: tuple | None = None
-    # The stage each stream reads, when not "canonical": "raw" for a query
-    # with .view("raw"), "stored" for a measurement that names an app; see
-    # replacements.input_view.
-    views: Mapping[str, str] = field(default_factory=dict)
+    # The storage view every stream reads: "canonical", "raw", or "stored"
+    # for a query with .view("exact"); see replacements.input_view.
+    view: str = "canonical"
 
 
 @dataclass(frozen=True)
@@ -84,10 +83,7 @@ class InputSnapshot:
         from acquirium.replacements import resolve
 
         streams = binding.streams
-        stages = {}
-        for view in {binding.views.get(stream, "canonical") for stream in streams}:
-            selected = [stream for stream in streams if binding.views.get(stream, "canonical") == view]
-            stages.update(resolve(self._plan, selected, view=view))
+        stages = resolve(self._plan, streams, view=binding.view)
         frames = [
             pl.from_arrow(
                 pa.RecordBatchReader.from_stream(self._snapshot.read([stages[stream]], start=start, end=end)).read_all()

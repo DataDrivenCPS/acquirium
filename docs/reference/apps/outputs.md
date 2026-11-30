@@ -97,21 +97,24 @@ again; a stage another listed stage reads cannot be removed alone.
 ### Reading stages
 
 Reads take a view. `canonical` is the default and follows the chain to its
-last stage; `raw` reads the original readings:
+last stage; `raw` reads the original readings; and, for a query, `exact`
+reads the stage the query names:
 
 ```python
 measurement.dataframe()                       # The last stage.
 measurement.view("raw").dataframe()           # The original readings.
 client.stream("turbidity-analysers", "filter-3").dataframe(view="raw")
-client.query().measurement(app="turbidity-clean").dataframe()  # This stage.
+client.query().measurement(app="turbidity-clean").view("exact").dataframe()  # This stage.
 ```
 
-A query that names an app reads exactly that app's stage. Any other query,
-including one that names a stream or a point, reads the last stage. Normal
-discovery collapses the stages into one logical measurement per query node
-and entity context. App and actor inputs read the same way: the last stage
-by default, the original readings with `.view("raw")`, and one app's stage
-when the query names it or an app input is bound to `upstream.output()`.
+A query reads the last stage however it names the measurement: by
+discovery, by stream, by point, or by an earlier stage's app. That way a
+stage added later reaches every reader. Normal discovery collapses the
+stages into one logical measurement per query node and entity context. App
+and actor inputs read the same way: the last stage by default, the original
+readings with `.view("raw")`, and the stage the query names with
+`.view("exact")`. An app input bound to `upstream.output()` always reads
+that app's stage.
 
 The active plan chooses the last stage. If it fails, its last successful
 values remain visible with the app's stale status. A new stage that has never

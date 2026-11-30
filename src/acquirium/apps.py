@@ -104,10 +104,9 @@ class Selection:
     upstream: str | None = None
     upstream_port: str | None = None
     # Which stage each selected measurement binds: "canonical" (the chain's
-    # final stage), "raw" (its original stream) or "stored" (exactly the
-    # stage selected, for a query that names an app). Unset means
-    # canonical, except for a direct output reference, which pins its stage;
-    # see replacements.input_view.
+    # final stage), "raw" (its original stream) or "exact" (the stage the
+    # query matched). Unset means canonical, except for a direct output
+    # reference, which pins its stage; see replacements.input_view.
     view: str | None = None
     # The apps whose candidate output metadata the query sees beside the
     # plant graph: those its measurements name with app=.
@@ -201,8 +200,8 @@ def _json_parameters(values, what):
 def _check_selection(selection, what):
     if not isinstance(selection, Selection):
         raise ValueError(f"{what} must be a Selection")
-    if selection.view is not None and selection.view not in replacements.STORAGE_VIEWS:
-        raise ValueError("selection view must be 'canonical' or 'raw'")
+    if selection.view is not None and selection.view not in replacements.QUERY_VIEWS:
+        raise ValueError("selection view must be 'canonical', 'raw' or 'exact'")
     for alias, _ in selection.aliases:
         if alias in RESERVED_COLUMNS:
             raise ValueError(f"query alias {alias!r} is a reserved frame column")

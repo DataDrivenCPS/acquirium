@@ -68,9 +68,9 @@ alarm = TurbidityAlarm(
 - `inputs` (`dict[str, Stream | Query]`): binds every declared label. A
   `Stream` always reads one stream. A `Query` is resolved against the graph
   before each call and must select at least one measurement. Both read each
-  measurement's canonical stage, as app inputs do: a query measurement that
-  names an app reads that app's stage, and `.view("raw")` the original
-  readings. Text in an `aq.Query()`, such as
+  measurement's canonical stage, as app inputs do; a query can select
+  `.view("raw")` for the original readings or `.view("exact")` for the
+  stage it names. Text in an `aq.Query()`, such as
   `entity("tank")`, is resolved when the server installs the actor.
 
 The worker builds the class once per start. The class must be defined at the

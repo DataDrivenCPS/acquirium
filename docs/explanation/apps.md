@@ -45,17 +45,18 @@ canonical that names the first as its measurement continues the identity
 further. Each stage has at most one successor, so the chain has one last
 stage.
 
-Normal measurement reads select that last stage, and `view("raw")` selects
-the original readings. A query that names an app, such as
-`.measurement(app="clean")`, reads that app's stage.
+Measurement reads select that last stage, even when the query names an
+earlier stage's app, such as `.measurement(app="clean")`. `view("raw")`
+selects the original readings, and `view("exact")` the stage the query
+names.
 
 App inputs follow the same authority. An alarm whose query matches a filter's
 turbidity reads the last stage, so adding a stage moves the alarm to it and
 recalculates its history. The stage being cleaned is the exception: a
 canonical reads exactly the stage before it, which keeps each stage's place in
 the chain explicit. An app that needs the original readings or one particular
-stage asks for `view("raw")`, names that stage's app, or reads it with
-`upstream.output()`.
+stage asks for `view("raw")`, names that stage's app with `view("exact")`,
+or reads it with `upstream.output()`.
 
 A canonical is a complete maintained result. A filtered reading stays absent;
 an empty result does not reveal the original value underneath. Each call

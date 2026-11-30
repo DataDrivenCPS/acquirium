@@ -304,7 +304,7 @@ def test_canonical_stages_replace_reads_and_inputs(system):
     assert values(client, REF1) == [1.0, 3.0]
 
 
-def test_queries_naming_an_app_and_output_refs_read_that_apps_stage(system):
+def test_queries_naming_an_app_follow_its_canonical_unless_exact(system):
     manager, client, module = system
     mean = module.Mean(name="tank-mean", for_each=tanks(client), inputs={"turbidity": turbidity(tanks(client))})
     means = tanks(client).measurement(alias="mean", app="tank-mean", port="mean")
@@ -312,18 +312,21 @@ def test_queries_naming_an_app_and_output_refs_read_that_apps_stage(system):
     followed = module.Count(name="followed", for_each=tanks(client), inputs={"turbidity": means})
     pinned = module.Mean(name="pinned", for_each=tanks(client), inputs={"turbidity": mean.output("mean")})
     reader = module.Mean(name="reader", for_each=tanks(client), inputs={"turbidity": means})
-    install(manager, mean, cleaned, followed, pinned, reader)
-    # A canonical on top of tank-mean does not move readers that name it.
-    assert values(client, output_reference("reader", f"{T}tank1", "mean")) == [2.0]
+    exact = module.Mean(name="exact", for_each=tanks(client), inputs={"turbidity": means.view("exact")})
+    install(manager, mean, cleaned, followed, pinned, reader, exact)
+    # A canonical on top of tank-mean reaches a reader that names the app;
+    # output() and view("exact") keep reading tank-mean's own stage.
+    assert values(client, output_reference("reader", f"{T}tank1", "mean")) == [4.0]
     assert values(client, output_reference("pinned", f"{T}tank1", "mean")) == [2.0]
+    assert values(client, output_reference("exact", f"{T}tank1", "mean")) == [2.0]
     inspection = client.inspect_app("reader")["app"]
     (bound,) = next(item for item in inspection["instances"] if item["scope"] == f"{T}tank1")["inputs"]["turbidity"]["matches"]
-    assert bound["selected"] == bound["stream"] == output_reference("tank-mean", f"{T}tank1", "mean")
-    # A client query naming the app reads the same stage; a plain read of
-    # the stream follows the canonical on top of it.
+    assert bound["selected"] == output_reference("tank-mean", f"{T}tank1", "mean")
+    assert bound["stream"] == output_reference("mean-doubled", f"{bound['selected']}__point", "canonical")
+    # A client query reads the same way.
     named = client.query().entity(uri=f"{T}tank1", alias="tank").measurement(app="tank-mean", port="mean")
-    assert named.dataframe(shape="narrow")["value_numeric"].to_list() == [2.0]
-    assert values(client, bound["selected"]) == [4.0]
+    assert named.dataframe(shape="narrow")["value_numeric"].to_list() == [4.0]
+    assert named.view("exact").dataframe(shape="narrow")["value_numeric"].to_list() == [2.0]
 
 
 def test_canonical_units_convert_before_the_calculation(system):

@@ -30,7 +30,6 @@ from acquirium.apps import (
     CANONICAL_INPUT, CANONICAL_PORT, Declaration, Output, Replacement, Selection, output_query, stream_query,
 )
 from acquirium.capture import capture, positional_parameters
-from acquirium.replacements import names_app
 
 _WINDOWS = (Pointwise, FixedBucket, Rolling)
 
@@ -151,9 +150,9 @@ def _query_selection(query, what, *, scope_alias, exclude_app, target_unit=None,
                       if nid not in dropped),
         target_unit=target_unit,
         exclude_app=exclude_app,
-        # A measurement that names an app reads that app's stage; any other
-        # follows canonical unless the query asks for raw.
-        view=query.selected_view or ("stored" if names_app(graph.data_nodes[node]) else None),
+        # Every measurement follows canonical unless the query selects
+        # "raw" or "exact"; see replacements.input_view.
+        view=query.selected_view,
         depends_on=tuple(sorted(_apps_named(query))),
     )
 

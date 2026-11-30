@@ -427,6 +427,6 @@ def test_a_query_input_reads_the_stage_its_view_selects():
         "time": pa.array([0], pa.timestamp("ns", "UTC")), "number": [None], "text": streams,
     })
     for view, stage in (("canonical", "urn:clean"), ("raw", "urn:raw")):
-        inputs = {"probe": _BoundInput(("urn:raw",), pl.DataFrame(), views={"urn:raw": view})}
+        inputs = {"probe": _BoundInput(("urn:raw",), pl.DataFrame(), view=view)}
         frame = InputSnapshot(snapshot, inputs).read("probe")
         assert frame.select("stream_uri", "text").row(0) == ("urn:raw", stage)

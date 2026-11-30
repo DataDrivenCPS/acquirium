@@ -136,15 +136,18 @@ class Query:
         return Query(client=self.client, query_graph=g, selected_view=self.selected_view)
 
     def view(self, name: str) -> "Query":
-        """Read the matched measurements through ``"canonical"`` or ``"raw"``.
+        """Read the matched measurements through ``"canonical"``, ``"raw"``
+        or ``"exact"``.
 
         ``"canonical"``, the default, reads each measurement's last
-        replacement stage; ``"raw"`` reads its original samples. An app input
-        built from this query binds the same stage.
+        replacement stage, even one the query names by app, stream or
+        point; ``"raw"`` reads its original samples; ``"exact"`` reads the
+        stage the query matched, such as an intermediate app's own output.
+        An app or actor input built from this query binds the same stage.
         """
-        from acquirium.replacements import VIEWS
-        if name not in VIEWS:
-            raise ValueError("view must be 'canonical' or 'raw'")
+        from acquirium.replacements import QUERY_VIEWS
+        if name not in QUERY_VIEWS:
+            raise ValueError("view must be 'canonical', 'raw' or 'exact'")
         return Query(client=self.client, query_graph=self.query_graph, selected_view=name)
 
     def _as_uri(self, value: str | URIRef, kind: str) -> str:

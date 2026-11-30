@@ -15,7 +15,7 @@ import warnings
 
 from acquirium.Client.streams import Stream, inclusive_bounds
 from acquirium.ExperimentValues import timestamp as _utc
-from acquirium.replacements import VIEWS, input_view, names_app
+from acquirium.replacements import QUERY_VIEWS, input_view
 from acquirium.internals._names import accepts_old_names
 
 if TYPE_CHECKING:
@@ -519,8 +519,8 @@ class DataObject:
         """
         qg = query.query_graph
         _validate_cast_value(cast_value)
-        if view is not None and view not in VIEWS:
-            raise ValueError("view must be 'canonical' or 'raw'")
+        if view is not None and view not in QUERY_VIEWS:
+            raise ValueError("view must be 'canonical', 'raw' or 'exact'")
 
         if not getattr(qg, "data_nodes", None):
             return cls._empty(qg, cast_value=cast_value, client=query.client)
@@ -571,7 +571,7 @@ class DataObject:
                 property_label=property_labels.get(key),
                 source_id=stream_ids.get(key, (None, None))[0],
                 stream_name=stream_ids.get(key, (None, None))[1],
-                view=input_view(view, exact=names_app(qg.data_nodes[nid])),
+                view=input_view(view),
             ))
 
         resolved = (paired["views"] if paired is not None
