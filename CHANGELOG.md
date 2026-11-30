@@ -159,6 +159,11 @@ change in any release.
   recorded an inferred kind. Declare `value_kind="text"` for text streams.
   `acquirium migrate` registers a legacy stream that held text with
   `value_kind="text"`.
+- Stream registration runs on the server, in one request to the new
+  `POST /streams/register`. The server checks the whole call before writing,
+  so a conflict changes nothing, then applies the writes under one lock and
+  recompiles apps once. Before, the client sent up to six graph writes, each
+  of which recompiled apps. Actor outputs register the same way at reload.
 - **Breaking:** apps are classes. A subclass of `aq.App` declares `inputs`
   (labels that read exactly one stream), `collection_inputs` (labels that read
   every match), `outputs`, `window` and `freshness`, and defines

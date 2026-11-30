@@ -841,8 +841,15 @@ class Manager:
 
     def _validate_refs(self, source, references):
         """Each registered reference's value kind; unregistered or foreign
-        references fail."""
-        self._current_refs()
+        references fail.
+
+        Every write that registers a stream resyncs the maps before it
+        returns, so a known reference is current. Only an unknown one, such
+        as an experiment stream published through the metadata outbox, needs
+        a resync before it fails.
+        """
+        if any(reference not in self._stream_refs for reference in references):
+            self._current_refs()
         kinds = {}
         for reference in references:
             declaration = self._stream_refs.get(reference)
@@ -900,6 +907,34 @@ class Manager:
             result = self.graph_store.sparql_update(update, graph_uri=graph_uri)
         self._sync_stream_refs_from_graph()
         return {**result, **self.apps.reconcile()}
+
+    @semantic_operation
+    def register_streams(self, streams) -> dict[str, Any]:
+        """Register streams: the one place a stream reference enters the graph.
+
+        ``Registrar`` reads the graph and plans every write before any is
+        applied, so a conflict raises ``ValueError`` and changes nothing.
+        The writes then run in order under the apps lock, which keeps a
+        concurrent registration or install from planning against a graph
+        half written by this one. One resync makes the new references
+        visible to ingest before this returns, and one reconcile recompiles
+        the apps that read them. Returns ``{"warnings": [...], **reconcile}``.
+        """
+        from acquirium.registration import Registrar
+
+        registrar = Registrar(self)
+        writes = registrar.register_streams(streams)
+        for operation, source_id, text in writes:
+            with self._editing_source(source_id):
+                graph_uri = self.graph_store.source_graph_uri(source_id)
+                if operation == "insert":
+                    self.graph_store.insert_graph(text, format="turtle", graph_uri=graph_uri)
+                else:
+                    self.graph_store.sparql_update(text, graph_uri=graph_uri)
+        if not writes:
+            return {"warnings": registrar.warnings}
+        self._sync_stream_refs_from_graph()
+        return {"warnings": registrar.warnings, **self.apps.reconcile()}
 
     def validate_graph(self) -> dict[str, str | bool]:
         """Validate all registered deployment data against ontology shapes."""

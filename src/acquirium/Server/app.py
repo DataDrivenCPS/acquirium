@@ -1289,6 +1289,20 @@ def sparql_update(req: SparqlUpdateRequest) -> dict[str, Any]:
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
+@app.post("/streams/register")
+def register_streams(body: list[Any] = Body(...)) -> dict[str, Any]:
+    """Register streams as ``encode_streams`` sent them; see ``Manager.register_streams``.
+
+    A conflict or a malformed registration is a 400 and writes nothing.
+    """
+    from acquirium.registration import decode_streams
+
+    try:
+        return {"ok": True, **app.state.manager.register_streams(decode_streams(body))}
+    except (ValueError, TypeError) as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @app.get("/resolve_text")
 def resolve_text(
     text: str,

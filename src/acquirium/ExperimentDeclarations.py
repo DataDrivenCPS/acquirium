@@ -26,7 +26,7 @@ def stream_keys(kind: str, metadata: Mapping) -> tuple[str, ...]:
     """Read index names in declaration order and reject collisions with stream metadata."""
     from acquirium.Client.explore.attributes import REGISTRY, check_key
     from acquirium.Client.explore.relations import RELATIONS
-    from acquirium.Client.client import STREAM_FIELDS
+    from acquirium.registration import STREAM_FIELDS
     keys = metadata.get("keys", ())
     if not isinstance(keys, (tuple, list)) or any(not isinstance(key, str) for key in keys):
         raise ValueError("keys must be a sequence of index names")

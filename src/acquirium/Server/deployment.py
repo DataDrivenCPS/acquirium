@@ -94,7 +94,7 @@ def reload(manager, actors, config, client, *, dry_run=False):
             return {"apps": manager.apply_apps(apps, dry_run=True), "actors": planned}
         if configured:
             # Registering is idempotent; it gives each output its unit and kind.
-            client.register_streams([
+            manager.register_streams([
                 {"source_id": actor.source_id, "stream_name": port, "value_kind": spec.value_kind,
                  **({"unit": spec.unit} if spec.unit else {}),
                  **({"quantity_kind": spec.quantity_kind} if spec.quantity_kind else {})}

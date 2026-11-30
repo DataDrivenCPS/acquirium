@@ -208,7 +208,7 @@ def test_reload_installs_nothing_when_an_entry_fails(tmp_path):
         deployment.reload(manager, actors, config, client)
     manager.apply_apps.assert_not_called()
     actors.reconcile.assert_not_called()
-    client.register_streams.assert_not_called()
+    manager.register_streams.assert_not_called()
 
 
 def test_reload_refuses_entry_keys_besides_spec(tmp_path):
@@ -227,7 +227,7 @@ def test_reload_installs_listed_instances_and_registers_outputs(tmp_path):
     actors.reconcile.return_value = {"added": ["a", "b"]}
     result = deployment.reload(manager, actors, config, client)
     assert result["actors"] == {"added": ["a", "b"]}
-    client.register_streams.assert_called_once_with([
+    manager.register_streams.assert_called_once_with([
         {"source_id": f"actor:{name}", "stream_name": "count", "value_kind": "numeric"} for name in ("a", "b")
     ])
     manager.apply_apps.assert_called_once_with([])

@@ -49,6 +49,8 @@ Acquirium.register_streams(streams)
 
 Registers one or more streams. Each stream is a dictionary. Registering a stream that already exists adds to what is known about it, so the call can be repeated.
 
+The call is one request. The server checks every stream in it before writing any, so when one raises `ValueError`, nothing from the call is written. A stream can be read and written as soon as the call returns.
+
 **Parameters**
 
 - `streams` (iterable of `dict`): one dictionary per stream, with the keys below.

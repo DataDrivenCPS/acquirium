@@ -41,7 +41,7 @@ def _add_triple(g: Graph, subj: URIRef, pred: URIRef, value: "str | URIRef | Non
 
 
 def _coerce_resolved(
-    resolved: dict[str, "str | None"], name: str, value: Any,
+    resolved: dict[str, "str | None"], name: str, value: Any, warn: Callable[[str], None] = warnings.warn,
 ) -> "str | URIRef | None":
     """Map a raw field value to its resolved URIRef.
 
@@ -55,11 +55,7 @@ def _coerce_resolved(
         return value
     uri = resolved.get(name)
     if uri is None:
-        warnings.warn(
-            f"Could not resolve {name!r} value {value!r} to a QUDT URI; "
-            "skipping",
-            stacklevel=3,
-        )
+        warn(f"Could not resolve {name!r} value {value!r} to a QUDT URI; skipping")
         return None
     return URIRef(uri)
 
@@ -68,6 +64,7 @@ def _build_stream_triples(
     g: Graph, stream: dict, resolved: dict[str, "str | None"],
     existing: dict[str, "str | None"],
     units_compatible: "Callable[[Any, Any], bool]",
+    warn: Callable[[str], None] = warnings.warn,
 ) -> None:
     """Write one stream's reference/point/metadata triples into ``g``.
 
@@ -76,12 +73,13 @@ def _build_stream_triples(
     pass ``{}`` when there is nothing to resolve.
 
     ``existing`` is the metadata the point already carries in the server
-    graph (from ``AcquiriumClient._property_metadata``); pass ``{}`` for a
+    graph (from ``GraphReads._property_metadata``); pass ``{}`` for a
     point that does not exist yet. A provided field the point lacks is
     added; a conflicting value raises ``ValueError``. Units are the one
     exception: a provided unit that differs from the point's is accepted
     when ``units_compatible`` says the two are convertible, and is written
     on the external reference as the unit the raw rows are stored in.
+    ``warn`` receives the message for a field whose text did not resolve.
     """
     property_uri_raw = stream.get("property_uri")
     label = stream.get("label")
@@ -126,7 +124,7 @@ def _build_stream_triples(
         if isinstance(raw, str) and not is_uri(raw):
             # the free text as written, kept even when it did not resolve
             g.add((subj, URIRef(raw_predicate(field)), Literal(raw)))
-        provided = _coerce_resolved(resolved, field, raw)
+        provided = _coerce_resolved(resolved, field, raw, warn)
         if provided is None:
             continue
         current = existing.get(field)

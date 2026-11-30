@@ -214,6 +214,14 @@ The server compares the graph's `owl:imports` and `owl:Ontology` triples before 
 
 **Response** `{"ok": true, ...}`
 
+### `POST /streams/register`
+
+Register streams, as the client's `register_streams()` does; it is the only way a stream reference enters the graph. The body is the list of registrations, each encoded so rdflib terms and dates survive JSON: build it with `acquirium.registration.encode_streams`.
+
+The server reads the graph and checks the whole call before it writes anything, so a conflict, such as a unit that cannot be converted to the property's, returns 400 and writes nothing. It then writes the stream triples and their metadata, makes the new streams visible to inserts, and recompiles installed apps once.
+
+**Response** `{"ok": true, "warnings": [...]}`. `warnings` lists what was not applied, such as text that matched no unit or a value a property kept. An app reconciliation failure adds `app_reconciliation_error`, as for `/insert_graph`.
+
 ---
 
 ## Readings and epoch engine
