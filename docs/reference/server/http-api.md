@@ -89,7 +89,7 @@ Insert or replace an RDF graph.
 
 **Response** `{"ok": true, "embedding_ready": true}`
 
-The RDF write commits before the server reconciles deployed apps. If app
+The RDF write commits before the server reconciles installed apps. If app
 reconciliation fails, this endpoint and `/sparql_update` return success for the
 graph write and include `app_reconciliation_error`. The server retains the
 published plan and reports the error in app status while the graph is repaired.
@@ -600,10 +600,11 @@ automatically. See [storage upgrades and backups](storage-migrations.md).
 
 ## Apps
 
-- `GET /apps` lists declarations and their status.
-- `GET /apps/{name}` inspects the declared app and its published operators.
-- `POST /apps` deploys `{"apps": [...]}`, a list of compiled declarations, together. With `"dry_run": true` it previews them instead. The client compiles `aq.App` and `aq.Canonical` into this form.
-- `POST /apps/remove` removes `{"names": [...]}` together. An app another remaining app reads cannot be removed.
+- `GET /apps` lists the installed apps, their status and their instances.
+- `GET /apps/{name}` inspects one installed app: its declaration and each instance's bindings and outputs.
+- `POST /apps/preview` reports what installing `{"apps": [...]}`, a list of compiled declarations, beside the installed apps would do. It installs nothing, and answers 400 with the error when a declaration fails. `client.preview` compiles `aq.App` and `aq.Canonical` instances into this form.
+- `POST /reload` reads the server's configuration file again and installs exactly its `[[apps]]` and `[[actors]]`, all or nothing. With `{"dry_run": true}` it reports the changes instead.
+- `GET /startup` reports `{"installed": bool, "error": str | null}`: whether the configured apps and actors were installed at startup. `aq.init` waits for it.
 
 See the [app reference](../apps/_index.md) for declaration fields.
 The server reports `pending` while an app activation is publishing.

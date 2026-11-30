@@ -15,17 +15,19 @@ change in any release.
   `Output(on_group=)`, as-of inputs, `target_unit`, batch functions, pandas
   frames, the `emit`/`empty`/`emit_windows`/`previous_value`/`same_period`
   helpers, the reserved `group` parameter, `deploy_app`, `remove_app`,
-  `PUT /apps/{name}` and `DELETE /apps/{name}`. A rolling window takes the
+  `PUT /apps/{name}`, `DELETE /apps/{name}`, `POST /apps` and
+  `POST /apps/remove`. A rolling window takes the
   latest value of a slower input; an `aq.Canonical` with `unit=` converts
   units; `aq.Canonical` replaces a measurement. `examples/bulk_ingest` loses
   `--batch`.
-- **Breaking:** Apps use `PythonFunction` for all calculations. On servers
-  with older `aq.Native` declarations, redeploy those apps as Python functions
-  before upgrading. Use dataframe returns such as `emit(context, value)` on
-  the earlier version. Keep the app and output names to keep their stream URIs.
-  Functions read each group's parameters from `context["parameters"]`.
+- **Breaking:** apps are no longer deployed from a client. `client.deploy`,
+  `client.remove` and `acquirium app deploy` are removed; the configuration's
+  `[[apps]]` entries and `acquirium reload` install apps. Data directories
+  with apps declared by an earlier version cannot be upgraded; start from a
+  new one. `aq.Native` declarations and Python functions are replaced by app
+  classes, and actor `handler=` classes by `aq.Actor` subclasses.
 - The legacy materializer and its `check_app()`, `reprocess_app()`, and
-  `app_dag()` interfaces. Preview a deployment with `client.preview(app)`.
+  `app_dag()` interfaces. Preview a change with `client.preview(*instances)`.
   Escapement repairs affected windows as readings or definitions change.
 - Upgrades of experiment ledgers from earlier releases. The ledger schema is
   now a single baseline migration. Earlier stores require a fresh data
@@ -57,8 +59,8 @@ change in any release.
 - Deferred MQTT acknowledgments stay tied to their broker delivery across
   reconnects. Default client IDs distinguish deployments sharing a broker.
 - Calculation artifacts and stream catalogs persist on Windows.
-- `inspect_app` and `list_apps` no longer wait up to 30 seconds while a
-  deployment is still publishing; they report the app as `pending`. A server
+- `inspect_app` and `list_apps` no longer wait up to 30 seconds while an
+  installation is still publishing; they report the app as `pending`. A server
   restarting with accepted requests still to publish starts without waiting
   for them.
 - Deleting experiment runs no longer holds the experiment ledger lock while
@@ -72,22 +74,24 @@ change in any release.
   from `self.config` themselves. A value assigned in `setup()` still wins.
 
 ### Added
-- An app's function is captured with its whole file, the local modules it
+- An app's class is captured with its whole file, the local modules it
   imports, and the versions of the installed distributions it imports. The
   worker checks the runtime and the pinned versions on load.
-- Canonical measurements: `aq.Canonical(name, measurement, function, window,
-  unit=None)` cleans a measurement in place instead of describing a new one.
+- Canonical measurements: a subclass of `aq.Canonical` sets `window` and
+  `calculate(self, readings, context)`, and an instance
+  `Canonical(name, measurement, parameters=, scope_parameters=, unit=None)`
+  cleans a measurement in place instead of describing a new one.
   Normal reads, and app inputs whose queries match that measurement, return
   the last stage of its chain; `view("raw")` returns the original readings and
   a query naming an app returns that stage. A canonical inherits its
   measurement's quantity kind, value kind and unit, and `unit=` converts to a
-  compatible one before the function runs. A later stage passes the earlier
-  canonical as its `measurement`. Adding or removing the last stage rebinds
+  compatible one before `calculate` runs. A later stage passes the earlier
+  canonical's `output()` as its `measurement`. Adding or removing the last stage rebinds
   consumers and recalculates their history. The turbidity tutorial's cleaner
   is a canonical, and its alarm reads it.
 - `examples/streaming/alarm_webhook.py`, a short change-feed consumer that posts
   to a webhook when an alarm is raised or cleared.
-- Sequential functions: a function with a third parameter, `previous`, runs
+- Sequential apps: a `calculate` with a fourth parameter, `previous`, runs
   once per window in time order, with the previous window's outputs as
   `previous.value(port)`, for filters and recursive estimators. Escapement
   evaluates runs of windows in one worker call, so a 3,000-window rebuild of
@@ -97,59 +101,83 @@ change in any release.
 - Text values are back on the Escapement core. Each reading is a number or
   text, stored as its stream's `value_kind`: a fault code such as `"Bad"` on a
   numeric stream is kept as text. `value_mode` takes `numeric`, `text` and
-  `coalesce` again. App functions get `value` and `text` columns and can return
-  text on a port declared with
+  `coalesce` again. App input frames have `value` and `text` columns, and
+  `calculate` can return text on a port declared with
   `Output(value_kind="text")`. Null, blank and non-finite values are dropped.
 - `[server] engine_path` accepts a `postgres://` URL to keep the engine's store
   in PostgreSQL; the tables go in the URL's `search_path` schema.
   `examples/bulk_ingest` takes `--engine-path` to benchmark it.
-- `client.preview(*declarations)`, `POST /apps` with `"dry_run": true` and
-  `acquirium app deploy --dry-run` report what a deploy would do, per app:
-  its groups and the streams each binds, operators new, redefined, rebound or
-  unchanged, groups to re-evaluate, input rows read, rows cleared, and apps
-  downstream of a change. Nothing is published
-  or activated. Uses Escapement `Engine.preview`.
+- `client.preview(*instances)` (`POST /apps/preview`) and
+  `acquirium reload --dry-run` report what installing would do, per app: every
+  instance with its scope and status (`ready`, `waiting` or `ambiguous`), what
+  each input matched and the stage it reads, whether it is new, redefined,
+  rebound or unchanged, the windows to re-evaluate, input rows read, rows
+  cleared, and apps downstream of a change. Nothing is published or
+  activated. Uses Escapement `Engine.preview`.
 - `[server] drain_timeout` (default 10 seconds, `ACQUIRIUM_DRAIN_TIMEOUT`)
   bounds how long shutdown waits for Escapement to publish pending writes. A
   function still running at the deadline is left to the process's exit, and
   the unpublished writes are processed at the next start.
 - `engine_status()` includes Escapement's per-operator totals under
-  `stats.operators` and rolls them up per app under `apps` (groups, input rows,
+  `stats.operators` and rolls them up per app under `apps` (windows, input rows,
   changed rows, compute time).
 - `examples/bulk_ingest`: a CSV backfill through a six-app turbidity chain, with
   throughput, per-app work, and a full recomputation check.
 - Queries find one output port of an app with `.measurement(app=..., port=...)`.
-  Deploy rejects an input naming an app that is not deployed, and removing an
-  upstream app with dependents fails. Output points record `acq:outputPort`
-  and `acq:outputGroup`.
-- App state reports `matches` (streams selected per input) and a warning for
-  each input that selected no streams.
-- `parameters=` and `group_parameters={group: {name: value}}` give each
-  group's operator typed JSON parameters, read as `context["parameters"]`.
-  Parameters are part of the operator version, so a new value repairs that
-  group's history.
+  A reload rejects an input naming an app the configuration does not list,
+  and removing an upstream app whose dependents stay listed. Output points
+  record `acq:producedBy`, `acq:outputPort` and `acq:outputScope`.
+- App state lists every instance with its scope, status and `matches`
+  (streams selected per input), and a warning for each instance that is
+  waiting for an input.
+- `parameters=` and `scope_parameters={scope: {name: value}}` give each
+  instance typed JSON parameters, read as `context["parameters"]`.
+  Parameters are part of the instance's version, so a new value repairs that
+  instance's history.
+- `acquirium reload` (`client.reload()`, `POST /reload`) installs exactly the
+  `[[apps]]` and `[[actors]]` the server's configuration lists, all or
+  nothing: entries no longer listed are removed, changed ones reinstalled,
+  and a failing entry leaves everything as it was. `aq.init` waits for the
+  configured apps to install at startup (`GET /startup`).
+- Actors may set `state_codec` (such as `aq.PickleCodec`) to keep any object
+  as state. The encoded bytes are written under `actor-state/<name>/` in the
+  data directory before the checkpoint naming them publishes, so the state
+  and the outputs still commit together. A state over
+  `actor_state_max_bytes` (64 MiB by default) fails its callback, and a
+  checkpoint written by another codec, Python or library version stops the
+  actor instead of decoding it.
 - Apps accept `aq.Rolling(lookback, step, lookahead=timedelta(0), origin=0)`
   windows. Each output at `t` on the fixed grid reads
   `[t - lookback, t + lookahead]` and a correction repairs every window that
   read it. Requires the Escapement rolling-window release.
 
 ### Changed
-- **Breaking:** apps are declared against the query interface.
-  `aq.App(name, group, inputs, outputs, function, window, parameters=,
-  group_parameters=, freshness=)` maps input names to queries, and `group`
-  names the query alias each call is for: an entity, the measurement, or
-  `aq.ALL`. Outputs attach to an entity group with `s223:hasProperty`, link to
-  a measurement group's point through `acq:outputGroup`, and attach to nothing
-  for `aq.ALL`. Each query alias is a column of the function's frame, in place
-  of the JSON `context` column. `function=` takes the Python function itself,
-  `f(frame, context)` or `f(frame, context, previous)`, which returns a dict
-  with every declared port. Its context holds `output_time`, `window_start`,
-  `window_end`, `group` and `parameters`. `client.deploy(*declarations)`,
-  `client.preview(...)` and `client.remove(...)` take several declarations
-  at once and order them by the apps their queries name; the server takes
-  `POST /apps` and `POST /apps/remove`. An input whose streams have different
-  units is rejected; normalize them with an `aq.Canonical` that sets `unit=`.
-  The examples and the apps documentation use the new declarations.
+- **Breaking:** apps are classes. A subclass of `aq.App` declares `inputs`
+  (labels that read exactly one stream), `collection_inputs` (labels that read
+  every match), `outputs`, `window` and `freshness`, and defines
+  `calculate(self, inputs, context)` or `calculate(self, inputs, context,
+  previous)`, which returns a dict with every declared port. `inputs` maps
+  each label to a frame with `time`, `value`, `text` and `stream`; a
+  collection input's frame adds a column per query alias. The worker builds
+  the class without running `__init__`. An instance,
+  `App(name, inputs, for_each=None, parameters=, scope_parameters=)`, binds
+  each label to a query, a named stream, or another app's
+  `upstream.output(port)`, and `for_each` is a query whose matches are the
+  instances' scopes. An input with no match makes its instance wait; one with
+  several is an error. Outputs attach to an entity scope with
+  `s223:hasProperty`, link to a measurement scope's point through
+  `acq:outputScope`, and attach to nothing without `for_each`. The context
+  holds `output_time`, `window_start`, `window_end`, `scope` and `parameters`.
+  Instances are installed from `[[apps]]`, whose `spec` names an instance, a
+  list of them, or a factory `f(client, parameters)`. An input whose streams
+  have different units is rejected; normalize them with an `aq.Canonical`
+  that sets `unit=`. The examples and the apps documentation use classes.
+- **Breaking:** actors are classes. A subclass of `aq.Actor` declares
+  `inputs` (labels), `outputs` (`{port: aq.Output()}`), `timers`
+  (`{name: "15m"}`) and optionally `state_codec`, and an instance
+  `Actor(name, inputs)` binds the labels. `acquirium reload` starts, restarts
+  and stops actors to match `[[actors]]`; removing an actor deletes its saved
+  state, and a failing entry no longer just logs and skips.
 - **Breaking:** The `current` read view is now `canonical`, the default. Readers
   choose `canonical` or `raw`; a query that names an app or a stream reads that
   stage. `stored` is no longer a public view.
@@ -176,7 +204,7 @@ change in any release.
 - Acquirium requires DuckDB 2.0 (`duckdb>=2.0.0`) for the experiment ledger. An
   new DuckDB ledger uses the 2.0 storage format.
 - `examples/transformation` is a sine-wave polling driver and a Python
-  threshold app, deployed from Python or from `[[apps]]` in the config. The
+  threshold app, installed from `[[apps]]` in the config. The
   first-app tutorial builds it step by step.
 - The MQTT driver no longer loses messages it had received but not stored. It
   connects with MQTT 5 and a persistent session under a client ID that stays

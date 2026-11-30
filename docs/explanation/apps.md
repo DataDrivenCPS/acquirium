@@ -2,8 +2,8 @@
 title: Derived stream updates
 ---
 
-For an illustrated introduction to grouping, time windows, and the dataframe a
-function receives, see [Soft sensor inputs](soft-sensor-inputs.md).
+For an illustrated introduction to scopes, time windows, and the frames an
+app's `calculate` receives, see [Soft sensor inputs](soft-sensor-inputs.md).
 
 Most derived data in a treatment plant is computed once and then quietly goes
 stale. Someone exports a month of turbidity, averages it in a spreadsheet, and
@@ -38,7 +38,7 @@ which of its results a given reading had influenced.
 
 ## Canonical measurements
 
-A cleaner declared with `aq.Canonical` does not describe a new measurement.
+A cleaner written as an `aq.Canonical` does not describe a new measurement.
 Its output continues the identity of the measurement its query selects, with
 that measurement's quantity kind and, unless it converts it, unit. A second
 canonical that names the first as its measurement continues the identity
@@ -54,11 +54,12 @@ turbidity reads the last stage, so adding a stage moves the alarm to it and
 recalculates its history. The stage being cleaned is the exception: a
 canonical reads exactly the stage before it, which keeps each stage's place in
 the chain explicit. An app that needs the original readings or one particular
-stage asks for `view("raw")` or names that stage's app.
+stage asks for `view("raw")`, names that stage's app, or reads it with
+`upstream.output()`.
 
 A canonical is a complete maintained result. A filtered reading stays absent;
-an empty result does not reveal the original value underneath. Each function
-call returns its calculated series, and Acquirium keeps the row at that
+an empty result does not reveal the original value underneath. Each call
+returns its calculated series, and Acquirium keeps the row at that
 call's output time. The window rules still determine which results a late
 reading repairs.
 
@@ -68,42 +69,62 @@ remain stale. A new stage that has never succeeded has no values; it does not
 silently fall back to an earlier stage. See
 [canonical measurements](../reference/apps/outputs.md#canonical-measurements).
 
-## Group identity and membership
+## Classes, instances, and scopes
 
-The input queries decide which streams feed a calculation, and the group
-decides how they are split. Grouped by tank, an app makes one calculation per
-tank, each with its own output stream.
-That output's identity comes from the app's name, the group and the output
-port, and not from the particular streams that happen to be in the group.
+An app separates what it calculates from where. The class holds the
+calculation: its input labels, outputs, window and `calculate`. An instance
+binds it to the plant: `for_each` is a query whose matches are the scopes,
+and each input label is bound to a query whose rows belong to the scope they
+match through. Scoped by tank, an app has one instance per tank, each with its
+own output stream. That output's identity comes from the app's name, the
+scope and the output port, and not from the particular streams that happen to
+match.
 
-So when someone adds a second temperature probe to a tank, the tank's group
-gains an input, its results are recomputed, and its output stream keeps the
-same identity. Apps downstream that read it never notice the change, and
-neither do the queries that find it.
+The server runs the queries again whenever the plant model changes. A new
+tank gains an instance without anyone rerunning the configuration's factory.
+An instance whose input matches nothing waits; one whose single-stream input
+matches several streams is an error, because choosing one of them silently
+would make the result depend on the order of a query. A collection input
+reads every match and lets the calculation combine them.
 
-Group membership follows the plant model as it is now, across the whole stored
+So when someone adds a second temperature probe to a tank, a collection input
+gains a stream, the tank's results are recomputed, and its output stream
+keeps the same identity. Apps downstream that read it never notice the change,
+and neither do the queries that find it.
+
+Scope membership follows the plant model as it is now, across the whole stored
 history. If a probe is moved to another tank in the model, both tanks are
 recomputed as though the probe had always belonged to its new tank. That is the
 right answer when the model was wrong. It is the wrong answer when the probe
 really moved on a particular date, and Acquirium has no way yet to record a
 move that takes effect only from a point in time.
 
-## Function repeatability
+## Calculation repeatability
 
-Because a correction can reach back weeks, an app's function may run again on
-old data at any time, and it must produce the same result for the same inputs.
-That rules out anything the function could observe that is not part of its
+Because a correction can reach back weeks, an app's `calculate` may run again
+on old data at any time, and it must produce the same result for the same
+inputs. That rules out anything it could observe that is not part of its
 input: the current time, a file that may have changed, a live web service, a
-global variable left over from an earlier call. Everything a function needs
-arrives in its frame and its context.
+global variable left over from an earlier call. The worker builds the class
+without running `__init__`, so nothing set on `self` carries from one window
+to the next. Everything a calculation needs arrives in its frames and its
+context.
 
-The same reasoning applies to the code itself. When you deploy, Acquirium
-captures the function's whole file, the local modules it imports, and the
-versions of the libraries it uses. Editing the original file leaves the
-running calculation unchanged. Deploying again after an edit recomputes the
-app's history with the new code; deploying the same file again changes
-nothing. Since any edit to the file counts, keep a deploy script that changes
-often in its own file.
+The same reasoning applies to the code itself. When the server installs an
+app, Acquirium captures the class's whole file, the local modules it imports,
+and the versions of the libraries it uses. Editing the original file leaves
+the running calculation unchanged. Reloading after an edit recomputes the
+app's history with the new code; reloading the same file changes nothing.
+
+## Installation from configuration
+
+The configuration's `[[apps]]` entries are the only way to install apps, and
+a reload installs exactly what they list. Every server start and every reload
+builds the same set from the same files, so the running apps are never the
+sum of whatever earlier sessions happened to deploy. A reload is all or
+nothing: a broken entry leaves the installed apps as they were. To try a
+change against the live plant model first, `client.preview` reports what an
+instance would bind and recompute without installing it.
 
 ## Published snapshots and failure recovery
 
@@ -119,23 +140,23 @@ it causes become visible together in a later epoch.
 Earlier snapshots stay readable. That is what lets you look at an alarm as it
 was when someone acted on it, even after later data withdrew it.
 
-If a function fails, Acquirium retains its last successful outputs. A failed
-synchronous function also holds its downstream consumers until recovery. Raw
+If a calculation fails, Acquirium retains its last successful outputs. A
+failed synchronous app also holds its downstream consumers until recovery. Raw
 readings and independent branches continue updating.
 
 App inspection reports `failed` for a calculation error, `blocked` for
 consumers held by an upstream failure, and `refreshing` for normal background
-lag. Each sets `stale=True` and reports the reason by operator.
+lag. Each sets `stale=True` and reports the reason by instance.
 
-After a corrected deployment or an explicit retry, Acquirium recomputes the
+After a corrected reload or an explicit retry, Acquirium recomputes the
 affected branch from current inputs. It includes changes received while the
 branch was blocked and clears the failure status on success. The retained
 values and failure status survive restart. See
-[recovering from a failed calculation](../how-to/check-deploy-apps.md#recovery-from-a-failed-calculation).
+[recovering from a failed calculation](../how-to/check-deploy-apps.md#recover-from-a-failed-calculation).
 
 A failure to commit the database still stops publication: no part of an epoch
 can become visible without a successful transaction.
 
 [Escapement core](escapement-core.md) describes how the engine implements all
-this: how deployments become plans, how epochs commit, and what happens on
+this: how installed apps become plans, how epochs commit, and what happens on
 restart.

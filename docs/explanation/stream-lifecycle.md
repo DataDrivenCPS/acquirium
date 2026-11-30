@@ -160,7 +160,7 @@ A property without a stream gives metadata but no data.
 ## Streams written by apps
 
 The outputs of an app are streams as well.
-The server registers them when the app is deployed, with `derived:<app name>` as the `source_id`, and queries find them like any other stream.
+The server registers them when the app is installed, with `derived:<app name>` as the `source_id`, and queries find them like any other stream.
 See [Apps](apps.md).
 
 ## Next

@@ -4,8 +4,8 @@ title: Build your first soft sensor
 
 A soft sensor uses existing readings to calculate a new stream. Here you'll
 build a threshold detector that records a sine-wave reading whenever it
-exceeds 0.5. The driver generates the input, a Python function checks each
-reading, and an app declaration connects the two.
+exceeds 0.5. The driver generates the input, an app class checks each
+reading, and the server configuration installs an instance of it.
 
 You'll need a checkout of the [Acquirium repository](https://github.com/DataDrivenCPS/acquirium)
 and uv. Run the commands from the repository root.
@@ -63,49 +63,61 @@ calculation the server will run.
 
 ```{literalinclude} ../../../examples/transformation/sine_threshold.py
 :language: python
-:pyobject: threshold
+:pyobject: Threshold
 ```
 
-The `value` column contains the numeric reading. The function returns that
-reading on the `high` output port when it exceeds 0.5. Returning `None`
-leaves the output empty at that timestamp.
+The class declares one input label, `wave`, and one output port, `high`.
+`calculate` receives a frame for each input; its `value` column holds the
+numeric reading. It returns that reading on `high` when it exceeds 0.5.
+Returning `None` leaves the output empty at that timestamp. `Pointwise()`
+runs `calculate` at each input timestamp and publishes any result at that
+same time.
 
 ## Connect the calculation to the stream
 
-In the same Python session, import the function and declare the app using the
-`wave` query you just ran.
+The class says what to calculate, not which streams to read. An instance
+binds it to the plant. The same file builds one with a factory:
 
-```python
-from examples.transformation.sine_threshold import threshold
-
-app = aq.App(
-    name="high-wave",
-    group="wave",
-    inputs={"wave": wave},
-    outputs={"high": aq.Output()},
-    function=threshold,
-    window=aq.Pointwise(),
-)
+```{literalinclude} ../../../examples/transformation/sine_threshold.py
+:language: python
+:pyobject: high_wave
 ```
 
-The input is the same sine-wave query you read earlier. `group="wave"` makes
-one calculation per stream the `wave` alias matches; here there is one. The
-`high` port matches the function's return key. `Pointwise()` runs the
-function at each input timestamp and publishes any result at that same time.
+The `wave` query is the one you just ran. `for_each=wave` makes one instance
+per stream the query matches; here there is one. `inputs` binds the class's
+`wave` label to that same query.
 
-The function must live in a `.py` file, as `threshold` does, rather than be
-typed into the session. Deploying captures that whole file, so the server
-keeps running the calculation after you exit Python, and editing the file
-changes nothing until you deploy again.
+The class must live in a `.py` file rather than be typed into the session.
+Installing captures that whole file, so the server keeps running the
+calculation after you exit Python, and editing the file changes nothing
+until you install it again.
 
-## Deploy and read the output
+## Install and read the output
 
-Deploy the app and query the new stream by app name.
+The server installs the apps its configuration lists. Add the factory to the
+end of `examples/transformation/acquirium.toml`; the path is relative to
+that file:
+
+```toml
+[[apps]]
+spec = "sine_threshold.py:high_wave"
+```
+
+In a third terminal, ask the running server to read its configuration again:
+
+```sh
+uv run --locked acquirium reload --config examples/transformation/acquirium.toml
+```
+
+```text
+added: app high-wave
+Installed.
+```
+
+Back in Python, query the new stream by app name.
 
 ```python
-client.deploy(app)
-
-high = client.query().measurement(alias="high", app=app.name)
+high = client.query().measurement(alias="high", app="high-wave")
 print(high.dataframe().tail(4))
 ```
 
@@ -123,10 +135,12 @@ shape: (3, 2)
 ```
 
 Compare the timestamps with the input table. The three readings above 0.5
-appear at their original times. Deployment checks the readings already stored,
-and the server keeps evaluating new readings after you exit Python. Run the
+appear at their original times. Installing checks the readings already stored,
+and the server keeps evaluating new readings after you exit Python, and
+installs the app again whenever it restarts. Run the
 last Python line again a few seconds later to see new results. When you're
-finished, stop the server with Ctrl-C in the first terminal.
+finished, stop the server with Ctrl-C in the first terminal, and remove the
+`[[apps]]` entry if you want to start the tutorial over.
 
 ## Next steps
 

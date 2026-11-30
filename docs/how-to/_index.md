@@ -17,8 +17,8 @@ The guides assume that you followed the [tutorial](../tutorials/_index.md), and 
 
 ## Soft sensors and apps
 
-- [Write a soft sensor](write-soft-sensors.md) by choosing inputs, windows, outputs, and per-group settings.
-- [Check, deploy, and repair an app](check-deploy-apps.md) to preview changes, inspect status, and recover a failed calculation.
+- [Write a soft sensor](write-soft-sensors.md) by choosing inputs, windows, outputs, and per-scope settings.
+- [Install, inspect, and repair apps](check-deploy-apps.md) to preview changes, inspect status, and recover a failed calculation.
 
 ## Experiments
 

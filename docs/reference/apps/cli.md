@@ -4,13 +4,12 @@ title: App commands
 
 | Command | Purpose |
 | --- | --- |
-| `acquirium app list` | List deployed declarations and their status |
-| `acquirium app inspect NAME` | Inspect selected inputs, operators and failures |
-| `acquirium app deploy SPEC --dry-run` | Preview a declaration's plan and estimated work |
-| `acquirium app deploy SPEC` | Deploy a declaration or factory from a module or file |
+| `acquirium app list` | List installed apps, their status, and their instances' statuses |
+| `acquirium app inspect NAME` | Show each instance's scope, bindings, the stage each input reads, and failures |
+| `acquirium reload --dry-run` | Report what installing the configuration's `[[apps]]` and `[[actors]]` would change |
+| `acquirium reload` | Install exactly what the configuration lists, all or nothing |
 
-A spec has the form `path/to/module.py:target`. The target is an `aq.App`,
-an `aq.Canonical`, a list of them, or a factory that returns one of those.
-When called by the CLI or server, a factory receives the client and a
-parameter mapping. The driver and
-app commands use the configured server address.
+The server reads its own configuration file on reload, so edit the file the
+server was started with. A spec has the form `path/to/module.py:target`; see
+[Installing apps](deploying.md). The commands use the configured server
+address, or `--server-url` and `--server-port`.

@@ -106,9 +106,10 @@ See the [experiment reference](experiments/_index.md) for the interface and read
 |---|---|---|
 | driver | a class the server runs on a schedule to ingest data | `PollingIngestDriver` |
 | tick | one scheduled run of a driver | `interval = 10.0` |
-| app | a declaration: input queries, a group, a function and a window; Escapement runs it | `aq.App` |
-| group | the query alias an app's calls are split by: one call per entity, per stream, or `aq.ALL` for one over everything | `group="tank"` |
-| input name | the key of one of an app's input queries; the function's frame labels each row with it in the `input` column | `inputs={"raw": query}` |
-| canonical | the cleaned version of a measurement that reads and other apps see by default, declared with `aq.Canonical`; `view("raw")` reads the original | `aq.Canonical(...)` |
+| app | a calculation class and the instances that bind it to input queries; Escapement runs each instance | `aq.App` |
+| instance | one binding of an app to one scope, with its inputs and outputs | `inspect_app(name)["app"]["instances"]` |
+| scope | what an app instance is for: a match of the `for_each` query's last node, or the app itself without one | `for_each=tanks` |
+| input label | a name the app class declares in `inputs` or `collection_inputs`; each instance binds it, and `calculate` receives its frame under it | `inputs = ("raw",)` |
+| canonical | the cleaned version of a measurement that reads and other apps see by default, declared with a subclass of `aq.Canonical`; `view("raw")` reads the original | `class Clean(aq.Canonical)` |
 | graph store | the embedded Oxigraph store holding the model and the ontologies | `data_dir/.oxigraph` |
 | engine store | where Escapement keeps observations, derived values and history | DuckDB file (default) or `postgres://` URL |

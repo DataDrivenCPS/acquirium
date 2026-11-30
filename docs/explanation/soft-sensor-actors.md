@@ -26,9 +26,10 @@ published readings. A check scheduled for 10:30 reads from 10:15 up to 10:30.
 
 ```{literalinclude} ../../examples/actors/turbidity_alarm.py
 :language: python
-:end-before: alarm = aq.Actor(
+:pyobject: TurbidityAlarm
 ```
 
+The class declares its input label, its output, and the time between checks.
 The `Transition` tells Acquirium what to save. When the average is above
 the limit, the actor writes a `1` at the scheduled time. Otherwise it
 writes nothing. The actor uses the current window alone, so its state is
@@ -36,17 +37,18 @@ writes nothing. The actor uses the current window alone, so its state is
 
 ## Put the alarm on a schedule
 
-In the same file, create an `aq.Actor` with the handler class, its input
-stream, its output, and the time between checks. The input key
-`"turbidity"` is the name the handler passes to `tick.snapshot.read()`.
+In the same file, create an instance that names the actor and binds its
+input label to a stream. `"turbidity"` is the name `on_timer` passes to
+`tick.snapshot.read()`.
 
 ```{literalinclude} ../../examples/actors/turbidity_alarm.py
 :language: python
-:start-at: alarm = aq.Actor(
+:start-at: alarm = TurbidityAlarm(
 ```
 
 In `acquirium.toml`, point `spec` at the Python file and the `alarm`
-variable. The server loads that declaration at startup.
+variable. The server starts the actor at startup, and `acquirium reload`
+starts, restarts or stops actors to match the configuration.
 
 ```toml
 [[actors]]
@@ -91,12 +93,23 @@ the new coefficient together.
 :pyobject: MembraneFit
 ```
 
-Acquirium saves the state as JSON with the output and restores it to
-`self.state` before the next handler call, including after a restart.
-That means the state has to be JSON: dicts, lists, strings, numbers,
-booleans and `None`, with no NaN. A fitted model object won't fit there.
-Publish its parameters as outputs, as this actor does, or save the model
-to a file and keep the file's path in the state.
+Acquirium saves the state with the output and restores it to `self.state`
+before the next callback, including after a restart. By default the state
+has to be JSON: dicts, lists, strings, numbers, booleans and `None`, with no
+NaN. To keep a fitted model object instead, set a codec on the class:
+
+```python
+class ModelFit(aq.Actor):
+    state_codec = aq.PickleCodec
+    ...
+```
+
+Acquirium then writes the encoded state to the data directory before it
+publishes the checkpoint that names it, so the state and the outputs still
+commit together. A checkpoint written by another Python or library version
+stops the actor rather than unpickling it. See [actor state](../reference/actors.md#state).
+This actor publishes its one coefficient as an output and keeps only a count,
+so JSON is enough.
 
 The actor timestamps each model it publishes, and that timestamp decides
 which readings are run against the new model. Here the model is a single
@@ -109,12 +122,12 @@ the actor and the app:
 
 ```{literalinclude} ../../examples/actors/membrane_fit.py
 :language: python
-:start-at: fit = aq.Actor(
+:start-at: fit = MembraneFit(
 ```
 
 The app reads the actor's output like any other stream, under the source
 `actor:membrane-fit`. The server's configuration calls `prediction` with its
-client to build the app's queries.
+client to build the app's instance, after it registers the actor's outputs.
 
 This actor stamps a model when the fit finishes, so the new model only
 applies to readings from then on. To also run the readings that arrived
@@ -144,7 +157,7 @@ After the first fit, the example check requires at least ten errors from
 the last hour and a mean absolute error above 0.5 in flux units.
 
 ```python
-# Add this check at the start of the training handler.
+# Add this check at the start of on_timer.
 end = pd.Timestamp(tick.scheduled_at)
 errors = tick.snapshot.read("flux_error", start=end - tick.interval, end=end)
 values = errors["value"].drop_nulls()
@@ -159,18 +172,21 @@ expires.
 ## Follow the probes assigned to a tank
 
 Use a query when the streams an actor reads can change. For a tank whose
-probes can be replaced during maintenance, the following input selects
+probes can be replaced during maintenance, the following binding selects
 the measurements currently assigned to the tank and includes their units.
 
 ```python
-inputs = {
-    "tank_probes": (
-        aq.Query()
-        .entity(uri="urn:plant:tank-a", alias="tank")
-        .measurement(alias="probe", include_connection_points=False)
-        .include("unit", of="probe")
-    ),
-}
+baseline = TankBaseline(
+    name="tank-a-baseline",
+    inputs={
+        "tank_probes": (
+            aq.Query()
+            .entity(uri="urn:plant:tank-a", alias="tank")
+            .measurement(alias="probe", include_connection_points=False)
+            .include("unit", of="probe")
+        ),
+    },
+)
 ```
 
 In `on_timer`, `tick.snapshot.read("tank_probes")` returns the selected
@@ -180,7 +196,7 @@ time range, `start` is included and `end` is excluded. Call
 `tick.snapshot.metadata("tank_probes")` to look up the units for those
 same probes.
 
-If a probe is swapped during a check, the handler keeps using the
+If a probe is swapped during a check, the callback keeps using the
 assignments and readings it started with. The next check can use the
 replacement. A deferred read with `dataframe()` uses the same snapshot.
 This example collects the five minutes leading up to the scheduled check.
@@ -194,7 +210,7 @@ readings = query.dataframe(start=end - pd.Timedelta("5m"), end=end)
 ```
 
 Use `snapshot.query()` with no names to read all declared inputs together.
-The resulting `input` column identifies the declaration each row came from.
+The resulting `input` column identifies the label each row came from.
 
 ## React when a probe is replaced
 
@@ -210,7 +226,7 @@ def on_graph_change(self, change: aq.GraphChange) -> aq.Transition:
     return aq.Transition(self.state)
 ```
 
-Acquirium calls this handler when a declared query's matched streams or
+Acquirium calls this method when a bound query's matched streams or
 metadata change. To handle an edit to a probe's unit, for example, compare
 `probes.old_metadata` and `probes.new_metadata`. Read `change.snapshot` if
 you need the readings for the new assignment right away.
@@ -221,13 +237,13 @@ you need the readings for the new assignment right away.
   interval counted from the Unix epoch, so an hourly timer fires on the hour
   and a daily timer fires at midnight UTC, not local midnight. An actor that
   falls behind takes the latest due tick for each timer and skips the rest.
-- When a query change and a timer are both due, the change handler runs
+- When a query change and a timer are both due, `on_graph_change` runs
   before the timer uses the updated assignment. If several revisions arrive
   while the actor is busy, it compares the last observed assignment with
   the latest available one.
 - Startup and restart establish the initial query assignments. After a
   restart, the actor schedules its next tick and resumes from saved state.
-  A failed handler leaves the last saved state and output intact. The server
+  A failed callback leaves the last saved state and output intact. The server
   logs the error and continues processing messages.
 - For diagnostics, `snapshot.graph_revision` identifies the metadata view
   used for query inputs and `snapshot.epoch` identifies the published data.

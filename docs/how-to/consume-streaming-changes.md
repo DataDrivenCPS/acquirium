@@ -51,7 +51,7 @@ nothing on another.
 
 Changes are published in *epochs*, and one epoch holds a source change together
 with everything it caused. Here is one epoch from the sine-wave server, with the
-rolling spread app deployed, and with stream names, times and values
+rolling spread app installed, and with stream names, times and values
 shortened:
 
 ```text

@@ -1,45 +1,65 @@
 ---
-title: App deployment and recovery
+title: Install, inspect, and repair apps
 ---
 
-Deploying an app can mean recomputing months of history. This guide shows how to see what a
-deployment will do before you make it, how to check on an app afterwards, how
-to change its code, and how to recover when a calculation fails. The examples
-continue from [Write a soft sensor](write-soft-sensors.md#choose-inputs-and-windows), on the
-sine-wave server.
+Installing an app can mean recomputing months of history. This guide shows
+how to see what a change will do before you make it, how to check on an app
+afterwards, how to change its code, and how to recover when a calculation
+fails. The examples continue from [Write a soft sensor](write-soft-sensors.md),
+on the sine-wave server with `wave_calculations.py` installed.
 
-## Deployment preview
+## Preview a change
 
 Before switching `wave-mean` from fixed buckets to a rolling window, preview
-how much history the change would recompute.
+how much history the change would recompute. Edit `BucketMean` in
+`wave_calculations.py`:
 
 ```python
-from dataclasses import replace
-
-rolling_mean = replace(mean, window=aq.Rolling(lookback="4s", step="2s"))
-preview, = client.preview(rolling_mean)
-print(preview["groups"])
-print(preview["instances"])
+    window = aq.Rolling(lookback="4s", step="2s")
 ```
 
-The preview lists each group and the streams it binds, and estimates the
-input rows and stored results each group's change involves. If you deployed `high-mean`, the preview flags
-that its inputs may change. The counts depend on how much data the driver has
-produced. See the [deployment reference](../reference/apps/deploying.md)
-for the preview fields.
-
-The preview does not run your function, so it cannot tell you whether the
-function works. Try the function on a small frame first, as the
-[calculation guide](write-soft-sensors.md#python-functions) does.
-
-Check `preview["warnings"]` as well. A query that matches no streams
-is allowed, because the driver may not have registered them yet, but more often
-it means the query is narrower than you meant.
-
-## Deployment and status
+Then, in a new Python session, preview the instances the factory builds:
 
 ```python
-client.deploy(rolling_mean)
+import acquirium as aq
+from wave_calculations import apps
+
+client = aq.Acquirium(server_url="127.0.0.1", server_port=8000)
+for report in client.preview(*apps(client, {"limit": 0.5})):
+    print(report["name"], report["warnings"])
+    for instance in report["instances"]:
+        print(" ", instance["scope"], instance["status"], instance["work"])
+```
+
+Each report lists every instance with its scope, what each input matched, and
+its `work`: the change from the installed version, and an estimate of the
+windows, input rows and stored results it involves. `high-mean` reads
+`wave-mean`, so its `may_change` flag is set. The counts depend on how much
+data the driver has produced. See [previewing an
+instance](../reference/apps/deploying.md#previewing-an-instance) for the
+fields.
+
+The preview does not run `calculate`, so it cannot tell you whether the code
+works. Try it on a small frame first, as the
+[calculation guide](write-soft-sensors.md#app-classes) does.
+
+Check each instance's `status` as well. A `waiting` instance has an input that
+matches no streams. That is allowed, because a driver may not have registered
+them yet, but more often it means the query is narrower than you meant. An
+`ambiguous` instance has an input that matches several streams; a reload with
+it fails until the query is narrowed or the label is declared in
+`collection_inputs`.
+
+`acquirium reload --dry-run` reports the same changes for everything the
+configuration lists, without installing anything.
+
+## Install and check status
+
+```sh
+acquirium reload --config examples/transformation/acquirium.toml
+```
+
+```python
 state = client.inspect_app("wave-mean")["app"]
 state["status"], state["error"], state["warnings"]
 ```
@@ -47,99 +67,103 @@ state["status"], state["error"], state["warnings"]
 ('active', None, [])
 ```
 
-`state["operators"]` lists what is running: for each group, its input streams
-and the stream each output is written to. Deploying one app leaves the others
-in place.
+`state["instances"]` lists what is running: for each scope, the streams each
+input matched and the stream each output is written to. A reload installs
+exactly what the configuration lists, all or nothing: if any entry fails to
+load or has an ambiguous input, the command prints the error and nothing
+changes.
 
-You can also inspect the deployed app from the command line.
+You can also inspect an installed app from the command line.
 
 ```sh
+acquirium app list
 acquirium app inspect wave-mean --json
 ```
 
-See [App commands](../reference/apps/cli.md) for CLI deployment from a file.
+See [App commands](../reference/apps/cli.md).
 
-## Calculation updates
+## Change a calculation
 
-Edit the function's file and deploy the same declaration again. Deploying
-captures the file as it is then, with the local modules it imports and the
-versions of the libraries it imports, and saves a copy. Editing or removing
-the original file does not change a running app until the next deploy.
+Edit the class's file and run `acquirium reload`. Installing captures the file
+as it is then, with the local modules it imports and the versions of the
+libraries it imports, and saves a copy. Editing or removing the original file
+does not change a running app until the next reload.
 
 Changed bytes in any captured file create a new version and recompute the
 app's history, so an edit anywhere in the file counts, comments included.
-Keep deploy code that changes often in its own script. An explicit redeploy
-also records a changed worker runtime. A preview shows how much work that
-involves. When the captured files and runtime are the same, moving the source
-file preserves the calculation version.
+Keep code that changes often without changing results in its own file. A
+reload also records a changed worker runtime. A dry run shows how much work
+that involves. When the captured files and runtime are the same, moving the
+source file preserves the calculation version.
 
-## Recovery from a failed calculation
+## Recover from a failed calculation
 
-Here is a function with a bug, saved as `ratio.py`. It divides by each
-reading, and the sine wave passes through zero:
+Here is an app with a bug, saved as `examples/transformation/ratio.py`. It
+divides by each reading, and the sine wave passes through zero:
 
 ```python
-def ratio(frame, context):
-    return {"ratio": 1 / frame["value"][0]}
+import acquirium as aq
+
+
+class Ratio(aq.App):
+    inputs = ("wave",)
+    outputs = {"ratio": aq.Output()}
+    window = aq.Pointwise()
+
+    def calculate(self, inputs, context):
+        return {"ratio": 1 / inputs["wave"]["value"][0]}
+
+
+def wave_ratio(client, parameters):
+    wave = client.query().measurement(alias="wave", uri="urn:example:sine-wave")
+    return Ratio(name="wave-ratio", for_each=wave, inputs={"wave": wave})
 ```
 
-Deploy it:
+List it in `acquirium.toml` and reload:
 
-```python
-from ratio import ratio
+```toml
+[[apps]]
+spec = "ratio.py:wave_ratio"
+```
 
-ratio_app = aq.App(
-    name="wave-ratio",
-    group="wave",
-    inputs={"wave": wave},
-    outputs={"ratio": aq.Output()},
-    function=ratio,
-    window=aq.Pointwise(),
-)
-client.deploy(ratio_app)[0]["status"]
+```sh
+acquirium reload --config examples/transformation/acquirium.toml
+acquirium app list
 ```
 ```text
-'failed'
-```
-
-The very first reading is zero, so the calculation fails. App inspection
-reports why:
-
-```python
-print(client.inspect_app("wave-ratio")["app"]["error"])
-```
-```text
-execution failed: Python function failed: Traceback (most recent call last):
+high-mean  active  active=1  plan=acquirium:...
+wave-mean  active  active=1  plan=acquirium:...
+wave-ratio  failed  failed=1  plan=acquirium:...
+  Error: Traceback (most recent call last):
   ...
-  File "/tmp/.tmpVdTlNB/function.py", line 2, in ratio
-    return {"ratio": 1 / frame["value"][0]}
-                     ~~^~~~~~~~~~~~~~~~~~~
+  File ".../examples/transformation/ratio.py", line 10, in calculate
+    return {"ratio": 1 / inputs["wave"]["value"][0]}
+                     ~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~
 ZeroDivisionError: float division by zero
 ```
 
-Acquirium keeps this app's last successful results and marks it `failed`, with
-`stale=True`. Apps that consume its outputs keep their results and become
-`blocked`. Their `failures` entries identify the failed upstream operators in
-`blocked_by`. A first execution that fails has no earlier results to retain.
+The reload installs the app, and the calculation fails on a zero reading.
+Acquirium keeps this app's last successful results and marks it `failed`,
+with `stale=True`. Apps that read its outputs keep their results and become
+`blocked`. Their `failures` entries identify the failed upstream instances in
+`blocked_by`. A first calculation that fails has no earlier results to retain.
 
 Raw readings and unrelated apps continue updating. A published receipt confirms
 that the write was committed; check app status to see whether a calculation is
 current.
 
-To recover, edit `ratio.py`:
+To recover, edit `calculate` in `ratio.py`:
 
 ```python
-def ratio(frame, context):
-    value = frame["value"][0]
-    if abs(value) < 1e-9:
-        return {"ratio": None}
-    return {"ratio": 1 / value}
+    def calculate(self, inputs, context):
+        value = inputs["wave"]["value"][0]
+        return {"ratio": None if abs(value) < 1e-9 else 1 / value}
 ```
 
-Deploy the same declaration again; it captures the edited file:
+Reload; it captures the edited file:
 
-```python
-client.deploy(ratio_app)
+```sh
+acquirium reload --config examples/transformation/acquirium.toml
 ```
 
 A moment later the app is running:
@@ -157,12 +181,12 @@ updates become visible together. Their failure status clears.
 
 When the cause is outside the code, such as a missing package, fix that and call
 `client.retry_engine()`. This requests another attempt without requiring a new
-reading. A change to a failed operator's inputs also triggers another attempt.
+reading. A change to a failed instance's inputs also triggers another attempt.
 Failure status and retained results survive a server restart.
 
-## App removal
+## Remove an app
 
-`client.remove(app)` removes an app and its current results; it also takes
-app names. Earlier snapshots keep their history. Remove any apps that read
-its outputs in the same call, or first; the server refuses to remove an app
-something else depends on.
+Delete its `[[apps]]` entry and reload. The app's current results are
+retracted; earlier snapshots keep their history. An app that another listed
+app still reads cannot be removed alone: the reload fails and names it, so
+remove both entries together.

@@ -6,17 +6,17 @@ We have two tanks, each with two temperature probes. We want to calculate the
 mean and peak temperature for each tank.
 
 ```text
-selected streams     group by tank          function             output streams
+selected streams     one instance per tank   calculate            output streams
 
 probe A1 ─┐
-          ├────────► tank A ──────────► summarize(frame, context)
+          ├────────► tank A ──────────► calculate(inputs, context)
 probe A2 ─┘                                                      │
                                                           ┌─────┴─────┐
                                                           ▼           ▼
                                                        A mean       A peak
 
 probe B1 ─┐
-          ├────────► tank B ──────────► summarize(frame, context)
+          ├────────► tank B ──────────► calculate(inputs, context)
 probe B2 ─┘                                                      │
                                                           ┌─────┴─────┐
                                                           ▼           ▼
@@ -45,17 +45,15 @@ A reading's sample timestamp is the time that reading represents.
             A1       A2                    B1       B2
 ```
 
-This query finds the tanks and their raw temperature measurements:
+These queries find the tanks, and each tank's raw temperature measurements:
 
 ```python
-temperatures = (
-    client.query()
-    .entity("https://watermetadata.org/ontology/watr#Tank", alias="tank")
-    .measurement(alias="temperature", label="Raw temperature")
-)
+tanks = client.query().entity("https://watermetadata.org/ontology/watr#Tank", alias="tank")
+temperatures = tanks.measurement(alias="temperature", label="Raw temperature")
 ```
 
-It matches these stream/tank pairs, with URIs shortened for display:
+`temperatures` matches these stream/tank pairs, with URIs shortened for
+display:
 
 | stream | tank |
 | --- | --- |
@@ -64,69 +62,74 @@ It matches these stream/tank pairs, with URIs shortened for display:
 | B1 | B |
 | B2 | B |
 
-A group is a set of streams processed together. A time window selects readings
-by their sample timestamps.
+A scope is what one instance of an app calculates for. A time window selects
+readings by their sample timestamps.
 
-Each row pairs a probe's stream with its tank. With `group="tank"`, naming
-the query's tank alias, Acquirium groups A1 and A2 under tank A. It groups B1
-and B2 under tank B.
+With `for_each=tanks`, each tank is a scope, and gets its own instance. Each
+row of `temperatures` belongs to the tank it was matched through, so tank A's
+instance reads A1 and A2, and tank B's reads B1 and B2.
 
-### Python function
+### App class
 
-`frame` is a Polars dataframe containing the readings for one group and time
-window. `context` is a dictionary describing that group and window, including
-the timestamp for the result. A value returned for a port becomes a reading
-at that timestamp.
+The class declares the input labels, the output ports and the window, and
+`calculate` does the work. `inputs` maps each label to a Polars dataframe of
+the readings for one instance and time window. `context` is a dictionary
+describing that instance and window, including the timestamp for the result.
+A value returned for a port becomes a reading at that timestamp.
 
-The function computes the mean and peak of `frame["value"]`.
-Save it as `temperature_functions.py`:
+Each tank has two probes, so `temperature` is a collection input: it reads
+every stream that matches for the scope. A label in `inputs` would read
+exactly one stream, and two matches would make installing fail.
 
-```python
-
-def mean(frame, context):
-    return {"mean": frame["value"].mean()}
-
-
-def summarize(frame, context):
-    # Ignore missing values.
-    values = frame["value"].drop_nulls()
-    return {
-        "mean": values.mean(),
-        "peak": values.max(),
-    }
-```
-
-### App declaration
-
-Register the function as an app. Use a connected `client` with probes and
-tank metadata registered. The [temperature summaries example](https://github.com/DataDrivenCPS/acquirium/tree/main/examples/soft_sensors)
-shows how to register both.
+`calculate` computes the mean and peak of the frame's `value` column. Save it
+as `temperature_apps.py`:
 
 ```python
 import acquirium as aq
-from temperature_functions import mean, summarize
 
-MINUTE = "1m"
 
-by_tank = aq.App(
-    name="tank-temperature-summary",
-    group="tank",
-    inputs={"temperature": temperatures},
-    # Declare the two outputs that summarize() returns.
-    outputs={"mean": aq.Output(), "peak": aq.Output()},
-    function=summarize,
-    window=aq.FixedBucket(MINUTE),  # One non-overlapping minute per result.
-)
-client.deploy(by_tank)
+class TankSummary(aq.App):
+    collection_inputs = ("temperature",)
+    # Declare the two outputs that calculate() returns.
+    outputs = {"mean": aq.Output(), "peak": aq.Output()}
+    window = aq.FixedBucket("1m")  # One non-overlapping minute per result.
+
+    def calculate(self, inputs, context):
+        # Ignore missing values.
+        values = inputs["temperature"]["value"].drop_nulls()
+        return {"mean": values.mean(), "peak": values.max()}
+
+
+def by_tank(client, parameters):
+    tanks = client.query().entity("https://watermetadata.org/ontology/watr#Tank", alias="tank")
+    return TankSummary(
+        name="tank-temperature-summary",
+        for_each=tanks,
+        inputs={"temperature": tanks.measurement(alias="temperature", label="Raw temperature")},
+    )
 ```
 
-The app declares its outputs in `outputs`. Here it declares `mean` and `peak`;
-these names are its output ports. The function returns values under those
-names. Acquirium creates a `mean` stream and a `peak` stream for each tank.
+### App instance
 
-`group="tank"` puts A1 and A2 together, and B1 and B2 together.
+`by_tank` builds the instance, and the server's configuration installs it:
 
-`FixedBucket(MINUTE)` divides each group's data into non-overlapping minutes:
+```toml
+[[apps]]
+spec = "temperature_apps.py:by_tank"
+```
+
+The [temperature summaries example](https://github.com/DataDrivenCPS/acquirium/tree/main/examples/soft_sensors)
+shows how to register the probes and tanks.
+
+The class declares its outputs in `outputs`. Here it declares `mean` and
+`peak`; these names are its output ports. `calculate` returns values under
+those names. Acquirium creates a `mean` stream and a `peak` stream for each
+tank.
+
+`for_each=tanks` gives tank A one instance, with A1 and A2, and tank B
+another, with B1 and B2.
+
+`FixedBucket("1m")` divides each instance's data into non-overlapping minutes:
 
 ```text
                          10:00                  10:01                  10:02
@@ -138,7 +141,7 @@ Each bucket includes its start and excludes its end. A reading exactly at
 10:01 belongs to the second bucket. Acquirium stamps each result at its
 bucket's start.
 
-On deployment, Acquirium calculates the results for stored readings. After
+On installation, Acquirium calculates the results for stored readings. After
 each write, it recalculates the affected buckets.
 
 ## Reading insertion and recalculation
@@ -168,12 +171,12 @@ client.insert_timeseries("input-demo", "a2", [("2026-01-01T10:00:40Z", 26.0)])
 The `Z` sets the time zone to UTC. A timestamp of
 `"2026-01-01T03:00:40-07:00"` represents the same instant.
 
-### Group and window selection
+### Instance and window selection
 
 ```text
 incoming: A2, 10:00:40, 26 °C
     │
-    ├─ stream A2 belongs to tank A
+    ├─ stream A2 belongs to tank A's instance
     │
     └─ sample time 10:00:40 falls in [10:00:00, 10:01:00)
                                         │
@@ -192,7 +195,7 @@ both conditions:
 - Their sample timestamp is at or after 10:00:00 and before 10:01:00.
 
 Three stored readings and the new reading match. The mean and peak describe
-the whole bucket, so Acquirium passes all four readings to the function:
+the whole bucket, so Acquirium passes all four readings to `calculate`:
 
 ```text
 already stored                         newly arrived
@@ -204,37 +207,37 @@ A2  10:00:10  24                              │
                   one four-row frame
                           │
                           ▼
-                 summarize(frame, context)
+          calculate({"temperature": frame}, context)
 
 not included: tank B's readings, or A1's reading at 10:01:10
 ```
 
-The input frame has seven columns. Five are shown below. `time` contains
-each reading's sample timestamp as a UTC datetime with microsecond precision.
-URIs are abbreviated. Sort by time if the calculation requires ordered readings.
+The `temperature` frame has six columns. Four are shown below. `time`
+contains each reading's sample timestamp as a UTC datetime with microsecond
+precision. URIs are abbreviated. Sort by time if the calculation requires
+ordered readings.
 
-| time | value | input | stream | tank |
-| --- | ---: | --- | --- | --- |
-| 2026-01-01 10:00:10 UTC | 20.0 | temperature | A1 | A |
-| 2026-01-01 10:00:40 UTC | 22.0 | temperature | A1 | A |
-| 2026-01-01 10:00:10 UTC | 24.0 | temperature | A2 | A |
-| 2026-01-01 10:00:40 UTC | 26.0 | temperature | A2 | A |
+| time | value | stream | tank |
+| --- | ---: | --- | --- |
+| 2026-01-01 10:00:10 UTC | 20.0 | A1 | A |
+| 2026-01-01 10:00:40 UTC | 22.0 | A1 | A |
+| 2026-01-01 10:00:10 UTC | 24.0 | A2 | A |
+| 2026-01-01 10:00:40 UTC | 26.0 | A2 | A |
 
 The last row is the new reading; the other three were already stored.
 
-`stream` identifies the probe's stream. `input` contains the input's name,
-`"temperature"`, the key it has in the app's `inputs`. Filter these columns to
-select particular inputs.
+`stream` identifies the probe's stream. A collection input's frame also has a
+column for each alias in its query: `tank` holds the tank the row was matched
+through, and `temperature`, not shown, holds the probe's point. The remaining
+column is `text`, which is null here. A frame for a label in `inputs` has only
+`time`, `value`, `text` and `stream`, since it reads one stream.
 
-Each alias in the input query becomes a column: `tank` holds the tank the row
-was matched through, and `temperature`, not shown, holds the probe's point.
-The remaining column is `text`, which is null here.
+### Calculation context
 
-### Function context
-
-Acquirium passes `context` as the function's second argument. It tells the
-function which window it is processing and provides the group's parameters.
-The function can use these details to decide how to process the readings.
+Acquirium passes `context` as `calculate`'s second argument. It tells the
+calculation which window it is processing and provides the instance's
+parameters. The calculation can use these details to decide how to process
+the readings.
 
 This call is for **tank A**, whose URI is `urn:input-demo:tank-a`. Its
 window is 10:00:00 through 10:01:00. The timestamp values in `context` are
@@ -245,21 +248,20 @@ timezone-aware Python datetimes:
     "output_time": datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc),
     "window_start": datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc),
     "window_end": datetime(2026, 1, 1, 10, 1, tzinfo=timezone.utc),
-    "group": "urn:input-demo:tank-a",  # The group: tank A.
+    "scope": "urn:input-demo:tank-a",  # The instance's scope: tank A.
     "parameters": {},
 }
 ```
 
-The app's `parameters`, merged with any `group_parameters` for tank A, appear
-in `parameters`.
+The instance's `parameters`, merged with any `scope_parameters` for tank A,
+appear in `parameters`.
 
 The one-minute bucket includes 10:00:00 and excludes 10:01:00. A sample exactly
 at 10:01:00 belongs to the next bucket.
 
 ### Output replacement
 
-Acquirium calls `summarize(frame, context)`. The function calculates a mean
-of 23 and a peak of 26 from `[20, 22, 24, 26]`.
+Acquirium calls `calculate`. It calculates a mean of 23 and a peak of 26 from `[20, 22, 24, 26]`.
 
 Acquirium creates one reading per returned value at
 `context["output_time"]`, which is 10:00:00 for this bucket.
@@ -268,13 +270,13 @@ Acquirium creates one reading per returned value at
 inputs for tank A                  results for tank A
 
 10:00:10   20, 24  ─┐              mean stream: 10:00:00 → 23
-                   ├─ summarize ─►
+                   ├─ calculate ─►
 10:00:40   22, 26  ─┘              peak stream: 10:00:00 → 26
 ```
 
 Acquirium replaces the old results at the **same output timestamp**:
 
-| Group | Output timestamp | Before the write: mean / peak | After the write: mean / peak |
+| Instance | Output timestamp | Before the write: mean / peak | After the write: mean / peak |
 | --- | --- | --- | --- |
 | Tank A | 10:00:00 | 22 / 24 | **23 / 26** |
 | Tank A | 10:01:00 | 28 / 28 | 28 / 28, unchanged |
@@ -286,13 +288,13 @@ peak, Acquirium recalculates its affected results next.
 
 A correction follows the same path. If we write a different value for A2 at
 10:00:40, Acquirium replaces that sample. It rebuilds the four-row frame and
-calls the function with the corrected value.
+calls `calculate` with the corrected value.
 
 ## Timestamp fields
 
 A sample timestamp is the time represented by an input reading. An output
-timestamp is the time represented by a result. Function dataframe timestamps
-use Polars `Datetime("us", "UTC")`. Context timestamps are timezone-aware
+timestamp is the time represented by a result. Input frame timestamps use
+Polars `Datetime("us", "UTC")`. Context timestamps are timezone-aware
 Python datetimes. Both have microsecond precision.
 
 | Field | Meaning |
@@ -304,7 +306,7 @@ Python datetimes. Both have microsecond precision.
 | Query dataframe `time` | Stored timestamp of each reading: the sample timestamp for raw data or the output timestamp for derived data. |
 
 Arrival time is when Acquirium receives a reading. Execution time is when it
-runs the function. Acquirium selects windows using the sample timestamp.
+runs `calculate`. Acquirium selects windows using the sample timestamp.
 
 ## Window types
 
@@ -316,8 +318,8 @@ timestamps. These examples use tank A's four readings and a one-minute step.
 | Window | Readings in a call | Mean output |
 | --- | --- | --- |
 | `aq.Pointwise()` | At 10:00:10: 20 and 24. At 10:00:40: 22 and 26. | 22 at 10:00:10; 24 at 10:00:40. |
-| `aq.FixedBucket(MINUTE)` | All four readings in the 10:00 minute. | 23 at 10:00:00, the bucket start. |
-| `aq.Rolling(lookback=MINUTE, step=MINUTE)` | For the output at 10:01: all four readings from 10:00 through 10:01. | 23 at 10:01:00. |
+| `aq.FixedBucket("1m")` | All four readings in the 10:00 minute. | 23 at 10:00:00, the bucket start. |
+| `aq.Rolling(lookback="1m", step="1m")` | For the output at 10:01: all four readings from 10:00 through 10:01. | 23 at 10:01:00. |
 
 ```text
 same tank A readings:       10:00:10 ●             10:00:40 ●
@@ -348,7 +350,7 @@ output at 10:02:00: pull tank A's readings from 10:00:00 through 10:02:00
 Acquirium builds an input frame for each window. The second frame also
 includes A1's reading at 10:01:10, because it falls within that window.
 
-A rolling window includes both endpoints. Adding `lookahead=MINUTE` lets
+A rolling window includes both endpoints. Adding `lookahead="1m"` lets
 the call also read samples up to one minute **after** its output timestamp.
 This is useful for interpolation; a later sample can fill an earlier gap.
 As later data arrives, that earlier output may change.
@@ -357,63 +359,72 @@ The step sets the interval between output timestamps. Acquirium calculates
 from available readings and updates results when the inputs change. It can
 publish a bucket's result before the bucket ends.
 
-## Stream grouping and outputs
+## Scopes and outputs
 
-The following definitions change the data flow's grouping or output ports.
-The numbers show the 10:00 bucket after the A2 reading has arrived.
-Here, “one” and “many” count **streams**, not dataframe rows or function calls.
+The following classes and instances change the data flow's scopes or output
+ports. The numbers show the 10:00 bucket after the A2 reading has arrived.
+Here, “one” and “many” count **streams**, not dataframe rows or calls.
 
-| Pattern | Grouping | Output ports | Result for these four probes |
+| Pattern | Scope | Output ports | Result for these four probes |
 | --- | --- | --- | --- |
-| One-to-one | Each input stream separately | `mean` | Four mean streams. |
-| One-to-many | Each input stream separately | `mean`, `peak` | Eight streams: two per probe. |
-| Many-to-one | All streams together | `mean` | One mean stream. |
-| Many-to-many, grouped | Streams grouped by tank | `mean`, `peak` | Four streams: two per tank. |
+| One-to-one | Each probe's stream | `mean` | Four mean streams. |
+| One-to-many | Each probe's stream | `mean`, `peak` | Eight streams: two per probe. |
+| Many-to-one | None: one instance | `mean` | One mean stream. |
+| Many-to-many, by tank | Each tank | `mean`, `peak` | Four streams: two per tank. |
 
 ### One-to-one: mean per probe
 
 ```text
-A1 ─► its call ─► A1 mean = 21
-A2 ─► its call ─► A2 mean = 25
-B1 ─► its call ─► B1 mean = 31
-B2 ─► its call ─► B2 mean = 35
+A1 ─► its instance ─► A1 mean = 21
+A2 ─► its instance ─► A2 mean = 25
+B1 ─► its instance ─► B1 mean = 31
+B2 ─► its instance ─► B2 mean = 35
 ```
 
 ```python
-per_probe = aq.App(
-    name="probe-means",
-    group="temperature",
-    inputs={"temperature": temperatures},
-    outputs={"mean": aq.Output()},
-    function=mean,
-    window=aq.FixedBucket(MINUTE),
-)
+class ProbeMean(aq.App):
+    inputs = ("temperature",)
+    outputs = {"mean": aq.Output()}
+    window = aq.FixedBucket("1m")
+
+    def calculate(self, inputs, context):
+        return {"mean": inputs["temperature"]["value"].mean()}
+
+
+per_probe = ProbeMean(name="probe-means", for_each=temperatures, inputs={"temperature": temperatures})
 ```
 
-Grouping by the measurement's alias makes the group each probe's point. A1's frame has just its two rows,
-`[20, 22]`. The other probes' readings go to separate calls.
+A `for_each` query that ends at the measurement makes each probe's point a
+scope. Each instance reads exactly one stream, so `temperature` is an
+ordinary input. A1's frame has just its two rows, `[20, 22]`. The other
+probes' readings go to their own instances.
 
 ### One-to-many: mean and peak per probe
 
 ```text
-A1 ─► summarize([20, 22]) ─┬─► A1 mean = 21
-                          └─► A1 peak = 22
+A1 ─► calculate([20, 22]) ─┬─► A1 mean = 21
+                           └─► A1 peak = 22
 
 Repeat independently for A2, B1, and B2.
 ```
 
 ```python
-per_probe_summary = aq.App(
-    name="probe-summaries",
-    group="temperature",
-    inputs={"temperature": temperatures},
-    outputs={"mean": aq.Output(), "peak": aq.Output()},
-    function=summarize,
-    window=aq.FixedBucket(MINUTE),
+class ProbeSummary(aq.App):
+    inputs = ("temperature",)
+    outputs = {"mean": aq.Output(), "peak": aq.Output()}
+    window = aq.FixedBucket("1m")
+
+    def calculate(self, inputs, context):
+        values = inputs["temperature"]["value"].drop_nulls()
+        return {"mean": values.mean(), "peak": values.max()}
+
+
+per_probe_summary = ProbeSummary(
+    name="probe-summaries", for_each=temperatures, inputs={"temperature": temperatures},
 )
 ```
 
-The input dataframe is unchanged from one-to-one. A1 still gets one call with
+The input frame is unchanged from one-to-one. A1 still gets one call with
 two rows. That call now returns two named results, creating two streams per
 probe. Additional ports do not cause additional Python calls.
 
@@ -428,23 +439,26 @@ B2 ─┘
 ```
 
 ```python
-overall = aq.App(
-    name="overall-temperature",
-    group=aq.ALL,
-    inputs={"temperature": temperatures},
-    outputs={"mean": aq.Output()},
-    function=mean,
-    window=aq.FixedBucket(MINUTE),
-)
+class OverallMean(aq.App):
+    collection_inputs = ("temperature",)
+    outputs = {"mean": aq.Output()}
+    window = aq.FixedBucket("1m")
+
+    def calculate(self, inputs, context):
+        return {"mean": inputs["temperature"]["value"].mean()}
+
+
+overall = OverallMean(name="overall-temperature", inputs={"temperature": temperatures})
 ```
 
-Here `group=aq.ALL` puts every matched stream in one app-wide group. Its frame contains all eight readings, so the overall mean is
-28. Every observation has equal weight; a probe reporting more often would
-contribute more rows.
+Without `for_each`, the app has one instance, and its collection input reads
+every matched stream. Its frame contains all eight readings, so the overall
+mean is 28. Every observation has equal weight; a probe reporting more often
+would contribute more rows.
 
 ### Many-to-many: mean and peak per tank
 
-This is our original `by_tank` definition:
+This is our original `by_tank` instance:
 
 ```text
 A1 ─┐                              ┌─► A mean = 23
@@ -456,26 +470,26 @@ B1 ─┐                              ┌─► B mean = 33
 B2 ─┘                              └─► B peak = 36
 ```
 
-Four input streams become two groups, each with two outputs. More generally,
-each distinct group gets one stream per output port. The group controls which
-streams meet; the ports control what each group publishes. A stream selected
-into two groups contributes to both groups' calculations.
+Four input streams become two instances, each with two outputs. More
+generally, each scope gets one stream per output port. The scope controls
+which streams meet; the ports control what each instance publishes. A stream
+that matches through two scopes contributes to both instances' calculations.
 
-Grouping by tank and declaring just `mean` would instead produce two streams,
-one per tank. The function itself does not need a Polars `group_by("tank")`:
-Acquirium has already separated the calls by tank.
+Declaring just `mean` would instead produce two streams, one per tank.
+`calculate` does not need a Polars `group_by("tank")`: Acquirium has already
+separated the instances by tank.
 
-## Sequential functions
+## Sequential calculations
 
-Everything above calls the function once per group and window, in any order.
-A function with a third parameter named `previous` runs one window at a time
-in timestamp order, and `previous` holds the group's results from the window
-before. That suits a running total or filter that uses its previous result.
-It does not change which streams belong to a group, and earlier output
-timestamps remain distinct from the current one.
+Everything above calls `calculate` once per instance and window, in any
+order. A `calculate` with a fourth parameter, `previous`, runs one window at a
+time in timestamp order, and `previous` holds the instance's results from the
+window before. That suits a running total or filter that uses its previous
+result. It does not change which streams an instance reads, and earlier
+output timestamps remain distinct from the current one.
 
 For runnable calculations, continue with
 [Write a soft sensor](../how-to/write-soft-sensors.md). For every frame
-column and option, see the [app reference](../reference/apps/app-class.md#functions).
+column and option, see the [app reference](../reference/apps/app-class.md#calculations).
 [Derived stream updates](apps.md) explains what happens when an old
-reading, a group membership, or a function changes.
+reading, the plant model, or a calculation changes.

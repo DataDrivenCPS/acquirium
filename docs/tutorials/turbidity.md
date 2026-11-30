@@ -23,65 +23,79 @@ The script loads a small plant model with three filters and a combined outlet.
 Each location sends two readings per minute for 25 minutes. Filter 3 has a high
 period, a fault code, a missing minute, and a spike. [Plot of the sample readings](../images/turbidity-readings.svg)
 
+## The calculations and their instances
+
+`examples/turbidity/calculations.py` holds two classes, which say what to
+calculate, and an `apps` factory, which binds them to the plant model. The
+folder's `acquirium.toml` lists the factory, so the server installs both apps
+when the script starts it:
+
+```{literalinclude} ../../examples/turbidity/acquirium.toml
+:language: toml
+```
+
 ## Declare the cleaner
 
-After registering the plant, the script queries the turbidity measurements
-and the location each one measures. The cleaner is an `aq.Canonical`: its
-cleaned values become the default for each analyser, so every later read of
-that measurement sees them. Each analyser gets its own calls, and its point is
-its group, so the combined outlet's tighter limit for rejecting spikes is
-keyed by its point. The rolling window steps once per minute.
+The factory queries the turbidity measurements and the location each one
+measures. The cleaner is an `aq.Canonical`: its cleaned values become the
+default for each analyser, so every later read of that measurement sees them.
+Each analyser is its own instance, and its point is its scope, so the combined
+outlet's tighter limit for rejecting spikes is keyed by its point.
 
-```{literalinclude} ../../examples/turbidity/run.py
+```{literalinclude} ../../examples/turbidity/calculations.py
 :language: python
-:start-after: Start cleaner deployment
-:end-before: End cleaner deployment
+:start-after: Start cleaner
+:end-before: End cleaner
 :dedent: 4
 ```
 
 ## Cleaning steps
 
-For each output minute, the cleaner sees five minutes of analyser readings on
-either side, as a Polars frame. The `value` column holds numbers, and text
-fault codes have no numeric value. The function drops faults and spikes,
-averages by minute, and interpolates gaps between valid minutes. It returns
-that whole series, and the canonical keeps the row at its output minute.
+The rolling window steps once per minute. For each output minute, the cleaner
+sees five minutes of analyser readings on either side, as a Polars frame. The
+`value` column holds numbers, and text fault codes have no numeric value.
+`calculate` drops faults and spikes, averages by minute, and interpolates gaps
+between valid minutes. It returns that whole series, and the canonical keeps
+the row at its output minute.
 
 ```{literalinclude} ../../examples/turbidity/calculations.py
 :language: python
-:pyobject: clean
+:pyobject: TurbidityClean
 ```
 
-## Declare and deploy the alarm
+## Declare the alarm
 
-The alarm uses the same query, and reads the cleaned values. `group="location"`
-makes one call per location, and the alarm's output attaches to that location,
-so you can query for a filter's alarm. Its parameters give every location a
-limit and duration, with a lower limit and shorter duration for the combined
-outlet. `client.deploy` deploys the cleaner and the alarm together.
+The alarm uses the same query, and reads the cleaned values.
+`for_each=turbidity` makes one instance per location, the query's last node,
+and the alarm's output attaches to that location, so you can query for a
+filter's alarm. Its parameters give every location a limit and duration, with
+a lower limit and shorter duration for the combined outlet. The alarm reads
+the cleaner's output, so the server installs the cleaner first.
 
-```{literalinclude} ../../examples/turbidity/run.py
+```{literalinclude} ../../examples/turbidity/calculations.py
 :language: python
-:start-after: Start alarm deployment
-:end-before: End alarm deployment
+:start-after: Start alarm
+:end-before: End alarm
 :dedent: 4
 ```
 
 ## Sustained turbidity threshold
 
-The alarm receives a Polars dataframe (`pl.DataFrame`) of cleaned readings.
-`context["output_time"]` is the minute being checked. For Filter 3 the alarm
-requires 15 consecutive one-minute values above 0.5 NTU. Acquirium stamps the
-returned number at the output time. A `1` means the alarm is on and a `0` means it is off.
+`calculate` receives a Polars dataframe (`pl.DataFrame`) of cleaned readings
+for its `turbidity` input. `context["output_time"]` is the minute being
+checked. For Filter 3 the alarm requires 15 consecutive one-minute values
+above 0.5 NTU. Acquirium stamps the returned number at the output time. A `1`
+means the alarm is on and a `0` means it is off.
 
 ```{literalinclude} ../../examples/turbidity/calculations.py
 :language: python
-:pyobject: alarm
+:pyobject: TurbidityAlarm
 ```
 
 ## Read the results
 
-Once both apps are deployed, the script inserts the sample readings.
+Once the plant is registered and both apps have their instances, the script
+inserts the sample readings.
 Filter 3 stays above the limit from 00:02 through 00:20. The cleaner fills the
 gap at 00:10, so the alarm is on for five minutes, from 00:16 through 00:20.
 To inspect the original analyser samples alongside the cleaned values, see

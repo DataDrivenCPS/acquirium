@@ -4,110 +4,164 @@ title: App inputs
 
 ## Inputs are queries
 
-`inputs` maps each input name to a query, written as in
-[Querying Data](../../tutorials/querying-data.md). The query must have exactly
-one measurement, the one the input reads; its other nodes say how that
-measurement is found and grouped. Acquirium stores the query, not its
-matches, and runs it again whenever the graph changes, so new matching
-equipment joins the app and moved equipment moves with it. Zero matches are
-valid, for example before a driver registers its streams.
+An instance's `inputs` binds each label its class declares to a query,
+written as in [Querying Data](../../tutorials/querying-data.md). The query must
+have exactly one measurement, the one the input reads; its other nodes say how
+that measurement is found and which instance it belongs to. Acquirium stores
+the query, not its matches, and runs it again whenever the graph changes, so
+new matching equipment joins the app and moved equipment moves with it.
 
-Names must be nonempty. The function's frame carries each row's input name in
-its `input` column, so a function with several inputs can tell their rows
-apart.
+An input can also be bound to:
+
+- a named stream, `client.stream("source", "name")`, which every instance
+  reads;
+- another app's output, `upstream.output("port")`. See
+  [Reading another app's output](#reading-another-apps-output).
 
 A query whose measurement names a stream (`stream=`), a point (`uri=`) or an
 app (`app=`) reads exactly that stage. Any other query reads the measurement's
 [canonical](outputs.md#canonical-measurements) stage. An app never reads its
 own outputs, even when its query would match them.
 
-## Groups
+## Scopes
 
-`group` names a query alias, and each match of it gets its own calls:
+`for_each` is a query whose last node is what each instance is for. Each
+match of that node is a scope, and gets its own instance:
 
-- An entity alias, such as `"tank"`, gives one call per entity, with every
-  row its inputs match through it. Relating several entities to one, for
-  example tanks to their plant, makes a rollup.
-- The measurement's alias gives one call per stream.
-- `aq.ALL` gives one call over everything the inputs match.
+- A query that ends at an entity, such as
+  `client.query().entity("tank", alias="tank")`, gives one instance per tank.
+  Its outputs attach to the tank.
+- A query that ends at a measurement gives one instance per point. Its
+  outputs attach to the point's entity.
+- Without `for_each`, the app has one instance, whose scope is the app name.
 
-Every input query must contain the group alias, and an alias must be an
-entity in all of them or the measurement in all of them.
+An input query's rows belong to the scope they match through. Build the input
+from the `for_each` query, as in `tanks.measurement(alias="level")`, so each
+row carries its scope. A row that does not reach a scope, such as a named
+stream, is shared by every instance.
+
+The instance's scope URI is `context["scope"]`.
+
+## Inputs and collection inputs
+
+A label in the class's `inputs` reads exactly one stream per instance:
+
+- No match: the instance waits, and its status says which input it is
+  waiting for. Zero matches are valid, for example before a driver registers
+  its streams.
+- Two or more matches: installing fails and names the streams. Narrow the
+  query, or declare the label in `collection_inputs`.
+
+A label in `collection_inputs` reads every stream that matches it for the
+scope, and waits until there is at least one. Its frame carries one column per
+query alias, so the calculation can tell the streams apart. A plant-wide
+rollup is an unscoped app whose collection input matches every tank:
+
+```python
+class PlantMean(aq.App):
+    collection_inputs = ("level",)
+    outputs = {"mean": aq.Output()}
+    window = aq.FixedBucket("1h")
+
+    def calculate(self, inputs, context):
+        return {"mean": inputs["level"]["value"].mean()}
+
+
+def plant_mean(client, parameters):
+    tanks = client.query().entity("tank", alias="tank")
+    return PlantMean(name="plant-mean", inputs={"level": tanks.measurement(alias="level")})
+```
+
+Each row of the `level` frame has a `tank` and a `level` column with the URIs
+it matched through. Name a relation with a predicate list, as in
+`.related(PLANT, alias="plant", via=[PART_OF])`, so the query is compiled
+exactly; a nearest search (`nearest=True`) cannot be an app input.
+
+## Reading another app's output
+
+`upstream.output("port")` reads an earlier app's output stage directly, and
+the configuration installs the upstream first. How the instances pair depends
+on whether each app has a `for_each`:
+
+| Upstream | Downstream | Each downstream instance reads |
+| --- | --- | --- |
+| Unscoped | Unscoped | The upstream's single output |
+| Unscoped | Scoped | The same upstream output, shared by every instance |
+| Scoped | Scoped | The upstream instance with the same scope |
+| Scoped | Unscoped | Not allowed; use a collection input with a query |
+
+To read every scope of a scoped upstream from one instance, query its outputs
+with `app=` and `port=` in a collection input. Such a query follows the
+output's canonical stage, while `upstream.output()` pins the app's own stage.
 
 ## An example with two inputs
 
 Suppose the `lab` source registers two numeric streams, `reading` and `gain`,
 and the plant model connects both to the same probe. The gain is the
-multiplier used to correct a reading. Find each measurement and the probe it
-belongs to:
-
-```python
-import acquirium as aq
-
-readings = (
-    client.query()
-    .measurement(stream=client.stream(source="lab", name="reading"), alias="reading")
-    .context(alias="probe")
-)
-gains = (
-    client.query()
-    .measurement(stream=client.stream(source="lab", name="gain"), alias="gain")
-    .context(alias="probe")
-)
-```
-
-Save this as `gain_average.py` to publish one gain per probe and timestamp:
-
-```python
-def gain_average(frame, context):
-    return {"gain": frame["value"].mean()}
-```
-
-Save the calculation below as `calibrate.py`. It multiplies the reading at
-the output time by the latest gain in the window.
+multiplier used to correct a reading. Save this as `lab.py`:
 
 ```python
 import polars as pl
 
+import acquirium as aq
 
-def calibrate(frame, context):
-    now = frame.filter(pl.col("time") == context["output_time"])
-    reading = now.filter(pl.col("input") == "reading")["value"].drop_nulls()
-    gain = frame.filter(pl.col("input") == "gain").sort("time")["value"].drop_nulls()
-    if reading.is_empty() or gain.is_empty():
-        return {"corrected": None}
-    return {"corrected": reading.item() * gain[-1]}
+
+class GainAverage(aq.App):
+    inputs = ("gain",)
+    outputs = {"gain": aq.Output()}
+    window = aq.Pointwise()
+
+    def calculate(self, inputs, context):
+        return {"gain": inputs["gain"]["value"].mean()}
+
+
+class Calibrate(aq.App):
+    inputs = ("reading", "gain")
+    outputs = {"corrected": aq.Output()}
+    # A gain older than an hour is no longer applied.
+    window = aq.Rolling(lookback="1h", step="15m")
+
+    def calculate(self, inputs, context):
+        now = inputs["reading"].filter(pl.col("time") == context["output_time"])
+        reading = now["value"].drop_nulls()
+        gain = inputs["gain"].sort("time")["value"].drop_nulls()
+        if reading.is_empty() or gain.is_empty():
+            return {"corrected": None}
+        return {"corrected": reading.item() * gain[-1]}
+
+
+def apps(client, parameters):
+    readings = (
+        client.query()
+        .measurement(stream=client.stream(source="lab", name="reading"), alias="reading")
+        .context(alias="probe")
+    )
+    gains = (
+        client.query()
+        .measurement(stream=client.stream(source="lab", name="gain"), alias="gain")
+        .context(alias="probe")
+    )
+    # One instance per probe: each query ends at the probe.
+    calibration = GainAverage(name="calibration", for_each=gains, inputs={"gain": gains})
+    calibrated = Calibrate(
+        name="calibrated", for_each=readings,
+        inputs={"reading": readings, "gain": calibration.output("gain")},
+    )
+    return [calibration, calibrated]
 ```
 
-The `calibration` app attaches its gain to each probe, so the `calibrated`
-app finds it there with `app=` and `port=`. Its rolling window looks back one
-hour, so a gain older than that is no longer applied.
+Both apps are scoped by probe, so each `calibrated` instance reads the gain of
+the `calibration` instance for the same probe. List the factory in
+`acquirium.toml`:
 
-```python
-from calibrate import calibrate
-from gain_average import gain_average
-
-calibration = aq.App(
-    name="calibration", group="probe", inputs={"gain": gains},
-    outputs={"gain": aq.Output()}, function=gain_average, window=aq.Pointwise(),
-)
-published = (
-    client.query()
-    .measurement(alias="gain", app="calibration", port="gain")
-    .context(alias="probe")
-)
-calibrated = aq.App(
-    name="calibrated", group="probe",
-    inputs={"reading": readings, "gain": published},
-    outputs={"corrected": aq.Output()}, function=calibrate,
-    window=aq.Rolling(lookback="1h", step="15m"),
-)
-
-client.deploy(calibration, calibrated)
+```toml
+[[apps]]
+spec = "lab.py:apps"
 ```
 
-`client.deploy` installs them together, in the order their queries require.
-Add one gain and two readings, then read the corrected output.
+Once the streams and the probe are registered, run `acquirium reload` (or
+`client.reload()`) to give the apps their instances. Then add one gain and two
+readings, and read the corrected output:
 
 ```python
 client.insert_timeseries("lab", "gain", [("2026-01-01T00:00:00Z", 2)])
@@ -134,43 +188,28 @@ shape: (1, 2)
 └─────────────────────────┴───────────────┘
 ```
 
-## Aliases in the frame
-
-Every alias in an input query becomes a frame column holding the entity or
-point that row matched through. In the
-[soft-sensor example](https://github.com/DataDrivenCPS/acquirium/blob/main/examples/soft_sensors/declarations.py),
-
-```python
-means = (client.query().entity(TANK, alias="tank")
-         .related(PLANT, alias="plant", via=[PART_OF])
-         .measurement(frm="tank", alias="mean", app=MEAN, port="mean"))
-```
-
-is grouped by `"plant"`: each call gets every tank's mean, and the `tank`
-column says which tank each row came from. Name the relation with a predicate
-list, as here, so the query is compiled exactly; a nearest search
-(`nearest=True`) cannot be an app input.
-
 ## Units
 
-The streams an input reads must share one unit. Deploying an app whose input
+The streams an input reads must share one unit. Installing an app whose input
 mixes units fails and names them. Normalize them first with an
 [`aq.Canonical`](outputs.md#canonical-measurements) that sets `unit=`; the
 app then reads the converted canonical values.
 
 ## Parameters
 
-`parameters` are constants for every call, and `group_parameters` maps a
-group's URI to values that override them:
+`parameters` are constants for every instance, and `scope_parameters` maps a
+scope's URI to values that override them:
 
 ```python
-aq.App(
+HighTurbidity(
     ...,
-    parameters={"limit": 5.0},
-    group_parameters={"urn:bulk/loc-2": {"limit": 0.5}},
+    parameters={"threshold": 5.0},
+    scope_parameters={"urn:bulk/loc-2": {"threshold": 0.5}},
 )
 ```
 
-The function reads the merged values from `context["parameters"]`. A changed
-value recalculates the history of the groups it reaches. Both mappings must be
-JSON.
+The calculation reads the merged values from `context["parameters"]`. A
+changed value recalculates the history of the instances it reaches. Both
+mappings must be JSON. The factory's own `parameters` argument holds the
+`[[apps]]` entry's other keys, for values that decide which instances it
+builds or what it passes to them.

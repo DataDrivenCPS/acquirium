@@ -14,7 +14,7 @@ Then follow the pages in number order:
 
 ## Soft sensors
 
-- [Build your first soft sensor](advanced/first-app.md) by deploying a threshold detector on a sine-wave stream.
+- [Build your first soft sensor](advanced/first-app.md) by installing a threshold detector on a sine-wave stream.
 - [Build a turbidity alarm pipeline](turbidity.md) by chaining a cleaning app and a sustained alarm.
 
 The [advanced topics](advanced/_index.md) cover drivers and experiments.

@@ -1,31 +1,84 @@
 ---
-title: App declarations, windows, and functions
+title: App classes, instances, windows, and calculations
 ---
 
-## Declarations
+## Classes and instances
+
+An app has two parts. The class defines the calculation: its input labels,
+its outputs, its window, and `calculate`. An instance binds that calculation
+to the plant: which streams each input reads, which entities it runs for, and
+its parameters.
 
 ```python
-aq.App(name, group, inputs, outputs, function, window,
-       parameters={}, group_parameters={}, freshness="synchronous")
-aq.Canonical(name, measurement, function, window,
-             parameters={}, group_parameters={}, unit=None)
+import acquirium as aq
+
+
+class PumpEfficiency(aq.App):
+    inputs = ("flow", "head", "power")
+    outputs = {"efficiency": aq.Output()}
+    window = aq.FixedBucket("15m")
+
+    def calculate(self, inputs, context):
+        flow = inputs["flow"]["value"].mean()
+        head = inputs["head"]["value"].mean()
+        power = inputs["power"]["value"].mean()
+        return {"efficiency": flow * head * context["parameters"]["gravity"] / power}
+
+
+def pump_efficiency(client, parameters):
+    pumps = client.query().entity("pump", alias="pump")
+    return PumpEfficiency(
+        name="pump-efficiency",
+        for_each=pumps,
+        inputs={
+            "flow": pumps.measurement(alias="flow", quantity_kind="VolumeFlowRate"),
+            "head": pumps.measurement(alias="head", quantity_kind="Length"),
+            "power": pumps.measurement(alias="power", quantity_kind="Power"),
+        },
+        parameters={"gravity": 9.81},
+        scope_parameters={"urn:plant/P2": {"gravity": 9.8}},
+    )
+```
+
+The configuration installs the instance that `pump_efficiency` returns. See
+[Installing apps](deploying.md).
+
+### Class attributes
+
+| Attribute | Holds |
+| --- | --- |
+| `inputs` | A tuple of input labels. Each reads exactly one stream per instance |
+| `collection_inputs` | A tuple of labels that read any number of streams, at least one |
+| `outputs` | `{port: aq.Output()}`; each window returns one value per port |
+| `window` | `aq.Pointwise()`, `aq.FixedBucket(...)` or `aq.Rolling(...)` |
+| `freshness` | `"synchronous"` (the default) or `"asynchronous"` |
+
+An `aq.Canonical` sets only `window`, and defines `calculate(self, readings,
+context)`. See [Canonical measurements](outputs.md#canonical-measurements).
+
+### Instance arguments
+
+```python
+App(name, inputs, for_each=None, parameters={}, scope_parameters={})
+Canonical(name, measurement, parameters={}, scope_parameters={}, unit=None)
 ```
 
 Both take keyword arguments only.
 
-An `aq.App` derives new measurements. `inputs` maps input names to queries,
-`group` names the query alias that splits the work into calls, and `outputs`
-maps port names to `aq.Output()`. Each call returns one value per port. See
-[App inputs](inputs.md) and [App outputs](outputs.md).
-
-An `aq.Canonical` cleans one measurement in place. `measurement` is a query
-with one measurement, and each stream it matches gets its own calls. The
-function returns the cleaned series, which becomes what every other reader of
-that measurement sees. See [Canonical measurements](outputs.md#canonical-measurements).
-
-`parameters` holds constants for every call, and `group_parameters` maps a
-group's URI to values that override them for that group. Both must be JSON.
-A changed parameter recalculates the history of the groups it reaches.
+- `name` identifies the app. It uses letters, digits, `_`, `.` and `-`.
+- `inputs` binds every declared label to a query, a named stream such as
+  `client.stream("source", "name")`, or another app's output,
+  `upstream.output("port")`. See [App inputs](inputs.md).
+- `for_each` is a query whose last node is the entity or measurement each
+  instance is for. Without it, the app has one instance. See
+  [Scopes](inputs.md#scopes).
+- `parameters` holds constants for every instance, and `scope_parameters`
+  maps a scope's URI to values that override them for that instance. Both
+  must be JSON. A changed parameter recalculates the history of the instances
+  it reaches.
+- A canonical's `measurement` is a query with one measurement, or an earlier
+  canonical's `output()`. Each stream it matches is its own instance, and
+  `unit` converts every stream to that unit first.
 
 ## Windows
 
@@ -51,63 +104,70 @@ shared history.
 Every input drives the windows: a reading on any input can create or change
 one. To read the latest value of a slower input, such as a fitted coefficient,
 use a rolling window whose lookback is how old that value may be, and take
-its last row in the function.
+its last row in `calculate`.
 
 Apps do not choose arbitrary output timestamps or run on a wall-clock schedule.
 
-## Functions
+## Calculations
 
-A function is `f(frame, context)`, defined with `def` at the top level of a
-`.py` file. A sequential function takes a third parameter named `previous`.
-Lambdas, nested functions, and functions defined in a REPL or notebook cannot
-be deployed. The [calculation guide](../../how-to/write-soft-sensors.md) walks
-through writing one.
+`calculate(self, inputs, context)` is a method of a class defined at the top
+level of a `.py` file. A sequential app's `calculate` takes a fourth
+parameter, `previous`. Classes defined in a function, in another class, in a
+REPL or in a notebook cannot be installed. The
+[calculation guide](../../how-to/write-soft-sensors.md) walks through writing
+one.
 
-### What a function is
+The worker builds the class without running `__init__` for each window.
+`self` has the class's attributes and methods, and nothing set in one window
+reaches the next. An instance's values reach the calculation only through
+`context`.
 
-Deploying captures the function's whole file, the local modules it imports,
-and the versions of the installed distributions it imports. That is the
-function's identity: editing any captured file, or upgrading a pinned
-distribution, makes a new identity, and deploying it recomputes the app's
-history. The running app keeps the captured bytes, so moving or deleting the
-originals changes nothing until the next deploy.
+### What a calculation is
+
+Installing captures the whole file that defines the class, the local modules
+it imports, and the versions of the installed distributions it imports. That
+is the calculation's identity: editing any captured file, or upgrading a
+pinned distribution, makes a new identity, and installing it recomputes the
+app's history. The running app keeps the captured bytes, so moving or deleting
+the originals changes nothing until the next `acquirium reload`.
 
 Imports are read from the file's syntax, so every `import` statement counts,
-including those inside functions and the `if __name__ == "__main__":` block:
+including those inside methods and the `if __name__ == "__main__":` block:
 
 - Standard-library modules and Acquirium are part of the runtime.
 - A module beside the file, a module that no distribution owns (one found
   through `PYTHONPATH`, say), or a distribution installed from a local
   directory is captured as source, and its own imports are followed.
 - Any other installed distribution has its version pinned. The worker checks
-  the pins when it loads the function; after an upgrade, redeploy the app.
+  the pins when it loads the calculation; after an upgrade, run
+  `acquirium reload`.
 
 An import the syntax cannot show, such as `importlib.import_module(name)`, is
-not captured. The app file is run as a top-level module, so it cannot use
-relative imports; its helpers can.
+not captured. The file is run as a top-level module, so it cannot use relative
+imports; its helpers can.
 
-Because the whole file is the identity, declarations and functions can share
-a file. Code that changes often without changing results, such as the script
-that deploys the apps, can live in a separate file so editing it does not
-recompute anything.
+Because the whole file is the identity, the factory that builds instances can
+share a file with the classes. Code that changes often without changing
+results, such as the queries that bind them, can live in a separate file, so
+editing it does not recompute anything.
 
-### The frame
+### Input frames
 
-The first argument is a Polars frame of the window's readings:
+`inputs` maps each input label to a Polars frame of the window's readings:
 
 | Column | Type | Holds |
 | --- | --- | --- |
 | `time` | `Datetime("us", "UTC")` | The reading's timestamp |
 | `value` | `Float64` | Its number, or null |
 | `text` | `String` | Its text, or null |
-| `input` | `String` | The name of the input that read it |
 | `stream` | `String` | The stream reference it was read from |
-| one per query alias | `String` | The entity or point the row matched through |
 
-Each reading has either a `value` or a `text`. A query alias names a column:
-with `.entity("tank", alias="tank").measurement(alias="level")`, each row
-carries its `tank` and `level` URIs. A row whose input query has no such alias
-holds null there. An alias may not reuse one of the five fixed column names.
+Each reading has either a `value` or a `text`. A collection input's frame adds
+one `String` column per alias of its query, holding the entity or point the
+row matched through: with
+`tanks.measurement(alias="probe")`, each row carries its `tank` and `probe`
+URIs. A bound input with no readings in the window is an empty frame with the
+same columns. An alias may not reuse a fixed column name.
 
 ### The context
 
@@ -115,58 +175,67 @@ holds null there. An alias may not reuse one of the five fixed column names.
 | --- | --- |
 | `output_time` | The window's output timestamp |
 | `window_start`, `window_end` | The window's half-open bounds |
-| `group` | The group's URI, or the app name for `aq.ALL` |
-| `parameters` | `parameters` merged with the group's `group_parameters` |
+| `scope` | The instance's scope URI, or the app name without `for_each` |
+| `parameters` | `parameters` merged with the scope's `scope_parameters` |
 
 Timestamps are timezone-aware UTC `datetime` values with microsecond
 precision. For `Pointwise()`, `output_time` is the readings' timestamp and the
 window ends one microsecond after it. For `Rolling()`, `output_time` is the
-grid point, and the frame can hold readings before or after it.
+grid point, and the frames can hold readings before or after it.
 
 ### Results
 
-An `aq.App` function returns a dict with every declared port. Each value is a
-number, a string for a text port, or `None`, which clears that window's
-result. Acquirium stamps the values at `output_time`.
+An `aq.App` returns a dict with every declared port. Each value is a number,
+a string for a text port, or `None`, which clears that window's result.
+Acquirium stamps the values at `output_time`.
 
 ```python
-def mean(frame, context):
-    return {"mean": frame["value"].mean()}
+class Mean(aq.App):
+    inputs = ("level",)
+    outputs = {"mean": aq.Output()}
+    window = aq.FixedBucket("1h")
+
+    def calculate(self, inputs, context):
+        return {"mean": inputs["level"]["value"].mean()}
 ```
 
 A missing or unexpected port fails the calculation, as does a value of the
 wrong kind.
 
-An `aq.Canonical` function returns a Polars frame with `time` and `value`
-(or `text`): the cleaned series over its window. Only the row at the window's
-`output_time` is kept, so the function can return its whole working series.
+An `aq.Canonical` returns a Polars frame with `time` and `value` (or `text`):
+the cleaned series over its window. Only the row at the window's
+`output_time` is kept, so the calculation can return its whole working series.
 A window with no row at its output time has no canonical reading.
 
-Functions use only their inputs and context. Do not query the live graph,
+Calculations use only their inputs and context. Do not query the live graph,
 fetch other history, or depend on wall-clock time. Results must not depend on
 process lifetime or call order; mutable globals are not calculation state.
 
-### Sequential functions
+### Sequential calculations
 
-A function with a third parameter named `previous` runs its windows in time
-order, one group at a time. `previous.output_time` is the latest earlier
+A `calculate` with a fourth parameter, `previous`, runs its windows in time
+order, one instance at a time. `previous.output_time` is the latest earlier
 window that returned values, or `None` before the first, and
 `previous.value(port, default=None)` is what it returned on `port`. Those
-returned values are the function's state: whatever it carries forward, it
+returned values are the calculation's state: whatever it carries forward, it
 returns. A repair continues until the state and outputs stop changing.
 
 ```python
-def running_total(frame, context, previous):
-    total = previous.value("total", 0.0) + frame["value"].sum()
-    return {"total": total}
+class RunningTotal(aq.App):
+    inputs = ("flow",)
+    outputs = {"total": aq.Output()}
+    window = aq.Pointwise()
+
+    def calculate(self, inputs, context, previous):
+        return {"total": previous.value("total", 0.0) + inputs["flow"]["value"].sum()}
 ```
 
 To restart state each day, compare `previous.output_time.date()` with
 `context["output_time"].date()`. The
 [membrane-monitoring example](https://github.com/DataDrivenCPS/acquirium/tree/main/examples/membrane_monitoring)
-uses sequential functions for drift detection and parameter estimation, and the
-[daily flow totalizer](https://github.com/DataDrivenCPS/acquirium/blob/main/examples/soft_sensors/transforms.py)
+uses sequential apps for drift detection and parameter estimation, and the
+[daily flow totalizer](https://github.com/DataDrivenCPS/acquirium/blob/main/examples/soft_sensors/flow_totalizer.py)
 carries its previous rate on a second port.
 
-For diagrams connecting groups, windows, timestamps, and function calls, see
+For diagrams connecting scopes, windows, timestamps, and calls, see
 [Soft sensor inputs](../../explanation/soft-sensor-inputs.md).

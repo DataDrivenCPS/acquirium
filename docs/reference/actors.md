@@ -2,61 +2,81 @@
 title: Actors
 ---
 
-An actor is a handler class that Acquirium calls on a timer, and when the
-streams matched by one of its query inputs change. Each call returns a
+An actor is a class whose callbacks Acquirium runs on timers, and when the
+streams matched by one of its query inputs change. Each callback returns a
 `Transition`: the state to save and the readings to publish. For a guided
 introduction, see [Soft sensor actors](../explanation/soft-sensor-actors.md).
 
 | Item | Kind | What it is |
 |---|---|---|
-| [`aq.Actor`](#aqactor) | class | the declaration: handler, inputs, outputs, timers |
-| [`[[actors]]`](#actors-configuration) | config | loads a declaration when the server starts |
-| [Handler methods](#handler-methods) | hooks | `initial_state`, `on_timer`, `on_graph_change` |
+| [`aq.Actor`](#aqactor) | class | the base class: inputs, outputs, timers, state codec |
+| [`[[actors]]`](#actors-configuration) | config | installs an instance at startup and on reload |
+| [Callbacks](#callbacks) | methods | `initial_state`, `on_timer`, `on_graph_change` |
+| [State](#state) | checkpoint | JSON, or a codec's bytes beside the data directory |
 | [`aq.TimerFired`](#aqtimerfired) | message | passed to `on_timer` |
 | [`aq.GraphChange`](#aqgraphchange) | message | passed to `on_graph_change` |
 | [`InputSnapshot`](#inputsnapshot) | class | reads the actor's inputs for one call |
-| [`aq.Transition`](#aqtransition) | class | what a handler returns |
+| [`aq.Transition`](#aqtransition) | class | what a callback returns |
 
 ## `aq.Actor`
 
+A subclass sets class attributes and defines the callbacks. An instance binds
+the class's input labels and names the actor.
+
 ```python
-aq.Actor(name, handler, inputs, outputs, timers)
+class TurbidityAlarm(aq.Actor):
+    inputs = ("turbidity",)
+    outputs = {"alarm": aq.Output()}
+    timers = {"check": "15m"}
+
+    def initial_state(self):
+        return {"alarms": 0}
+
+    def on_timer(self, tick):
+        latest = tick.snapshot.read("turbidity").tail(1)
+        high = not latest.is_empty() and latest["value"][0] > 1.0
+        return aq.Transition(
+            {"alarms": self.state["alarms"] + high},
+            {"alarm": [(tick.scheduled_at, 1 if high else 0)]},
+        )
+
+
+alarm = TurbidityAlarm(
+    name="turbidity-alarm",
+    inputs={"turbidity": aq.Stream.from_source("filter", "turbidity")},
+)
 ```
 
-**Parameters**
+**Class attributes**
+
+- `inputs` (`tuple[str, ...]`): the labels the callbacks read from a
+  snapshot.
+- `outputs` (`dict[str, aq.Output]`): the streams the actor publishes. A
+  text output sets `value_kind="text"`; `unit` and `quantity_kind` are
+  registered with the stream.
+- `timers` (`dict[str, str | timedelta]`): at least one timer, each a
+  positive duration such as `"15m"`, in whole microseconds.
+- `state_codec` (optional): an object codec class, such as
+  `aq.PickleCodec` or `aq.CloudpickleCodec`, that encodes the whole state.
+  Without one the state must be JSON. See [State](#state).
+
+**Instance arguments**
 
 - `name` (`str`): letters, digits, `_`, `.` and `-` only. Outputs are
   published under the source `actor:<name>`, and the name must be unique
   on the server.
-- `handler` (`type`): the handler class, not an instance. It needs
-  `initial_state()` and `on_timer(tick)` methods and a constructor that
-  takes no arguments. `on_graph_change(change)` is optional.
-- `inputs` (`dict[str, Stream | Query]`): names the handler reads from.
-  A `Stream` always reads one stream. A `Query` is resolved against the
-  graph before each call and must select at least one measurement.
-- `outputs` (`dict[str, "numeric" | "text"]`): the streams the actor
-  publishes, and the kind of value each one holds.
-- `timers` (`dict[str, timedelta]`): at least one timer, each with a
-  positive interval in whole microseconds. `pd.Timedelta("1h")` works here.
+- `inputs` (`dict[str, Stream | Query]`): binds every declared label. A
+  `Stream` always reads one stream. A `Query` is resolved against the graph
+  before each call and must select at least one measurement. Both read each
+  measurement's canonical stage.
+
+The worker builds the class once per start. The class must be defined at the
+top level of a `.py` file: its file and imports are captured like an app's,
+so editing them restarts the actor on the next reload.
 
 **Raises**
 
-`ValueError` when any of the rules above is broken.
-
-**Example**
-
-```python
-import pandas as pd
-import acquirium as aq
-
-alarm = aq.Actor(
-    name="turbidity-alarm",
-    handler=TurbidityAlarm,
-    inputs={"turbidity": aq.Stream.from_source("filter", "turbidity")},
-    outputs={"alarm": "numeric"},
-    timers={"check": pd.Timedelta("15m")},
-)
-```
+`ValueError` or `TypeError` when any of the rules above is broken.
 
 ## Actors configuration
 
@@ -66,21 +86,27 @@ spec = "turbidity_alarm.py:alarm"
 ```
 
 `spec` is `file_or_module:name`. Relative file paths resolve against the
-directory of `acquirium.toml`. `name` is usually an `aq.Actor` variable.
-It can also be a class with a `configure(client, **parameters)`
-classmethod, or a function `factory(client, parameters)`, either of which
-returns an `aq.Actor`. Every key other than `spec` is passed to them as a
-parameter.
+directory of `acquirium.toml`. `name` is an `aq.Actor` instance, or a
+function `factory(client, parameters)` that returns one. Every key other than
+`spec` is passed to the factory as a parameter.
 
-At startup the server registers each actor's output streams, then starts
-the actor. An entry that fails to load is logged and skipped, and the
-other actors still start.
+At startup the server registers each actor's output streams, then starts the
+actor. `acquirium reload` installs exactly the configured actors together with
+the configured apps, all or nothing:
 
-## Handler methods
+- A new entry starts.
+- An entry no longer listed stops, and its saved state is deleted.
+- A changed entry (another file, binding, output, timer, or codec) stops and
+  restarts from its committed state.
+- An unchanged entry keeps running.
 
-Acquirium creates one handler instance per actor and calls it from a single
-thread, one message at a time. Before each call it sets `self.state` to the
-last saved state.
+If any entry fails to load, nothing changes and the reload reports the error.
+
+## Callbacks
+
+Acquirium calls each actor from a single thread, one message at a time.
+Before each call it sets `self.state` to the last saved state, so a failed
+call never leaks its changes into the next one.
 
 | Method | Called | Returns |
 |---|---|---|
@@ -100,16 +126,42 @@ the metadata it selects, differ from what the actor last saw. Resolving
 the inputs at startup does not call it. When a graph change and a tick are
 both due, `on_graph_change` runs first, and the tick uses the new matches.
 
-**Errors.** When a handler raises, or its transition is rejected (for
+**Errors.** When a callback raises, or its transition is rejected (for
 example, a non-finite number for a numeric output), the error is logged.
 The saved state and published outputs stay as they were. A tick whose
-handler failed is not retried, and the actor goes on to the next message.
+callback failed is not retried, and the actor goes on to the next message.
+
+## State
+
+The actor's state is published with its readings, in one request, as a
+checkpoint on the stream `urn:acquirium:actor-state:<name>`. A restart
+resumes from the latest published checkpoint, so it never sees a state
+without the readings that came with it.
+
+Without `state_codec`, the checkpoint holds the state as JSON: dicts, lists,
+strings, numbers, booleans and `None`, with no NaN.
+
+With `state_codec`, the state can be any object the codec encodes, such as a
+fitted model. The encoded bytes are written durably to
+`<data_dir>/actor-state/<name>/` before the checkpoint is published, and the
+checkpoint holds their digest, size and codec, and the Python version and
+distribution versions that wrote them. Only the latest published checkpoint's
+bytes are kept. The state is decoded once at start and reused while callbacks
+succeed; after a failure it is decoded again from the committed bytes.
+
+- An encoded state larger than `actor_state_max_bytes` (64 MiB by default;
+  `[server] actor_state_max_bytes` or `ACQUIRIUM_ACTOR_STATE_MAX_BYTES`)
+  fails that callback, and nothing is published.
+- A checkpoint written with another codec, or by another Python or
+  distribution version, stops the actor with an error instead of decoding
+  it. To start over, remove the entry and reload, which deletes the saved
+  state; adding it back starts from `initial_state()`.
 
 ## `aq.TimerFired`
 
 | Attribute | Type | Meaning |
 |---|---|---|
-| `name` | `str` | the timer's key in `Actor.timers` |
+| `name` | `str` | the timer's key in the class's `timers` |
 | `scheduled_at` | `datetime` | the UTC time the tick was due, not the time it ran |
 | `interval` | `timedelta` | the timer's interval |
 | `snapshot` | `InputSnapshot` | the inputs, as published when the call started |
@@ -196,17 +248,16 @@ aq.Transition(state, writes={})
 
 **Parameters**
 
-- `state`: the state to save. It must be JSON: dicts, lists, strings,
-  numbers, booleans and `None`, with no NaN. Return `self.state` to keep
-  the current state.
+- `state`: the state to save: JSON, or any object the class's
+  `state_codec` encodes. Return `self.state` to keep the current state.
 - `writes` (`dict[str, list[tuple[timestamp, value]]]`): readings to
   publish, keyed by output name. A timestamp is a `datetime`, an `int` of
   UTC nanoseconds or an ISO string. A numeric output takes a Python `int`
   or `float`. NumPy scalars are rejected, so convert them with `float()`.
   A text output takes a `str`.
 
-The state and the writes are saved together in one request, so a restart
-never sees one without the other.
+The state and the writes are published together, so a restart never sees
+one without the other.
 
 **Example**
 

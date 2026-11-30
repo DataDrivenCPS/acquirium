@@ -1,50 +1,95 @@
 ---
-title: Deploying apps
+title: Installing apps
 ---
 
-## Deployment
+## The configuration lists the apps
 
-`client.deploy(*declarations)` creates or updates apps and canonicals
-together. They activate as one plan, ordered so each comes after the apps it
-reads; deploying an app whose query names an undeployed app fails. Each
-deployment keeps the other deployed apps and validates the full set,
-rejecting cycles or outputs with conflicting owners. It returns each app's
-inspection, in the order given, with its input `matches` and `warnings`.
+The server installs the apps and canonicals its configuration lists, and only
+those. Each `[[apps]]` entry names a spec, `path/to/module.py:target`; its other
+keys are parameters for a factory:
 
-`client.preview(*declarations)` reports what the same deployment would do
-without changing anything. Each report lists `groups`, the streams each group
-binds per input, and `instances`, each group's change with its estimated
+```toml
+[[apps]]
+spec = "apps/turbidity.py:apps"
+
+[[apps]]
+spec = "apps/pumps.py:pump_efficiency"
+gravity = 9.81
+```
+
+The target is an app or canonical instance, a list of them, or a factory
+`target(client, parameters)` that returns one of those. A factory receives a
+client of the server and the entry's other keys, as a dict. A relative path is
+relative to the configuration file.
+
+The server installs the configured apps when it starts, and `aq.init` waits
+for that before it returns. After editing the configuration or a captured
+file, run `acquirium reload` (or `client.reload()`). A reload reads the
+configuration again and installs exactly what it lists, as one plan, ordered
+so each app comes after the apps it reads:
+
+- An app no longer listed is removed. Its current outputs are retracted;
+  historical versions remain, and output ownership stays reserved.
+- An unchanged app keeps its outputs and recalculates nothing.
+- A changed app recalculates the history of the instances the change reaches.
+
+A reload is all or nothing. If any entry fails to load, has an ambiguous
+input, reads an app nothing lists, or forms a cycle, nothing changes and the
+error names the entry. `acquirium reload --dry-run` reports the apps added and
+removed, and each instance's change, without installing anything.
+
+## Previewing an instance
+
+`client.preview(*instances)` reports what installing instances beside the
+installed apps would do, without changing anything. Each report lists every
+instance with its `scope`, `status`, what each input matched and the stage it
+reads, and its `work`: the change from the installed version, the estimated
 windows, input rows, and stored output rows that may be replaced or
-retracted. `may_change` flags a dependency that could change the group's
+retracted. `may_change` flags a dependency that could change the instance's
 inputs, and `within_limits` checks the counted work against engine limits.
 
-`client.remove(*declarations_or_names)` removes apps together. An app that
-another remaining app reads cannot be removed alone. Current outputs are
-retracted; historical versions remain, and output ownership stays reserved.
+```python
+import acquirium as aq
+from turbidity import apps
 
-`client.list_apps()` lists the deployed apps and `client.inspect_app(name)`
-reports one app's state and compiled operators. For operating steps and
-failure recovery, see [deploy and inspect apps](../../how-to/check-deploy-apps.md).
+client = aq.init()
+for report in client.preview(*apps(client, {})):
+    for instance in report["instances"]:
+        print(report["name"], instance["scope"], instance["status"])
+```
 
-### What deploying captures
+`client.list_apps()` lists the installed apps, and `client.inspect_app(name)`
+reports one app's state and instances. For operating steps and failure
+recovery, see [install and inspect apps](../../how-to/check-deploy-apps.md).
 
-Deploying captures each function's file, the local modules it imports, and
+### Instance status
+
+| Status | Means |
+| --- | --- |
+| `ready` / `active` | Every input is bound; the instance calculates |
+| `waiting` | An input has no match yet, or a collection input has none |
+| `ambiguous` | An input matches more than one stream. A reload with it fails |
+
+### What installing captures
+
+Installing captures the file of each class, the local modules it imports, and
 pins the installed distributions it imports; see
-[What a function is](app-class.md#what-a-function-is). Deploying the same
-declaration again changes nothing. Deploying after editing a captured file,
+[What a calculation is](app-class.md#what-a-calculation-is). Installing the
+same instance again changes nothing. Installing after editing a captured file,
 or after upgrading a pinned distribution, recalculates that app's history,
-and a preview shows how much work that is. If the worker reports a runtime
-mismatch after an upgrade, redeploy the app to accept the current runtime.
+and a dry run shows how much work that is. If the worker reports a runtime
+mismatch after an upgrade, run `acquirium reload` to accept the current
+runtime.
 
 Installed libraries come from the worker's Python environment. Manage package
-installation, and external assets such as models, as part of the deployment
-environment. Complete any work a function spawns before it returns.
+installation, and external assets such as models, as part of the server's
+environment. Complete any work a calculation spawns before it returns.
 
 ### Background refresh
 
-Set `freshness="asynchronous"` on an `aq.App` to run an expensive calculation,
+Set `freshness = "asynchronous"` on an `aq.App` class to run an expensive calculation,
 such as a rolling aggregate over a long history, on Escapement's background
-workers. Apps default to `freshness="synchronous"` and evaluate as part of the
+workers. Apps default to `"synchronous"` and evaluate as part of the
 epoch that changed their inputs.
 
 The refresher reads a published snapshot and computes the affected windows.
@@ -53,7 +98,7 @@ published while the refresh runs. A successful refresh publishes its results
 together with updates to synchronous apps that read them.
 
 Window declarations set the event-time calculation intervals. The refresher
-runs when work is due. Publishing a deployment or write receipt can precede
+runs when work is due. Publishing a reload or write receipt can precede
 the first results from an asynchronous app.
 
 For soft sensors that decide when to train and activate a model, see the
@@ -67,14 +112,14 @@ be `active`, `refreshing` while a background refresh is due or in progress,
 upstream failure. `pending` describes a plan publication in progress. The
 inspection describes the currently published plan.
 
-`stale` indicates that at least one operator is behind. `failures` maps those
-operators to the epoch their output reflects and the reason they are behind.
+`stale` indicates that at least one instance is behind. `failures` maps those
+instances to the epoch their output reflects and the reason they are behind.
 `engine_snapshot()["failures"]` reports the same information by output stream.
 
 Failed calculations retain their last successful outputs. Readers of a failed
 synchronous app wait for recovery. Readers of an asynchronous app can continue
 using its last published output, including after a failed refresh. Failure
-status survives restart. A corrected deployment, changed input, or
+status survives restart. A corrected reload, a changed input, or
 `retry_engine()` requests another attempt. Recovery recomputes the affected
 branch from current inputs, including missed deletions, before clearing its
 failure status. A database commit failure still stops publication globally.

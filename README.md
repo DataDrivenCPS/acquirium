@@ -49,16 +49,18 @@ pending if a computation fails.
 
 ## Soft sensors and derived streams
 
-An app turns selected source streams into derived streams. New readings and
+An app turns selected source streams into derived streams. Write the
+calculation as a subclass of `aq.App`, bind it to the plant model's streams,
+and list it in the server configuration's `[[apps]]`. New readings and
 corrections update the results, including those of downstream apps.
 
 Start with [Build your first soft sensor](docs/tutorials/advanced/first-app.md)
-to deploy a simple calculation. The [turbidity pipeline](docs/tutorials/turbidity.md)
+to install a simple calculation. The [turbidity pipeline](docs/tutorials/turbidity.md)
 cleans analyser readings and feeds a sustained alarm. The
 [actor examples](docs/explanation/soft-sensor-actors.md) show a scheduled alarm
 and a membrane model that retrains in the background.
 
-For windows, outputs, and group settings, see [Write a soft sensor](docs/how-to/write-soft-sensors.md).
+For windows, outputs, and per-scope settings, see [Write a soft sensor](docs/how-to/write-soft-sensors.md).
 The [app reference](docs/reference/apps/_index.md) covers the interface options.
 
 ## Documentation and tests

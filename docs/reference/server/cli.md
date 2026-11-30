@@ -11,9 +11,9 @@ With uv, run it as `uv run acquirium ...`.
 | [`acquirium driver start`](#acquirium-driver-start) | start the drivers of a config file on a running server |
 | [`acquirium driver list`](#acquirium-driver-list) | list the drivers running on a server |
 | [`acquirium driver stop`](#acquirium-driver-stop) | stop one driver |
-| [`acquirium app list`](#acquirium-app-list) | list the deployed apps |
-| [`acquirium app inspect`](#acquirium-app-inspect) | show the details of one deployed app |
-| [`acquirium app deploy`](#acquirium-app-deploy) | deploy an app or preview its plan |
+| [`acquirium app list`](#acquirium-app-list) | list the installed apps |
+| [`acquirium app inspect`](#acquirium-app-inspect) | show the details of one installed app |
+| [`acquirium reload`](#acquirium-reload) | install the configured apps and actors, or preview the change |
 | [`acquirium config init`](#acquirium-config-init) | write a starter `acquirium.toml` |
 | [`acquirium migrate`](#acquirium-migrate) | copy registered raw readings from a legacy server |
 | [`acquirium example init`](#acquirium-example-init) | create the files of the example plant |
@@ -116,8 +116,9 @@ Stops one driver.
 acquirium app list [--json] [--config PATH] [--server-url HOST] [--server-port PORT]
 ```
 
-Lists the deployed apps with their status, grouping and number of bindings.
-Apps that matched nothing or failed to plan are listed too, with their error.
+Lists the installed apps with their status and how many instances are in each
+status. Apps whose instances are waiting or ambiguous, or that failed, are
+listed too, with their error and warnings.
 
 | option | meaning |
 |---|---|
@@ -129,22 +130,26 @@ Apps that matched nothing or failed to plan are listed too, with their error.
 acquirium app inspect NAME [--json] [--config PATH] [--server-url HOST] [--server-port PORT]
 ```
 
-Shows the app declaration, selected inputs, output operators, and any warnings or failures.
+Shows the app's declaration and each instance's scope, bindings, the stage
+each input reads, output streams, and any warnings or failures.
 
 | argument or option | meaning |
 |---|---|
 | `NAME` | the app name, as shown by `acquirium app list`. Required |
 | `--json` | print the raw result instead of the summary |
 
-## `acquirium app deploy`
+## `acquirium reload`
 
 ```bash
-acquirium app deploy SPEC [--dry-run] [--config PATH]
+acquirium reload [--dry-run] [--config PATH] [--server-url HOST] [--server-port PORT]
 ```
 
-`SPEC` identifies an app declaration or factory, such as
-`./plant_apps.py:pump_power_kw`. With `--dry-run` the server reports the plan
-and the expected work before activation. See [App commands](../apps/cli.md).
+Asks the server to read its configuration file again and install exactly the
+`[[apps]]` and `[[actors]]` it lists. Entries no longer listed are removed.
+Nothing changes if any entry fails, and the command exits with the error.
+With `--dry-run` the server reports the apps and actors added and removed and
+each instance's change, without installing anything. See
+[Installing apps](../apps/deploying.md).
 
 ## `acquirium config init`
 

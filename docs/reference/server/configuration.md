@@ -36,6 +36,7 @@ max_pending_requests = 100000
 | `epoch_requests` | 128 | Maximum accepted requests processed per epoch |
 | `max_pending_requests` | 100000 | Maximum accepted requests awaiting publication. A full queue returns HTTP 503 for new requests |
 | `history_epochs` | unlimited | Optional number of recent epochs to retain. Escapement prunes as each epoch publishes, never past a pinned snapshot or an unfinished read. Older snapshots and feed cursors can expire, including epochs referenced by experiments |
+| `actor_state_max_bytes` | 67108864 (64 MiB) | Largest encoded state an actor with a `state_codec` may save; a larger one fails that callback. See [actor state](../actors.md#state) |
 | `drain_timeout` | 10 | Seconds shutdown waits for pending writes to publish; what's left is processed at the next start |
 | `graph_path` | `data_dir/.oxigraph` | Embedded RDF storage |
 | `exact_only` | false | Resolve exact ontology surfaces without downloading an embedding model |
@@ -51,7 +52,7 @@ Environment overrides include `ACQUIRIUM_DATA_DIR`, `ACQUIRIUM_ENGINE_PATH`, `AC
 `ACQUIRIUM_EXPERIMENTS_PATH`,
 `ACQUIRIUM_ENGINE_WORKERS`,
 `ACQUIRIUM_EPOCH_REQUESTS`,
-`ACQUIRIUM_MAX_PENDING_REQUESTS`, `ACQUIRIUM_HISTORY_EPOCHS`, `ACQUIRIUM_DRAIN_TIMEOUT`, `ACQUIRIUM_GRAPH_PATH`,
+`ACQUIRIUM_MAX_PENDING_REQUESTS`, `ACQUIRIUM_HISTORY_EPOCHS`, `ACQUIRIUM_ACTOR_STATE_MAX_BYTES`, `ACQUIRIUM_DRAIN_TIMEOUT`, `ACQUIRIUM_GRAPH_PATH`,
 `ACQUIRIUM_EXACT_ONLY`, `ACQUIRIUM_EMBEDDING_MODEL`, `ACQUIRIUM_RECREATE`, and
 `ACQUIRIUM_WORKERS`.
 
@@ -61,7 +62,7 @@ These declare the drivers the server starts; they are documented in the
 [driver reference](../drivers/configuration.md).
 One key concerns the server itself: `[driver] server_url` and `server_port`
 are the address driver actors use to reach the server. The server also uses
-that address for the client which deploys configured `[[apps]]` after startup.
+that address for the client which builds the configured `[[apps]]` at startup and on reload.
 The default (`127.0.0.1` and the `[server]` port) is right for a single-host
 setup; set them when the bind address is not reachable under that name.
 Note that `127.0.0.1` is preferred over `localhost`: the server listens on IPv4
@@ -70,10 +71,13 @@ waits about 2 s for the IPv6 attempt to fail. The server closes idle
 connections after 5 s, so an actor ticking every 10 s reconnects on each tick
 and, with `localhost`, pays that delay every time.
 
-## The [[actors]] section
+## The [[apps]] and [[actors]] sections
 
-Each `[[actors]]` entry names an actor declaration for the server to start,
-for example `spec = "turbidity_alarm.py:alarm"`. See the
+Each `[[apps]]` entry names the app instances for the server to install, and
+each `[[actors]]` entry an actor instance to start, for example
+`spec = "turbidity_alarm.py:alarm"`. Keys other than `spec` are parameters
+for a factory. The server installs them at startup and on `acquirium reload`,
+all or nothing. See [installing apps](../apps/deploying.md) and the
 [actor reference](../actors.md#actors-configuration).
 
 ## The [ontologies] section
