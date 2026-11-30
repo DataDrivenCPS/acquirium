@@ -5,12 +5,16 @@ property in the graph, records its kind, unit and label, and, when a stream
 first registered on its own is later given a plant property, moves what its
 generated property held onto that property. This module owns that logic.
 
-Reads. ``GraphReads`` holds the graph reads that registration and metadata
-writes share. Its host supplies six primitives: ``sparql_query``,
-``_resolve_texts``, ``get_conversion_factors``, ``metadata_documents``,
-``namespace_manager`` and ``sparql_update``. ``AcquiriumClient`` supplies
-them over HTTP, for ``insert_metadata`` and resolution; ``Registrar``
-supplies them in process from a ``Manager``.
+Reads. ``GraphReads`` holds the graph reads that registration, metadata
+writes and queries share: resolving text, CURIEs and URIs, and reading a
+property's metadata. Its host supplies the primitives: ``sparql_query``,
+``graph_version``, ``_resolve_text``, ``_resolve_texts``,
+``get_conversion_factors``, ``metadata_documents``, ``namespace_manager``
+and ``sparql_update``. ``AcquiriumClient`` supplies them over HTTP.
+``ManagerReads`` supplies the reads in process from a ``Manager``: the
+server binds the queries of configured apps and actors with it, so a reload
+never calls the server's own HTTP API. ``Registrar`` extends it with the
+writes registration plans.
 
 Flow. A client sends its streams with ``encode_streams``, which keeps rdflib
 terms and dates intact, and the server decodes them with ``decode_streams``.
@@ -137,11 +141,9 @@ def _split_stream_metadata(stream: dict) -> tuple[dict, dict]:
 
 
 class GraphReads:
-    """Graph reads shared by stream registration and metadata writes.
+    """Graph reads shared by stream registration, metadata writes and queries.
 
-    The host supplies ``sparql_query``, ``_resolve_texts``,
-    ``get_conversion_factors``, ``metadata_documents``, ``namespace_manager``
-    and ``sparql_update``.
+    The host supplies the primitives the module overview lists.
     """
 
     def resolve_fields(self, record: Mapping[str, tuple[Any, Optional[str]]], *,
@@ -181,6 +183,80 @@ class GraphReads:
         a URI-looking metadata value under one of them is written as a URI
         (see :func:`acquirium.Client.metadata.to_term`)."""
         return tuple(str(ns) for _, ns in self.namespace_manager().namespaces())
+
+    def compact_uri(self, item: str|URIRef) -> str:
+        """Return ``prefix:local`` for a URI using bound namespaces.
+
+        Longest-prefix match against ``list_namespaces``. Falls back to the
+        bare local name (``strip_namespace``) when no prefix is bound, and
+        passes non-URI strings through unchanged.
+        """
+        s = str(item)
+        nm = self.namespace_manager()
+        try:
+            return nm.curie(s, generate=True)
+        except Exception:
+            raise ValueError(f"Cannot compact '{s}': no matching namespace for URI and not a valid URI format")
+
+    def expand_uri(self, text: Any) -> str:
+        """Expand a ``prefix:local`` CURIE to a full URI using bound namespaces.
+
+        Accepts a CURIE only: a full URI (``urn:``, ``http://``, ...) or an
+        unbound prefix raises ``ValueError``. Non-string inputs are cast to
+        ``str``. Use :meth:`node_uri` where either form is acceptable.
+        """
+        s = str(text)
+        nm = self.namespace_manager()
+        try:
+            return str(nm.expand_curie(s))
+        except Exception:
+            raise ValueError(f"Cannot expand '{s}': no matching namespace for CURIE and not a full URI")
+
+    def node_uri(self, text: Any) -> str:
+        """A node given as a full URI or a bound CURIE, as a full URI string."""
+        s = str(text)
+        return s if looks_like_uri(s) else self.expand_uri(s)
+
+    def resolve(
+        self,
+        query: "str | dict[str, tuple[Any, Optional[str]]]",
+        kind: Optional[str] = None,
+        *,
+        top_k: int = 1,
+        min_score: float = 0.5,
+        context: Optional[list[str]] = None,
+    ) -> "Optional[str] | list[dict] | dict[str, Optional[str]]":
+        """Resolve free text to ontology/QUDT URIs — the one resolution method.
+
+        Three forms, chosen by the input:
+
+        - ``resolve("mg/l", "unit")`` -> best URI or ``None``. Values that
+          already look like URIs pass through unchanged, and CURIEs with a
+          prefix bound on the server expand without text matching.
+        - ``resolve("mg/l", "unit", top_k=3)`` -> ranked candidate dicts
+          (``uri``/``score``/``match_stage``/...), for disambiguation UIs and
+          debugging what a text almost matched.
+        - ``resolve({"eu": ("gal/min", "unit"), "qty": ("flow", "quantity_kind")})``
+          -> ``{label: URI-or-None}``; the fields are resolved **jointly**, so
+          a confident sibling disambiguates an ambiguous one. Labels are
+          echoed back unchanged; ``kind`` comes from each tuple.
+
+        ``context`` (single-text form only) is an optional list of
+        already-chosen URIs used to break symbol ambiguity.
+        """
+        if isinstance(query, dict):
+            return self.resolve_fields(query, min_score=min_score)
+
+        text = str(query)
+        uri = text if looks_like_uri(text) else self._expand_curie(text)
+        if uri is not None:
+            if top_k == 1:
+                return uri
+            return [{"uri": uri, "kind": kind, "score": 1.0, "match_stage": "passthrough"}]
+        matches = self._resolve_text(text, kind, top_k, min_score, context)
+        if top_k == 1:
+            return matches[0]["uri"] if matches else None
+        return matches
 
     def resolve_property_metadata(
         self, fields: dict[str, Any], min_score: float = 0.6
@@ -320,18 +396,18 @@ class GraphReads:
         return self.sparql_update(update, source_id=METADATA_SOURCE_ID)
 
 
-class Registrar(GraphReads):
-    """Plans stream registrations against a ``Manager``, in process.
-
-    Reads go straight to the manager. Writes are recorded in ``writes``
-    instead of applied, and warnings in ``warnings``, for
-    ``Manager.register_streams`` to apply and return.
-    """
+class ManagerReads(GraphReads):
+    """``GraphReads`` over a ``Manager``, in process: what a query needs to
+    resolve its text and run, without the server's HTTP API."""
 
     def __init__(self, manager):
         self._manager = manager
-        self.writes: list[tuple[str, str, str]] = []
-        self.warnings: list[str] = []
+
+    def graph_version(self) -> int:
+        return self._manager.graph_version()
+
+    def _resolve_text(self, text, kind, top_k, min_score, context):
+        return self._manager.resolve_text(text, kind=kind, top_k=top_k, min_score=min_score, context=context)
 
     def sparql_query(self, sparql: str, include_dependencies: bool = True, *, wait_for_fresh: bool = False) -> dict:
         from acquirium.Storage.graph_store import sparql_results_to_rows
@@ -352,6 +428,20 @@ class Registrar(GraphReads):
 
     def namespace_manager(self):
         return self._manager.namespace_manager()
+
+
+class Registrar(ManagerReads):
+    """Plans stream registrations against a ``Manager``, in process.
+
+    Reads go straight to the manager. Writes are recorded in ``writes``
+    instead of applied, and warnings in ``warnings``, for
+    ``Manager.register_streams`` to apply and return.
+    """
+
+    def __init__(self, manager):
+        super().__init__(manager)
+        self.writes: list[tuple[str, str, str]] = []
+        self.warnings: list[str] = []
 
     def sparql_update(self, update: str, *, source_id: str) -> dict:
         self.writes.append(("update", source_id, update))

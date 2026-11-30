@@ -203,9 +203,9 @@ def test_reload_installs_nothing_when_an_entry_fails(tmp_path):
         {"spec": f"{path.name}:single"},
         {"spec": f"{path.name}:missing"},
     ]}
-    manager, actors, client = Mock(), Mock(), Mock()
+    manager, actors = Mock(), Mock()
     with pytest.raises(ValueError, match=r"\[\[actors\]\] .*:missing"):
-        deployment.reload(manager, actors, config, client)
+        deployment.reload(manager, actors, config)
     manager.apply_apps.assert_not_called()
     actors.reconcile.assert_not_called()
     manager.register_streams.assert_not_called()
@@ -214,18 +214,18 @@ def test_reload_installs_nothing_when_an_entry_fails(tmp_path):
 def test_reload_refuses_entry_keys_besides_spec(tmp_path):
     path = actor_file(tmp_path)
     config = {"__config_dir": str(tmp_path), "actors": [{"spec": f"{path.name}:single", "limit": 3}]}
-    manager, actors, client = Mock(), Mock(), Mock()
+    manager, actors = Mock(), Mock()
     with pytest.raises(ValueError, match=r"unknown key\(s\) limit"):
-        deployment.reload(manager, actors, config, client)
+        deployment.reload(manager, actors, config)
     actors.reconcile.assert_not_called()
 
 
 def test_reload_installs_listed_instances_and_registers_outputs(tmp_path):
     path = actor_file(tmp_path)
     config = {"__config_dir": str(tmp_path), "actors": [{"spec": f"{path.name}:counters"}]}
-    manager, actors, client = Mock(), Mock(), Mock()
+    manager, actors = Mock(), Mock()
     actors.reconcile.return_value = {"added": ["a", "b"]}
-    result = deployment.reload(manager, actors, config, client)
+    result = deployment.reload(manager, actors, config)
     assert result["actors"] == {"added": ["a", "b"]}
     manager.register_streams.assert_called_once_with([
         {"source_id": f"actor:{name}", "stream_name": "count", "value_kind": "numeric"} for name in ("a", "b")

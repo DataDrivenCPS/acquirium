@@ -99,11 +99,11 @@ def bind_queries(declaration, client):
     """A copy of an app, canonical or actor whose queries resolve their text with ``client``.
 
     Queries declared with ``aq.Query()`` keep texts such as ``"pump"``
-    unresolved (see ``Query.bind``). The server calls this with its own
-    client for each configured declaration before compiling it, and
-    ``client.preview`` calls it with the caller's. Queries that name
-    everything by URI are kept as they are. ``client`` is an
-    ``AcquiriumClient``.
+    unresolved (see ``Query.bind``). The server calls this with its
+    in-process ``ManagerReads`` for each configured declaration before
+    compiling it, and ``client.preview`` calls it with the caller's
+    ``AcquiriumClient``. Queries that name everything by URI are kept as
+    they are.
     """
     def bound(value):
         return value.bind(client) if isinstance(value, _query_type()) and value.unresolved else value

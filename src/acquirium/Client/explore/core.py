@@ -1531,8 +1531,9 @@ class Query:
 
         A query built with ``aq.Query()`` keeps texts such as
         ``entity("pump")`` unresolved, since it has no client. The server
-        binds each configured app's and actor's queries with its own client
-        when it installs them, and ``client.preview`` binds with the caller's.
+        binds each configured app's and actor's queries when it installs
+        them, in process (``ManagerReads``), and ``client.preview`` binds
+        with the caller's client.
         Raises the same ``ValueError`` the builder would have raised with a
         client, when a text matches nothing.
         """

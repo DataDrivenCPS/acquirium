@@ -4,7 +4,8 @@ The ``[[apps]]`` and ``[[actors]]`` entries of the server's configuration
 state what should run. Each entry's ``spec = "file.py:target"`` names a
 module-level instance or a list of them; ``spec`` is an entry's only key.
 Queries declared with ``aq.Query()`` can name classes and quantity kinds by
-text; ``load`` resolves them with the server's client.
+text; ``load`` resolves them in process, against the manager's graph and
+resolver (``ManagerReads``), so a reload never calls the server over HTTP.
 
 ``reload`` reads the entries, builds every declaration, and installs exactly
 that set: apps and actors no longer listed are removed. It is all or
@@ -23,6 +24,7 @@ from threading import Lock
 
 from acquirium.Server.config import load_target
 from acquirium.declarations import bind_queries
+from acquirium.registration import ManagerReads
 
 log = logging.getLogger(__name__)
 _reloading = Lock()
@@ -45,12 +47,12 @@ def _entries(config, section):
     return entries
 
 
-def load(config, client, section, kinds):
+def load(config, reads, section, kinds):
     """The declarations ``[[section]]`` lists, as instances of ``kinds``.
 
-    Each is bound to ``client``, the server's own, so text in its queries is
-    resolved. Raises on the first entry that cannot be loaded or bound,
-    naming it.
+    Each is bound to ``reads``, the server's ``ManagerReads``, so text in
+    its queries is resolved. Raises on the first entry that cannot be loaded
+    or bound, naming it.
     """
     directory = Path(config.get("__config_dir", Path.cwd()))
     found = []
@@ -63,16 +65,16 @@ def load(config, client, section, kinds):
                 names = " or ".join(kind.__name__ for kind in kinds)
                 raise ValueError(f"must name a module-level {names} instance or a list of them")
             # Queries declared with aq.Query() name classes and quantity
-            # kinds by text; resolve them once here, with the server's
-            # client, before anything compiles or compares them.
-            items = [bind_queries(item, client.client) for item in items]
+            # kinds by text; resolve them once here, against the server's
+            # graph, before anything compiles or compares them.
+            items = [bind_queries(item, reads) for item in items]
         except Exception as error:
             raise ValueError(f"[[{section}]] {spec}: {error}") from error
         found.extend(items)
     return found
 
 
-def reload(manager, actors, config, client, *, dry_run=False):
+def reload(manager, actors, config, *, dry_run=False):
     """Install exactly the configured apps and actors, or report what that would change.
 
     Returns ``{"apps": ..., "actors": ...}``: the apps' report from
@@ -86,8 +88,9 @@ def reload(manager, actors, config, client, *, dry_run=False):
     from acquirium.declarations import App, Canonical
 
     with _reloading:
-        apps = load(config, client, "apps", (App, Canonical))
-        configured = load(config, client, "actors", (Actor,))
+        reads = ManagerReads(manager)
+        apps = load(config, reads, "apps", (App, Canonical))
+        configured = load(config, reads, "actors", (Actor,))
         # Check the actors (names, captured files) before changing any app.
         planned = actors.reconcile(configured, dry_run=True)
         if dry_run:

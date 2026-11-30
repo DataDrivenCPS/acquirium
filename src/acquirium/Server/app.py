@@ -470,17 +470,9 @@ async def _start_config_drivers(supervisor: DriverSupervisor, cfg: dict) -> None
             log.exception("Config driver %s failed to start", spec)
 
 
-def _self_client(cfg: dict):
-    """A client of this server, which resolves the text in configured declarations' queries."""
-    from acquirium.Client.acquirium import Acquirium
-
-    host, port, use_ssl = _self_connect_cfg(cfg)
-    return Acquirium(server_url=host, server_port=port, use_ssl=use_ssl)
-
-
 def _reload_config(cfg: dict, actors: ActorSupervisor, *, dry_run: bool = False) -> dict:
     """Install the configured actors and apps; see ``acquirium.Server.deployment``."""
-    return deployment.reload(app.state.manager, actors, cfg, _self_client(cfg), dry_run=dry_run)
+    return deployment.reload(app.state.manager, actors, cfg, dry_run=dry_run)
 
 
 class Health(BaseModel):

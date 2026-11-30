@@ -14,12 +14,12 @@ from acquirium.internals.models import (
     MAX_REQUEST_ROWS,
     Order,
     StreamInsert,
-    LogEntry, looks_like_uri,
+    LogEntry,
 )
 from acquirium.internals.internals_namespaces import *
 from acquirium.Client.explore.attributes import ATTR_NS, REGISTRY, raw_predicate
 from acquirium.Storage.values import normalize_value_mode
-from rdflib import Graph, URIRef
+from rdflib import Graph
 from rdflib.namespace import NamespaceManager
 import logging
 from acquirium.internals._names import accepts_old_names, new_names
@@ -561,77 +561,9 @@ class AcquiriumClient(GraphReads):
                 self._namespaces_cache.bind(prefix, ns_uri)
         return self._namespaces_cache.namespace_manager
 
-    def compact_uri(self, item: str|URIRef) -> str:
-        """Return ``prefix:local`` for a URI using bound namespaces.
-
-        Longest-prefix match against ``list_namespaces``. Falls back to the
-        bare local name (``strip_namespace``) when no prefix is bound, and
-        passes non-URI strings through unchanged.
-        """
-        s = str(item)
-        nm = self.namespace_manager()
-        try:
-            return nm.curie(s, generate=True)
-        except:
-            raise ValueError(f"Cannot compact '{s}': no matching namespace for URI and not a valid URI format")
-
-
-    def expand_uri(self, text: Any) -> str:
-        """Expand a ``prefix:local`` CURIE to a full URI using bound namespaces.
-
-        Accepts a CURIE only: a full URI (``urn:``, ``http://``, ...) or an
-        unbound prefix raises ``ValueError``. Non-string inputs are cast to
-        ``str``. Use :meth:`node_uri` where either form is acceptable.
-        """
-        s = str(text)
-        nm = self.namespace_manager()
-        try:
-            return str(nm.expand_curie(s))
-        except Exception:
-            raise ValueError(f"Cannot expand '{s}': no matching namespace for CURIE and not a full URI")
-
-    def node_uri(self, text: Any) -> str:
-        """A node given as a full URI or a bound CURIE, as a full URI string."""
-        s = str(text)
-        return s if looks_like_uri(s) else self.expand_uri(s)
-
-
-    def resolve(
-        self,
-        query: "str | dict[str, tuple[Any, Optional[str]]]",
-        kind: Optional[str] = None,
-        *,
-        top_k: int = 1,
-        min_score: float = 0.5,
-        context: Optional[list[str]] = None,
-    ) -> "Optional[str] | list[dict] | dict[str, Optional[str]]":
-        """Resolve free text to ontology/QUDT URIs — the one resolution method.
-
-        Three forms, chosen by the input:
-
-        - ``resolve("mg/l", "unit")`` -> best URI or ``None``. Values that
-          already look like URIs pass through unchanged, and CURIEs with a
-          prefix bound on the server expand without text matching.
-        - ``resolve("mg/l", "unit", top_k=3)`` -> ranked candidate dicts
-          (``uri``/``score``/``match_stage``/...), for disambiguation UIs and
-          debugging what a text almost matched.
-        - ``resolve({"eu": ("gal/min", "unit"), "qty": ("flow", "quantity_kind")})``
-          -> ``{label: URI-or-None}``; the fields are resolved **jointly**, so
-          a confident sibling disambiguates an ambiguous one. Labels are
-          echoed back unchanged; ``kind`` comes from each tuple.
-
-        ``context`` (single-text form only) is an optional list of
-        already-chosen URIs used to break symbol ambiguity.
-        """
-        if isinstance(query, dict):
-            return self.resolve_fields(query, min_score=min_score)
-
-        text = str(query)
-        uri = text if looks_like_uri(text) else self._expand_curie(text)
-        if uri is not None:
-            if top_k == 1:
-                return uri
-            return [{"uri": uri, "kind": kind, "score": 1.0, "match_stage": "passthrough"}]
+    def _resolve_text(self, text: str, kind: Optional[str], top_k: int, min_score: float,
+                      context: Optional[list[str]]) -> list[dict]:
+        """Ranked matches for one text, from the server; see ``GraphReads.resolve``."""
         params: dict[str, Any] = {"text": text, "top_k": top_k, "min_score": min_score}
         if kind:
             params["kind"] = kind
@@ -639,10 +571,7 @@ class AcquiriumClient(GraphReads):
             params["context"] = context
         response = self._http.get(f"{self.base_url}/resolve_text", params=params)
         _raise_for_status(response)
-        matches = response.json().get("matches", [])
-        if top_k == 1:
-            return matches[0]["uri"] if matches else None
-        return matches
+        return response.json().get("matches", [])
 
     def resolve_point_metadata(self, *args, **kwargs):
         """Alias of :meth:`resolve_property_metadata`."""

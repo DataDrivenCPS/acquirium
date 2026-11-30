@@ -159,6 +159,9 @@ change in any release.
   recorded an inferred kind. Declare `value_kind="text"` for text streams.
   `acquirium migrate` registers a legacy stream that held text with
   `value_kind="text"`.
+- Installing the configuration, at startup or with `acquirium reload`,
+  resolves the text in its queries and registers actor outputs in process,
+  instead of through a client of the server's own HTTP API.
 - Drivers send booleans as booleans, and the server stores each by its
   stream's kind. A boolean a driver sends to a text stream that another
   registration declared is now stored as "True" instead of 1.0.
