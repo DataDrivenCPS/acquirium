@@ -234,21 +234,25 @@ def test_replacement_views_and_consumers_follow_plan_changes(system):
     assert client.client.stream_views([ref], epoch=first_epoch)["streams"][ref]["canonical"] == clean
     assert http.get("/timeseries", params={"uri": ref, "view": "typo"}).status_code == 422
 
-    # One query can read the same registered measurement in two views.
+    # A query reads the canonical stage, even of a measurement it names by
+    # stream; a measurement naming an app reads that app's stage; and
+    # view("raw") reads the original readings.
     tank = "urn:replacement:test-tank"
     client.insert_graph(f"<{tank}> <{S223.hasProperty}> <{point}> .", source_id="test-tank")
-    data = (
+    query = (
         client.query().entity(uri=tank, alias="tank")
-        .measurement(frm="tank", alias="canonical", quantity_kind=TURBIDITY)
-        .measurement(frm="tank", alias="exact", stream=ref)
-    ).data()
-    assert {(binding.alias, binding.view) for binding in data.bindings} == {
-        ("canonical", "canonical"), ("exact", "stored"),
-    }
-    assert data.total_rows == 4
-    frame = data.dataframe(shape="narrow", compact=False).sort("time")
-    assert frame.filter(pl.col("data_alias") == "canonical")["value_numeric"].to_list() == [4., 8.]
-    assert frame.filter(pl.col("data_alias") == "exact")["value_numeric"].to_list() == [1., 2.]
+        .measurement(frm="tank", alias="matched", quantity_kind=TURBIDITY)
+        .measurement(frm="tank", alias="named", stream=ref)
+    )
+    for view, expected in (("canonical", [4., 8.]), ("raw", [1., 2.])):
+        data = (query if view == "canonical" else query.view(view)).data()
+        assert {(binding.alias, binding.view) for binding in data.bindings} == {("matched", view), ("named", view)}
+        frame = data.dataframe(shape="narrow", compact=False).sort("time")
+        for alias in ("matched", "named"):
+            assert frame.filter(pl.col("data_alias") == alias)["value_numeric"].to_list() == expected
+    stage = client.query().measurement(app="first").data()
+    assert {binding.view for binding in stage.bindings} == {"stored"}
+    assert stage.dataframe(shape="narrow").sort("time")["value_numeric"].to_list() == [2., 4.]
 
     # A calculation matching all three stages follows the identity once.
     follower = reader(ref, clean, head)

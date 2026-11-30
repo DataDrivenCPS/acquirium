@@ -15,7 +15,7 @@ import warnings
 
 from acquirium.Client.streams import Stream, inclusive_bounds
 from acquirium.ExperimentValues import timestamp as _utc
-from acquirium.replacements import VIEWS
+from acquirium.replacements import VIEWS, input_view, names_app
 from acquirium.internals._names import accepts_old_names
 
 if TYPE_CHECKING:
@@ -571,11 +571,7 @@ class DataObject:
                 property_label=property_labels.get(key),
                 source_id=stream_ids.get(key, (None, None))[0],
                 stream_name=stream_ids.get(key, (None, None))[1],
-                view=view or ("stored" if (
-                    "app" in qg.data_nodes[nid].filters
-                    or qg.data_nodes[nid].refs is not None
-                    or any("app" in expr.attributes() for expr in qg.data_nodes[nid].exprs)
-                ) else "canonical"),
+                view=input_view(view, exact=names_app(qg.data_nodes[nid])),
             ))
 
         resolved = (paired["views"] if paired is not None

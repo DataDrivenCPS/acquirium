@@ -159,8 +159,13 @@ change in any release.
   recorded an inferred kind. Declare `value_kind="text"` for text streams.
   `acquirium migrate` registers a legacy stream that held text with
   `value_kind="text"`.
-- An actor's query input selected with `.view("raw")` reads the original
-  readings. Before, actors read the canonical stage whatever the view.
+- **Breaking:** one rule decides which stage a measurement is read at, for
+  client reads, app inputs and actor inputs. A query measurement that names
+  an app (`app=`) reads that app's own stage, as `upstream.output()` does;
+  before, an app input followed a canonical installed on top of it. A
+  measurement named by `stream=` follows the canonical stage, as one named by
+  point already did; before, a client read of it returned that exact stream.
+  `.view("raw")` reads the original readings, now in actor inputs too.
 - Installing the configuration, at startup or with `acquirium reload`,
   resolves the text in its queries and registers actor outputs in process,
   instead of through a client of the server's own HTTP API.

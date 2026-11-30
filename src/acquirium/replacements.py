@@ -27,15 +27,24 @@ def _instances(plan):
 
 
 def input_view(view, *, exact=False):
-    """The stage an app or actor input binds: one rule for both.
+    """The stage a measurement is read at: one rule for client reads, app
+    inputs and actor inputs.
 
-    ``exact`` inputs bind the stage they name (``"stored"``): an upstream
-    app's ``output(port)``, and the input a replacement continues. Anything
-    else reads ``view``, the stage its query selected: ``"raw"`` for the
-    original readings, or by default ``"canonical"``, the chain's final
-    stage.
+    A view the reader selected wins: ``"raw"`` for the original readings.
+    Otherwise an ``exact`` measurement reads the stage it names
+    (``"stored"``): a query measurement that names an app (``app=``, see
+    ``names_app``), an upstream app's ``output(port)``, and the input a
+    replacement continues. Anything else, whether found by discovery or
+    named by stream or point, reads ``"canonical"``, the chain's final
+    stage, so a canonical added later reaches it.
     """
-    return "stored" if exact else view or "canonical"
+    return view or ("stored" if exact else "canonical")
+
+
+def names_app(node):
+    """Whether a query's measurement node names an app with ``app=``, which
+    pins that app's own stage."""
+    return "app" in node.filters or any("app" in expr.attributes() for expr in node.exprs)
 
 
 def input_views(declarations):
@@ -50,7 +59,9 @@ def input_views(declarations):
     for name, declaration in declarations.items():
         claimed = set(declaration.claimed().values())
         for role, selection in declaration.inputs.items():
-            if role in claimed and selection.view is not None:
+            # A replacement binds the stream it selects; a query naming an
+            # app already selects it exactly ("stored").
+            if role in claimed and selection.view not in (None, "stored"):
                 raise ValueError(
                     f"app {name!r} replacement input {role!r} binds the stream it selects; "
                     f"it cannot use view {selection.view!r}"

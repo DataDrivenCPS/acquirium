@@ -106,11 +106,12 @@ client.stream("turbidity-analysers", "filter-3").dataframe(view="raw")
 client.query().measurement(app="turbidity-clean").dataframe()  # This stage.
 ```
 
-A client query that names an app, a stream, or a point reads exactly that
-stage. Normal discovery collapses the stages into one logical measurement per
-query node and entity context. App and actor inputs read the canonical stage
-even when their query names one, the original readings with `.view("raw")`,
-and an exact stage only when an app input is bound to `upstream.output()`.
+A query that names an app reads exactly that app's stage. Any other query,
+including one that names a stream or a point, reads the last stage. Normal
+discovery collapses the stages into one logical measurement per query node
+and entity context. App and actor inputs read the same way: the last stage
+by default, the original readings with `.view("raw")`, and one app's stage
+when the query names it or an app input is bound to `upstream.output()`.
 
 The active plan chooses the last stage. If it fails, its last successful
 values remain visible with the app's stale status. A new stage that has never

@@ -104,8 +104,10 @@ class Selection:
     upstream: str | None = None
     upstream_port: str | None = None
     # Which stage each selected measurement binds: "canonical" (the chain's
-    # final stage) or "raw" (its original stream). Unset means canonical,
-    # except for a direct output reference, which pins its stage.
+    # final stage), "raw" (its original stream) or "stored" (exactly the
+    # stage selected, for a query that names an app). Unset means
+    # canonical, except for a direct output reference, which pins its stage;
+    # see replacements.input_view.
     view: str | None = None
     # The apps whose candidate output metadata the query sees beside the
     # plant graph: those its measurements name with app=.

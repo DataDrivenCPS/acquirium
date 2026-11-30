@@ -20,10 +20,11 @@ An input can also be bound to:
 
 An input query reads each measurement's
 [canonical](outputs.md#canonical-measurements) stage, even when it names a
-stream (`stream=`), a point (`uri=`) or an app (`app=`), and its original
-readings with `.view("raw")`. Only `upstream.output("port")` reads exactly
-the stage that app writes. An app never reads its own outputs, even when its
-query would match them.
+stream (`stream=`) or a point (`uri=`), so a canonical added later reaches
+it. A query whose measurement names an app (`app=`) reads exactly the stage
+that app writes, as `upstream.output("port")` does, and `.view("raw")` reads
+the original readings. Client reads and actor inputs follow the same rule.
+An app never reads its own outputs, even when its query would match them.
 
 ## Scopes
 
