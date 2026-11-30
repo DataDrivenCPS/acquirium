@@ -34,7 +34,7 @@ def test_windows_artifacts_and_catalogs_use_write_through_rename(tmp_path, monke
     monkeypatch.setattr(ctypes, "WinDLL", windows, raising=False)
     monkeypatch.setattr(atomic_file, "sys", SimpleNamespace(platform="win32"))
 
-    Apps(None, None, tmp_path)._artifact(b"calculation")
+    Apps(None, None, tmp_path, None)._artifact(b"calculation")
     catalog = StreamCatalogs(tmp_path)
     revision = catalog.stage({"points": {}})
 

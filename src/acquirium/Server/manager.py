@@ -177,9 +177,8 @@ class Manager:
             # delivery may reconcile apps, while installation may edit metadata.
             semantic_lock = RLock()
             self.apps = Apps(
-                self.core, graph, base, converter=self._ensure_qudt_converter,
-                lock=semantic_lock,
-                catalog=self._catalog_candidate,
+                self.core, graph, base, self._catalog_candidate,
+                converter=self._ensure_qudt_converter, lock=semantic_lock,
             )
             with phase("Opening the experiment and logbook ledger"):
                 # Experiment records stay in SQL, beside Escapement: the same

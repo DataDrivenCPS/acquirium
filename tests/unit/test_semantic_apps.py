@@ -22,7 +22,7 @@ def test_list_settles_pending_removal_before_selecting_app_names(tmp_path):
     core.engine.snapshot.return_value.plan.return_value = {"templates": [], "instances": [], "bindings": []}
     core.engine.epochs_of.return_value = [2]
     graph.project_app_sources.return_value = (1, 2)
-    apps = Apps(core, graph, tmp_path)
+    apps = Apps(core, graph, tmp_path, Mock())
     apps.state["apps"] = {"removed": {}}
     apps._pending = (object(), 1)
 
@@ -697,7 +697,7 @@ def test_outputs_chain_by_port_pair_by_scope_and_guard_dependencies(system):
 
 
 def test_explicit_output_chain_compiles_when_its_first_source_appears(source_graph, tmp_path):
-    apps = Apps(Mock(), source_graph, tmp_path)
+    apps = Apps(Mock(), source_graph, tmp_path, Mock())
     calculation = captured(app_calculations.__file__, "Mean")
     selection = Selection("SELECT ?stream WHERE { ?stream a <urn:chain:source> . }")
     declarations = {}
@@ -969,7 +969,7 @@ def test_startup_refuses_an_engine_plan_without_acquirium_annotations(tmp_path):
     core = Core(tmp_path / "engine.duckdb", module_paths=[str(tmp_path)])
     try:
         core.wait(core.activate("deploy", plan(module)))
-        apps = Apps(core, graph=None, directory=tmp_path)
+        apps = Apps(core, graph=None, directory=tmp_path, catalog=Mock())
         with pytest.raises(ValueError, match="no Acquirium declaration"):
             apps.recover()
         assert len(core.plan_at()["templates"]) == 1

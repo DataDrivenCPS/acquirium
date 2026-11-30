@@ -544,9 +544,13 @@ class Apps:
     through ``_install`` under ``lock``, and is adopted only once the engine
     publishes the plan, so readers never see declarations the engine has not
     accepted.
+
+    ``catalog(plan)`` stages the stream catalog for a candidate plan and
+    returns its revision; every install publishes the plan with it, so
+    readers resolve streams and the plan at the same cut.
     """
 
-    def __init__(self, core, graph, directory, *, converter=None, lock=None, catalog=None):
+    def __init__(self, core, graph, directory, catalog, *, converter=None, lock=None):
         self.core, self.graph, self.converter = core, graph, converter
         self.lock = lock if lock is not None else RLock()
         self.directory = Path(directory)
@@ -1085,8 +1089,7 @@ class Apps:
         (epoch,) = self.core.engine.epochs_of([receipt])
         if epoch is None or epoch > snapshot.epoch:
             return
-        if self.catalog is not None:
-            self._catalog_revision = snapshot.catalog_revision
+        self._catalog_revision = snapshot.catalog_revision
         self._adopt(snapshot.plan(), revision)
         self._pending = None
 
@@ -1099,8 +1102,7 @@ class Apps:
         with self.lock:
             status = self.core.engine.status()
             snapshot = self.core.engine.snapshot()
-            if self.catalog is not None:
-                self._catalog_revision = snapshot.catalog_revision
+            self._catalog_revision = snapshot.catalog_revision
             self._adopt(snapshot.plan())
             if status["pending"]:
                 self._pending = Receipt(status["accepted"]), None
@@ -1120,7 +1122,7 @@ class Apps:
             if ambiguous:
                 raise AmbiguousInputs("ambiguous app inputs:\n  " + "\n  ".join(ambiguous))
         changed = plan != self.state["plan"]
-        catalog_revision = self.catalog(plan) if self.catalog is not None else None
+        catalog_revision = self.catalog(plan)
         if changed or catalog_revision != self._catalog_revision:
             supplied = []
             for prefix, code in modules:
@@ -1131,11 +1133,8 @@ class Apps:
                     supplied.append((name, digest, file, False, code))
                 else:
                     self._artifact(code)
-            receipt = (
-                self.core.activate(uuid4().hex, plan, modules=supplied) if catalog_revision is None
-                else self.core.publish_catalog(uuid4().hex, catalog_revision, plan if changed else None,
-                                               modules=supplied)
-            )
+            receipt = self.core.publish_catalog(uuid4().hex, catalog_revision, plan if changed else None,
+                                                modules=supplied)
             self._pending = receipt, revision
             self._settle()
         else:
@@ -1179,7 +1178,7 @@ class Apps:
         install, or when installing fails, whose error ``inspect`` reports.
         """
         revision = self.graph.graph_status()["source_version"]
-        if self._revision >= revision or (self.catalog is None and not self.state["apps"]):
+        if self._revision >= revision:
             return True
         if not self.lock.acquire(timeout=timeout):
             return False
