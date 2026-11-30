@@ -896,7 +896,7 @@ class AcquiriumClient:
         return response.json()
 
     def list_apps(self) -> dict:
-        """Read summaries of every deployed app from the server."""
+        """Read summaries of every installed app from the server."""
         response = self._http.get(f"{self.base_url}/apps", timeout=30)
         _raise_for_status(response)
         return response.json()
@@ -910,17 +910,21 @@ class AcquiriumClient:
         _raise_for_status(response)
         return response.json()
 
-    def deploy_apps(self, definitions: list[dict], *, dry_run: bool = False) -> dict:
-        """Deploy compiled declarations together, or preview them with ``dry_run``."""
-        response = self._http.post(
-            f"{self.base_url}/apps", json={"apps": definitions, "dry_run": dry_run}, timeout=None,
-        )
+    def preview_apps(self, definitions: list[dict]) -> dict:
+        """Preview compiled declarations beside the installed apps, changing nothing."""
+        response = self._http.post(f"{self.base_url}/apps/preview", json={"apps": definitions}, timeout=None)
         _raise_for_status(response)
         return response.json()
 
-    def remove_apps(self, names: list[str]) -> dict:
-        """Remove apps together."""
-        response = self._http.post(f"{self.base_url}/apps/remove", json={"names": names}, timeout=None)
+    def startup_status(self) -> dict:
+        """Whether the server has finished installing its configured apps and actors."""
+        response = self._http.get(f"{self.base_url}/startup", timeout=30)
+        _raise_for_status(response)
+        return response.json()
+
+    def reload(self, *, dry_run: bool = False) -> dict:
+        """Install the server configuration's apps and actors, or report what that would change."""
+        response = self._http.post(f"{self.base_url}/reload", json={"dry_run": dry_run}, timeout=None)
         _raise_for_status(response)
         return response.json()
 

@@ -234,7 +234,7 @@ class _SelectionSnapshot:
         self._store, self.revision, self._sources = store, revision, sources
         self._diverged = self._inferred = False
         self._has_published_apps = any(map(len, sources.values()))
-        self._scoped = None
+        self._query_sources = None
         self._selection_built = False
 
     def __enter__(self):
@@ -269,20 +269,20 @@ class _SelectionSnapshot:
         if not self._inferred:
             self._selection_built = True
             self._store._publish_selection(self._sources)
-            self._inferred, self._scoped = True, None
+            self._inferred, self._query_sources = True, None
         return self._store._query_selection(query)
 
-    def scoped_query(self, query, sources):
-        """Infer the base graph with only the caller's candidate app sources."""
+    def query_with_sources(self, query, sources):
+        """Query the base graph inferred with only the caller's candidate app sources."""
         if not sources and not self._has_published_apps:
             return self._store.sparql_query(query, wait_for_fresh=True)
-        if self._scoped != sources:
+        if self._query_sources != sources:
             self._selection_built = True
             self._inferred = False
             self._store._publish_selection({
                 name: sources[name] if name in sources else Graph() for name in self._sources
             })
-            self._scoped = sources
+            self._query_sources = sources
         return self._store._query_selection(query)
 
 

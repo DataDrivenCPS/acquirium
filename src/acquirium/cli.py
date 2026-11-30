@@ -6,8 +6,8 @@ Subcommands:
 
   acquirium server [--config FILE] [--host HOST] [--port PORT] [--reload]
       Start the Acquirium FastAPI server. [[drivers]] listed in the config
-      are started as child processes that connect back over the API, followed by
-      deployments from [[apps]].
+      are started as child processes that connect back over the API, then
+      the [[actors]] and [[apps]] it lists are installed.
 
       Set ``[server] enabled = false`` in the config to submit the
       [[drivers]] to the remote Acquirium instance declared in the
@@ -16,14 +16,15 @@ Subcommands:
   acquirium driver start CONFIG    Submit the config's [[drivers]] to a server.
   acquirium driver list            List drivers running on a server.
   acquirium driver stop --name X   Stop a running driver.
-  acquirium app check MODULE:CLASS Dry-run an app locally or on a server.
-  acquirium app list               List deployed apps and binding status.
-  acquirium app inspect NAME       Inspect schemas, settings, streams, and progress.
+  acquirium reload [--dry-run]     Install the server config's [[apps]] and [[actors]].
+  acquirium app list               List installed apps and instance status.
+  acquirium app inspect NAME       Inspect instances, bindings, settings, and progress.
   acquirium config init [PATH]     Write a starter acquirium.toml.
   acquirium migrate --from OLD --to NEW
       Copy registered raw readings between running servers.
 """
 
+from collections import Counter
 import importlib
 import importlib.util
 import inspect
@@ -39,7 +40,6 @@ import typer
 
 from acquirium.Server.config import (
     DEFAULT_LOCAL_CONFIG,
-    load_app_target,
     load_config,
     load_local_config,
 )
@@ -304,7 +304,7 @@ def driver_stop(
 # app subcommand
 # ---------------------------------------------------------------------------
 
-app_app = typer.Typer(help="Check and manage apps on an Acquirium server.", add_completion=False)
+app_app = typer.Typer(help="Inspect the apps installed on an Acquirium server.", add_completion=False)
 app.add_typer(app_app, name="app")
 
 
@@ -333,28 +333,32 @@ def app_list(
     server_url: _ServerUrlOpt = None,
     server_port: _ServerPortOpt = None,
 ) -> None:
-    """List deployed apps, including apps with no matches or planning errors."""
+    """List installed apps, including apps with waiting instances or planning errors."""
     result = _read_apps(_server_base_url(load_config(config).data, server_url, server_port))
     if as_json:
         typer.echo(json.dumps(result, indent=2))
         return
     if not result["apps"]:
-        typer.echo("No apps deployed.")
+        typer.echo("No apps installed.")
     for item in result["apps"]:
-        typer.echo(f"{item['name']}  operators={len(item['operators'])}  plan={item['active_plan']}")
+        counts = Counter(instance["status"] for instance in item["instances"])
+        summary = " ".join(f"{status}={count}" for status, count in sorted(counts.items())) or "no instances"
+        typer.echo(f"{item['name']}  {item['status']}  {summary}  plan={item['active_plan']}")
         if item["error"]:
             typer.echo(f"  Error: {item['error']}")
+        for warning in item["warnings"]:
+            typer.echo(f"  {warning}")
 
 
 @app_app.command("inspect")
 def app_inspect(
-    name: Annotated[str, typer.Argument(help="Deployed app name, as shown by 'app list'")],
+    name: Annotated[str, typer.Argument(help="Installed app name, as shown by 'app list'")],
     as_json: Annotated[bool, typer.Option("--json", help="Print the raw result document")] = False,
     config: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to acquirium.toml (for server address)")] = None,
     server_url: _ServerUrlOpt = None,
     server_port: _ServerPortOpt = None,
 ) -> None:
-    """Show declared output schemas, settings, resolved streams, and progress."""
+    """Show each instance's bindings, the stage each input reads, settings, and progress."""
     result = _read_apps(_server_base_url(load_config(config).data, server_url, server_port), name)
     if as_json:
         typer.echo(json.dumps(result, indent=2))
@@ -362,24 +366,47 @@ def app_inspect(
     typer.echo(json.dumps(result["app"], indent=2))
 
 
-@app_app.command("deploy")
-def app_deploy(
-    spec: str,
-    config: Optional[Path] = None,
-    dry_run: Annotated[bool, typer.Option("--dry-run", help="Report what deploying would do.")] = False,
-):
-    """Deploy App and Canonical declarations, or a factory accepting (client, parameters)."""
-    from acquirium import Acquirium, App, Canonical
-    cfg = load_config(config).data
-    host, port, ssl = _config_server_address(cfg)
-    client = Acquirium(server_url=host, server_port=port, use_ssl=ssl)
-    target = load_app_target(spec)
-    result = target(client, {}) if callable(target) and not isinstance(target, (App, Canonical)) else target
-    declarations = [result] if isinstance(result, (App, Canonical)) else list(result or [])
-    if not declarations or any(not isinstance(item, (App, Canonical)) for item in declarations):
-        raise ValueError("app target must be App or Canonical declarations, or a factory returning them")
-    deploy = client.preview if dry_run else client.deploy
-    typer.echo(json.dumps(deploy(*declarations), indent=2))
+@app.command("reload")
+def reload_command(
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Report what installing would change.")] = False,
+    config: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to acquirium.toml (for server address)")] = None,
+    server_url: _ServerUrlOpt = None,
+    server_port: _ServerPortOpt = None,
+) -> None:
+    """Install the [[apps]] and [[actors]] the server's configuration lists now.
+
+    Entries no longer listed are removed. Nothing changes if any entry
+    fails; --dry-run lists the apps and actors added and removed, and every
+    instance and binding change.
+    """
+    import requests
+
+    base = _server_base_url(load_config(config).data, server_url, server_port)
+    try:
+        response = requests.post(f"{base}/reload", json={"dry_run": dry_run}, timeout=None)
+    except requests.RequestException as error:
+        typer.echo(f"Could not reach {base}: {error}", err=True)
+        raise typer.Exit(1)
+    if response.status_code >= 400:
+        try:
+            detail = response.json().get("detail", response.text)
+        except ValueError:
+            detail = response.text
+        typer.echo(f"Reload failed; nothing changed:\n{detail}", err=True)
+        raise typer.Exit(1)
+    result = response.json()
+    apps, actors = result["apps"], result.get("actors", {})
+    lines = [f"{label}: app {name}" for label in ("added", "removed") for name in apps[label]]
+    lines += [f"{label}: actor {name}" for label in ("added", "removed", "changed") for name in actors.get(label, [])]
+    for item in apps["apps"]:
+        lines += [f"{item['name']}: {change['message']}" for change in item.get("changes", [])]
+        lines += [f"{item['name']}: {warning}" for warning in item.get("warnings", [])]
+    for line in lines:
+        typer.echo(line)
+    if not dry_run:
+        typer.echo("Installed.")
+    elif not lines:
+        typer.echo("Nothing would change.")
 
 
 @app.command("migrate")

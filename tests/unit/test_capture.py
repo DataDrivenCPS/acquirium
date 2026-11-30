@@ -1,4 +1,4 @@
-"""What an app function's identity captures: its file, local imports, and pins."""
+"""What an app class's identity captures: its file, local imports, and pins."""
 from hashlib import sha256
 import importlib.util
 import sys
@@ -27,47 +27,49 @@ def test_the_whole_file_local_modules_and_installed_versions_are_captured(tmp_pa
     app = tmp_path / "capture_app.py"
     app.write_text(
         "import polars as pl\nimport helper\n\n"
-        "def calculate(frame, context):\n    import numpy\n    return {}\n\n"
-        "def running(frame, context, previous):\n    return {}\n\n"
+        "class Calculate:\n"
+        "    def calculate(self, inputs, context):\n        import numpy\n        return {}\n\n"
         "if __name__ == '__main__':\n    import pandas\n"
     )
     module = load(app, "capture_app")
-    function = capture(module.calculate)
+    function = capture(module.Calculate, sequential=True)
     assert function.sha256 == sha256(app.read_bytes()).hexdigest()
-    assert function.entrypoint == "calculate" and not function.sequential
+    assert function.entrypoint == "Calculate" and function.sequential
     assert [name for name, _, _ in function.helpers] == ["helper", "shapes", "shapes.square"]
-    # Imports inside functions and the __main__ block count too.
+    # Imports inside methods and the __main__ block count too.
     assert set(function.dependencies) == {"numpy", "pandas", "polars"}
-    assert capture(module.running).sequential
 
 
-def test_functions_without_a_file_or_with_other_signatures_are_rejected(tmp_path):
-    with pytest.raises(ValueError, match="top level"):
-        capture(lambda frame, context: {})
+def test_classes_without_a_file_of_their_own_are_rejected(tmp_path):
+    with pytest.raises(ValueError, match="expected a class"):
+        capture(lambda inputs, context: {})
     app = tmp_path / "capture_bad.py"
     app.write_text(
-        "def nested():\n    def inner(frame, context):\n        return {}\n    return inner\n\n"
-        "def one(frame):\n    return {}\n\n"
-        "def named(frame, context, state):\n    return {}\n\n"
-        "def relative(frame, context):\n    from . import sibling\n"
+        "def nested():\n"
+        "    class Inner:\n        def calculate(self, inputs, context):\n            return {}\n"
+        "    return Inner\n\n"
+        "class Outer:\n    class Inner:\n        pass\n\n"
+        "class Relative:\n    def calculate(self, inputs, context):\n        from . import sibling\n"
     )
     module = load(app, "capture_bad")
-    with pytest.raises(ValueError, match="top level"):
-        capture(module.nested())
-    for function in (module.one, module.named):
-        with pytest.raises(ValueError, match=r"\(frame, context, previous\)"):
-            capture(function)
+    for cls in (module.nested(), module.Outer.Inner):
+        with pytest.raises(ValueError, match="top level"):
+            capture(cls)
     with pytest.raises(ValueError, match="relative import"):
-        capture(module.relative)
+        capture(module.Relative)
     namespace = {}
-    exec(compile("def typed(frame, context):\n    return {}\n", "<stdin>", "exec"), namespace)
+    exec(compile("class Typed:\n    def calculate(self, inputs, context):\n        return {}\n",
+                 "<stdin>", "exec"), namespace)
     with pytest.raises(ValueError, match="REPL or notebook"):
-        capture(namespace["typed"])
+        capture(namespace["Typed"])
 
 
 def test_an_unknown_import_fails_at_capture(tmp_path):
     app = tmp_path / "capture_missing.py"
-    app.write_text("def calculate(frame, context):\n    import no_such_module_anywhere\n    return {}\n")
+    app.write_text(
+        "class Calculate:\n"
+        "    def calculate(self, inputs, context):\n        import no_such_module_anywhere\n        return {}\n"
+    )
     module = load(app, "capture_missing")
     with pytest.raises(ValueError, match="no_such_module_anywhere.*not installed"):
-        capture(module.calculate)
+        capture(module.Calculate)

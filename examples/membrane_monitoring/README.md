@@ -7,7 +7,7 @@ uv run --locked python -m examples.membrane_monitoring.run
 ```
 
 It starts a local Acquirium server, registers flux, transmembrane pressure and
-permeate conductivity for two membrane skids, and deploys three apps whose
+permeate conductivity for two membrane skids, and installs three apps whose
 results build on the results before them, and a fourth that applies the
 hourly fit to every reading:
 
@@ -19,10 +19,10 @@ flux, TMP ─────> flux residual             flux − permeability × TM
   + permeability, the latest in two hours
 ```
 
-Each of the first three functions takes a third parameter, `previous`.
-Escapement evaluates its windows in event-time order and passes each call the
-latest earlier window that wrote outputs. Those outputs are the function's
-state, so each function returns what it carries forward: the smoothed value,
+Each of the first three apps' `calculate` takes a fourth parameter,
+`previous`. Escapement evaluates its windows in event-time order and passes
+each call the latest earlier window that wrote outputs. Those outputs are the
+calculation's state, so each one returns what it carries forward: the smoothed value,
 the CUSUM statistic, and the permeability estimate with its variance. Nothing
 else is kept between calls, so the results are the same however late the
 readings arrive, and they survive restarts like any derived stream.
@@ -30,12 +30,12 @@ readings arrive, and they survive restarts like any derived stream.
 Read these files in order:
 
 - [metadata.ttl](metadata.ttl): the skids and the class of each point.
-- [declarations.py](declarations.py): registration, one query per
-  measurement class grouped by skid, and the parameters: the smoothing time
-  constant, each skid's drift target, allowance and limit, and the fit's
-  forgetting factor.
-- [functions.py](functions.py): the three sequential functions, and the
-  residual.
+- [declarations.py](declarations.py): the three sequential app classes and
+  the residual, then registration and the `apps` factory: one query per
+  measurement class, one instance per skid, and the parameters: the
+  smoothing time constant, each skid's drift target, allowance and limit, and
+  the fit's forgetting factor.
+- [acquirium.toml](acquirium.toml): the `[[apps]]` entry that installs them.
 - [run.py](run.py): simulated readings, a late spike, its deletion, and a late
   flux reading.
 
@@ -68,11 +68,11 @@ changing:
   until the next estimate, so every residual from 05:00 changes. The late
   reading has no TMP at its time, so it has no residual of its own.
 
-Escapement sends a sequential function's windows to the worker in runs, so a
-repair costs little more than the function's own work per window it reaches,
+Escapement sends a sequential app's windows to the worker in runs, so a
+repair costs little more than the calculation's own work per window it reaches,
 a fraction of a millisecond here. A filter that forgets
 slowly repairs to the end of its history: give it a coarser window, as the
 permeability fit's hourly buckets do, or restart it each period by comparing
 `previous.output_time` with the output time. See
 [the apps reference](../../docs/reference/apps/app-class.md) for the
-declaration and the context it receives.
+classes, their instances, and the context `calculate` receives.

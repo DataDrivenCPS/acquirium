@@ -14,7 +14,7 @@ import acquirium as aq
 pytestmark = pytest.mark.usefixtures("separate_server")
 
 
-def test_config_deploys_the_sine_driver_and_python_threshold(tmp_path):
+def test_config_installs_the_sine_driver_and_python_threshold(tmp_path):
     # Copy the example and speed up its config-loaded driver.
     example = Path(__file__).resolve().parents[2] / "examples/transformation"
     for name in ("acquirium.toml", "publish.py", "sine_threshold.py"):
@@ -38,29 +38,12 @@ def test_config_deploys_the_sine_driver_and_python_threshold(tmp_path):
                 Path(__file__).with_name("batch-count").write_text(str(len(inserted["receipts"])))
         """))
 
-    # Keep the startup factory local to the test that exercises the config loader.
-    (tmp_path / "configured_threshold.py").write_text(dedent("""\
-        import acquirium as aq
-        from sine_threshold import threshold
-
-
-        def build_app(client, parameters):
-            wave = client.query().measurement(alias="wave", uri="urn:example:sine-wave")
-            return aq.App(
-                name="high-wave",
-                group="wave",
-                inputs={"wave": wave},
-                outputs={"high": aq.Output()},
-                function=threshold,
-                window=aq.Pointwise(),
-            )
-        """))
     config = tmp_path / "acquirium.toml"
     contents = (config.read_text()
                 .replace("interval = 1.0", "interval = 0.05")
                 .replace("publish.py:SineWaveDriver", "publish.py:ConfiguredSineWaveDriver")
                 .replace("[[drivers]]", "[driver]\ninsert_batch_rows = 100\n\n[[drivers]]\ninsert_batch_rows = 2"))
-    config.write_text(contents + '\n[[apps]]\nspec = "configured_threshold.py:build_app"\n')
+    config.write_text(contents + '\n[[apps]]\nspec = "sine_threshold.py:high_wave"\n')
 
     client = aq.init(config, timeout=60)
     try:
@@ -85,8 +68,8 @@ def test_config_deploys_the_sine_driver_and_python_threshold(tmp_path):
             pytest.fail("driver and Python threshold did not publish a full cycle")
         assert (tmp_path / "batch-count").read_text() == "2"
 
-        operator, = client.inspect_app("high-wave")["app"]["operators"]
-        output = client.stream(operator["outputs"]["high"])
+        instance, = client.inspect_app("high-wave")["app"]["instances"]
+        output = client.stream(instance["outputs"]["high"])
 
         # Compare the driver and app output at the same published epoch.
         epoch = client.engine_snapshot()["epoch"]

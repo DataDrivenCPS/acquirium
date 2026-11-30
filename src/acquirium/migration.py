@@ -573,7 +573,7 @@ def migrate_readings(
         if status["accepted"] != status["applied"] or status["fault"]:
             raise ValueError("The destination has pending or failed writes. Wait for it to drain before migrating")
         if target.list_apps()["apps"]:
-            raise ValueError("Start with a destination that has no deployed apps")
+            raise ValueError("Start with a destination that has no installed apps")
 
         progress("Reading stream registrations and row counts...")
         legacy_streams = _catalog(source, legacy=True)

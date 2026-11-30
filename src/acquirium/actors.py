@@ -1,10 +1,11 @@
-"""Declarations, messages, and input snapshots for soft sensor actors."""
+"""Actor classes, their messages, and the input snapshots their callbacks read."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from functools import cached_property
 from typing import Generic, Literal, TypeVar
 
 from escapement import Snapshot
@@ -66,13 +67,22 @@ class InputSnapshot:
                 raise KeyError(name)
         return SnapshotQuery(self, selected)
 
+    @cached_property
+    def _plan(self):
+        return self._snapshot.plan()
+
     def _read_streams(self, streams: tuple[str, ...], start: int | None,
                       end: int | None) -> pl.DataFrame:
-        # One read per stream keeps the rows in binding order. A stream with
-        # no readings yet, such as a new graph binding, reads as empty.
+        # Each measurement reads its canonical stage at this snapshot, under
+        # the stream URI the input bound. One read per stream keeps the rows
+        # in binding order. A stream with no readings yet, such as a new
+        # graph binding, reads as empty.
+        from acquirium.replacements import resolve
+
+        stages = resolve(self._plan, streams)
         frames = [
             pl.from_arrow(
-                pa.RecordBatchReader.from_stream(self._snapshot.read([stream], start=start, end=end)).read_all()
+                pa.RecordBatchReader.from_stream(self._snapshot.read([stages[stream]], start=start, end=end)).read_all()
             ).select(pl.lit(stream).alias("stream_uri"), "time", pl.col("number").alias("value"), "text")
             for stream in streams
         ]
@@ -136,56 +146,121 @@ class Transition(Generic[State]):
     writes: Mapping[str, Sequence[tuple[Timestamp, Value]]] = field(default_factory=dict)
 
 
-@dataclass(frozen=True)
 class Actor:
-    """One configured actor instance and its bound streams and timers.
+    """A stateful calculation run on timers; each instance runs once.
 
-    A ``[[actors]]`` config entry can point directly to an Actor declaration
-    using a spec such as ``turbidity_alarm.py:alarm``.
+    Subclasses set these class attributes and define the callbacks:
 
-    The handler class defines ``initial_state()`` and ``on_timer(tick)``. It
-    can also define ``on_graph_change(change)`` for changes to query inputs.
-    Acquirium sets ``handler.state`` to the last committed JSON state before
-    each message. The class uses a no-argument constructor.
+    ``inputs``
+        Labels of the streams or queries the actor reads from each snapshot.
+    ``outputs``
+        ``{port: aq.Output()}``; the actor publishes readings to these ports.
+    ``timers``
+        ``{name: interval}``, each a duration string such as ``"4s"`` or a
+        timedelta, with at least one timer.
+    ``state_codec``
+        Optional: an object codec class, such as ``aq.PickleCodec``, that
+        encodes the whole state; without one the state is JSON.
+
+    ``initial_state()`` returns the first state and ``on_timer(tick)`` returns
+    an ``aq.Transition``; ``on_graph_change(change)`` optionally handles
+    changes to query inputs. The runtime sets ``self.state`` to the last
+    committed state before each callback, so a failed callback never leaks
+    its changes into the next one.
+
+    An instance takes ``name`` and ``inputs``, ``{label: stream or query}``,
+    and is installed by listing it in an ``[[actors]]`` configuration entry.
+    Stream and query inputs read each measurement's canonical stage.
     """
 
-    name: str
-    handler: type
-    inputs: Mapping[str, Stream | Query]
-    outputs: Mapping[str, Literal["numeric", "text"]]
-    timers: Mapping[str, timedelta]
+    inputs: tuple[str, ...] = ()
+    outputs: Mapping[str, object] = {}
+    timers: Mapping[str, timedelta | str] = {}
+    state_codec: type | None = None
 
-    def __post_init__(self) -> None:
-        if not is_simple_name(self.name):
+    def __init__(self, *, name: str, inputs: Mapping[str, Stream | Query] | None = None) -> None:
+        from acquirium.apps import Output
+
+        cls = type(self)
+        if cls is Actor:
+            raise TypeError("subclass aq.Actor and define initial_state() and on_timer()")
+        if not is_simple_name(name):
             raise ValueError("actor name must contain only letters, digits, _, ., or -")
-        if not isinstance(self.handler, type) or any(
-            not callable(getattr(self.handler, name, None)) for name in ("initial_state", "on_timer")
-        ):
-            raise ValueError("actor handler must be a class with initial_state and on_timer methods")
-        on_graph_change = getattr(self.handler, "on_graph_change", None)
+        for method in ("initial_state", "on_timer"):
+            if not callable(getattr(cls, method, None)):
+                raise ValueError(f"{cls.__name__} must define {method}()")
+        on_graph_change = getattr(cls, "on_graph_change", None)
         if on_graph_change is not None and not callable(on_graph_change):
             raise ValueError("actor on_graph_change must be callable")
-        for name, declaration in self.inputs.items():
+        labels = cls.inputs
+        if not isinstance(labels, tuple) or any(not isinstance(label, str) or not label for label in labels):
+            raise TypeError(f"{cls.__name__}.inputs is a tuple of input labels")
+        bindings = dict(inputs or {})
+        if set(bindings) != set(labels):
+            raise ValueError(f"{name}: inputs= binds exactly the declared labels {sorted(labels)}")
+        for label, declaration in bindings.items():
             if not isinstance(declaration, (Stream, Query)):
-                raise ValueError(f"actor input {name!r} must be a Stream handle or a Query")
+                raise ValueError(f"actor input {label!r} must be a Stream handle or a Query")
             if isinstance(declaration, Query):
                 graph = declaration.query_graph
                 if not any(not graph.nodes[node].constraints.get("dropped") for node in graph.data_nodes):
-                    raise ValueError(f"actor input {name!r} must select a measurement")
-        if any(kind not in ("numeric", "text") for kind in self.outputs.values()):
-            raise ValueError("actor output kinds must be numeric or text")
-        if not self.timers or any(
-            not isinstance(interval, timedelta) or interval <= timedelta()
-            for interval in self.timers.values()
+                    raise ValueError(f"actor input {label!r} must select a measurement")
+        if not isinstance(cls.outputs, Mapping) or any(
+            not isinstance(port, str) or not port or not isinstance(spec, Output)
+            for port, spec in cls.outputs.items()
         ):
+            raise TypeError(f"{cls.__name__}.outputs maps port names to aq.Output()")
+        if not isinstance(cls.timers, Mapping) or not cls.timers:
             raise ValueError("an actor needs at least one positive timer interval")
-        if any(duration_ns(interval, "timer interval") % 1000 for interval in self.timers.values()):
-            raise ValueError("actor timer intervals must have microsecond precision")
-        for field_name, mapping in (("inputs", self.inputs), ("outputs", self.outputs), ("timers", self.timers)):
-            if any(not isinstance(name, str) or not name for name in mapping):
-                raise ValueError(f"actor {field_name} must have nonempty names")
+        intervals = {}
+        for timer, interval in cls.timers.items():
+            if not isinstance(timer, str) or not timer:
+                raise ValueError("actor timers must have nonempty names")
+            ns = duration_ns(interval, "timer interval")
+            if ns <= 0:
+                raise ValueError("an actor needs at least one positive timer interval")
+            if ns % 1000:
+                raise ValueError("actor timer intervals must have microsecond precision")
+            intervals[timer] = timedelta(microseconds=ns // 1000)
+        if cls.state_codec is not None:
+            from acquirium.ObjectCodecs import codec_path
+            codec_path(cls.state_codec)
+        self.name = name
+        self.bindings = bindings
+        self.intervals = intervals
+        self.state = None
+
+    def __repr__(self):
+        return f"{type(self).__name__}(name={self.name!r})"
 
     @property
     def source_id(self) -> str:
         """Source under which Acquirium registers and publishes the outputs."""
         return f"actor:{self.name}"
+
+    def value_kinds(self) -> dict[str, str]:
+        """Each output port's value kind, ``"numeric"`` or ``"text"``."""
+        return {port: spec.value_kind for port, spec in type(self).outputs.items()}
+
+    def identity(self) -> dict:
+        """What makes a reload restart this actor: its captured file, bindings,
+        outputs, timers and codec.
+
+        Requires the class to be defined at the top level of a ``.py`` file,
+        as a configured actor is.
+        """
+        from acquirium.capture import capture
+        from acquirium.ObjectCodecs import codec_path
+
+        cls = type(self)
+        function = capture(cls)
+        return {
+            "function": function.to_dict() | {"path": None},
+            "helpers": sorted((name, digest) for name, _, digest in function.helpers),
+            "inputs": {label: str(value) if isinstance(value, Stream) else value.to_sparql()
+                       for label, value in sorted(self.bindings.items())},
+            "outputs": {port: spec.to_dict() for port, spec in sorted(cls.outputs.items())},
+            "timers": {timer: duration_ns(interval, "timer interval")
+                       for timer, interval in sorted(self.intervals.items())},
+            "codec": None if cls.state_codec is None else codec_path(cls.state_codec),
+        }

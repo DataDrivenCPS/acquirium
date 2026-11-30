@@ -1,4 +1,4 @@
-"""The runtime contract encoded in deployed Acquirium Python modules."""
+"""The runtime contract encoded in installed Acquirium Python modules."""
 
 from __future__ import annotations
 
@@ -70,22 +70,26 @@ class _HelperModules(MetaPathFinder, Loader):
             sys.meta_path.remove(self)
 
 
-def load_calculation(namespace, source, path, entrypoint, window, ports, replaced, sequential, manifest, helpers):
+def load_calculation(namespace, source, path, entrypoint, window, ports, roles, canonical, sequential,
+                     manifest, helpers):
     """Load an immutable calculation payload after checking its recorded runtime.
 
-    The app file runs under the wrapper module's name, never ``__main__``, so
-    its ``if __name__ == "__main__":`` block does not run on the worker.
+    The class's file runs under the wrapper module's name, never
+    ``__main__``, so its ``if __name__ == "__main__":`` block does not run on
+    the worker. Module-level code does run, so a file that also builds its
+    deployment does that inside a factory function, where the worker never
+    calls it.
     """
     actual = runtime_manifest(manifest["distributions"])
     if actual != manifest:
         changed = ", ".join(key for key in manifest if manifest[key] != actual[key])
-        raise RuntimeError(f"calculation runtime changed ({changed}); redeploy the app for this runtime")
+        raise RuntimeError(f"calculation runtime changed ({changed}); run acquirium reload to install the apps for this runtime")
     loader = _HelperModules(helpers)
     namespace["__file__"] = path
     with loader.installed():
         exec(compile(source, path, "exec"), namespace)
     calculate = functions.calculation(
-        namespace[entrypoint], window, ports, replaced=replaced, sequential=sequential,
+        namespace[entrypoint], window, ports, roles, canonical=canonical, sequential=sequential,
     )
     if not helpers:
         return calculate

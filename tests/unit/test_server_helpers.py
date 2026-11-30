@@ -1,17 +1,13 @@
 """Tests for server helper functions in acquirium.Server.app."""
 
-from datetime import timedelta
 import json
 from unittest.mock import Mock
 
 import pytest
 from escapement import Fault
 
-from acquirium import ALL, Actor, App, Pointwise
-from acquirium.Server.actors import ActorSupervisor
 from acquirium.Server.app import (
     _accepted_sparql_formats,
-    _deploy_config_apps,
     _engine_http_error,
     _self_connect_cfg,
     _sparql_results_to_rows,
@@ -53,68 +49,6 @@ def test_engine_fault_returns_retryable_http_status():
     assert error.status_code == 503
     assert error.headers == {"Retry-After": "1"}
     assert error.detail == "database connection lost"
-
-
-@pytest.mark.parametrize("entries, valid_actors", [
-    pytest.param({"spec": "actor"}, 0, id="table-instead-of-array"),
-    pytest.param(["invalid", {"spec": "actor"}], 1, id="bad-entry-before-valid-actor"),
-])
-def test_bad_actor_config_does_not_block_app_deployment(monkeypatch, entries, valid_actors):
-    class Handler:
-        def initial_state(self):
-            return None
-
-        def on_timer(self, tick):
-            raise AssertionError("test should only load the declaration")
-
-    actor = Actor("sample", Handler, {}, {}, {"sample": timedelta(seconds=1)})
-    app = App(name="other-app", group=ALL, inputs={}, outputs={}, function=len, window=Pointwise())
-    client = Mock()
-    supervisor = ActorSupervisor(Mock())
-    start = Mock()
-    monkeypatch.setattr(supervisor, "start", start)
-    monkeypatch.setattr("acquirium.Client.acquirium.Acquirium", Mock(return_value=client))
-    monkeypatch.setattr("acquirium.Server.actors.load_app_target", Mock(return_value=actor))
-    monkeypatch.setattr("acquirium.Server.app.load_app_target", Mock(return_value=app))
-
-    # A bad actor entry should leave the remaining declarations deployable.
-    _deploy_config_apps({"actors": entries, "apps": [{"spec": "app"}]}, supervisor)
-
-    assert start.call_count == valid_actors
-    client.deploy.assert_called_once_with(app)
-
-
-def test_actor_class_receives_toml_parameters(monkeypatch):
-    class Handler:
-        @classmethod
-        def configure(cls, client, *, interval_seconds):
-            return Actor("sample", cls, {}, {"out": "numeric"},
-                         {"sample": timedelta(seconds=interval_seconds)})
-
-        def initial_state(self):
-            return None
-
-        def on_timer(self, tick):
-            raise AssertionError("test should only load the declaration")
-
-    client = Mock()
-    supervisor = ActorSupervisor(Mock())
-    start = Mock()
-    monkeypatch.setattr(supervisor, "start", start)
-    monkeypatch.setattr("acquirium.Server.actors.load_app_target", Mock(return_value=Handler))
-
-    # Load a handler class with a four-second interval from the actor config.
-    supervisor.start_configured(client, {
-        "actors": [{"spec": "example.py:Handler", "interval_seconds": 4}],
-    })
-
-    # Its declaration registers the output and supplies the configured interval to the supervisor.
-    client.register_streams.assert_called_once_with([
-        {"source_id": "actor:sample", "stream_name": "out", "value_kind": "numeric"},
-    ])
-    start.assert_called_once_with(
-        Actor("sample", Handler, {}, {"out": "numeric"}, {"sample": timedelta(seconds=4)})
-    )
 
 
 def test_local_runtime_self_address_overrides_reusable_driver_config(monkeypatch):

@@ -1,21 +1,31 @@
-"""Convert each Fahrenheit reading to a new Celsius measurement."""
+"""Convert each Fahrenheit reading to a new Celsius measurement.
+
+Install it with a configuration entry::
+
+    [[apps]]
+    spec = "temperature_conversion.py:fahrenheit_to_celsius"
+"""
 import acquirium as aq
 
+FAHRENHEIT = "http://qudt.org/vocab/unit/DEG_F"
+CELSIUS = "http://qudt.org/vocab/unit/DEG_C"
 
-def convert(frame, context):
-    if frame.is_empty():
-        return {"celsius": None}
-    fahrenheit = frame["value"][0]
-    return {"celsius": (fahrenheit - 32) * 5 / 9}
+
+class FahrenheitToCelsius(aq.App):
+    inputs = ("temperature",)
+    outputs = {"celsius": aq.Output(unit=CELSIUS)}
+    window = aq.Pointwise()
+
+    def calculate(self, inputs, context):
+        frame = inputs["temperature"]
+        if frame.is_empty():
+            return {"celsius": None}
+        return {"celsius": (frame["value"][0] - 32) * 5 / 9}
 
 
 def fahrenheit_to_celsius(client, parameters):
-    temperature = client.query().measurement(alias="temperature", unit="http://qudt.org/vocab/unit/DEG_F")
-    return aq.App(
-        name="fahrenheit-to-celsius",
-        group="temperature",
-        inputs={"temperature": temperature},
-        outputs={"celsius": aq.Output(unit="http://qudt.org/vocab/unit/DEG_C")},
-        function=convert,
-        window=aq.Pointwise(),
+    """One instance per Fahrenheit measurement; each output is scoped by its point."""
+    temperature = client.query().measurement(alias="temperature", unit=FAHRENHEIT)
+    return FahrenheitToCelsius(
+        name="fahrenheit-to-celsius", for_each=temperature, inputs={"temperature": temperature},
     )

@@ -22,11 +22,11 @@ from pydantic import BaseModel, Field
 from datetime import datetime
 import uuid
 
-from acquirium.Server.config import load_active_config, load_app_target
-from acquirium.Server.actors import ActorSupervisor
+from acquirium.Server import deployment
+from acquirium.Server.config import load_active_config
+from acquirium.Server.actors import DEFAULT_MAX_STATE_BYTES, ActorSupervisor
 from acquirium.Server.manager import Manager
 from acquirium.Storage.graph_store import sparql_results_to_rows as _sparql_results_to_rows
-from acquirium.apps import Declaration
 from escapement import Capacity, Closed, Fault, NotFound, Refused, Timeout
 
 from acquirium.internals.models import (
@@ -503,32 +503,17 @@ async def _start_config_drivers(supervisor: DriverSupervisor, cfg: dict) -> None
             log.exception("Config driver %s failed to start", spec)
 
 
-def _deploy_config_apps(cfg: dict, actors: ActorSupervisor) -> None:
-    """Start configured actors before deploying apps that may read them."""
-    entries = cfg.get("apps", [])
-    if not entries and not cfg.get("actors"):
-        return
+def _self_client(cfg: dict):
+    """A client of this server, for the factories that build configured declarations."""
     from acquirium.Client.acquirium import Acquirium
-    from acquirium.declarations import App, Canonical
 
     host, port, use_ssl = _self_connect_cfg(cfg)
-    aq = Acquirium(server_url=host, server_port=port, use_ssl=use_ssl)
-    actors.start_configured(aq, cfg)
-    base_dir = Path(cfg.get("__config_dir", Path.cwd()))
-    for entry in entries:
-        spec = entry.get("spec")
-        if not isinstance(spec, str) or not spec:
-            log.warning("[[apps]] entry missing 'spec'; skipping")
-            continue
-        try:
-            target = load_app_target(spec, base_dir=base_dir)
-            parameters = {key: value for key, value in entry.items() if key not in {"spec", "name"}}
-            result = target(aq, parameters) if callable(target) else target
-            deployments = [result] if isinstance(result, (App, Canonical)) else list(result or [])
-            aq.deploy(*deployments)
-            log.info("Deployed config app '%s' (%s): %d app(s)", entry.get("name", spec), spec, len(deployments))
-        except Exception:
-            log.exception("Config app %s failed to deploy", spec)
+    return Acquirium(server_url=host, server_port=port, use_ssl=use_ssl)
+
+
+def _reload_config(cfg: dict, actors: ActorSupervisor, *, dry_run: bool = False) -> dict:
+    """Install the configured actors and apps; see ``acquirium.Server.deployment``."""
+    return deployment.reload(app.state.manager, actors, cfg, _self_client(cfg), dry_run=dry_run)
 
 
 class Health(BaseModel):
@@ -600,7 +585,7 @@ async def lifespan(app: FastAPI):
     try:
         with startup.phase("Preparing the query graph and indexing stream references"):
             m._sync_stream_refs_from_graph()
-        with startup.phase("Recovering deployed apps"):
+        with startup.phase("Recovering installed apps"):
             m.recover_apps()
     except Exception as e:
         log.exception("Startup failed: %s", e)
@@ -617,17 +602,34 @@ async def lifespan(app: FastAPI):
     _host, _port, _use_ssl = _self_connect_cfg(_cfg)
     supervisor = DriverSupervisor(server_url=_host, server_port=_port, use_ssl=_use_ssl)
     app.state.drivers = supervisor
-    actors = ActorSupervisor(m.core, m.graph_store)
+    # Encoded actor states live beside the engine's data; an actor's
+    # directory there also records that it has run (see reconcile).
+    actors = ActorSupervisor(
+        m.core, m.graph_store, directory=m.data_dir,
+        max_state_bytes=int(os.getenv("ACQUIRIUM_ACTOR_STATE_MAX_BYTES", DEFAULT_MAX_STATE_BYTES)),
+    )
+    app.state.actors = actors
 
-    # Once the server answers /health, start configured drivers, then deploy
-    # configured transformations. Drivers load their plant models during setup,
-    # so application queries resolve against the intended graph.
+    # Once the server answers /health, start configured drivers, then install
+    # the configured actors and apps. Drivers load their plant models during
+    # setup, so application queries resolve against the intended graph. A
+    # configuration that fails to install leaves the recovered apps running.
+    app.state.startup = {"installed": False, "error": None}
+
     async def _startup_drivers() -> None:
-        if not await _wait_until_healthy(supervisor.base_url):
-            log.error("Server never became healthy at %s; skipping configured drivers", supervisor.base_url)
-            return
-        await _start_config_drivers(supervisor, _cfg)
-        await asyncio.to_thread(_deploy_config_apps, _cfg, actors)
+        try:
+            if not await _wait_until_healthy(supervisor.base_url):
+                log.error("Server never became healthy at %s; skipping configured drivers", supervisor.base_url)
+                app.state.startup["error"] = "the server never became healthy"
+                return
+            await _start_config_drivers(supervisor, _cfg)
+            try:
+                await asyncio.to_thread(_reload_config, _cfg, actors)
+            except Exception as error:
+                log.exception("The configured apps and actors could not be installed; the recovered ones keep running")
+                app.state.startup["error"] = str(error)
+        finally:
+            app.state.startup["installed"] = True
 
     startup_task = asyncio.create_task(_startup_drivers())
 
@@ -709,6 +711,17 @@ async def _debug_log_requests(request: Request, call_next):
 def health():
     # If we got here, the app is up
     return Health(ok=True)
+
+
+@app.get("/startup")
+def startup_status() -> dict[str, Any]:
+    """Whether the configured drivers, actors and apps have been started and installed.
+
+    ``installed`` turns true once the startup install has finished, whether
+    or not it succeeded; ``error`` then says why it did not.
+    """
+    state = getattr(app.state, "startup", None) or {"installed": True, "error": None}
+    return dict(state)
 
 @app.get("/embedding_status", response_model=EmbeddingStatus)
 def embedding_status():
@@ -800,47 +813,46 @@ def list_namespaces() -> dict[str, str]:
 
 @app.get("/apps")
 def list_apps() -> dict[str, Any]:
-    """List all deployments, including unmatched and failed apps."""
+    """List every installed app, including waiting, ambiguous and failed ones."""
     return {"ok": True, "apps": app.state.manager.apps.list()}
 
 
 @app.get("/apps/{name}")
 def inspect_app(name: str) -> dict[str, Any]:
-    """Read a deployment's declarations, output schemas, and binding progress."""
+    """Read one installed app's declaration, instances, and progress."""
     try:
         return {"ok": True, "app": app.state.manager.apps.inspect(name)}
     except KeyError:
         raise HTTPException(status_code=404, detail=f"unknown app {name!r}")
 
 
-class AppDeployment(BaseModel):
+class AppPreview(BaseModel):
     apps: list[dict]
+
+
+class Reload(BaseModel):
     dry_run: bool = False
 
 
-class AppRemoval(BaseModel):
-    names: list[str]
-
-
-@app.post("/apps")
-def deploy_apps(request: AppDeployment) -> dict[str, Any]:
-    """Deploy declarations together, or with ``dry_run`` report what that would do."""
+@app.post("/apps/preview")
+def preview_apps(request: AppPreview) -> dict[str, Any]:
+    """Report what installing declarations beside the installed apps would do."""
     try:
-        declarations = [Declaration.from_dict(definition) for definition in request.apps]
-        if request.dry_run:
-            return {"ok": True, "apps": app.state.manager.apps.preview(declarations)}
-        return {"ok": True, "apps": app.state.manager.deploy_apps(declarations)}
+        return {"ok": True, "apps": app.state.manager.apps.preview(request.apps)}
     except Exception as error:
         raise HTTPException(status_code=400, detail=str(error))
 
 
-@app.post("/apps/remove")
-def remove_apps(request: AppRemoval) -> dict[str, Any]:
-    """Remove apps together."""
+@app.post("/reload")
+def reload_config(request: Reload) -> dict[str, Any]:
+    """Install the configuration's apps and actors as the file now lists them.
+
+    Nothing changes when any entry fails to load or the apps cannot be
+    installed; the error is the response.
+    """
     try:
-        return {"ok": True, "apps": app.state.manager.remove_apps(request.names)}
-    except KeyError as error:
-        raise HTTPException(status_code=404, detail=f"unknown app {error.args[0]!r}")
+        cfg = load_active_config().data
+        return {"ok": True, **_reload_config(cfg, app.state.actors, dry_run=request.dry_run)}
     except Exception as error:
         raise HTTPException(status_code=400, detail=str(error))
 

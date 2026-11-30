@@ -7,7 +7,7 @@ from uuid import uuid4
 from filelock import FileLock
 
 from acquirium import Driver
-from examples.soft_sensors.declarations import BUCKET_NS, SOURCE, deploy, register
+from examples.soft_sensors.declarations import BUCKET_NS, SOURCE, register
 
 from .state import load, save
 
@@ -37,10 +37,10 @@ class WorkloadDriver(Driver):
                 save(self.directory / "session.json", self.session)
 
     def setup(self):
-        # Registration is idempotent. On server restart do not reset metadata
-        # or redeploy a plan: the engine/controller recover their own state.
+        # Registration is idempotent. On server restart do not reset metadata:
+        # the engine recovers its own state, and the soft-sensor apps come
+        # from the server configuration's [[apps]], not from this driver.
         register(self.aq)
-        deploy(self.aq)
 
     def records(self):
         return [

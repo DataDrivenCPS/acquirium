@@ -1,0 +1,7 @@
+[server]
+data_dir = ".acquirium"
+exact_only = true
+
+[[apps]]
+spec = "declarations.py:apps"
+threshold = 27.0

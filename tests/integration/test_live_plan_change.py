@@ -8,9 +8,9 @@ import polars as pl
 import pytest
 
 from acquirium.apps import Output, Selection, output_query, output_reference
-from acquirium.internals.internals_namespaces import OUTPUT_GROUP, PRODUCED_BY
+from acquirium.internals.internals_namespaces import OUTPUT_SCOPE, PRODUCED_BY
 from tests import app_calculations
-from tests.app_helpers import captured, declaration as App
+from tests.app_helpers import captured, declaration as App, deploy
 from tests.epoch_helpers import epoch_server
 
 
@@ -23,30 +23,34 @@ def test_live_ingest_through_plan_changes_stays_coherent_across_restart(tmp_path
     module.write_text(
         "import time\n"
         "from pathlib import Path\n"
-        "def calculate(frame, context):\n"
-        "    if context['group'] == 'urn:test:new':\n"
-        f"        Path({str(started)!r}).touch()\n"
-        "        deadline = time.monotonic() + 30\n"
-        f"        while not Path({str(release)!r}).exists():\n"
-        "            if time.monotonic() >= deadline:\n"
-        "                raise RuntimeError('plan activation was not released')\n"
-        "            time.sleep(0.01)\n"
-        "    return {'mean': frame['value'].mean()}\n",
+        "class Calculate:\n"
+        "    def calculate(self, inputs, context):\n"
+        "        if context['scope'] == 'urn:test:new':\n"
+        f"            Path({str(started)!r}).touch()\n"
+        "            deadline = time.monotonic() + 30\n"
+        f"            while not Path({str(release)!r}).exists():\n"
+        "                if time.monotonic() >= deadline:\n"
+        "                    raise RuntimeError('plan activation was not released')\n"
+        "                time.sleep(0.01)\n"
+        "        return {'mean': inputs['input']['value'].mean()}\n",
         encoding="utf-8",
     )
+    # One instance per group, collecting every probe in it.
     mean = App(
         "group-mean",
-        {"input": Selection("SELECT ?stream ?group WHERE { ?stream <urn:test:group> ?group }")},
+        {"input": Selection("SELECT ?stream ?scope WHERE { ?stream <urn:test:group> ?scope }", scope="scope")},
         {"mean": Output()},
-        captured(module, "calculate"),
+        captured(module, "Calculate"),
+        scope=Selection("SELECT DISTINCT ?scope WHERE { ?stream <urn:test:group> ?scope }", scope="scope"),
+        collections=("input",),
     )
     total = App(
         "total",
-        # One group over every group's mean.
-        {"input": Selection(output_query(mean.name, "mean"), group=None, view="stored",
-                            depends_on=(mean.name,))},
+        # One instance over every group's mean.
+        {"input": Selection(output_query(mean.name, "mean"), view="stored", depends_on=(mean.name,))},
         {"total": Output()},
-        captured(app_calculations.__file__, "total"),
+        captured(app_calculations.__file__, "Total"),
+        collections=("input",),
     )
     old = output_reference(mean.name, "urn:test:old", "mean")
     new = output_reference(mean.name, "urn:test:new", "mean")
@@ -84,7 +88,7 @@ def test_live_ingest_through_plan_changes_stays_coherent_across_restart(tmp_path
         ])
         a, b = (str(client.stream("live", name)) for name in ("a", "b"))
         assign("old", "old")
-        manager.deploy_apps([mean, total])
+        deploy(manager, mean, total)
         receipt, = client.insert_timeseries_batch("live", {
             "a": [(first_time, 2), (next_day, 8)],
             "b": [(first_time, 6), (next_day, 12)],
@@ -120,10 +124,10 @@ def test_live_ingest_through_plan_changes_stays_coherent_across_restart(tmp_path
             op["key"] for op in published["plan"]["instances"] if op["template"] == mean.name
         } == {"urn:test:new"}
         matches = manager.graph_store.sparql_query(
-            f'SELECT ?group WHERE {{ ?point <{PRODUCED_BY}> "{mean.name}" ; <{OUTPUT_GROUP}> ?group }}',
+            f'SELECT ?scope WHERE {{ ?point <{PRODUCED_BY}> "{mean.name}" ; <{OUTPUT_SCOPE}> ?scope }}',
             wait_for_fresh=True,
         )
-        assert [str(group) for group, in matches["rows"]] == ["urn:test:new"]
+        assert [str(scope) for scope, in matches["rows"]] == ["urn:test:new"]
         latest = published["epoch"]
         latest_rows = [(first_time, 6), (next_day, 8)]
         assert read(new, latest) == read(combined, latest) == latest_rows

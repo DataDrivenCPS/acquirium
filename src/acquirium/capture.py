@@ -1,12 +1,12 @@
-"""Capture an app function and the code it imports as a deployable identity.
+"""Capture an app, canonical or actor class and the code it imports as an installable identity.
 
-An app's identity is its function's whole file, the local modules that file
-imports, and the versions of the installed distributions it imports. Editing
-any captured file, or upgrading a pinned distribution, makes a new identity,
-and redeploying it recomputes the app's history.
+A calculation's identity is the whole file that defines its class, the local
+modules that file imports, and the versions of the installed distributions
+it imports. Editing any captured file, or upgrading a pinned distribution,
+makes a new identity, and installing it recomputes the app's history.
 
 Imports are read from the file's syntax tree, so every ``import`` statement
-counts, including those inside functions and the ``__main__`` block:
+counts, including those inside methods and the ``__main__`` block:
 
 - standard-library modules, and Acquirium itself, are part of the runtime
   and are not captured;
@@ -35,43 +35,60 @@ import types
 from acquirium.app_spec import PythonFunction
 
 
-def capture(function) -> PythonFunction:
-    """Identify ``function`` by its file, entry point, and captured imports.
+def class_file(cls) -> Path:
+    """The ``.py`` file that defines ``cls`` at its top level.
 
-    The function must be defined with ``def`` at the top level of a ``.py``
-    file. A sequential function takes a third parameter named ``previous``.
-    Raises ``ValueError`` for a lambda, a nested function, or one defined in
-    a REPL or notebook, and for an import that cannot be resolved.
+    Raises ``ValueError`` for a class nested in a function or another class,
+    or one defined in a REPL or notebook.
     """
-    if not isinstance(function, types.FunctionType):
-        raise ValueError(f"function= takes a Python function, not {type(function).__name__}")
-    name = function.__name__
-    if name == "<lambda>" or function.__qualname__ != name:
-        raise ValueError(f"app function {function.__qualname__!r} must be defined at the top level of its file")
-    file = inspect.getsourcefile(function)
+    if not isinstance(cls, type):
+        raise ValueError(f"expected a class, not {type(cls).__name__}")
+    name = cls.__name__
+    if cls.__qualname__ != name:
+        raise ValueError(f"class {cls.__qualname__!r} must be defined at the top level of its file")
+    try:
+        file = inspect.getsourcefile(cls)
+    except TypeError:
+        # A module loaded without registering in sys.modules: its methods
+        # still name the file they were compiled from.
+        files = {value.__code__.co_filename for value in vars(cls).values()
+                 if isinstance(value, types.FunctionType)}
+        file = files.pop() if len(files) == 1 else None
     path = Path(file).resolve() if file else None
     if path is None or path.suffix != ".py" or not path.is_file():
         raise ValueError(
-            f"app function {name!r} must be defined in a .py file; "
-            "functions from a REPL or notebook cannot be deployed"
+            f"class {name!r} must be defined in a .py file; "
+            "classes from a REPL or notebook cannot be installed"
         )
-    source = path.read_bytes()
-    tree = ast.parse(source, str(path))
-    if not any(isinstance(node, ast.FunctionDef) and node.name == name for node in tree.body):
-        raise ValueError(f"{path} does not define {name!r} at its top level")
+    tree = ast.parse(path.read_bytes(), str(path))
+    if not any(isinstance(node, ast.ClassDef) and node.name == name for node in tree.body):
+        raise ValueError(f"{path} does not define class {name!r} at its top level")
+    return path
+
+
+def positional_parameters(function, what) -> list[str]:
+    """The parameter names of ``function``, which must all be positional."""
+    if not isinstance(function, types.FunctionType):
+        raise ValueError(f"{what} must be a method defined with def")
     parameters = list(inspect.signature(function).parameters.values())
-    positional = [item for item in parameters
-                  if item.kind in (item.POSITIONAL_ONLY, item.POSITIONAL_OR_KEYWORD)]
-    if len(positional) != len(parameters) or len(parameters) not in (2, 3) or (
-        len(parameters) == 3 and parameters[2].name != "previous"
-    ):
-        raise ValueError(
-            f"app function {name!r} must take (frame, context), "
-            "or (frame, context, previous) to run sequentially"
-        )
-    helpers, dependencies = _imports(path, tree)
+    if any(item.kind not in (item.POSITIONAL_ONLY, item.POSITIONAL_OR_KEYWORD) for item in parameters):
+        raise ValueError(f"{what} takes only positional parameters")
+    return [item.name for item in parameters]
+
+
+def capture(cls, *, sequential: bool = False) -> PythonFunction:
+    """Identify class ``cls`` by its file, its name, and the code it imports.
+
+    ``sequential`` records whether the class's calculation reads its earlier
+    results; the caller decides it from the method signature. Raises
+    ``ValueError`` when the class has no file of its own or an import cannot
+    be resolved.
+    """
+    path = class_file(cls)
+    source = path.read_bytes()
+    helpers, dependencies = _imports(path, ast.parse(source, str(path)))
     return PythonFunction(
-        str(path), sha256(source).hexdigest(), name, len(parameters) == 3,
+        str(path), sha256(source).hexdigest(), cls.__name__, sequential,
         tuple(sorted(helpers)), tuple(sorted(dependencies)),
     )
 

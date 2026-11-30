@@ -1,4 +1,4 @@
-"""Sequential and as-of Python apps against an independent whole-history recomputation."""
+"""Sequential and rolling apps against an independent whole-history recomputation."""
 
 import math
 
@@ -18,10 +18,11 @@ from examples.membrane_monitoring.declarations import (
     SMOOTHED,
     SMOOTHING,
     SOURCE,
-    deploy,
+    apps,
     register,
 )
 from examples.membrane_monitoring.run import readings
+from tests.app_helpers import deploy
 from tests.epoch_helpers import epoch_server
 
 
@@ -94,7 +95,7 @@ def test_sequential_apps_match_a_full_recomputation_after_late_data(system):
     manager, _, client = system
     engine = manager.core.engine
     register(client)
-    deploy(client)
+    assert all(state["status"] == "active" for state in deploy(manager, *apps(client, {})))
     observations = readings(hours=12)
 
     def submit(label, streams):

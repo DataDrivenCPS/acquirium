@@ -5,7 +5,11 @@ import pandas as pd
 import acquirium as aq
 
 
-class TurbidityAlarm:
+class TurbidityAlarm(aq.Actor):
+    inputs = ("turbidity",)
+    outputs = {"alarm": aq.Output()}
+    timers = {"check": "4s"}
+
     def initial_state(self):
         # Every check uses the readings in its snapshot, so no state is needed.
         return None
@@ -22,10 +26,7 @@ class TurbidityAlarm:
         return aq.Transition(None)
 
 
-alarm = aq.Actor(
+alarm = TurbidityAlarm(
     name="turbidity-alarm",
-    handler=TurbidityAlarm,
     inputs={"turbidity": aq.Stream.from_source("filter", "turbidity")},
-    outputs={"alarm": "numeric"},
-    timers={"check": pd.Timedelta("4s")},
 )

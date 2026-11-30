@@ -16,8 +16,10 @@ def test_config_app_files_with_one_stem_in_two_directories_are_rejected(tmp_path
         (tmp_path / folder / "shared_stem_transform.py").write_text(_APP_SOURCE.format(name=name))
     try:
         first = load_app_target("a/shared_stem_transform.py:First", base_dir=tmp_path)
-        # Reloading the same file is fine; it names the same module.
-        assert load_app_target("a/shared_stem_transform.py:First", base_dir=tmp_path) is first
+        # Loading the same file again runs it again, under the same module.
+        (tmp_path / "a" / "shared_stem_transform.py").write_text(_APP_SOURCE.format(name="First") + "EDITED = 1\n")
+        again = load_app_target("a/shared_stem_transform.py:First", base_dir=tmp_path)
+        assert again is not first and sys.modules["shared_stem_transform"].EDITED == 1
         with pytest.raises(ValueError, match="would import as 'shared_stem_transform'"):
             load_app_target("b/shared_stem_transform.py:Second", base_dir=tmp_path)
     finally:

@@ -10,22 +10,23 @@ from uuid import uuid4
 
 import acquirium as aq
 
-from .declarations import ALARM, HOTTEST, MEAN, SOURCE, deploy, register
+from .declarations import ALARM, DIRECTORY, HOTTEST, MEAN, SOURCE, register
 
 
 def show(client, label):
     epoch = client.engine_snapshot()["epoch"]
     print(f"\n{label} (published epoch {epoch})")
     for name in (MEAN, HOTTEST, ALARM):
-        for operator in client.inspect_app(name)["app"]["operators"]:
-            for port, reference in operator["outputs"].items():
+        for instance in client.inspect_app(name)["app"]["instances"]:
+            for port, reference in instance.get("outputs", {}).items():
                 data = client.client.timeseries_df(reference, epoch=epoch)
                 print(f"  {name}/{port}: {data.to_dicts()}")
 
 
 def run(client):
+    # The server installed the three apps from acquirium.toml at startup;
+    # registering the probes and the plant model gives them their instances.
     register(client)
-    deploy(client)
     session = uuid4().hex
 
     def submit(label, streams):
@@ -72,7 +73,7 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="acquirium-soft-sensors-") as temporary:
         client = aq.init(
-            data_dir=args.data_dir or temporary, exact_only=True, timeout=180
+            DIRECTORY / "acquirium.toml", data_dir=args.data_dir or temporary, timeout=180
         )
         try:
             run(client)

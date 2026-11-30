@@ -6,7 +6,11 @@ import polars as pl
 import acquirium as aq
 
 
-class MembraneFit:
+class MembraneFit(aq.Actor):
+    inputs = ("pressure", "flux")
+    outputs = {"permeability": aq.Output()}
+    timers = {"train": "4s"}
+
     def initial_state(self):
         # Count successful fits to show how the actor carries state across ticks.
         return {"fits": 0}
@@ -39,40 +43,37 @@ class MembraneFit:
         )
 
 
-fit = aq.Actor(
+fit = MembraneFit(
     name="membrane-fit",
-    handler=MembraneFit,
     inputs={
         "pressure": aq.Stream.from_source("membrane", "pressure"),
         "flux": aq.Stream.from_source("membrane", "flux"),
     },
-    outputs={"permeability": "numeric"},
-    timers={"train": pd.Timedelta("4s")},
 )
 
 
-def predict(frame, context):
+class PredictFlux(aq.App):
     """Flux from the latest pressure and the latest fitted permeability in the window."""
-    latest = frame.drop_nulls("value").sort("time").group_by("input").last()
-    values = dict(zip(latest["input"], latest["value"]))
-    if "pressure" not in values or "permeability" not in values:
-        return {"flux": None}
-    return {"flux": values["pressure"] * values["permeability"]}
+
+    inputs = ("pressure", "permeability")
+    outputs = {"flux": aq.Output()}
+    # Each second, predict from the readings of the minute before it; a
+    # coefficient more than a minute old is no longer applied.
+    window = aq.Rolling(lookback="1m", step="1s")
+
+    def calculate(self, inputs, context):
+        pressure = inputs["pressure"].drop_nulls("value").sort("time")["value"]
+        permeability = inputs["permeability"].drop_nulls("value").sort("time")["value"]
+        if pressure.is_empty() or permeability.is_empty():
+            return {"flux": None}
+        return {"flux": pressure[-1] * permeability[-1]}
 
 
 def prediction(client, parameters):
-    pressure = str(client.stream("membrane", "pressure"))
-    permeability = str(client.stream("actor:membrane-fit", "permeability"))
-    return aq.App(
+    return PredictFlux(
         name="predict-membrane-flux",
-        group=aq.ALL,
         inputs={
-            "pressure": client.query().measurement(alias="pressure", stream=pressure),
-            "permeability": client.query().measurement(alias="permeability", stream=permeability),
+            "pressure": client.stream("membrane", "pressure"),
+            "permeability": client.stream("actor:membrane-fit", "permeability"),
         },
-        outputs={"flux": aq.Output()},
-        function=predict,
-        # Each second, predict from the readings of the minute before it; a
-        # coefficient more than a minute old is no longer applied.
-        window=aq.Rolling(lookback="1m", step="1s"),
     )

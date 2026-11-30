@@ -176,8 +176,8 @@ class Manager:
                     max_pending=max_pending_requests,
                     history_epochs=history_epochs,
                 )
-            # App deployment and experiment metadata delivery share one lock:
-            # delivery may reconcile apps, while deployment may edit metadata.
+            # App installation and experiment metadata delivery share one lock:
+            # delivery may reconcile apps, while installation may edit metadata.
             semantic_lock = RLock()
             self.apps = Apps(
                 self.core, graph, base, converter=self._ensure_qudt_converter,
@@ -658,29 +658,23 @@ class Manager:
 
     def _refresh_experiment_apps(self) -> None:
         with self.apps.lock:
-            # Delivery without deployed apps must not submit an empty plan:
+            # Delivery without installed apps must not submit an empty plan:
             # it would consume capacity reserved for experiment samples.
             if self.apps.state["apps"]:
                 self.apps.refresh()
 
-    def deploy_apps(self, apps):
-        """Deploy declarations together as one plan; see ``Apps.deploy``."""
-        result = self.apps.deploy(apps)
-        # Deployment projects new output metadata. Publish the matching query
+    def apply_apps(self, apps, *, dry_run=False):
+        """Install exactly ``apps``, the configured set; see ``Apps.apply``."""
+        result = self.apps.apply(apps, dry_run=dry_run)
+        # Installing projects new output metadata. Publish the matching query
         # view before a client can query those outputs using the result.
-        self._current_refs()
-        return result
-
-    def remove_apps(self, names):
-        """Remove apps together; see ``Apps.remove``."""
-        result = self.apps.remove(names)
         self._current_refs()
         return result
 
     def _current_refs(self) -> None:
         """Resync the reference maps if the graph changed since the last sync.
 
-        No apps lock: a deploy can hold it for seconds, and ingest and reads
+        No apps lock: an install can hold it for seconds, and ingest and reads
         must not wait on that. The maps are replaced whole, never mutated, so
         a reader sees either the old or the new registrations.
         """

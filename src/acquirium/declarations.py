@@ -1,35 +1,34 @@
-"""App declarations: ``aq.App`` derives measurements, ``aq.Canonical`` cleans one.
+"""App and canonical classes: a class defines a calculation, an instance installs it.
 
-Both are written against the query DSL and compile, on the client, to the
-server's ``acquirium.apps.Declaration`` form. Compilation freezes each input
-query as SPARQL and records which result columns hold the stream, the group,
-the units, and each query alias. The server runs those queries again whenever
-the graph changes, so new matching equipment joins the app.
+A subclass of ``aq.App`` names the input labels it consumes, the outputs it
+publishes, its window and freshness, and defines ``calculate``. An instance
+binds each label to a query, a named stream, or another app's output, and
+optionally names a ``for_each`` scope query. ``aq.Canonical`` is the same
+for a cleaned measurement that replaces the one it reads.
+
+``to_dict`` compiles an instance to the server's ``acquirium.apps.Declaration``
+form: in the server, for the apps its configuration lists, or in a client,
+for ``client.preview``. Compilation freezes each query as
+SPARQL and records which result columns hold the stream, the scope, the
+measurement point, the units, and each query alias. The server runs those
+queries again whenever the graph changes, so new equipment gains an
+instance without rerunning the configuration's factories.
+
+Instances are installed by listing them in the configuration's ``[[apps]]``
+entries; ``client.preview`` checks one against the live graph without
+installing it.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Mapping
+from dataclasses import dataclass, replace
+from typing import Any, Mapping
 
-from acquirium.app_spec import FixedBucket, Pointwise, PythonFunction, Rolling
-from acquirium.apps import Declaration, Output, Replacement, Selection, output_query
-
-# The single port of every canonical.
-CANONICAL_PORT = "canonical"
-
-
-class _All:
-    """The group of an app that makes one call over everything its inputs match."""
-
-    def __repr__(self):
-        return "aq.ALL"
-
-    def __reduce__(self):
-        return "ALL"
-
-
-ALL = _All()
+from acquirium.app_spec import FixedBucket, Pointwise, Rolling, is_simple_name
+from acquirium.apps import (
+    CANONICAL_INPUT, CANONICAL_PORT, Declaration, Output, Replacement, Selection, output_query, stream_query,
+)
+from acquirium.capture import capture, positional_parameters
 
 _WINDOWS = (Pointwise, FixedBucket, Rolling)
 
@@ -39,11 +38,25 @@ def _query_type():
     return Query
 
 
+def _stream_type():
+    from acquirium.Client.streams import Stream
+    return Stream
+
+
+def _dropped(graph):
+    return {nid for nid, node in graph.nodes.items() if (node.constraints or {}).get("dropped")}
+
+
+def _aliases(graph, dropped):
+    return ", ".join(repr(alias) for nid, alias in sorted(graph.aliases_reverse.items())
+                     if nid not in dropped) or "none"
+
+
 def _measurement(query, what):
     """The query's one measurement node, or a ValueError naming the problem."""
     graph = query.query_graph
-    dropped = {nid for nid, node in graph.nodes.items() if (node.constraints or {}).get("dropped")}
-    # A measurement another one is chained from (an app output grouped by
+    dropped = _dropped(graph)
+    # A measurement another one is chained from (an app output scoped by
     # its point) anchors the query; the input is the measurement it leads to.
     anchors = {edge.source_id for edge in graph.edges
                if edge.source_id in graph.data_nodes and edge.target_id in graph.data_nodes}
@@ -60,7 +73,7 @@ def _measurement(query, what):
 
 
 def _apps_named(query):
-    """The apps a query's measurements name with ``app=``; they deploy first."""
+    """The apps a query's measurements name with ``app=``; they install first."""
     names = set()
     for info in query.query_graph.data_nodes.values():
         value = info.filters.get("app")
@@ -71,181 +84,332 @@ def _apps_named(query):
     return names
 
 
-def _selection(query, what, *, group, exclude_app, target_unit=None):
-    """Compile one input query. ``group`` is an alias, ``ALL``, or None for the measurement."""
-    if not isinstance(query, _query_type()):
-        raise TypeError(f"{what} must be a query such as client.query().measurement(...)")
+def _query_selection(query, what, *, scope_alias, exclude_app, target_unit=None, scope_measurement=False):
+    """Compile one input query.
+
+    ``scope_alias`` names the alias whose match is the row's scope, or is
+    None for an input that binds to every instance; ``scope_measurement``
+    scopes by the measurement itself, as a canonical does.
+    """
     graph = query.query_graph
     node, dropped = _measurement(query, what)
-    if group is ALL:
-        column = None
+    if scope_measurement:
+        column = f"v{node}"
+    elif scope_alias is not None:
+        scope_node = graph.resolve_alias(scope_alias)
+        if scope_node is None or scope_node in dropped:
+            raise ValueError(
+                f"{what} has no alias {scope_alias!r}, the for_each scope alias; "
+                f"its aliases are {_aliases(graph, dropped)}"
+            )
+        column = f"v{scope_node}"
     else:
-        group_node = node if group is None else graph.resolve_alias(group)
-        if group_node is None or group_node in dropped:
-            aliases = ", ".join(repr(alias) for nid, alias in graph.aliases_reverse.items()
-                                if nid not in dropped)
-            raise ValueError(f"{what} has no alias {group!r}; its aliases are {aliases}")
-        column = f"v{group_node}"
-    view = query.selected_view
-    exact = bool(_apps_named(query) or graph.data_nodes[node].refs is not None
-                 or "instance_uri" in (graph.nodes[node].constraints or {}))
+        column = None
     return Selection(
         query.to_sparql(),
         stream=f"ext{node}",
-        group=column,
+        scope=column,
         unit=f"extunit{node}",
         point_unit=f"unit{node}",
+        point=f"v{node}",
         aliases=tuple((alias, f"v{nid}") for nid, alias in sorted(graph.aliases_reverse.items())
                       if nid not in dropped),
         target_unit=target_unit,
         exclude_app=exclude_app,
-        # A query that names an app or a stream reads exactly that stage, as
-        # a read of it does; otherwise the chain's canonical stage.
-        view=view if view is not None else ("stored" if exact else None),
+        # Every measurement query follows canonical unless it asks for raw.
+        view=query.selected_view,
         depends_on=tuple(sorted(_apps_named(query))),
     )
 
 
-def _check_common(name, function, window, parameters, group_parameters):
-    if not isinstance(window, _WINDOWS):
-        raise TypeError(f"{name}: window= must be aq.Pointwise(), aq.FixedBucket(...) or aq.Rolling(...)")
-    if not callable(function):
-        raise TypeError(f"{name}: function= takes a Python function")
-    if not isinstance(parameters, Mapping) or not isinstance(group_parameters, Mapping):
-        raise TypeError(f"{name}: parameters= maps names to values, and group_parameters= maps groups to those")
+def _scope_selection(query, what):
+    """Compile a ``for_each`` query: its focus node's matches are the scopes.
+
+    Returns the selection, the scope alias, and whether the scope is a
+    measurement point (``"point"``) or an entity (``"entity"``).
+    """
+    if not isinstance(query, _query_type()):
+        raise TypeError(f"{what} must be a query such as client.query().entity(...)")
+    graph = query.query_graph
+    focus = graph.current_pointer
+    dropped = _dropped(graph)
+    if focus is None or focus in dropped or focus not in graph.aliases_reverse:
+        raise ValueError(f"{what} must end at the entity or measurement each instance is for")
+    selection = Selection(
+        query.to_sparql(), scope=f"v{focus}",
+        depends_on=tuple(sorted(_apps_named(query))),
+    )
+    return selection, graph.aliases_reverse[focus], "point" if focus in graph.data_nodes else "entity"
 
 
-@dataclass(frozen=True, kw_only=True)
-class App:
-    """Derive new measurements from explicit queries, one call per group.
+@dataclass(frozen=True)
+class OutputRef:
+    """One app's output port, read exactly: ``upstream.output("port")``.
 
-    ``group`` names a query alias, and each match of it gets one call per
-    window: an entity alias gives one call per entity, with every row its
-    inputs match through it (a rollup when other entities relate to it); the
-    measurement alias gives one call per stream; ``aq.ALL`` gives one call
-    over everything. Every input query must contain the group alias.
-
-    Outputs attach to the group entity, so a query reaches them from it as
-    ``.measurement(app=name, port=port)``. Grouped by measurement, an output
-    names its source point as its group instead; grouped by ``aq.ALL`` it
-    attaches to nothing and is found from the root query.
+    Unlike a query naming ``app=`` and ``port=``, a reference does not
+    follow a canonical that later replaces the output.
     """
 
-    name: str
-    group: str | _All
-    inputs: Mapping[str, Any]
-    outputs: Mapping[str, Output]
-    function: Callable
-    window: Pointwise | FixedBucket | Rolling
-    parameters: Mapping[str, Any] = field(default_factory=dict)
-    group_parameters: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
-    freshness: str = "synchronous"
+    app: Any
+    port: str
+
+    def selection(self, reader, label):
+        if self.app.name == reader:
+            raise ValueError(f"app {reader!r} input {label!r} cannot read its own output")
+        return Selection(
+            output_query(self.app.name, self.port), scope="scope",
+            upstream=self.app.name, upstream_port=self.port, depends_on=(self.app.name,),
+        )
+
+
+def _check_parameters(name, parameters, scope_parameters):
+    if not isinstance(parameters, Mapping):
+        raise TypeError(f"{name}: parameters= maps names to values")
+    if not isinstance(scope_parameters, Mapping) or any(
+        not isinstance(values, Mapping) for values in scope_parameters.values()
+    ):
+        raise TypeError(f"{name}: scope_parameters= maps scope URIs to parameter mappings")
+
+
+def _check_name(cls, name):
+    if not is_simple_name(name):
+        raise ValueError(f"{cls.__name__}: name= uses only letters, digits, _, . and -")
+
+
+def _labels(value, what):
+    if not isinstance(value, tuple) or any(not isinstance(item, str) or not item for item in value):
+        raise TypeError(f"{what} is a tuple of input labels, such as (\"flow\",)")
+    if len(set(value)) != len(value):
+        raise ValueError(f"{what} repeats a label")
+    return value
+
+
+class App:
+    """A calculation class; each instance installs it once.
+
+    Subclasses set these class attributes and define ``calculate``:
+
+    ``inputs``
+        Labels of ordinary inputs, each bound to exactly one stream per
+        instance.
+    ``collection_inputs``
+        Labels of inputs that accept one or more streams per instance.
+    ``outputs``
+        ``{port: aq.Output()}``.
+    ``window``
+        ``aq.Pointwise()``, ``aq.FixedBucket(...)`` or ``aq.Rolling(...)``.
+    ``freshness``
+        ``"synchronous"`` (the default) or ``"asynchronous"``.
+
+    ``calculate(self, inputs, context)`` returns ``{port: value}``; adding a
+    fourth parameter named ``previous`` makes the app sequential (see
+    ``acquirium.functions``). The worker builds the class without calling
+    ``__init__``, so ``calculate`` can use class attributes and helper
+    methods, and an instance's values reach it only through ``context``.
+
+    An instance takes ``name``, ``inputs`` (``{label: query, stream, or
+    upstream.output(port)}``), and optionally ``for_each``, a query whose
+    final node is the entity or measurement each instance is for, plus
+    ``parameters`` and ``scope_parameters`` (``{scope URI: {...}}``).
+    Outputs attach to the scope entity, so a query reaches them as
+    ``.measurement(app=name, port=port)``.
+    """
+
+    inputs: tuple[str, ...] = ()
+    collection_inputs: tuple[str, ...] = ()
+    outputs: Mapping[str, Output] = {}
+    window = None
+    freshness = "synchronous"
+
+    def __init__(self, *, name, inputs, for_each=None, parameters=None, scope_parameters=None):
+        cls = type(self)
+        if cls is App:
+            raise TypeError("subclass aq.App and define calculate()")
+        _check_name(cls, name)
+        labels = _labels(cls.inputs, f"{cls.__name__}.inputs")
+        collections = _labels(cls.collection_inputs, f"{cls.__name__}.collection_inputs")
+        if set(labels) & set(collections):
+            raise ValueError(f"{cls.__name__}: a label is either an input or a collection input, not both")
+        if not labels and not collections:
+            raise ValueError(f"{cls.__name__} declares no inputs")
+        if not isinstance(cls.outputs, Mapping) or not cls.outputs or any(
+            not isinstance(port, str) or not port or not isinstance(spec, Output)
+            for port, spec in cls.outputs.items()
+        ):
+            raise TypeError(f"{cls.__name__}.outputs maps port names to aq.Output()")
+        if not isinstance(cls.window, _WINDOWS):
+            raise TypeError(f"{cls.__name__}.window is aq.Pointwise(), aq.FixedBucket(...) or aq.Rolling(...)")
+        if cls.freshness not in ("synchronous", "asynchronous"):
+            raise ValueError(f"{cls.__name__}.freshness is 'synchronous' or 'asynchronous'")
+        parameters = {} if parameters is None else parameters
+        scope_parameters = {} if scope_parameters is None else scope_parameters
+        _check_parameters(cls.__name__, parameters, scope_parameters)
+        if not isinstance(inputs, Mapping):
+            raise TypeError(f"{name}: inputs= maps input labels to queries, streams or outputs")
+        declared = set(labels) | set(collections)
+        if set(inputs) != declared:
+            missing, unknown = sorted(declared - set(inputs)), sorted(set(inputs) - declared)
+            detail = "; ".join(part for part in (
+                f"missing {missing}" if missing else "", f"unknown {unknown}" if unknown else "") if part)
+            raise ValueError(f"{name}: inputs= binds exactly the declared labels ({detail})")
+        if for_each is not None and not isinstance(for_each, _query_type()):
+            raise TypeError(f"{name}: for_each= is a query such as client.query().entity(...)")
+        self.name = name
+        self.for_each = for_each
+        self.bindings = dict(inputs)
+        self.parameters = dict(parameters)
+        self.scope_parameters = {str(key): dict(value) for key, value in scope_parameters.items()}
+
+    def __repr__(self):
+        return f"{type(self).__name__}(name={self.name!r})"
+
+    def output(self, port: str) -> OutputRef:
+        """This app's ``port``, read exactly by another app or a canonical."""
+        if port not in type(self).outputs:
+            raise ValueError(f"{self.name} has no output {port!r}; its outputs are {sorted(type(self).outputs)}")
+        return OutputRef(self, port)
 
     def reads(self) -> set[str]:
-        """The apps this one's inputs name with ``app=``."""
-        return set().union(*(_apps_named(query) for query in self.inputs.values()
-                             if isinstance(query, _query_type())))
+        """The apps this one's inputs and scope name, which install before it."""
+        names = set()
+        for value in [*self.bindings.values(), self.for_each]:
+            if isinstance(value, OutputRef):
+                names.add(value.app.name)
+            elif isinstance(value, _query_type()):
+                names |= _apps_named(value)
+        return names
+
+    def _scoped(self):
+        return self.for_each is not None
 
     def to_dict(self) -> dict:
         """Compile to the server's declaration form."""
-        _check_common(self.name, self.function, self.window, self.parameters, self.group_parameters)
-        if self.group is not ALL and not (isinstance(self.group, str) and self.group):
-            raise TypeError(f"{self.name}: group= names a query alias, or is aq.ALL")
-        if not isinstance(self.inputs, Mapping) or not self.inputs:
-            raise ValueError(f"{self.name}: inputs= maps input names to queries")
-        if not isinstance(self.outputs, Mapping) or not self.outputs:
-            raise ValueError(f"{self.name}: outputs= maps port names to aq.Output()")
-        if any(not isinstance(spec, Output) for spec in self.outputs.values()):
-            raise TypeError(f"{self.name}: each output is an aq.Output()")
-        inputs, kinds = {}, set()
-        for role, query in self.inputs.items():
-            what = f"{self.name}: input {role!r}"
-            selection = _selection(query, what, group=self.group, exclude_app=self.name)
-            inputs[role] = selection
-            if self.group is ALL:
-                kinds.add("none")
+        cls = type(self)
+        parameters = positional_parameters(getattr(cls, "calculate", None), f"{cls.__name__}.calculate")
+        if len(parameters) not in (3, 4) or (len(parameters) == 4 and parameters[3] != "previous"):
+            raise ValueError(
+                f"{cls.__name__}.calculate must take (self, inputs, context), "
+                "or (self, inputs, context, previous) to run sequentially"
+            )
+        scope, scope_alias, attach = None, None, "none"
+        if self.for_each is not None:
+            scope, scope_alias, attach = _scope_selection(self.for_each, f"{self.name}: for_each")
+        selections = {}
+        for label, value in self.bindings.items():
+            what = f"{self.name}: input {label!r}"
+            if isinstance(value, OutputRef):
+                if value.app._scoped() and not self._scoped():
+                    raise ValueError(
+                        f"{what} reads {value.app.name}.output({value.port!r}), which has one instance "
+                        "per scope, but this app has no for_each; select those outputs with a query "
+                        "and bind it to a collection input"
+                    )
+                selections[label] = value.selection(self.name, label)
+            elif isinstance(value, _stream_type()):
+                selections[label] = Selection(stream_query(str(value)))
+            elif isinstance(value, _query_type()):
+                selections[label] = _query_selection(value, what, scope_alias=scope_alias, exclude_app=self.name)
             else:
-                graph = query.query_graph
-                kinds.add("point" if graph.resolve_alias(self.group) in graph.data_nodes else "entity")
-        if len(kinds) != 1:
-            raise ValueError(f"{self.name}: group {self.group!r} is a measurement in some inputs "
-                             "and an entity in others")
-        function = PythonFunction.from_function(self.function)
+                raise TypeError(f"{what} must be a query, a stream, or an app's output(port)")
         return Declaration(
-            self.name, inputs, dict(self.outputs), function, self.window,
-            freshness=self.freshness, parameters=dict(self.parameters),
-            group_parameters={str(key): dict(value) for key, value in self.group_parameters.items()},
-            attach=kinds.pop(),
+            name=self.name, kind="app", inputs=selections, outputs=dict(cls.outputs),
+            function=capture(cls, sequential=len(parameters) == 4), window=cls.window,
+            scope=scope, collections=tuple(cls.collection_inputs), freshness=cls.freshness,
+            parameters=self.parameters, scope_parameters=self.scope_parameters, attach=attach,
         ).to_dict()
 
 
-@dataclass(frozen=True, kw_only=True)
 class Canonical:
-    """The cleaned, authoritative version of a measurement.
+    """A calculation class that cleans a measurement into its authoritative version.
 
-    ``measurement`` is a query with one measurement, and each stream it
-    matches gets its own call per window. The function returns the cleaned
-    series as a frame with ``time`` and ``value`` (or ``text``). Every other
-    reader of that measurement then reads the canonical values, including
-    apps whose queries match it, whenever they were deployed. ``unit``
-    converts each stream to a compatible unit before the function sees it.
+    Subclasses set ``window`` and define ``calculate(self, readings,
+    context)``, which returns the cleaned series as a frame with ``time``
+    and ``value`` (or ``text``). Only the rows at the window's output time
+    are kept.
 
-    A later stage passes this object as its ``measurement``: each stage
-    reads the one before it, and everyone else reads the last.
+    An instance takes ``name`` and ``measurement``: a query with one
+    measurement, each of whose matches gets its own instance, or an
+    upstream's ``output(...)``, one instance per upstream instance. Every
+    other reader of that measurement then reads the canonical values,
+    including apps whose queries match it. ``unit`` converts each stream to
+    a compatible unit before ``calculate`` sees it. ``parameters`` and
+    ``scope_parameters`` (keyed by measurement point) reach it through
+    ``context``. A later stage takes this one's ``output()`` as its
+    ``measurement``.
     """
 
-    name: str
-    measurement: Any
-    function: Callable
-    window: Pointwise | FixedBucket | Rolling
-    parameters: Mapping[str, Any] = field(default_factory=dict)
-    group_parameters: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
-    unit: str | None = None
+    window = None
+
+    def __init__(self, *, name, measurement, parameters=None, scope_parameters=None, unit=None):
+        cls = type(self)
+        if cls is Canonical:
+            raise TypeError("subclass aq.Canonical and define calculate()")
+        _check_name(cls, name)
+        if not isinstance(cls.window, _WINDOWS):
+            raise TypeError(f"{cls.__name__}.window is aq.Pointwise(), aq.FixedBucket(...) or aq.Rolling(...)")
+        parameters = {} if parameters is None else parameters
+        scope_parameters = {} if scope_parameters is None else scope_parameters
+        _check_parameters(cls.__name__, parameters, scope_parameters)
+        if unit is not None and not (isinstance(unit, str) and unit):
+            raise TypeError(f"{name}: unit= names a unit")
+        if not isinstance(measurement, (OutputRef, _query_type())):
+            raise TypeError(f"{name}: measurement= is a query or an upstream's output()")
+        self.name = name
+        self.measurement = measurement
+        self.parameters = dict(parameters)
+        self.scope_parameters = {str(key): dict(value) for key, value in scope_parameters.items()}
+        self.unit = unit
+
+    def __repr__(self):
+        return f"{type(self).__name__}(name={self.name!r})"
+
+    def output(self) -> OutputRef:
+        """This stage's cleaned series, for a later stage or an app to read exactly."""
+        return OutputRef(self, CANONICAL_PORT)
 
     def reads(self) -> set[str]:
         """The apps this one reads: the stage before it, or those its query names."""
-        if isinstance(self.measurement, Canonical):
-            return {self.measurement.name}
-        return _apps_named(self.measurement) if isinstance(self.measurement, _query_type()) else set()
+        if isinstance(self.measurement, OutputRef):
+            return {self.measurement.app.name}
+        return _apps_named(self.measurement)
+
+    def _scoped(self):
+        return not isinstance(self.measurement, OutputRef) or self.measurement.app._scoped()
 
     def to_dict(self) -> dict:
         """Compile to the server's declaration form: one replacement port."""
-        _check_common(self.name, self.function, self.window, self.parameters, self.group_parameters)
-        if self.unit is not None and not (isinstance(self.unit, str) and self.unit):
-            raise TypeError(f"{self.name}: unit= names a unit")
-        if isinstance(self.measurement, Canonical):
-            upstream = self.measurement.name
-            selection = Selection(
-                output_query(upstream, CANONICAL_PORT), group="group",
-                target_unit=self.unit, upstream=upstream, upstream_port=CANONICAL_PORT,
-                depends_on=(upstream,),
-            )
+        cls = type(self)
+        parameters = positional_parameters(getattr(cls, "calculate", None), f"{cls.__name__}.calculate")
+        if len(parameters) != 3:
+            raise ValueError(f"{cls.__name__}.calculate must take (self, readings, context)")
+        if isinstance(self.measurement, OutputRef):
+            selection = replace(self.measurement.selection(self.name, CANONICAL_INPUT), target_unit=self.unit)
         else:
-            if isinstance(self.measurement, _query_type()) and self.measurement.selected_view:
+            if self.measurement.selected_view:
                 raise ValueError(
                     f"{self.name}: a canonical cleans the measurement its query selects and "
-                    "takes no view; pass an earlier aq.Canonical as measurement= to chain"
+                    "takes no view; pass an earlier stage's output() as measurement= to chain"
                 )
-            selection = replace(_selection(self.measurement, f"{self.name}: measurement", group=None,
-                                           exclude_app=self.name, target_unit=self.unit), view=None)
-        function = PythonFunction.from_function(self.function)
+            selection = _query_selection(
+                self.measurement, f"{self.name}: measurement", scope_alias=None,
+                exclude_app=self.name, target_unit=self.unit, scope_measurement=True,
+            )
         return Declaration(
-            self.name, {"measurement": selection},
-            {CANONICAL_PORT: Replacement(of="measurement", unit=self.unit)},
-            function, self.window, parameters=dict(self.parameters),
-            group_parameters={str(key): dict(value) for key, value in self.group_parameters.items()},
-            attach="none",
+            name=self.name, kind="canonical", inputs={CANONICAL_INPUT: selection},
+            outputs={CANONICAL_PORT: Replacement(of=CANONICAL_INPUT, unit=self.unit)},
+            function=capture(cls), window=cls.window,
+            parameters=self.parameters, scope_parameters=self.scope_parameters,
         ).to_dict()
 
 
-def deploy_order(declarations):
+def install_order(declarations):
     """Order declarations so each comes after the apps it reads among them."""
     from graphlib import CycleError, TopologicalSorter
 
     by_name = {}
     for declaration in declarations:
         if not isinstance(declaration, (App, Canonical)):
-            raise TypeError(f"deploy takes aq.App and aq.Canonical declarations, not {type(declaration).__name__}")
+            raise TypeError(f"expected aq.App and aq.Canonical instances, not {type(declaration).__name__}")
         if by_name.setdefault(declaration.name, declaration) is not declaration:
             raise ValueError(f"two declarations are named {declaration.name!r}")
     graph = {name: declaration.reads() & by_name.keys() for name, declaration in by_name.items()}

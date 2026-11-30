@@ -101,7 +101,7 @@ def resolve_claims(instances, bindings, declarations, streams, compatible):
         for port, role in claimed_inputs(declarations[name]).items():
             refs = {item["stream"] for item in inputs if item["role"] == role}
             if len(refs) != 1:
-                raise ValueError(f"app {name!r} replacement input {role!r} must select exactly one stream per group")
+                raise ValueError(f"app {name!r} replacement input {role!r} must select exactly one stream per instance")
             source = refs.pop()
             if source in claims:
                 raise ValueError(f"stream {source!r} has competing replacements: {claims[source]} and {name}.{port}")
@@ -162,10 +162,10 @@ def _follow(plan, bindings, views, removed, rebind, metadata):
     refs = {item["stream"] for items in bindings.values() for item in items}
     targets = {view: resolve(plan, refs, view=view) for view in VIEWS}
     for instance in plan["instances"]:
-        name, group = instance["template"], instance["key"]
+        name, scope = instance["template"], instance["key"]
         own = set(instance["outputs"].values())
         stored, followed = [], {}
-        for item in bindings[name, group]:
+        for item in bindings[name, scope]:
             view = views[(name, item["role"])]
             if view == "stored":
                 stored.append(item)
@@ -184,7 +184,7 @@ def _follow(plan, bindings, views, removed, rebind, metadata):
             # Prefer the row that selected this stage, so its context describes it.
             if key not in followed or item["stream"] == target:
                 followed[key] = bound
-        bindings[name, group] = [*stored, *followed.values()]
+        bindings[name, scope] = [*stored, *followed.values()]
 
 
 def resolve(plan, refs, *, view="canonical"):

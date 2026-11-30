@@ -1,0 +1,92 @@
+"""Install the configuration's apps and actors: the only way to deploy.
+
+The ``[[apps]]`` and ``[[actors]]`` entries of the server's configuration
+state what should run. Each entry's ``spec = "file.py:target"`` names an
+instance, a list of instances, or a factory ``target(client, parameters)``
+that returns them; the entry's other keys are the factory's parameters.
+
+``reload`` reads the entries, builds every declaration, and installs exactly
+that set: apps and actors no longer listed are removed. It is all or
+nothing. When any entry fails to load or build, or the plan would leave an
+input ambiguous, nothing changes and the error propagates, so a typo never
+removes a working app. The server runs it at startup and for ``acquirium
+reload``; one lock keeps two reloads from interleaving.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+import logging
+from pathlib import Path
+from threading import Lock
+
+from acquirium.Server.config import load_app_target
+
+log = logging.getLogger(__name__)
+_reloading = Lock()
+
+
+def _entries(config, section):
+    entries = config.get(section, [])
+    if not isinstance(entries, list) or any(not isinstance(entry, Mapping) for entry in entries):
+        raise ValueError(f"configuration must list [[{section}]] tables")
+    for entry in entries:
+        spec = entry.get("spec")
+        if not isinstance(spec, str) or not spec:
+            raise ValueError(f"each [[{section}]] entry needs a spec = \"file.py:target\"")
+    return entries
+
+
+def load(config, client, section, kinds):
+    """Build the declarations ``[[section]]`` lists, as instances of ``kinds``.
+
+    Raises on the first entry that cannot be loaded or built, naming it.
+    """
+    directory = Path(config.get("__config_dir", Path.cwd()))
+    found = []
+    for entry in _entries(config, section):
+        spec = entry["spec"]
+        try:
+            target = load_app_target(spec, base_dir=directory)
+            parameters = {key: value for key, value in entry.items() if key != "spec"}
+            result = target if isinstance(target, kinds) else target(client, parameters) if callable(target) else target
+            items = [result] if isinstance(result, kinds) else list(result or [])
+            if any(not isinstance(item, kinds) for item in items):
+                names = " or ".join(kind.__name__ for kind in kinds)
+                raise ValueError(f"must name {names} instances, a list of them, or a factory returning them")
+        except Exception as error:
+            raise ValueError(f"[[{section}]] {spec}: {error}") from error
+        found.extend(items)
+    return found
+
+
+def reload(manager, actors, config, client, *, dry_run=False):
+    """Install exactly the configured apps and actors, or report what that would change.
+
+    Returns ``{"apps": ..., "actors": ...}``: the apps' report from
+    ``Apps.apply`` and the actors' from ``ActorSupervisor.reconcile``.
+    Both sections are loaded and checked before either is installed. Apps
+    install first, since an actor may read their outputs, after the actors'
+    output streams are registered, since an app may read those; an actor
+    whose callbacks cannot start fails in its own thread and is logged.
+    """
+    from acquirium.actors import Actor
+    from acquirium.declarations import App, Canonical
+
+    with _reloading:
+        apps = load(config, client, "apps", (App, Canonical))
+        configured = load(config, client, "actors", (Actor,))
+        # Check the actors (names, captured files) before changing any app.
+        planned = actors.reconcile(configured, dry_run=True)
+        if dry_run:
+            return {"apps": manager.apply_apps(apps, dry_run=True), "actors": planned}
+        if configured:
+            # Registering is idempotent; it gives each output its unit and kind.
+            client.register_streams([
+                {"source_id": actor.source_id, "stream_name": port, "value_kind": spec.value_kind,
+                 **({"unit": spec.unit} if spec.unit else {}),
+                 **({"quantity_kind": spec.quantity_kind} if spec.quantity_kind else {})}
+                for actor in configured for port, spec in type(actor).outputs.items()
+            ])
+        result = manager.apply_apps(apps)
+        return {"apps": result, "actors": actors.reconcile(configured)}

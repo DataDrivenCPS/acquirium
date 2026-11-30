@@ -6,7 +6,8 @@ Pass --engine-path postgres://... to keep the engine's store in PostgreSQL.
 
 Generates one wide CSV per day (4 turbidity columns plus filler columns, one
 row every 10 s), starts a local server whose driver watches an empty
-directory, deploys the chain, then moves the files in and times the insert.
+directory and installs the chain from its [[apps]], then moves the files in
+and times the insert.
 Every output is checked against an independent recomputation from the
 generated values.
 """
@@ -23,9 +24,8 @@ import acquirium as aq
 from acquirium.apps import output_reference
 from acquirium.internals.models import compute_stream_uri
 
-from .chain import MAX_GAP, SOURCE, SUSTAINED_MINUTES, raw_turbidity, soft_sensors
+from .chain import MAX_GAP, SOURCE, SUSTAINED_MINUTES, THRESHOLDS_NTU, raw_turbidity
 from .chain import MINUTE as MINUTE_NS
-from .transforms import THRESHOLDS_NTU
 
 DIRECTORY = Path(__file__).resolve().parent
 START = datetime(2024, 12, 1, tzinfo=timezone.utc)
@@ -88,6 +88,9 @@ glob      = "*.csv"
 format    = "wide"
 time_col  = "time"
 timezone  = "UTC"
+
+[[apps]]
+spec = "{DIRECTORY / 'chain.py'}:soft_sensors"
 """)
     return path
 
@@ -141,14 +144,14 @@ def expected_outputs(raw):
 
 def verify(client, expected):
     mismatches = {}
-    for (app, group, port), values in expected.items():
-        frame = client.client.timeseries_df(output_reference(app, group, port))
+    for (app, scope, port), values in expected.items():
+        frame = client.client.timeseries_df(output_reference(app, scope, port))
         actual = dict(zip(frame["ts"].cast(int).to_list(), frame["value"].to_list()))
         wrong = len(values.keys() ^ actual.keys()) + sum(
             abs(values[t] - actual[t]) > 1e-9 for t in values.keys() & actual.keys()
         )
         if wrong:
-            mismatches[f"{app} {group} {port}"] = wrong
+            mismatches[f"{app} {scope} {port}"] = wrong
     return mismatches
 
 
@@ -170,13 +173,20 @@ def run(args):
     print(f"generated {args.days} day(s): {rows} rows, {readings} readings")
     client = aq.init(write_config(root, incoming, args.engine_path), timeout=180)
     try:
+        started = time.monotonic()
         wait_for(lambda: len(raw_turbidity(client).data().bindings) == len(LOCATIONS),
                  60, "driver did not register the turbidity points")
-        started = time.monotonic()
-        for state in client.deploy(*soft_sensors(client)):
-            if state["status"] != "active" or state["error"] or state["warnings"]:
-                raise RuntimeError(f"{state['name']}: {state}")
-        deploy_s = time.monotonic() - started
+
+        def installed():
+            """Whether every app has its instances, now that the points exist."""
+            apps = client.list_apps()["apps"]
+            return len(apps) == 6 and all(
+                app["status"] == "active" and not app["error"] and not app["warnings"] and app["instances"]
+                for app in apps
+            )
+
+        wait_for(installed, 60, "the configured apps did not start on the registered points")
+        install_s = time.monotonic() - started
 
         before = client.engine_status()
         names = [f"turbidity-{i}" for i in range(len(LOCATIONS))]
@@ -206,7 +216,7 @@ def run(args):
             "days": args.days,
             "rows": rows,
             "readings": readings,
-            "deploy_s": deploy_s,
+            "install_s": install_s,
             "insert_s": insert_s,
             "readings_per_s": readings / insert_s,
             "epochs": epochs,
@@ -219,7 +229,7 @@ def run(args):
     (root / "summary.json").write_text(json.dumps(summary, indent=2))
     print(f"insert: {insert_s:.1f} s, {summary['readings_per_s']:,.0f} readings/s, "
           f"{epochs} epochs, {summary['requests_per_epoch']:.2f} requests/epoch")
-    print(f"deploy: {deploy_s:.1f} s")
+    print(f"install: {install_s:.1f} s")
     print("outputs match recomputation" if not mismatches else f"MISMATCHES: {mismatches}")
     return 0 if not mismatches else 1
 

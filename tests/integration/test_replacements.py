@@ -1,5 +1,6 @@
 """Authoritative reads and canonical inputs through a real server restart."""
-import importlib.util
+import json
+from pathlib import Path
 
 import polars as pl
 import pytest
@@ -11,48 +12,41 @@ from examples.turbidity.run import LOCATIONS, SOURCE, TURBIDITY, readings, regis
 # Each test starts its own server with aq.init().
 pytestmark = pytest.mark.usefixtures("separate_server")
 
+CALIBRATE = '''import polars as pl
 
-def load(path):
-    """Import a calculation file written by the test."""
-    spec = importlib.util.spec_from_file_location(path.stem, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+import acquirium as aq
+
+
+class Calibrate(aq.Canonical):
+    window = aq.Pointwise()
+
+    def calculate(self, readings, context):
+        return readings.select("time", pl.col("value") + 0.1)
+
+
+def calibrate(client, parameters):
+    """A second stage after the cleaner, selected by the cleaner's name."""
+    return Calibrate(name="calibrate", measurement=client.query().measurement(app="turbidity-clean"))
+'''
+
+
+def configure(directory, *specs):
+    """List ``specs`` as the configuration's [[apps]] and return its path."""
+    config = directory / "acquirium.toml"
+    entries = "".join(f"\n[[apps]]\nspec = {json.dumps(str(spec))}\n" for spec in specs)
+    config.write_text(f'[server]\ndata_dir = "server"\nexact_only = true\n{entries}')
+    return config
 
 
 @pytest.mark.integration
 def test_replacement_discovery_physical_inputs_and_history_survive_restart(tmp_path):
-    options = dict(data_dir=tmp_path / "server", exact_only=True, timeout=180)
-    module = tmp_path / "calibrate.py"
-    module.write_text('''import polars as pl
-
-def calibrate(frame, context):
-    return frame.select("time", pl.col("value") + 0.1)
-''')
-    calibrate = load(module).calibrate
-    client = aq.init(**options)
+    (tmp_path / "calibrate.py").write_text(CALIBRATE)
+    turbidity_apps = f"{Path(calculations.__file__)}:apps"
+    config = configure(tmp_path, turbidity_apps)
+    client = aq.init(config, timeout=180)
     try:
-        # Set up four turbidity streams and deploy the cleaner and its downstream alarm.
+        # Set up four turbidity streams; the configured cleaner and alarm start on them.
         register(client)
-        turbidity = (
-            client.query()
-            .measurement(alias="turbidity", quantity_kind=TURBIDITY)
-            .context(alias="location")
-        )
-        clean = aq.Canonical(
-            name="turbidity-clean", measurement=turbidity, function=calculations.clean,
-            window=aq.Rolling(lookback="5m", step="1m", lookahead="5m"),
-            parameters={"threshold": 1.0},
-            group_parameters={"urn:turbidity:combined-turbidity": {"threshold": 0.5}},
-        )
-        alarm = aq.App(
-            name="turbidity-alarm", group="location", inputs={"turbidity": turbidity},
-            outputs={"alarm": aq.Output()}, function=calculations.alarm,
-            window=aq.Rolling(lookback="15m", step="1m"),
-            parameters={"limit_ntu": 0.5, "sustained_minutes": 15},
-            group_parameters={"urn:turbidity:combined": {"limit_ntu": 0.3, "sustained_minutes": 5}},
-        )
-        client.deploy(clean, alarm)
         receipt = client.insert_timeseries_batch(SOURCE, {
             location: readings(location, normal) for location, normal in LOCATIONS.items()
         })["receipts"][0]
@@ -66,31 +60,31 @@ def calibrate(frame, context):
         assert len(all_turbidity.bindings) == 4
         assert all_turbidity.total_rows == 100
         # A calibration stage becomes the canonical view without adding a new measurement.
-        calibrated = aq.Canonical(name="calibrate", measurement=clean, function=calibrate,
-                                  window=aq.Pointwise())
-        client.deploy(calibrated)
+        configure(tmp_path, turbidity_apps, "calibrate.py:calibrate")
+        assert client.reload()["apps"]["added"] == ["calibrate"]
         expected = cleaned.with_columns(pl.col("value") + .1)
         assert raw.dataframe().equals(expected)
-        # Adding a matching downstream quantity did not rebind the cleaner.
-        operators = client.inspect_app(clean.name)["app"]["operators"]
-        assert {i["stream"] for op in operators for i in op["inputs"]} == {
-            str(client.stream(SOURCE, location)) for location in LOCATIONS
-        }
+        # Adding a matching downstream stage did not rebind the cleaner.
+        bound = {match["stream"] for item in client.inspect_app("turbidity-clean")["app"]["instances"]
+                 for match in item["inputs"]["measurement"]["matches"]}
+        assert bound == {str(client.stream(SOURCE, location)) for location in LOCATIONS}
         assert raw.dataframe(epoch=first_epoch).equals(cleaned)
-        specific = client.query().measurement(alias="clean", app=clean.name).data()
+        specific = client.query().measurement(alias="clean", app="turbidity-clean").data()
         assert len(specific.bindings) == 4 and specific.total_rows == 100
         assert len(client.query().measurement(quantity_kind=TURBIDITY).data().bindings) == 4
         # Reopen the same store and check the latest, historical, and raw views.
         aq.shutdown()
-        client = aq.init(**options)
+        client = aq.init(config, timeout=180)
         raw = client.stream(SOURCE, "filter-3")
         assert raw.dataframe().equals(expected)
         assert raw.dataframe(epoch=first_epoch).equals(cleaned)
         assert raw.dataframe(view="raw", value_mode="coalesce").equals(original)
         # Removing the calibration stage makes the cleaner current again.
-        client.remove(calibrated)
+        configure(tmp_path, turbidity_apps)
+        assert client.reload()["apps"]["removed"] == ["calibrate"]
         assert raw.dataframe().equals(cleaned)
-        client.remove(alarm, clean)
+        configure(tmp_path)
+        assert client.reload()["apps"]["removed"] == ["turbidity-alarm", "turbidity-clean"]
         assert raw.dataframe(view="raw", value_mode="coalesce").equals(original)
     finally:
         aq.shutdown()

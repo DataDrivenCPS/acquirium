@@ -4,12 +4,12 @@ import pytest
 from rdflib import Graph, Literal, RDF, RDFS, URIRef
 import shifty
 
-from acquirium.apps import Output, Selection, output_reference
+from acquirium.apps import Output, output_reference
 from acquirium._ontologies import S223_IRI, load_bundled_graph
 from acquirium.internals.internals_namespaces import QUDT, S223
 from acquirium.Server.manager import Manager
 from tests import app_calculations
-from tests.app_helpers import captured, declaration as App
+from tests.app_helpers import captured, declaration as App, deploy, remove, stream_input
 
 UNIT = "http://qudt.org/vocab/unit/DEG_C"
 KIND = "http://qudt.org/vocab/quantitykind/Temperature"
@@ -32,22 +32,22 @@ def manager(tmp_path_factory):
     pytest.param({"value_kind": "text", "unit": UNIT, "quantity_kind": KIND}, False, id="text-output"),
 ])
 def test_output_property_types_and_discovery(manager, fields, quantitative):
-    # Attach the calculated property to the plant group so clients can discover it there.
+    # Attach the calculated property to the plant scope so clients can discover it there.
     declaration = App(
         "property-types",
-        {"input": Selection("SELECT ?stream ?group WHERE { BIND(<urn:input> AS ?stream) BIND(<urn:plant> AS ?group) }")},
+        {"input": stream_input("urn:input")},
         {"mean": Output(**fields)},
-        captured(app_calculations.__file__, "mean"),
-        attach="entity",
+        captured(app_calculations.__file__, "Mean"),
+        scope="urn:plant",
     )
-    manager.deploy_apps([declaration])
+    deploy(manager, declaration)
     reference = output_reference(declaration.name, "urn:plant", "mean")
     point = URIRef(reference + "__point")
     metadata = manager.graph_store.data_graph("derived:property-types")
     assert (point, RDF.type, S223.Property) in metadata
     assert ((point, RDF.type, S223.QuantifiableProperty) in metadata) is quantitative
     assert (point, RDF.type, S223.ObservableProperty) not in metadata
-    # The fresh query view includes the attachment written during deployment.
+    # The fresh query view includes the attachment written during installation.
     matches = manager.graph_store.sparql_query(f"""
         SELECT ?point WHERE {{
             <urn:plant> <{S223.hasProperty}> ?point .
@@ -55,7 +55,7 @@ def test_output_property_types_and_discovery(manager, fields, quantitative):
         }}
     """, wait_for_fresh=True)
     assert matches["rows"] == [[point]]
-    manager.remove_apps([declaration.name])
+    remove(manager, declaration.name)
 
 
 def test_quantifiable_property_validation_without_an_observing_sensor():

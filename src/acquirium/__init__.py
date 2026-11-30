@@ -11,7 +11,7 @@ epochs. Drivers feed the same write API that the Python client exposes.
 from acquirium.Client.acquirium import Acquirium
 from acquirium.runtime import init, shutdown
 from acquirium.apps import Output
-from acquirium.declarations import ALL, App, Canonical
+from acquirium.declarations import App, Canonical
 from acquirium.app_spec import FixedBucket, Pointwise, Rolling
 from acquirium.debug import console
 from acquirium.Client.streams import Stream, StreamInterval

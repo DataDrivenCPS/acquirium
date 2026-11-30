@@ -17,8 +17,9 @@ The run:
    Every column loses two spans of rows: 78 minutes, which the fill covers, and
    3 hours, which it leaves empty.
 2. Starts a local server whose `BulkIngestDriver` watches an empty directory and
-   declares the four turbidity streams up front.
-3. Deploys the six apps in `chain.py`:
+   declares the four turbidity streams up front. The server's `[[apps]]` entry
+   installs the six apps in `chain.py`, and the script waits until each has
+   its instances:
 
    ```
    raw turbidity -> snap (1 min) -> fill (gaps < 2 h) -> plant mean/max/reporting
@@ -31,8 +32,8 @@ The run:
    values.
 
 It prints insert time, throughput, epochs, requests per epoch, and per-app work
-from `client.engine_status()["apps"]`: groups evaluated, input rows handed to the
-functions, changed output rows, and compute seconds (summed over operators that
+from `client.engine_status()["apps"]`: windows evaluated, input rows handed to
+the calculations, changed output rows, and compute seconds (summed over operators that
 may run in parallel). `summary.json` in the output directory holds the same
 numbers.
 

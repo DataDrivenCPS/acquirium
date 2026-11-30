@@ -88,13 +88,14 @@ class Rolling:
 
 @dataclass(frozen=True)
 class PythonFunction:
-    """A calculation identified by its whole file, entry point, and captured imports.
+    """A calculation class identified by its whole file, class name, and captured imports.
 
-    ``helpers`` holds ``(module name, path, sha256)`` for each local module
-    the file imports, directly or through another helper; ``dependencies``
-    names the installed distributions it imports, whose versions the worker
-    must match. Build one with ``from_function``; the server reads each file
-    by path and refuses it if its digest changed.
+    ``entrypoint`` names the class. ``helpers`` holds ``(module name, path,
+    sha256)`` for each local module the file imports, directly or through
+    another helper; ``dependencies`` names the installed distributions it
+    imports, whose versions the worker must match. Build one with
+    ``acquirium.capture.capture``; the server reads each file by path and
+    refuses it if its digest changed.
     """
 
     path: str
@@ -119,12 +120,6 @@ class PythonFunction:
             not isinstance(name, str) or not name for name in self.dependencies
         ):
             raise ValueError("dependencies must be a sequence of distribution names")
-
-    @classmethod
-    def from_function(cls, function):
-        """Capture a module-level function defined in a Python file."""
-        from acquirium.capture import capture
-        return capture(function)
 
     @classmethod
     def from_dict(cls, data):

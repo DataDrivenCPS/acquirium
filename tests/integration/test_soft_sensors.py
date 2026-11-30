@@ -1,10 +1,12 @@
-"""Semantic discovery and derived reads through a real local server."""
+"""Semantic discovery and derived reads through a real local server.
 
-import importlib.util
+Each test writes a configuration whose [[apps]] install the soft-sensor
+apps, as a deployment would, and changes them with ``client.reload()``.
+"""
+
 import json
 import os
 import time
-from dataclasses import replace
 
 import polars as pl
 import pytest
@@ -20,8 +22,6 @@ from examples.soft_sensors.declarations import (
     SOURCE,
     TANK_A,
     TANK_B,
-    declarations,
-    deploy,
     register,
 )
 
@@ -31,6 +31,21 @@ MEAN_A = output_reference(MEAN, TANK_A, "mean")
 MEAN_B = output_reference(MEAN, TANK_B, "mean")
 HIGHEST = output_reference(HOTTEST, PLANT, "hottest")
 ALARM_STREAM = output_reference(ALARM, PLANT, "alarm")
+
+
+def configure(directory, spec, *, server="", **parameters):
+    """Write acquirium.toml with one [[apps]] entry and return its path."""
+    config = directory / "acquirium.toml"
+    entry = "".join(f"{key} = {json.dumps(value)}\n" for key, value in parameters.items())
+    config.write_text(
+        f'[server]\ndata_dir = "data"\nexact_only = true\n{server}\n'
+        f'[[apps]]\nspec = {json.dumps(str(spec))}\n{entry}'
+    )
+    return config
+
+
+def instances(client, name):
+    return [item for item in client.inspect_app(name)["app"]["instances"] if "id" in item]
 
 
 def assert_outputs(client, expected, *, epoch=None):
@@ -45,15 +60,14 @@ def assert_outputs(client, expected, *, epoch=None):
 
 
 def test_semantic_python_chain_repairs_the_discovered_outputs(tmp_path):
-    client = aq.init(data_dir=tmp_path / "data", exact_only=True, timeout=180)
+    config = configure(tmp_path, DIRECTORY / "declarations.py:apps")
+    client = aq.init(config, timeout=180)
     try:
-        # Register three probes and deploy tank means, the plant maximum, and an alarm.
+        # The configured tank means, plant maximum and alarm have no instances
+        # until the three probes and the plant model are registered.
+        assert client.inspect_app(MEAN)["app"]["instances"] == []
         register(client)
-        deploy(client)
-        assert [
-            len(client.inspect_app(name)["app"]["operators"])
-            for name in (MEAN, HOTTEST, ALARM)
-        ] == [2, 1, 1]
+        assert [len(instances(client, name)) for name in (MEAN, HOTTEST, ALARM)] == [2, 1, 1]
         client.insert_timeseries_batch(SOURCE, {
             "a1": [(SECOND, 20), (11 * SECOND, 22)],
             "a2": [(2 * SECOND, 40), (12 * SECOND, 36)],
@@ -104,19 +118,41 @@ def test_semantic_python_chain_repairs_the_discovered_outputs(tmp_path):
             ALARM_STREAM: [],
         })
         # Updating the alarm parameter also evaluates previously published windows.
-        client.deploy(declarations(client, threshold=22)[-1])
+        configure(tmp_path, DIRECTORY / "declarations.py:apps", threshold=22)
+        assert client.reload()["apps"]["kept"] == sorted([ALARM, HOTTEST, MEAN])
         assert_outputs(client, {ALARM_STREAM: [(0, 23), (10, 22.5)]})
     finally:
         aq.shutdown()
 
 
+ROLLING = f'''
+import acquirium as aq
+
+
+class RollingMean(aq.App):
+    collection_inputs = ("temperature",)
+    outputs = {{"mean": aq.Output()}}
+    window = aq.Rolling(lookback="10s", step="5s")
+
+    def calculate(self, inputs, context):
+        return {{"mean": inputs["temperature"]["value"].mean()}}
+
+
+def apps(client, parameters):
+    tanks = client.query().entity("urn:soft-sensors:Tank", alias="tank")
+    probes = tanks.measurement(alias="probe", data_source="{SOURCE}")
+    return RollingMean(name="{MEAN}", for_each=tanks, inputs={{"temperature": probes}})
+'''
+
+
 def test_rolling_app_repairs_overlapping_windows_through_restart(tmp_path):
-    client = aq.init(data_dir=tmp_path / "data", exact_only=True, timeout=180)
+    (tmp_path / "rolling_mean.py").write_text(ROLLING)
+    config = configure(tmp_path, "rolling_mean.py:apps")
+    client = aq.init(config, timeout=180)
     try:
         # Three readings fall on the grid. The 10 s window includes both endpoints.
         register(client)
-        app = replace(declarations(client)[0], window=aq.Rolling(lookback="10s", step="5s"))
-        assert client.deploy(app)[0]["status"] == "active"
+        assert client.inspect_app(MEAN)["app"]["status"] == "active"
         client.insert_timeseries(SOURCE, "a1", [(0, 4), (5 * SECOND, 8), (10 * SECOND, 10)])
         assert_outputs(client, {MEAN_A: [(0, 4), (5, 6), (10, 22 / 3), (15, 9), (20, 10)]})
 
@@ -134,7 +170,7 @@ def test_rolling_app_repairs_overlapping_windows_through_restart(tmp_path):
     finally:
         aq.shutdown()
 
-    client = aq.init(data_dir=tmp_path / "data", exact_only=True, timeout=180)
+    client = aq.init(config, timeout=180)
     try:
         assert client.engine_snapshot()["plan"] == plan
         assert_outputs(client, {MEAN_A: remaining})
@@ -158,35 +194,32 @@ def test_native_warm_worker_failure_is_isolated_and_retryable(tmp_path, monkeypa
         f"    if Path({str(failure)!r}).exists():\n"
         "        raise RuntimeError('test dependency unavailable')\n"
     )
-    # No distribution owns the dependency, so the app captures its source;
-    # the worker imports that copy, not one on its own path.
-    monkeypatch.syspath_prepend(str(environment))
-    module = tmp_path / "calculations.py"
+    # No distribution owns the dependency, which the server finds through
+    # PYTHONPATH, so the app captures its source; the worker imports that
+    # copy, not one on its own path.
+    monkeypatch.setenv("PYTHONPATH", str(environment))
+    module = tmp_path / "soft_sensor_calculations.py"
     module.write_text(
         "import soft_sensor_test_dependency\n"
-        + (DIRECTORY / "transforms.py").read_text().replace(
-            "def tank_mean(frame, context):",
-            "def tank_mean(frame, context):\n    soft_sensor_test_dependency.check()",
+        + (DIRECTORY / "declarations.py").read_text().replace(
+            "        return {\"mean\": inputs",
+            "        soft_sensor_test_dependency.check()\n        return {\"mean\": inputs",
         )
     )
-    spec = importlib.util.spec_from_file_location("soft_sensor_test_calculations", module)
-    functions = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(functions)
-    pid_log.unlink()  # Count only the workers' imports.
-    config = tmp_path / "acquirium.toml"
-    config.write_text('[server]\ndata_dir = "data"\nengine_workers = 1\n')
-    client = aq.init(config, exact_only=True, timeout=180)
+    config = configure(tmp_path, "soft_sensor_calculations.py:apps", server="engine_workers = 1\n")
+    client = aq.init(config, timeout=180)
     try:
         register(client)
-        deploy(client, functions=functions)
         client.insert_timeseries_batch(SOURCE, {
             "a1": [(SECOND, 20)], "a2": [(2 * SECOND, 40)], "b1": [(3 * SECOND, 24)],
         })
         before = {MEAN_A: [(0, 30)], MEAN_B: [(0, 24)], HIGHEST: [(0, 30)], ALARM_STREAM: [(0, 30)]}
         epoch = assert_outputs(client, before)
-        workers = [json.loads(line) for line in pid_log.read_text().splitlines()]
+        # The server imported it once to load the configuration; leave that out.
+        imports = [json.loads(line) for line in pid_log.read_text().splitlines()]
+        workers = [(pid, parent) for pid, parent in imports if parent != os.getpid()]
         assert len({pid for pid, _ in workers}) == 1
-        assert all(pid != os.getpid() and parent != os.getpid() and pid != parent for pid, parent in workers)
+        assert all(pid != os.getpid() and pid != parent for pid, parent in workers)
 
         # A correction publishes while the warm calculation fails and leaves derived values stale.
         failure.touch()
@@ -202,7 +235,7 @@ def test_native_warm_worker_failure_is_isolated_and_retryable(tmp_path, monkeypa
         assert_outputs(client, before)
         assert client.stream(SOURCE, "a2").dataframe()["value"].to_list() == [20]
         assert client.inspect_app(MEAN)["app"]["status"] == "failed"
-        assert client.inspect_app(ALARM)["app"]["status"] == "blocked"
+        assert client.inspect_app(ALARM)["app"]["status"] == "stale"
 
         again, = client.insert_timeseries(SOURCE, "a2", correction, request_id="blocked")["receipts"]
         assert again["sequence"] == receipt["sequence"]

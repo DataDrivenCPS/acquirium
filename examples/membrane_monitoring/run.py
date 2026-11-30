@@ -12,6 +12,7 @@ from uuid import uuid4
 import acquirium as aq
 
 from .declarations import (
+    DIRECTORY,
     DRIFT,
     HOUR,
     MINUTE,
@@ -20,7 +21,6 @@ from .declarations import (
     SKIDS,
     SMOOTHED,
     SOURCE,
-    deploy,
     register,
 )
 
@@ -65,8 +65,9 @@ def show(client, label):
 
 
 def run(client):
+    # The server installed the configured apps at startup; they wait for
+    # these measurements and start as soon as the skids are registered.
     register(client)
-    deploy(client)
     session = uuid4().hex
 
     def submit(label, streams):
@@ -95,7 +96,7 @@ def main():
     parser.add_argument("--data-dir", type=Path, help="retain this demonstration's history")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="acquirium-membrane-") as temporary:
-        client = aq.init(data_dir=args.data_dir or temporary, exact_only=True, timeout=180)
+        client = aq.init(DIRECTORY / "acquirium.toml", data_dir=args.data_dir or temporary, timeout=180)
         try:
             run(client)
         finally:

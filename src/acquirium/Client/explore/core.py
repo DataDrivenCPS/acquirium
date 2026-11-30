@@ -38,7 +38,7 @@ from acquirium.Client.explore.typed import (
     result_datatypes,
 )
 from acquirium.Client.query_graph import DataNodeInfo, QueryEdge, QueryGraph, QueryNode
-from acquirium.internals.internals_namespaces import OUTPUT_GROUP, S223
+from acquirium.internals.internals_namespaces import OUTPUT_SCOPE, S223
 from acquirium.internals._names import accepts_old_names, warn_deprecated
 
 if TYPE_CHECKING:
@@ -597,9 +597,9 @@ class Query:
 
             aq.query().measurement(uri="wbs:RO-in-pressure")
 
-        ``frm`` naming a measurement reaches the app outputs grouped by
-        that measurement's point (an ``aq.App`` with ``group=`` set to a
-        measurement alias)::
+        ``frm`` naming a measurement reaches the app outputs scoped by
+        that measurement's point (an ``aq.App`` whose ``for_each`` query
+        ends at a measurement)::
 
             q.measurement(alias="turbidity").measurement(frm="turbidity", app="spikes", port="count")
 
@@ -715,9 +715,9 @@ class Query:
             new_id = max(g.nodes, default=-1) + 1
             g = g.with_node(QueryNode(id=new_id, alias=a, constraints={"is_data_node": True}))
             if src_id in g.data_nodes:
-                # From a measurement: the app outputs grouped by that point.
+                # From a measurement: the app outputs scoped by that point.
                 edge = QueryEdge(source_id=src_id, target_id=new_id, hops=1,
-                                 predicates=[f"^{OUTPUT_GROUP}"], cp_union=False)
+                                 predicates=[f"^{OUTPUT_SCOPE}"], cp_union=False)
             else:
                 edge = QueryEdge(source_id=src_id, target_id=new_id, hops=1,
                                  cp_union=include_connection_points)

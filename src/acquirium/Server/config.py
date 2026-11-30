@@ -44,7 +44,13 @@ _logger = logging.getLogger("acquirium.config")
 
 
 def load_app_target(spec: str, *, base_dir: Path | None = None) -> object:
-    """Load an App or factory from a module/file spec without shadowing modules."""
+    """Load a configured target from a ``module_or_file:target`` spec.
+
+    A file spec imports by its stem, without shadowing an installed module
+    or reusing a same-named file from another directory. A module that is
+    already imported runs again, so a reload sees the file as it is now;
+    the modules it imports in turn are not reloaded.
+    """
     if ":" not in spec:
         raise ValueError("app spec must be module_or_file:target")
     module_part, target_name = spec.rsplit(":", 1)
@@ -75,13 +81,35 @@ def load_app_target(spec: str, *, base_dir: Path | None = None) -> object:
         if module_dir not in sys.path:
             # Appended, so app directories never shadow installed modules.
             sys.path.append(module_dir)
-        module = importlib.import_module(module_name)
+        module = _run_file(module_name, file_path)
     else:
-        module = importlib.import_module(module_part)
+        module = sys.modules.get(module_part)
+        module = importlib.import_module(module_part) if module is None else importlib.reload(module)
     try:
         return getattr(module, target_name)
     except AttributeError as error:
         raise ValueError(f"app target {target_name!r} was not found in {module.__name__!r}") from error
+
+
+def _run_file(name, path):
+    """Run ``path`` from its current source as module ``name``.
+
+    The source is compiled directly rather than through cached bytecode,
+    whose timestamp check can miss an edit made within the same second.
+    """
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    previous = sys.modules.get(name)
+    sys.modules[name] = module
+    try:
+        exec(compile(path.read_bytes(), str(path), "exec"), module.__dict__)
+    except BaseException:
+        if previous is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = previous
+        raise
+    return module
 
 
 _SERVER_ENV_MAP: dict[str, str] = {
@@ -94,6 +122,7 @@ _SERVER_ENV_MAP: dict[str, str] = {
     "max_pending_requests": "ACQUIRIUM_MAX_PENDING_REQUESTS",
     "history_epochs": "ACQUIRIUM_HISTORY_EPOCHS",
     "drain_timeout": "ACQUIRIUM_DRAIN_TIMEOUT",
+    "actor_state_max_bytes": "ACQUIRIUM_ACTOR_STATE_MAX_BYTES",
     "graph_path": "ACQUIRIUM_GRAPH_PATH",
     "embedding_model": "ACQUIRIUM_EMBEDDING_MODEL",
     "exact_only": "ACQUIRIUM_EXACT_ONLY",

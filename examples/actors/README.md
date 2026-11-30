@@ -8,11 +8,12 @@ uv run --locked acquirium server
 ```
 
 The server reads [acquirium.toml](acquirium.toml) in this folder. It starts
-[driver.py](driver.py) to publish synthetic readings, then loads the
-`alarm` declaration from [turbidity_alarm.py](turbidity_alarm.py) and the
-`fit` declaration from [membrane_fit.py](membrane_fit.py).
-The membrane file also defines the prediction app, which the server deploys
-after registering the fitting actor's output.
+[driver.py](driver.py) to publish synthetic readings, then starts the
+`alarm` actor from [turbidity_alarm.py](turbidity_alarm.py) and the
+`fit` actor from [membrane_fit.py](membrane_fit.py). Each file defines an
+`aq.Actor` class and the instance its `[[actors]]` entry names.
+The membrane file also defines the prediction app, which its `[[apps]]` entry
+installs after the server registers the fitting actor's output.
 
 Both actors run every four seconds in this example. The driver publishes
 turbidity readings of 0.8 NTU, so the alarm fires once readings are available.

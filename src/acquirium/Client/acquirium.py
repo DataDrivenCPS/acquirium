@@ -13,7 +13,7 @@ from rdflib import URIRef
 
 from acquirium.Client.explore.core import Query
 from acquirium.Client.explore.expr import AttrProxy
-from acquirium.declarations import App, Canonical, deploy_order
+from acquirium.declarations import App, Canonical, install_order
 from acquirium.internals._names import accepts_old_names, new_names
 from acquirium.Client.client import AcquiriumClient, CAPACITY_RETRY_S, DEFAULT_HEALTH_REQUEST_TIMEOUT
 from acquirium.Client.streams import Stream
@@ -407,39 +407,30 @@ class Acquirium:
         streams = [new_names(stream) for stream in streams]
         self.client.register_streams(streams)
 
-    def deploy(self, *declarations: App | Canonical) -> list[dict[str, Any]]:
-        """Deploy ``aq.App`` and ``aq.Canonical`` declarations together.
-
-        They activate as one plan, ordered so each comes after the apps it
-        reads with ``app=`` or, for a chained canonical, the stage before it.
-        Redeploying a declaration whose file changed recomputes its history.
-        Returns each app's inspection, in the order the declarations were given.
-        """
-        return self._deploy(declarations, dry_run=False)
-
     def preview(self, *declarations: App | Canonical) -> list[dict[str, Any]]:
-        """Report what deploying ``declarations`` together would do, changing nothing.
+        """Report what installing ``declarations`` beside the installed apps would do.
 
-        Each app's report lists its groups and the streams each binds, and,
-        per group, the windows and input rows its deployment would recompute.
-        Reports come in the order the declarations were given.
+        Nothing is installed: apps are deployed only by listing them in the
+        configuration's ``[[apps]]`` entries and running ``acquirium
+        reload``. Each report lists every instance, including those waiting
+        for a match or with an ambiguous input, what each input matched and
+        the stage it reads, the binding changes from the installed version,
+        and the windows its installation would recompute. Reports come in
+        the order the declarations were given.
         """
-        return self._deploy(declarations, dry_run=True)
-
-    def _deploy(self, declarations, *, dry_run):
-        # The server installs them in dependency order; answer in the caller's.
-        ordered = deploy_order(declarations)
-        result = self.client.deploy_apps([declaration.to_dict() for declaration in ordered], dry_run=dry_run)
-        by_name = {declaration.name: report for declaration, report in zip(ordered, result["apps"])}
+        ordered = install_order(declarations)
+        result = self.client.preview_apps([declaration.to_dict() for declaration in ordered])
+        by_name = {report["name"]: report for report in result["apps"]}
         return [by_name[declaration.name] for declaration in declarations]
 
-    def remove(self, *declarations: App | Canonical | str) -> list[dict[str, Any]]:
-        """Remove apps together, by declaration or name.
+    def reload(self, *, dry_run: bool = False) -> dict[str, Any]:
+        """Install the server configuration's ``[[apps]]`` and ``[[actors]]``.
 
-        An app another remaining app reads cannot be removed alone.
+        The server reads its configuration file again and installs exactly
+        what it lists, all or nothing; ``dry_run`` reports the differences
+        instead. ``acquirium reload`` calls this.
         """
-        names = [item if isinstance(item, str) else item.name for item in declarations]
-        return self.client.remove_apps(names)["apps"]
+        return self.client.reload(dry_run=dry_run)
 
     def wait(self, receipt, *, timeout=30):
         return self.client.wait(receipt, timeout=timeout)
@@ -464,11 +455,13 @@ class Acquirium:
                                              wait=wait, timeout=timeout, retry_for=retry_for)
 
     def list_apps(self) -> dict[str, Any]:
-        """List every deployment, including apps with no matches or errors."""
+        """Every installed app with its status, warnings, and instances, including
+        instances that are waiting for a match or have an ambiguous input."""
         return self.client.list_apps()
 
     def inspect_app(self, name: str) -> dict[str, Any]:
-        """Inspect declared output schemas, settings, streams, and progress."""
+        """One installed app's status, declaration, and instances: each one's
+        scope, what its inputs matched, its output streams, and any failure."""
         return self.client.inspect_app(name)
 
     # ------------------------------------------------------------------

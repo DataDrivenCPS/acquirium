@@ -1,4 +1,4 @@
-"""The worker's calling convention: frames, context, previous, and results."""
+"""The worker's calling convention: input frames, context, previous, and results."""
 from datetime import datetime, timedelta, timezone
 import json
 
@@ -36,37 +36,75 @@ def native_context(anchor=NS, inputs=None, parameters=None):
     }
 
 
-def run(calculate, ports=None, *, frame=None, context=None, window=POINTWISE, **options):
-    adapter = f.calculation(calculate, window, ports or {"out": "numeric"}, **options)
+ROLES = {"raw": {"collection": False, "aliases": []}}
+
+
+def calculation_class(calculate):
+    """A calculation class whose ``calculate`` calls ``calculate`` without ``self``."""
+    return type("Calculation", (), {"calculate": lambda self, *arguments: calculate(*arguments)})
+
+
+def run(calculate, ports=None, *, frame=None, context=None, window=POINTWISE, roles=ROLES, **options):
+    adapter = f.calculation(calculation_class(calculate), window, ports or {"out": "numeric"}, roles, **options)
     return adapter(native_frame() if frame is None else frame, context or native_context())
 
 
-def test_frames_carry_inputs_streams_and_one_column_per_alias():
+def test_inputs_have_one_frame_per_label_and_collections_add_alias_columns():
     seen = {}
 
-    def calculate(frame, context):
-        seen["frame"], seen["context"] = frame, context
+    def calculate(inputs, context):
+        seen["inputs"], seen["context"] = inputs, context
         return {"out": None}
 
     inputs = [binding("urn:a", {"plant": "urn:plant", "tank": "urn:t1"}),
               binding("urn:b", {"plant": "urn:plant", "tank": "urn:t2"})]
     frame = native_frame(streams=("urn:a", "urn:b"))
-    run(calculate, frame=frame, context=native_context(inputs=inputs, parameters={"limit": 2}))
-    public = seen["frame"]
-    assert public.columns == ["time", "value", "text", "input", "stream", "plant", "tank"]
-    assert public["time"].dtype == TIME
-    assert public["tank"].to_list() == ["urn:t1", "urn:t2"]
-    assert public["input"].to_list() == ["raw", "raw"]
+    roles = {"raw": {"collection": True, "aliases": ["plant", "tank"]},
+             "quiet": {"collection": False, "aliases": []}}
+    run(calculate, frame=frame, roles=roles, context=native_context(inputs=inputs, parameters={"limit": 2}))
+    collection, quiet = seen["inputs"]["raw"], seen["inputs"]["quiet"]
+    assert collection.columns == ["time", "value", "text", "stream", "plant", "tank"]
+    assert collection["time"].dtype == TIME
+    assert collection["tank"].to_list() == ["urn:t1", "urn:t2"]
+    # A bound input with no readings in the window keeps the full schema.
+    assert quiet.is_empty() and quiet.columns == ["time", "value", "text", "stream"]
     assert seen["context"] == {
         "output_time": AT, "window_start": AT, "window_end": AT + timedelta(microseconds=1),
-        "group": "urn:tank", "parameters": {"limit": 2},
+        "scope": "urn:tank", "parameters": {"limit": 2},
     }
+
+
+def test_ordinary_inputs_have_no_alias_columns():
+    seen = {}
+
+    def calculate(inputs, context):
+        seen.update(inputs)
+        return {"out": None}
+
+    run(calculate, context=native_context(inputs=[binding(aliases={"tank": "urn:t1"})]))
+    assert seen["raw"].columns == ["time", "value", "text", "stream"]
+
+
+def test_each_window_builds_the_class_without_running_init():
+    class Calculation:
+        def __init__(self):
+            raise AssertionError("the worker never runs __init__")
+
+        def calculate(self, inputs, context):
+            # Attributes set in one window are gone in the next.
+            assert not hasattr(self, "seen")
+            self.seen = True
+            return {"out": None}
+
+    adapter = f.calculation(Calculation, POINTWISE, {"out": "numeric"}, ROLES)
+    for _ in range(2):
+        adapter(native_frame(), native_context())
 
 
 def test_rolling_windows_report_their_reach():
     seen = {}
 
-    def calculate(frame, context):
+    def calculate(inputs, context):
         seen.update(context)
         return {"out": None}
 
@@ -77,8 +115,8 @@ def test_rolling_windows_report_their_reach():
 
 
 def test_app_results_are_one_value_per_declared_port_at_the_output_time():
-    def calculate(frame, context):
-        return {"mean": frame["value"].mean(), "status": "OK", "absent": None}
+    def calculate(inputs, context):
+        return {"mean": inputs["raw"]["value"].mean(), "status": "OK", "absent": None}
 
     outputs = run(calculate, {"mean": "numeric", "status": "text", "absent": "numeric"})
     assert outputs["mean"].row(0) == (AT, 12.0, None)
@@ -97,49 +135,49 @@ def test_app_results_are_one_value_per_declared_port_at_the_output_time():
 ])
 def test_app_results_are_checked(result, error, match):
     with pytest.raises(error, match=match):
-        run(lambda frame, context: result)
+        run(lambda inputs, context: result)
 
 
 def test_text_ports_take_strings():
     with pytest.raises(TypeError, match="must be a string"):
-        run(lambda frame, context: {"out": 1.0}, {"out": "text"})
+        run(lambda inputs, context: {"out": 1.0}, {"out": "text"})
 
 
 def test_canonical_results_keep_the_row_at_the_output_time():
-    def calculate(frame, context):
-        return frame.select("time", pl.col("value").fill_null(0) * 2)
+    def calculate(readings, context):
+        return readings.select("time", pl.col("value").fill_null(0) * 2)
 
-    (port, output), = run(calculate, {"clean": "numeric"}, replaced=["raw"]).items()
+    (port, output), = run(calculate, {"clean": "numeric"}, canonical=True).items()
     assert port == "clean" and output.row(0) == (AT, 24.0, None)
-    empty = run(lambda frame, context: frame.select("time", "value").head(0), {"clean": "numeric"},
-                replaced=["raw"])["clean"]
+    empty = run(lambda readings, context: readings.select("time", "value").head(0), {"clean": "numeric"},
+                canonical=True)["clean"]
     assert empty.is_empty() and empty.schema == f.SCHEMA
     with pytest.raises(TypeError, match="Polars DataFrame"):
-        run(lambda frame, context: {"clean": 1.0}, {"clean": "numeric"}, replaced=["raw"])
+        run(lambda readings, context: {"clean": 1.0}, {"clean": "numeric"}, canonical=True)
     with pytest.raises(ValueError, match="unexpected canonical columns"):
-        run(lambda frame, context: frame.select("time", "value", "input"), {"clean": "numeric"},
-            replaced=["raw"])
+        run(lambda readings, context: readings.select("time", "value", "stream"), {"clean": "numeric"},
+            canonical=True)
 
 
 def test_canonical_inputs_are_converted_to_the_declared_unit():
     seen = {}
 
-    def calculate(frame, context):
-        seen["values"] = frame["value"].to_list()
-        return frame.select("time", "value")
+    def calculate(readings, context):
+        seen["values"] = readings["value"].to_list()
+        return readings.select("time", "value")
 
     # Celsius to Fahrenheit: (value + 273.15) * 1 / (5/9) - 459.67
     conversion = {"from_multiplier": "1", "from_offset": "273.15",
                   "to_multiplier": str(5 / 9), "to_offset": "459.67"}
-    run(calculate, {"clean": "numeric"}, replaced=["raw"],
+    run(calculate, {"clean": "numeric"}, canonical=True,
         context=native_context(inputs=[binding(conversion=conversion)]))
     assert seen["values"][0] == pytest.approx(53.6)
 
 
-def test_sequential_functions_see_the_previous_windows_values():
+def test_sequential_calculations_see_the_previous_windows_values():
     seen = {}
 
-    def calculate(frame, context, previous):
+    def calculate(inputs, context, previous):
         seen["previous"] = previous
         return {"total": previous.value("total", 0.0) + 1}
 
@@ -159,16 +197,16 @@ def test_sequential_functions_see_the_previous_windows_values():
 
 @pytest.mark.parametrize("ns", [NS, -1000, 0])
 def test_public_datetime_roundtrip_is_exact(ns):
-    public, _, _ = f._call_input(native_frame([ns, ns + 1000]), native_context(ns), POINTWISE)
-    assert public["time"].dtype == TIME
-    assert public["time"].dt.epoch("ns")[0] == ns
+    inputs, _, _ = f._call_input(native_frame([ns, ns + 1000]), native_context(ns), POINTWISE, ROLES)
+    assert inputs["raw"]["time"].dtype == TIME
+    assert inputs["raw"]["time"].dt.epoch("ns")[0] == ns
 
 
 def test_submicrosecond_values_are_rejected_instead_of_collapsing():
     with pytest.raises(ValueError, match="microsecond precision"):
-        run(lambda frame, context: {"out": None}, frame=native_frame([NS, NS + 1]))
+        run(lambda inputs, context: {"out": None}, frame=native_frame([NS, NS + 1]))
     with pytest.raises(ValueError, match="microsecond precision"):
-        f._call_input(native_frame(), native_context(NS + 1), POINTWISE)
+        f._call_input(native_frame(), native_context(NS + 1), POINTWISE, ROLES)
 
 
 def test_canonical_output_dates_cannot_overflow_the_engine_timestamp_range():
@@ -187,8 +225,9 @@ def test_app_declaration_rejects_sub_microsecond_windows():
     from acquirium.apps import Declaration, Output, Selection
 
     window = FixedBucket(pd.Timedelta(1001, "ns"))
-    app = Declaration("precision", {"in": Selection("SELECT ?stream ?group WHERE {}")}, {"mean": Output()},
-                      PythonFunction("calculation.py", "0" * 64, "mean"), window)
+    app = Declaration(name="precision", kind="app", inputs={"in": Selection("SELECT ?stream WHERE {}")},
+                      outputs={"mean": Output()}, function=PythonFunction("calculation.py", "0" * 64, "Mean"),
+                      window=window)
     with pytest.raises(ValueError, match="microsecond precision"):
         app.to_dict()
     assert FixedBucket(delta(seconds=1)).to_dict()["width_ns"] == 10**9

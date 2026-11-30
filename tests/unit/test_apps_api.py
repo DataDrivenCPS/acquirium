@@ -1,11 +1,11 @@
-"""aq.App and aq.Canonical end to end: queries, groups, frames, and deployment."""
+"""aq.App and aq.Canonical end to end: scopes, inputs, frames, and installation."""
 import importlib.util
 import sys
 
 import pytest
 
 import acquirium as aq
-from acquirium.apps import output_reference
+from acquirium.apps import AmbiguousInputs, output_reference
 from acquirium.internals.models import compute_stream_uri
 from tests.epoch_helpers import epoch_server
 
@@ -19,42 +19,107 @@ S223 = "http://data.ashrae.org/standard223#"
 T = "urn:apps-api#"
 MINUTE = 60_000_000_000
 
-FUNCTIONS = '''import polars as pl
+CLASSES = '''import polars as pl
+
+import acquirium as aq
 
 
-def mean(frame, context):
-    return {"mean": frame["value"].mean()}
+class Mean(aq.App):
+    inputs = ("turbidity",)
+    outputs = {"mean": aq.Output()}
+    window = aq.FixedBucket("1h")
+
+    def calculate(self, inputs, context):
+        return {"mean": inputs["turbidity"]["value"].mean()}
 
 
-def worst(frame, context):
-    rows = frame.drop_nulls("value").sort("value", descending=True)
-    if rows.is_empty():
-        return {"value": None, "tank": None}
-    return {"value": rows["value"][0], "tank": rows["tank"][0]}
+class Worst(aq.App):
+    collection_inputs = ("turbidity",)
+    outputs = {"value": aq.Output(), "tank": aq.Output(value_kind="text")}
+    window = aq.Pointwise()
+
+    def calculate(self, inputs, context):
+        rows = inputs["turbidity"].drop_nulls("value").sort("value", descending=True)
+        if rows.is_empty():
+            return {"value": None, "tank": None}
+        return {"value": rows["value"][0], "tank": rows["tank"][0]}
 
 
-def describe(frame, context):
-    return {"group": context["group"] + " " + str(context["parameters"]["label"])}
+class CollectionMean(aq.App):
+    collection_inputs = ("turbidity",)
+    outputs = {"mean": aq.Output()}
+    window = aq.FixedBucket("1h")
+
+    def calculate(self, inputs, context):
+        return {"mean": inputs["turbidity"]["value"].mean()}
 
 
-def double(frame, context):
-    return frame.select("time", pl.col("value") * 2)
+class Describe(aq.App):
+    inputs = ("turbidity",)
+    outputs = {"scope": aq.Output(value_kind="text")}
+    window = aq.FixedBucket("1h")
+
+    def calculate(self, inputs, context):
+        return {"scope": context["scope"] + " " + str(context["parameters"]["label"])}
 
 
-def plus_one(frame, context):
-    return frame.select("time", pl.col("value") + 1)
+class Columns(aq.App):
+    inputs = ("turbidity", "shared")
+    outputs = {"columns": aq.Output(value_kind="text")}
+    window = aq.FixedBucket("1h")
+
+    def calculate(self, inputs, context):
+        return {"columns": ";".join(",".join(frame.columns) for _, frame in sorted(inputs.items()))}
 
 
-def running_total(frame, context, previous):
-    return {"total": previous.value("total", 0.0) + frame["value"].sum()}
+class Double(aq.Canonical):
+    window = aq.Pointwise()
+
+    def calculate(self, readings, context):
+        return readings.select("time", pl.col("value") * 2)
 
 
-def count(frame, context):
-    return {"count": frame.height}
+class PlusOne(aq.Canonical):
+    window = aq.Pointwise()
+
+    def calculate(self, readings, context):
+        return readings.select("time", pl.col("value") + 1)
 
 
-def no_ports(frame, context):
-    return {}
+class Running(aq.App):
+    inputs = ("turbidity",)
+    outputs = {"total": aq.Output()}
+    window = aq.Pointwise()
+
+    def calculate(self, inputs, context, previous):
+        return {"total": previous.value("total", 0.0) + inputs["turbidity"]["value"].sum()}
+
+
+class Count(aq.App):
+    inputs = ("turbidity",)
+    outputs = {"count": aq.Output()}
+    window = aq.FixedBucket("1h")
+
+    def calculate(self, inputs, context):
+        return {"count": inputs["turbidity"].height}
+
+
+class NoPorts(aq.App):
+    inputs = ("turbidity",)
+    outputs = {"mean": aq.Output()}
+    window = aq.Pointwise()
+
+    def calculate(self, inputs, context):
+        return {}
+
+
+class Bad(aq.App):
+    inputs = ("turbidity",)
+    outputs = {"mean": aq.Output()}
+    window = aq.Pointwise()
+
+    def calculate(self, inputs):
+        return {}
 
 
 if __name__ == "__main__":
@@ -65,16 +130,18 @@ if __name__ == "__main__":
 @pytest.fixture(scope="module")
 def server(tmp_path_factory):
     root = tmp_path_factory.mktemp("apps-api")
-    path = root / "apps_api_functions.py"
-    path.write_text(FUNCTIONS)
-    spec = importlib.util.spec_from_file_location("apps_api_functions", path)
+    path = root / "apps_api_classes.py"
+    path.write_text(CLASSES)
+    spec = importlib.util.spec_from_file_location("apps_api_classes", path)
     module = importlib.util.module_from_spec(spec)
+    sys.modules["apps_api_classes"] = module
     spec.loader.exec_module(module)
     with epoch_server(root / "data", read_batch_size=1) as (manager, http, client):
         client.insert_graph(f"""
             <{T}plant> a <{T}Plant> ; <{T}contains> <{T}tank1>, <{T}tank2> .
             <{T}tank1> a <{T}Tank> ; <{S223}hasProperty> <{T}p1> .
             <{T}tank2> a <{T}Tank> ; <{S223}hasProperty> <{T}p2> .
+            <{T}tank3> a <{T}Tank> .
         """, source_id="apps-api")
         client.register_streams([
             dict(source_id="apps-api", stream_name="t1", property_uri=f"{T}p1", unit=NTU, quantity_kind=TURBIDITY),
@@ -82,7 +149,10 @@ def server(tmp_path_factory):
         ])
         for name, rows in (("t1", [(0, 1.0), (MINUTE, 3.0)]), ("t2", [(0, 5.0), (MINUTE, 7.0)])):
             manager.core.wait(manager.insert_timeseries(source_id="apps-api", stream_name=name, rows=rows).receipt)
-        yield manager, client, module
+        try:
+            yield manager, client, module
+        finally:
+            sys.modules.pop("apps_api_classes", None)
 
 
 @pytest.fixture
@@ -91,21 +161,28 @@ def system(server):
     try:
         yield manager, client, module
     finally:
-        manager.apps._install({})
+        manager.apply_apps([])
+
+
+def install(manager, *apps):
+    """Install exactly ``apps``, as a reload of a configuration listing them does."""
+    return manager.apply_apps(list(apps))["apps"]
 
 
 REF1, REF2 = str(compute_stream_uri("apps-api", "t1")), str(compute_stream_uri("apps-api", "t2"))
 
 
 def tanks(client):
-    return (client.query().entity(f"{T}Tank", alias="tank")
-            .measurement(alias="turbidity", quantity_kind=TURBIDITY))
+    return client.query().entity(f"{T}Tank", alias="tank")
+
+
+def turbidity(query):
+    return query.measurement(alias="turbidity", quantity_kind=TURBIDITY)
 
 
 def plant(client):
     return (client.query().entity(f"{T}Plant", alias="plant")
-            .related(f"{T}Tank", alias="tank", via=f"{T}contains")
-            .measurement(alias="turbidity", quantity_kind=TURBIDITY))
+            .related(f"{T}Tank", alias="tank", via=f"{T}contains"))
 
 
 def values(client, ref, **options):
@@ -116,139 +193,206 @@ def text(client, ref):
     return client.client.timeseries_df(ref, value_mode="text")["value"].to_list()
 
 
-def test_entity_groups_attach_outputs_to_the_entity(system):
+def instances(report):
+    return {item["scope"]: item["status"] for item in report["instances"]}
+
+
+def test_for_each_entity_scopes_one_instance_per_entity_and_attaches_outputs(system):
     manager, client, module = system
-    app = aq.App(name="tank-mean", group="tank", inputs={"turbidity": tanks(client)},
-                 outputs={"mean": aq.Output(unit=NTU)}, function=module.mean, window=aq.FixedBucket("1h"))
-    (result,) = client.deploy(app)
-    assert result["status"] in ("active", "pending") and result["matches"] == {"turbidity": 2}
+    app = module.Mean(name="tank-mean", for_each=tanks(client), inputs={"turbidity": turbidity(tanks(client))})
+    (result,) = install(manager, app)
+    # Tank 3 has no turbidity sensor: it is enumerated, and waits.
+    assert instances(result) == {f"{T}tank1": "active", f"{T}tank2": "active", f"{T}tank3": "waiting"}
+    assert result["warnings"] == [f"{T}tank3: input 'turbidity' matches no streams"]
     assert values(client, output_reference("tank-mean", f"{T}tank1", "mean")) == [2.0]
     assert values(client, output_reference("tank-mean", f"{T}tank2", "mean")) == [6.0]
     found = client.query().entity(uri=f"{T}tank2", alias="tank").measurement(app="tank-mean", port="mean")
     assert found.dataframe(shape="narrow")["value_numeric"].to_list() == [6.0]
 
 
-def test_a_rollup_sees_each_rows_tank(system):
+def test_a_collection_frame_has_a_column_per_query_alias(system):
     manager, client, module = system
-    app = aq.App(name="plant-worst", group="plant", inputs={"turbidity": plant(client)},
-                 outputs={"value": aq.Output(unit=NTU), "tank": aq.Output(value_kind="text")},
-                 function=module.worst, window=aq.Pointwise())
-    client.deploy(app)
+    app = module.Worst(name="plant-worst", for_each=plant(client).refocus("plant"),
+                       inputs={"turbidity": turbidity(plant(client))})
+    install(manager, app)
     assert values(client, output_reference("plant-worst", f"{T}plant", "value")) == [5.0, 7.0]
     assert text(client, output_reference("plant-worst", f"{T}plant", "tank")) == [f"{T}tank2"] * 2
 
 
-def test_measurement_groups_are_found_from_their_point(system):
+def test_an_unscoped_app_has_one_instance_and_a_collection_rolls_up_everything(system):
     manager, client, module = system
-    counts = aq.App(name="counts", group="turbidity", inputs={"turbidity": tanks(client)},
-                    outputs={"count": aq.Output()}, function=module.count, window=aq.FixedBucket("1h"))
-    client.deploy(counts)
-    # A measurement chained from the turbidity point finds the output grouped by it.
+    everything = module.CollectionMean(name="everything", inputs={"turbidity": turbidity(tanks(client))})
+    (result,) = install(manager, everything)
+    assert instances(result) == {"everything": "active"}
+    assert values(client, output_reference("everything", "everything", "mean")) == [4.0]
+
+
+def test_an_ordinary_input_matching_several_streams_is_refused(system):
+    manager, client, module = system
+    app = module.Mean(name="ambiguous", inputs={"turbidity": turbidity(tanks(client))})
+    with pytest.raises(AmbiguousInputs, match=f"input 'turbidity' matches several measurements: {T}p1, {T}p2"):
+        install(manager, app)
+    assert manager.apps.list() == []
+    (report,) = client.preview(app)
+    assert instances(report) == {"ambiguous": "ambiguous"}
+
+
+def test_ordinary_frames_have_exactly_four_columns_and_named_streams_are_shared(system):
+    manager, client, module = system
+    app = module.Columns(name="columns", for_each=tanks(client), inputs={
+        "turbidity": turbidity(tanks(client)), "shared": client.stream(uri=REF2),
+    })
+    (result,) = install(manager, app)
+    for tank in ("tank1", "tank2"):
+        assert text(client, output_reference("columns", f"{T}{tank}", "columns")) == [
+            "time,value,text,stream;time,value,text,stream"]
+    # The shared stream alone does not make tank 3 ready.
+    tank3 = next(item for item in result["instances"] if item["scope"] == f"{T}tank3")
+    assert tank3["status"] == "waiting"
+    assert tank3["inputs"]["shared"]["status"] == "bound" and tank3["inputs"]["turbidity"]["status"] == "waiting"
+
+
+def test_measurement_scopes_are_found_from_their_point(system):
+    manager, client, module = system
+    measurements = turbidity(tanks(client))
+    counts = module.Count(name="counts", for_each=measurements, inputs={"turbidity": measurements})
+    install(manager, counts)
+    # A measurement chained from the turbidity point finds the output scoped by it.
     found = (client.query().entity(uri=f"{T}tank1", alias="tank").measurement(alias="turbidity")
              .measurement(frm="turbidity", alias="count", app="counts", port="count"))
     assert found.drop("turbidity").dataframe(shape="narrow")["value_numeric"].to_list() == [2.0]
-    # An app reads it with the same query; the point it starts from is not an input.
-    total = aq.App(name="count-total", group="turbidity", inputs={"count": found},
-                   outputs={"count": aq.Output()}, function=module.count, window=aq.FixedBucket("1h"))
-    client.deploy(total)
+    # Another app pairs with each count instance through its output.
+    total = module.Count(name="count-total", for_each=measurements, inputs={"turbidity": counts.output("count")})
+    install(manager, counts, total)
     assert values(client, output_reference("count-total", f"{T}p1", "count")) == [1.0]
 
 
-def test_all_groups_and_parameters(system):
+def test_scoped_outputs_cannot_feed_an_unscoped_app(system):
     manager, client, module = system
-    app = aq.App(name="describe", group="tank", inputs={"turbidity": tanks(client)},
-                 outputs={"group": aq.Output(value_kind="text")}, function=module.describe,
-                 window=aq.FixedBucket("1h"), parameters={"label": "default"},
-                 group_parameters={f"{T}tank2": {"label": "second"}})
-    client.deploy(app)
-    assert text(client, output_reference("describe", f"{T}tank1", "group")) == [f"{T}tank1 default"]
-    assert text(client, output_reference("describe", f"{T}tank2", "group")) == [f"{T}tank2 second"]
-    everything = aq.App(name="everything", group=aq.ALL, inputs={"turbidity": tanks(client)},
-                        outputs={"mean": aq.Output()}, function=module.mean, window=aq.FixedBucket("1h"))
-    client.deploy(everything)
-    assert values(client, output_reference("everything", "everything", "mean")) == [4.0]
+    measurements = turbidity(tanks(client))
+    counts = module.Count(name="counts", for_each=measurements, inputs={"turbidity": measurements})
+    total = module.Count(name="total", inputs={"turbidity": counts.output("count")})
+    with pytest.raises(ValueError, match="no for_each.*collection input"):
+        total.to_dict()
+
+
+def test_parameters_and_scope_parameters(system):
+    manager, client, module = system
+    app = module.Describe(name="describe", for_each=tanks(client), inputs={"turbidity": turbidity(tanks(client))},
+                          parameters={"label": "default"}, scope_parameters={f"{T}tank2": {"label": "second"}})
+    install(manager, app)
+    assert text(client, output_reference("describe", f"{T}tank1", "scope")) == [f"{T}tank1 default"]
+    assert text(client, output_reference("describe", f"{T}tank2", "scope")) == [f"{T}tank2 second"]
 
 
 def test_canonical_stages_replace_reads_and_inputs(system):
     manager, client, module = system
-    doubled = aq.Canonical(name="doubled", measurement=tanks(client), function=module.double, window=aq.Pointwise())
-    shifted = aq.Canonical(name="shifted", measurement=doubled, function=module.plus_one, window=aq.Pointwise())
-    mean = aq.App(name="canonical-mean", group="tank", inputs={"turbidity": tanks(client)},
-                  outputs={"mean": aq.Output()}, function=module.mean, window=aq.FixedBucket("1h"))
-    client.deploy(mean, shifted, doubled)
+    doubled = module.Double(name="doubled", measurement=turbidity(tanks(client)))
+    shifted = module.PlusOne(name="shifted", measurement=doubled.output())
+    mean = module.Mean(name="canonical-mean", for_each=tanks(client), inputs={"turbidity": turbidity(tanks(client))})
+    install(manager, mean, shifted, doubled)
     assert values(client, REF1) == [3.0, 7.0]
     assert values(client, REF1, view="raw") == [1.0, 3.0]
-    assert tanks(client).view("raw").dataframe(shape="narrow")["value_numeric"].sort().to_list() == [1, 3, 5, 7]
-    middle = client.query().measurement(app="doubled").dataframe(shape="narrow")["value_numeric"]
-    assert middle.sort().to_list() == [2.0, 6.0, 10.0, 14.0]
+    assert turbidity(tanks(client)).view("raw").dataframe(shape="narrow")["value_numeric"].sort().to_list() == [1, 3, 5, 7]
+    middle = client.query().measurement(app="doubled").view("raw").dataframe(shape="narrow")["value_numeric"]
+    assert middle.sort().to_list() == [1.0, 3.0, 5.0, 7.0]
     assert values(client, output_reference("canonical-mean", f"{T}tank1", "mean")) == [5.0]
     with pytest.raises(Exception, match="doubled"):
-        client.remove(doubled)
-    client.remove(shifted, doubled)
+        install(manager, mean, shifted)
+    install(manager, mean)
     assert values(client, REF1) == [1.0, 3.0]
 
 
-def test_canonical_units_convert_before_the_function(system):
+def test_queries_naming_an_app_follow_its_canonical_but_output_refs_stay_pinned(system):
+    manager, client, module = system
+    mean = module.Mean(name="tank-mean", for_each=tanks(client), inputs={"turbidity": turbidity(tanks(client))})
+    means = tanks(client).measurement(alias="mean", app="tank-mean", port="mean")
+    cleaned = module.Double(name="mean-doubled", measurement=means)
+    followed = module.Count(name="followed", for_each=tanks(client), inputs={"turbidity": means})
+    pinned = module.Mean(name="pinned", for_each=tanks(client), inputs={"turbidity": mean.output("mean")})
+    reader = module.Mean(name="reader", for_each=tanks(client), inputs={"turbidity": means})
+    install(manager, mean, cleaned, followed, pinned, reader)
+    assert values(client, output_reference("reader", f"{T}tank1", "mean")) == [4.0]
+    assert values(client, output_reference("pinned", f"{T}tank1", "mean")) == [2.0]
+    inspection = client.inspect_app("reader")["app"]
+    (bound,) = next(item for item in inspection["instances"] if item["scope"] == f"{T}tank1")["inputs"]["turbidity"]["matches"]
+    assert bound["selected"] == output_reference("tank-mean", f"{T}tank1", "mean")
+    assert bound["stream"] == output_reference("mean-doubled", f"{output_reference('tank-mean', f'{T}tank1', 'mean')}__point", "canonical")
+
+
+def test_canonical_units_convert_before_the_calculation(system):
     manager, client, module = system
     client.register_streams([dict(source_id="apps-api", stream_name="temp", property_uri=f"{T}temp",
                                   unit=DEG_C, quantity_kind=TEMPERATURE)])
     client.insert_graph(f"<{T}heater> a <{T}Heater> ; <{S223}hasProperty> <{T}temp> .", source_id="apps-api-heater")
     manager.core.wait(manager.insert_timeseries(source_id="apps-api", stream_name="temp", rows=[(0, 100.0)]).receipt)
     temperature = client.query().entity(f"{T}Heater", alias="heater").measurement(alias="temperature")
-    fahrenheit = aq.Canonical(name="fahrenheit", measurement=temperature, function=module.plus_one,
-                              window=aq.Pointwise(), unit=DEG_F)
-    client.deploy(fahrenheit)
+    install(manager, module.PlusOne(name="fahrenheit", measurement=temperature, unit=DEG_F))
     ref = str(compute_stream_uri("apps-api", "temp"))
     assert values(client, ref) == [pytest.approx(213.0)]
     assert values(client, ref, view="raw") == [100.0]
     assert client.client.stream_views([ref])["streams"][ref]["unit"] == DEG_F
 
 
-def test_sequential_functions_take_previous(system):
+def test_sequential_calculations_take_previous(system):
     manager, client, module = system
-    app = aq.App(name="running", group="tank", inputs={"turbidity": tanks(client)},
-                 outputs={"total": aq.Output()}, function=module.running_total, window=aq.Pointwise())
+    app = module.Running(name="running", for_each=tanks(client), inputs={"turbidity": turbidity(tanks(client))})
     assert app.to_dict()["function"]["sequential"] is True
-    client.deploy(app)
+    install(manager, app)
     assert values(client, output_reference("running", f"{T}tank1", "total")) == [1.0, 4.0]
 
 
-def test_preview_reports_groups_and_changes_nothing(system):
+def test_preview_reports_instances_matches_and_changes_nothing(system):
     manager, client, module = system
-    app = aq.App(name="preview", group="tank", inputs={"turbidity": tanks(client)},
-                 outputs={"mean": aq.Output()}, function=module.mean, window=aq.FixedBucket("1h"))
+    app = module.Mean(name="preview", for_each=tanks(client), inputs={"turbidity": turbidity(tanks(client))})
     (report,) = client.preview(app)
-    assert report["groups"] == {f"{T}tank1": {"turbidity": [REF1]}, f"{T}tank2": {"turbidity": [REF2]}}
-    assert len(report["instances"]) == 2
+    assert instances(report) == {f"{T}tank1": "ready", f"{T}tank2": "ready", f"{T}tank3": "waiting"}
+    tank1 = next(item for item in report["instances"] if item["scope"] == f"{T}tank1")
+    (match,) = tank1["inputs"]["turbidity"]["matches"]
+    assert match["stream"] == REF1 and match["point"] == f"{T}p1"
+    assert match["aliases"] == {"tank": f"{T}tank1", "turbidity": f"{T}p1"}
+    assert "work" in tank1 and [change["change"] for change in report["changes"]] == ["added"] * 3
     assert client.list_apps()["apps"] == []
 
 
-def test_mixed_units_in_one_input_fail_at_deploy(system):
+def test_preview_reports_binding_changes_from_the_installed_version(system):
+    manager, client, module = system
+    query = turbidity(tanks(client))
+    install(manager, module.Mean(name="moving", for_each=tanks(client), inputs={"turbidity": query}))
+    moved = module.Mean(name="moving", for_each=tanks(client), inputs={"turbidity": client.stream(uri=REF2)})
+    (report,) = client.preview(moved)
+    messages = sorted(change["message"] for change in report["changes"])
+    assert messages[0] == (f"{T}tank1 / turbidity: {T}p1 → {REF2}. "
+                           "This change applies to all stored readings and may revise past results.")
+
+
+def test_mixed_units_in_one_collection_fail_at_install(system):
     manager, client, module = system
     client.register_streams([
         dict(source_id="apps-api", stream_name="b1", property_uri=f"{T}b1", unit=NTU, quantity_kind=TURBIDITY),
         dict(source_id="apps-api", stream_name="b2", property_uri=f"{T}b2", unit=MILLI_NTU, quantity_kind=TURBIDITY),
     ])
     client.insert_graph(f"<{T}basin> a <{T}Basin> ; <{S223}hasProperty> <{T}b1>, <{T}b2> .", source_id="apps-api-basin")
-    basin = client.query().entity(f"{T}Basin", alias="basin").measurement(alias="turbidity")
-    app = aq.App(name="mixed", group="basin", inputs={"turbidity": basin},
-                 outputs={"mean": aq.Output()}, function=module.mean, window=aq.FixedBucket("1h"))
+    basin = client.query().entity(f"{T}Basin", alias="basin")
+    app = module.CollectionMean(name="mixed", for_each=basin, inputs={"turbidity": basin.measurement(alias="turbidity")})
     with pytest.raises(Exception, match="different units.*MilliNTU.*aq.Canonical"):
-        client.deploy(app)
+        install(manager, app)
 
 
-def test_declarations_state_their_group_window_and_ports(system):
+def test_declarations_check_their_class_and_bindings(system):
     manager, client, module = system
-    base = dict(name="bad", inputs={"turbidity": tanks(client)}, outputs={"mean": aq.Output()},
-                function=module.mean, window=aq.Pointwise())
-    with pytest.raises(TypeError):
-        aq.App(**{key: value for key, value in base.items() if key != "window"}, group="tank")
+    query = turbidity(tanks(client))
+    with pytest.raises(TypeError, match="subclass aq.App"):
+        aq.App(name="bare", inputs={})
+    with pytest.raises(ValueError, match="missing \\['turbidity'\\]"):
+        module.Mean(name="bad", inputs={})
     with pytest.raises(ValueError, match="no alias 'pump'.*'tank', 'turbidity'"):
-        aq.App(**base, group="pump").to_dict()
+        module.Mean(name="bad", for_each=client.query().entity(f"{T}Tank", alias="pump"),
+                    inputs={"turbidity": query}).to_dict()
     with pytest.raises(ValueError, match="exactly one measurement"):
-        aq.App(**{**base, "inputs": {"x": client.query().entity(f"{T}Tank", alias="tank")}}, group="tank").to_dict()
-    with pytest.raises(ValueError, match="top level"):
-        aq.App(**{**base, "function": lambda frame, context: {}}, group="tank").to_dict()
-    app = aq.App(**{**base, "function": module.no_ports}, group="tank")
-    client.deploy(app)
+        module.Mean(name="bad", for_each=tanks(client), inputs={"turbidity": tanks(client)}).to_dict()
+    with pytest.raises(ValueError, match=r"\(self, inputs, context, previous\)"):
+        module.Bad(name="bad", inputs={"turbidity": query}).to_dict()
+    app = module.NoPorts(name="bad", for_each=tanks(client), inputs={"turbidity": query})
+    install(manager, app)
     assert "every declared output" in (client.inspect_app("bad")["app"]["error"] or "")

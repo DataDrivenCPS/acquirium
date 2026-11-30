@@ -1,24 +1,31 @@
-"""The calling convention between the epoch worker and an app's function.
+"""The calling convention between the epoch worker and a calculation class.
 
-An app function is ``f(frame, context)``, or ``f(frame, context, previous)``
-for a sequential app, which runs its windows in time order. The worker calls
-it once per window and group with:
+An ``aq.App`` subclass defines ``calculate(self, inputs, context)``, or
+``calculate(self, inputs, context, previous)`` for a sequential app, which
+runs its windows in time order. An ``aq.Canonical`` subclass defines
+``calculate(self, readings, context)``. The worker calls it once per window
+and instance with:
 
-``frame``
-    A Polars frame of the window's readings: ``time`` (UTC microseconds),
-    ``value`` (Float64) or ``text`` (String), ``input`` (the input's name),
-    ``stream`` (the reference read), and one String column per alias in the
-    input queries, holding the entity or point that row was matched through.
-    A row whose input query has no such alias holds null there.
+``inputs``
+    A dict with one Polars frame per declared input label. Each has ``time``
+    (UTC microseconds), ``value`` (Float64), ``text`` (String) and
+    ``stream`` (the reference read). A collection's frame adds one String
+    column per alias of its input query, holding the entity or point that
+    row was matched through. A bound input without readings in the window
+    is an empty frame with the same schema.
+
+``readings``
+    A canonical's single input frame, with the ordinary columns.
 
 ``context``
     ``output_time``, ``window_start`` and ``window_end`` as timezone-aware
-    datetimes, ``group`` (the group's URI, or the app name for ``aq.ALL``)
-    and ``parameters`` (the app's constants merged with the group's own).
+    datetimes, ``scope`` (the instance's scope URI, or the app name when the
+    app has no ``for_each``) and ``parameters`` (the instance's constants
+    merged with the scope's own).
 
 ``previous``
-    The group's earlier results: ``previous.output_time`` (None before the
-    first window) and ``previous.value(port, default=None)``.
+    The instance's earlier results: ``previous.output_time`` (None before
+    the first window) and ``previous.value(port, default=None)``.
 
 An ``aq.App`` returns ``{port: value}`` with every declared port, each value
 a number, a string, or None, all at ``output_time``; None clears that
@@ -27,7 +34,7 @@ window's result. An ``aq.Canonical`` returns a frame with ``time`` and
 and a window without one has no canonical reading.
 
 This module is part of the worker's runtime identity (see
-``function_runtime.runtime_manifest``): changing it requires redeploying apps.
+``function_runtime.runtime_manifest``): changing it requires reinstalling apps with ``acquirium reload``.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -43,12 +50,12 @@ SCHEMA = {
     "value": pl.Float64,
     "text": pl.String,
 }
-# Frame columns the worker sets; a query alias may not reuse one.
-RESERVED_COLUMNS = frozenset({"time", "value", "text", "input", "stream"})
+# Frame columns the worker sets or joins on; a query alias may not reuse one.
+RESERVED_COLUMNS = frozenset({"time", "value", "text", "stream", "role"})
 
 
 class Previous:
-    """A sequential group's results from its previous window."""
+    """A sequential instance's results from its previous window."""
 
     __slots__ = ("output_time", "_values")
 
@@ -89,7 +96,7 @@ def _datetime(ns, *, boundary=False):
 
 
 def _readings(frame, inputs):
-    """The public frame: readings joined to their binding's alias columns.
+    """The window's readings joined to their binding's alias columns.
 
     Each binding's context holds ``aliases`` (one entity or point URI per
     query alias) and, for a canonical with ``unit=``, the ``conversion``
@@ -110,22 +117,41 @@ def _readings(frame, inputs):
                 float(conversion["from_offset"]) * float(conversion["from_multiplier"])
                 / float(conversion["to_multiplier"]) - float(conversion["to_offset"])),
         })
-    schema = {"role": pl.String, "stream": pl.String, "scale": pl.Float64, "shift": pl.Float64,
+    schema = {"role": pl.String, "stream": pl.String, "__scale": pl.Float64, "__shift": pl.Float64,
               **{name: pl.String for name in aliases}}
     bindings = pl.DataFrame(
-        [{"role": row["role"], "stream": row["stream"], "scale": row["scale"], "shift": row["shift"],
+        [{"role": row["role"], "stream": row["stream"], "__scale": row["scale"], "__shift": row["shift"],
           **{name: row["aliases"].get(name) for name in aliases}} for row in rows],
         schema=schema,
     ).unique(subset=["role", "stream"], keep="last", maintain_order=True)
     public = frame.join(bindings, on=["role", "stream"], how="left", maintain_order="left")
     # (value + from_offset) * from_multiplier / to_multiplier - to_offset
     value = pl.col("value")
-    public = public.with_columns(
-        pl.when(pl.col("scale").is_null()).then(value)
-        .otherwise(value * pl.col("scale") + pl.col("shift")).alias("value"),
+    return public.with_columns(
+        pl.when(pl.col("__scale").is_null()).then(value)
+        .otherwise(value * pl.col("__scale") + pl.col("__shift")).alias("value"),
         pl.col("time").cast(_TIME),
     )
-    return public.select("time", "value", "text", pl.col("role").alias("input"), "stream", *aliases)
+
+
+def _input_frames(readings, roles):
+    """One frame per declared input label.
+
+    An ordinary input has exactly ``time``, ``value``, ``text`` and
+    ``stream``. A collection adds one String column per alias of its query,
+    in the declared order, so its schema does not depend on which streams
+    have readings in this window.
+    """
+    frames = {}
+    for role, spec in roles.items():
+        aliases = spec["aliases"] if spec["collection"] else []
+        rows = readings.filter(pl.col("role") == role)
+        frames[role] = rows.select(
+            "time", "value", "text", "stream",
+            *(pl.col(name) if name in rows.columns else pl.lit(None, pl.String).alias(name)
+              for name in aliases),
+        )
+    return frames
 
 
 def _previous(rows, own_ports, window):
@@ -148,13 +174,13 @@ def _previous(rows, own_ports, window):
     return Previous(latest, by_time[latest])
 
 
-def _call_input(frame, context, window):
-    """Split the worker's call into the function's frame, context and previous results."""
+def _call_input(frame, context, window, roles):
+    """Split the worker's call into input frames, the public context, and previous results."""
     own = {bound["stream"]: bound["port"] for bound in context["inputs"] if "port" in bound}
     mine = pl.col("stream").is_in(list(own))
     earlier, frame = frame.filter(mine), frame.filter(~mine)
     _check_time_column(frame["time"])
-    public = _readings(frame, [bound for bound in context["inputs"] if "port" not in bound])
+    readings = _readings(frame, [bound for bound in context["inputs"] if "port" not in bound])
     start, end = context["body_ns"]
     if window["kind"] == "rolling":
         start = max(-(2**63), start - window["lookback_ns"])
@@ -163,11 +189,11 @@ def _call_input(frame, context, window):
         "output_time": _datetime(context["anchor_ns"]),
         "window_start": _datetime(start, boundary=True),
         "window_end": _datetime(end, boundary=True),
-        "group": context["instance"],
+        "scope": context["instance"],
         "parameters": dict(context["parameters"]),
     }
     rows = earlier.select("stream", pl.col("time").cast(_TIME), "value", "text").iter_rows(named=True)
-    return public, public_context, _previous(rows, own, window)
+    return _input_frames(readings, roles), public_context, _previous(rows, own, window)
 
 
 def _scalar(port, kind, value, output_time):
@@ -218,18 +244,27 @@ def _canonical_output(output, port, output_time):
     return {port: output.select(columns)}
 
 
-def calculation(function, window, ports, *, replaced=(), sequential=False):
-    """Adapt an app function to the worker's per-window call.
+def calculation(cls, window, ports, roles, *, canonical=False, sequential=False):
+    """Adapt a calculation class to the worker's per-window call.
 
-    ``ports`` maps each output port to its value kind. A canonical has one
-    port, listed in ``replaced``; its result is a frame, not a scalar.
+    ``ports`` maps each output port to its value kind and ``roles`` each
+    input label to ``{"collection": bool, "aliases": [...]}``. Each call
+    builds the class without running ``__init__``, the way the declaration
+    describes it: ``self`` carries the class's attributes and methods only,
+    so no state leaks from one window to the next. A canonical has one port
+    and one input; its result is a frame, not a scalar.
     """
     def call(frame, context):
-        public, public_context, previous = _call_input(frame, context, window)
-        arguments = (public, public_context, previous) if sequential else (public, public_context)
-        outputs = function(*arguments)
+        inputs, public_context, previous = _call_input(frame, context, window, roles)
+        instance = object.__new__(cls)
+        if canonical:
+            (readings,) = inputs.values()
+            arguments = (readings, public_context)
+        else:
+            arguments = (inputs, public_context, previous) if sequential else (inputs, public_context)
+        outputs = instance.calculate(*arguments)
         output_time = public_context["output_time"]
-        if replaced:
+        if canonical:
             (port,) = ports
             return _canonical_output(outputs, port, output_time)
         return _app_outputs(outputs, ports, output_time)

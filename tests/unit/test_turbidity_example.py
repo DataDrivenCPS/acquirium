@@ -1,14 +1,23 @@
-"""The turbidity tutorial's cleaning and alarm functions do what it says."""
+"""The turbidity tutorial's cleaning and alarm calculations do what it says."""
 
 from datetime import datetime, timedelta, timezone
 
 import polars as pl
 import pytest
 
-from examples.turbidity.calculations import alarm, clean
+from examples.turbidity.calculations import TurbidityAlarm, TurbidityClean
 
 START = datetime(2026, 1, 1, tzinfo=timezone.utc)
 MINUTE = timedelta(minutes=1)
+
+
+def clean(readings, context):
+    """Call the cleaner as the worker does, on an instance built without __init__."""
+    return object.__new__(TurbidityClean).calculate(readings, context)
+
+
+def alarm(frame, context):
+    return object.__new__(TurbidityAlarm).calculate({"turbidity": frame}, context)
 
 
 def raw(rows):

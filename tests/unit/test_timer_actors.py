@@ -23,7 +23,9 @@ from tests.epoch_helpers import epoch_server, readings
 @pytest.mark.parametrize("interval", [pd.Timedelta("1ns"), pd.Timedelta("1001ns")],
                          ids=["smaller-than-a-microsecond", "fractional-microseconds"])
 def test_actor_rejects_timers_the_scheduler_cannot_represent(interval):
-    class Handler:
+    class TooFast(aq.Actor):
+        timers = {"sample": interval}
+
         def initial_state(self):
             return None
 
@@ -31,13 +33,16 @@ def test_actor_rejects_timers_the_scheduler_cannot_represent(interval):
             return aq.Transition(None, {})
 
     with pytest.raises(ValueError, match="microsecond precision"):
-        aq.Actor("too-fast", Handler, {}, {}, {"sample": interval})
+        TooFast(name="too-fast")
 
 
 def test_rejected_transition_keeps_the_actor_running(tmp_path):
     observed = Queue()
 
-    class Writer:
+    class Writer(aq.Actor):
+        outputs = {"out": aq.Output()}
+        timers = {"sample": timedelta(milliseconds=250)}
+
         def initial_state(self):
             self.attempts = 0
             return 0
@@ -50,10 +55,7 @@ def test_rejected_transition_keeps_the_actor_running(tmp_path):
                 return aq.Transition(100, {"out": [(i, 100) for i in range(MAX_REQUEST_ROWS)]})
             return aq.Transition(self.state + 1, {"out": [(tick.scheduled_at, self.state + 1)]})
 
-    actor = aq.Actor(
-        name="oversized", handler=Writer, inputs={}, outputs={"out": "numeric"},
-        timers={"sample": timedelta(milliseconds=250)},
-    )
+    actor = Writer(name="oversized")
     with closing(Core(tmp_path / "actor.duckdb")) as core:
         workers = ActorSupervisor(core)
         workers.start(actor)
@@ -71,7 +73,11 @@ def test_timer_uses_a_pinned_snapshot_and_resumes_committed_state(tmp_path, monk
     release = Event()
     initializations = []
 
-    class Counter:
+    class Counter(aq.Actor):
+        inputs = ("input",)
+        outputs = {"seen": aq.Output(), "count": aq.Output()}
+        timers = {"sample": "250ms"}
+
         def initial_state(self):
             initializations.append(True)
             return 0
@@ -88,11 +94,7 @@ def test_timer_uses_a_pinned_snapshot_and_resumes_committed_state(tmp_path, monk
             })
 
     source = aq.Stream.from_source("test", "actor-input")
-    actor = aq.Actor(
-        name="counter", handler=Counter, inputs={"input": source},
-        outputs={"seen": "numeric", "count": "numeric"},
-        timers={"sample": pd.Timedelta("250ms")},
-    )
+    actor = Counter(name="counter", inputs={"input": source})
     count_stream = str(compute_stream_uri(actor.source_id, "count"))
     seen_stream = str(compute_stream_uri(actor.source_id, "seen"))
     checkpoint = "urn:acquirium:actor-state:counter"
@@ -157,6 +159,7 @@ def test_timer_uses_a_pinned_snapshot_and_resumes_committed_state(tmp_path, monk
             return wait_for(sequence, timeout=timeout)
 
         monkeypatch.setattr(core, "wait_for", delayed_publication)
+        actor = Counter(name="counter", inputs={"input": source})
         workers = ActorSupervisor(core)
         workers.start(actor)
         try:
@@ -173,7 +176,10 @@ def test_timer_queries_keep_the_initial_graph_bindings_metadata_and_readings(tmp
     started, release = Event(), Event()
     observed = Queue()
 
-    class ReadProbes:
+    class ReadProbes(aq.Actor):
+        inputs = ("tank_probes", "reference", "missing")
+        timers = {"sample": timedelta(milliseconds=250)}
+
         def initial_state(self):
             return None
 
@@ -229,15 +235,13 @@ def test_timer_queries_keep_the_initial_graph_bindings_metadata_and_readings(tmp
             alias="probe", include_connection_points=False,
         ).include("calibration_version", of="probe")
         assert query.metadata().height == 3  # Prime the declaration's client cache.
-        actor = aq.Actor(
-            name="probe-reader", handler=ReadProbes,
+        actor = ReadProbes(
+            name="probe-reader",
             inputs={
                 "tank_probes": query,
                 "reference": aq.Stream(stable),
                 "missing": client.query().measurement(uri="urn:probe:missing"),
             },
-            outputs={},
-            timers={"sample": timedelta(milliseconds=250)},
         )
         workers = ActorSupervisor(manager.core, manager.graph_store)
         workers.start(actor)
@@ -285,7 +289,11 @@ def test_actor_handles_relevant_graph_changes_before_using_new_bindings(tmp_path
 
     monkeypatch.setattr("acquirium.Server.actors.clock_ns", clock_ns)
 
-    class WatchProbes:
+    class WatchProbes(aq.Actor):
+        inputs = ("tank_probe", "other")
+        outputs = {"changed": aq.Output()}
+        timers = {"sample": timedelta(hours=1)}
+
         def initial_state(self):
             return 0
 
@@ -344,16 +352,15 @@ def test_actor_handles_relevant_graph_changes_before_using_new_bindings(tmp_path
         query = client.query().entity(uri="urn:tank:A", alias="tank").measurement(
             alias="probe", include_connection_points=False,
         ).include("calibration_version", of="probe")
-        actor = aq.Actor(
-            name="watch-probes", handler=WatchProbes,
+        actor = WatchProbes(
+            name="watch-probes",
             inputs={"tank_probe": query, "other": client.query().measurement(uri="urn:probe:missing")},
-            outputs={"changed": "numeric"}, timers={"sample": timedelta(hours=1)},
         )
         first = str(compute_stream_uri("probes", "first"))
         second = str(compute_stream_uri("probes", "second"))
         workers = ActorSupervisor(manager.core, manager.graph_store)
         workers.start(actor)
-        _, wake = workers.workers[actor.name]
+        wake = workers.workers[actor.name].wake
 
         def advance_clock(timestamp):
             """Wake the scheduler after moving the test clock to a timer deadline."""
