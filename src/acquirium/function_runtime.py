@@ -70,7 +70,7 @@ class _HelperModules(MetaPathFinder, Loader):
             sys.meta_path.remove(self)
 
 
-def load_calculation(namespace, source, path, entrypoint, window, ports, roles, canonical, sequential,
+def load_calculation(namespace, source, path, entrypoint, window, ports, roles, sequential,
                      manifest, helpers):
     """Load an immutable calculation payload after checking its recorded runtime.
 
@@ -88,9 +88,7 @@ def load_calculation(namespace, source, path, entrypoint, window, ports, roles, 
     namespace["__file__"] = path
     with loader.installed():
         exec(compile(source, path, "exec"), namespace)
-    calculate = functions.calculation(
-        namespace[entrypoint], window, ports, roles, canonical=canonical, sequential=sequential,
-    )
+    calculate = functions.calculation(namespace[entrypoint], window, ports, roles, sequential=sequential)
     if not helpers:
         return calculate
 

@@ -298,6 +298,13 @@ class App:
     def __repr__(self):
         return f"{type(self).__name__}(name={self.name!r})"
 
+    def _results(self, inputs, context, previous):
+        """The worker's call: ``calculate``, with ``previous`` when sequential
+        (see ``acquirium.functions``)."""
+        if previous is None:
+            return self.calculate(inputs, context)
+        return self.calculate(inputs, context, previous)
+
     def output(self, port: str) -> OutputRef:
         """This app's ``port``, read exactly by another app or a canonical."""
         if port not in type(self).outputs:
@@ -329,7 +336,7 @@ class App:
             else:
                 raise TypeError(f"{what} must be a query, a stream, or an app's output(port)")
         return Declaration(
-            name=self.name, kind="app", inputs=selections, outputs=dict(cls.outputs),
+            name=self.name, inputs=selections, outputs=dict(cls.outputs),
             function=capture(cls, sequential=len(parameters) == 4), window=cls.window,
             scope=scope, collections=tuple(cls.collection_inputs), freshness=cls.freshness,
             parameters=self.parameters, scope_parameters=self.scope_parameters, attach=attach,
@@ -384,8 +391,18 @@ class Canonical:
         """This stage's cleaned series, for a later stage or an app to read exactly."""
         return OutputRef(self, CANONICAL_PORT)
 
+    def _results(self, inputs, context, previous):
+        """The worker's call: clean the one input's readings and keep the
+        cleaned value at the window's output time."""
+        from acquirium.functions import value_at
+
+        (readings,) = inputs.values()
+        return {CANONICAL_PORT: value_at(self.calculate(readings, context), context["output_time"])}
+
     def to_dict(self) -> dict:
-        """Compile to the server's declaration form: one replacement port."""
+        """Compile to the server's declaration form: an app whose one port
+        replaces its one input, with one instance per measurement matched or
+        per upstream instance."""
         cls = type(self)
         parameters = positional_parameters(getattr(cls, "calculate", None), f"{cls.__name__}.calculate")
         if len(parameters) != 3:
@@ -403,7 +420,7 @@ class Canonical:
                 exclude_app=self.name, target_unit=self.unit, scope_measurement=True,
             )
         return Declaration(
-            name=self.name, kind="canonical", inputs={CANONICAL_INPUT: selection},
+            name=self.name, inputs={CANONICAL_INPUT: selection},
             outputs={CANONICAL_PORT: Replacement(of=CANONICAL_INPUT, unit=self.unit)},
             function=capture(cls), window=cls.window,
             parameters=self.parameters, scope_parameters=self.scope_parameters,

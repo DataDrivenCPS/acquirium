@@ -9,8 +9,9 @@ against the graph:
 
 1. The scope selection enumerates the app's instances, one per distinct
    scope URI, whether or not their inputs match anything yet. An app without
-   ``for_each`` has one instance, keyed by its name; a canonical has one per
-   measurement it matches.
+   ``for_each`` has one instance, keyed by its name, unless its port replaces
+   its input, as a canonical's does: then it has one per measurement that
+   input matches.
 2. Each input row binds a stream to the instance whose scope the row names.
    A row without a scope (a named stream, or any input of an unscoped app)
    binds to every instance.
@@ -169,7 +170,8 @@ class Output:
 
 @dataclass(frozen=True)
 class Replacement:
-    """A canonical's single port: it continues the measurement it replaces.
+    """A port that continues the measurement one of its app's inputs reads,
+    as an ``aq.Canonical``'s single port does.
 
     The quantity kind and value kind come from the replaced stream, and so
     does the unit unless ``unit`` names a compatible one.
@@ -184,7 +186,6 @@ class Replacement:
 # (s223:hasProperty), the scope's point (only acq:outputScope, which every
 # output carries), or nothing, for an app without for_each.
 ATTACHMENTS = ("entity", "point", "none")
-KINDS = ("app", "canonical")
 # The single input and port of every canonical.
 CANONICAL_INPUT = "measurement"
 CANONICAL_PORT = "canonical"
@@ -227,16 +228,16 @@ def _window_from_dict(window):
 
 @dataclass(frozen=True, kw_only=True)
 class Declaration:
-    """The compiler's form of an app or canonical, as the server stores and recompiles it.
+    """The compiler's form of an app, as the server stores and recompiles it.
 
     ``aq.App`` and ``aq.Canonical`` instances produce this form with
-    ``to_dict``; the server rebuilds it with ``from_dict`` and validates it
-    again. ``inputs`` maps each input label to its selection, and
+    ``to_dict``; a canonical is an app whose one port is a ``Replacement`` of
+    its one input. The server rebuilds it with ``from_dict`` and validates
+    it again. ``inputs`` maps each input label to its selection, and
     ``collections`` lists the labels that accept more than one stream.
     """
 
     name: str
-    kind: TypeLiteral["app", "canonical"]
     inputs: Mapping[str, Selection]
     outputs: Mapping[str, Output | Replacement]
     function: PythonFunction
@@ -255,8 +256,6 @@ class Declaration:
             raise ValueError(
                 "apps require a simple name (letters, digits, _, ., -) and declared outputs"
             )
-        if self.kind not in KINDS:
-            raise ValueError(f"declaration kind must be one of {KINDS}")
         if not isinstance(self.window, (Pointwise, FixedBucket, Rolling)):
             raise ValueError("window must be aq.Pointwise(), aq.FixedBucket(...) or aq.Rolling(...)")
         if self.freshness not in ("synchronous", "asynchronous"):
@@ -276,22 +275,21 @@ class Declaration:
             raise ValueError("collections must name distinct declared inputs")
         if any(not isinstance(key, str) or not key for key in self.outputs):
             raise ValueError("output port names must be nonempty")
-        if self.kind == "canonical":
-            if (set(self.inputs) != {CANONICAL_INPUT} or set(self.outputs) != {CANONICAL_PORT}
-                    or not isinstance(self.outputs[CANONICAL_PORT], Replacement)
-                    or self.outputs[CANONICAL_PORT].of != CANONICAL_INPUT):
-                raise ValueError("a canonical has one input, 'measurement', which its one port replaces")
-            if (function.get("sequential") or self.collections or self.scope is not None
-                    or self.attach != "none" or self.freshness != "synchronous"):
-                raise ValueError("a canonical is synchronous, not sequential, and has no for_each or collections")
-            spec = self.outputs[CANONICAL_PORT]
-            outputs = {CANONICAL_PORT: {"replaces": spec.of, "unit": spec.unit, "label": spec.label}}
-        else:
-            if any(not isinstance(spec, Output) for spec in self.outputs.values()):
-                raise ValueError("each app output is an aq.Output")
-            outputs = {port: spec.to_dict() for port, spec in self.outputs.items()}
-            if (self.scope is None) != (self.attach == "none"):
-                raise ValueError("an app attaches its outputs exactly when it has a for_each scope")
+        if any(not isinstance(spec, (Output, Replacement)) for spec in self.outputs.values()):
+            raise ValueError("each app output is an aq.Output or a Replacement")
+        replaced = [spec.of for spec in self.outputs.values() if isinstance(spec, Replacement)]
+        if replaced:
+            # A replacement continues one stream per instance, in step with it.
+            if (len(self.inputs) != 1 or len(self.outputs) != 1 or replaced != list(self.inputs)
+                    or self.collections):
+                raise ValueError("a replacement port replaces its app's one input, which is not a collection")
+            if function.get("sequential") or self.scope is not None or self.freshness != "synchronous":
+                raise ValueError("an app with a replacement port is synchronous, not sequential, and has no for_each")
+        outputs = {port: {"replaces": spec.of, "unit": spec.unit, "label": spec.label}
+                   if isinstance(spec, Replacement) else spec.to_dict()
+                   for port, spec in self.outputs.items()}
+        if (self.scope is None) != (self.attach == "none"):
+            raise ValueError("an app attaches its outputs exactly when it has a for_each scope")
         if self.scope is not None:
             _check_selection(self.scope, "for_each")
             if self.scope.scope is None:
@@ -308,7 +306,6 @@ class Declaration:
             raise ValueError("app windows must have microsecond precision")
         return dict(
             name=self.name,
-            kind=self.kind,
             scope=None if self.scope is None else _selection_dict(self.scope),
             inputs=[{"input": label, "collection": label in self.collections, **_selection_dict(selection)}
                     for label, selection in self.inputs.items()],
@@ -323,7 +320,7 @@ class Declaration:
 
     @classmethod
     def from_dict(cls, data):
-        required = {"name", "kind", "scope", "inputs", "outputs", "function", "window", "freshness",
+        required = {"name", "scope", "inputs", "outputs", "function", "window", "freshness",
                     "parameters", "scope_parameters", "attach"}
         if not isinstance(data, Mapping) or set(data) != required:
             raise ValueError(f"app fields must be {sorted(required)}")
@@ -338,7 +335,6 @@ class Declaration:
             inputs[label] = _selection_from_dict(item)
         declaration = cls(
             name=data["name"],
-            kind=data["kind"],
             inputs=inputs,
             outputs={key: _output_from_dict(item) for key, item in data["outputs"].items()},
             function=PythonFunction.from_dict(data["function"]),
@@ -363,13 +359,16 @@ def _output_from_dict(item):
 def _scoped(declarations, name):
     """Whether an app has one instance per scope URI.
 
-    An app is scoped by its ``for_each``. A canonical is scoped by the
-    measurements it matches, or, reading an upstream output, by that
-    upstream's scope.
+    An app with ``for_each`` is scoped by it. An app whose port replaces its
+    input, as a canonical's does, continues each stream it reads, so it
+    takes that input's scopes: one per measurement its query matches, or one
+    per upstream instance. Any other app has one instance.
     """
     declaration = declarations[name]
-    if declaration["kind"] == "app":
-        return declaration["scope"] is not None
+    if declaration["scope"] is not None:
+        return True
+    if not replacements.claimed_inputs(declaration):
+        return False
     (item,) = declaration["inputs"]
     return _scoped(declarations, item["upstream"]) if item.get("upstream") else True
 
@@ -746,11 +745,12 @@ class Apps:
                     (shared_rows if scope is None else scoped_rows.setdefault(scope, [])).append(
                         (row, conversion, found))
                     units[name, role, stream] = unit
-            if declaration["kind"] == "canonical":
-                # One instance per measurement matched, or per upstream instance.
-                keys = sorted(scoped_rows) if _scoped(declarations, name) else [name]
-            elif declaration["scope"] is not None:
+            if declaration["scope"] is not None:
                 keys = self._scopes(name, declaration, candidate_sources, graph)
+            elif _scoped(declarations, name):
+                # A replacement: one instance per measurement its input
+                # matches, or per upstream instance.
+                keys = sorted(scoped_rows)
             else:
                 keys = [name]
             for key in keys:
@@ -985,12 +985,13 @@ class Apps:
         function and needs neither.
         """
         function = declaration["function"]
-        # The worker checks each port's results against its value kind and
-        # builds each input's frame from its role.
-        ports = {port: spec.get("value_kind", "numeric") for port, spec in sorted(declaration["outputs"].items())}
+        # The worker checks each port's results against its value kind (None
+        # for a replacement, which keeps numbers and text) and builds each
+        # input's frame from its role.
+        ports = {port: None if "replaces" in spec else spec["value_kind"]
+                 for port, spec in sorted(declaration["outputs"].items())}
         roles = _roles(declaration)
         sequential = function.get("sequential", False)
-        canonical = declaration["kind"] == "canonical"
         window = declaration["window"]
         runtime = None
         if previous is not None:
@@ -1000,7 +1001,7 @@ class Apps:
             same_function = (PythonFunction.from_dict(old["function"]).identity()
                              == PythonFunction.from_dict(function).identity())
             if (same_function and _roles(old) == roles
-                    and all(old[field] == declaration[field] for field in ("kind", "outputs", "window"))):
+                    and all(old[field] == declaration[field] for field in ("outputs", "window"))):
                 if not redeploy:
                     return previous["definition"]["function"], [], [], old_runtime
                 runtime = runtime_manifest(function.get("dependencies", ()))
@@ -1014,7 +1015,7 @@ class Apps:
         code = (
             "from acquirium.function_runtime import load_calculation as __acquirium_load\n"
             f"__acquirium_calculate = __acquirium_load(globals(), {source!r}, {function['path']!r}, "
-            f"{function['entrypoint']!r}, {window!r}, {ports!r}, {roles!r}, {canonical!r}, "
+            f"{function['entrypoint']!r}, {window!r}, {ports!r}, {roles!r}, "
             f"{sequential!r}, {runtime!r}, {helpers!r})\n"
         ).encode()
         digest = sha256(code).hexdigest()

@@ -236,7 +236,8 @@ def test_asynchronous_app_publishes_with_its_readers_without_delaying_writes(tmp
     module.write_text(
         "import time\n"
         "from pathlib import Path\n"
-        "class Fit:\n"
+        "import acquirium as aq\n"
+        "class Fit(aq.App):\n"
         "    def calculate(self, inputs, context):\n"
         "        value = inputs['input']['value'][0]\n"
         "        if value == 4:\n"
@@ -321,7 +322,8 @@ def test_python_reinstall_uses_the_declared_source_bytes(system, tmp_path):
     manager, _, _ = system
     ref = register(system, "content-hash")
     module = tmp_path / "calculation.py"
-    source = ("class Calculate:\n"
+    source = ("import acquirium as aq\n"
+              "class Calculate(aq.App):\n"
               "    def calculate(self, inputs, context):\n"
               "        return {'mean': inputs['input']['value'][0] * 2}\n")
     module.write_text(source)
@@ -394,7 +396,8 @@ def test_python_apps_isolate_captured_helpers_and_can_reinstall_stale_runtime(tm
         directory.mkdir()
         (directory / "calculation.py").write_text(
             "from calculation_gain import GAIN\n"
-            "class Measure:\n"
+            "import acquirium as aq\n"
+            "class Measure(aq.App):\n"
             "    def calculate(self, inputs, context):\n"
             "        import calculation_gain\n"
             "        assert GAIN == calculation_gain.GAIN\n"
@@ -474,7 +477,8 @@ def test_activation_failure_and_later_writes_can_be_retried_across_restart(tmp_p
     module = tmp_path / "calculation.py"
     module.write_text(
         "from pathlib import Path\n"
-        "class Calculate:\n"
+        "import acquirium as aq\n"
+        "class Calculate(aq.App):\n"
         "    def calculate(self, inputs, context):\n"
         f"        if Path({str(flag)!r}).exists():\n"
         "            raise RuntimeError('sensor offline')\n"
@@ -729,7 +733,8 @@ def test_parameters_are_constants_with_per_scope_overrides(system, tmp_path):
     manager.core.wait(manager.insert_timeseries_batch("parameters", {"temperature": [(5000, 12)]}, request_id="parameters").receipt)
     module = tmp_path / "scaled.py"
     module.write_text(
-        "class Scaled:\n"
+        "import acquirium as aq\n"
+        "class Scaled(aq.App):\n"
         "    def calculate(self, inputs, context):\n"
         "        assert set(context) == {'output_time', 'window_start', 'window_end', 'scope', 'parameters'}\n"
         "        return {'mean': inputs['input']['value'][0] * context['parameters']['scale']}\n"
@@ -771,10 +776,11 @@ def test_context_names_the_scope(system, tmp_path, scope, sequential):
     manager.core.wait(manager.insert_timeseries_batch(source, {"temperature": [(1000, 20), (2000, 22)]}, request_id=source).receipt)
     module = tmp_path / "identity.py"
     module.write_text(
-        "class Identify:\n"
+        "import acquirium as aq\n"
+        "class Identify(aq.App):\n"
         "    def calculate(self, inputs, context):\n"
         "        return {'identity': context['scope']}\n"
-        "class IdentifyAfter:\n"
+        "class IdentifyAfter(aq.App):\n"
         "    def calculate(self, inputs, context, previous):\n"
         "        return {'identity': context['scope']}\n"
     )
@@ -800,11 +806,12 @@ def test_a_chain_repairs_corrections_and_deletions(system, tmp_path):
     manager.core.wait(manager.insert_timeseries_batch(source, {"temperature": [(1000, 10), (2000, 20)]}, request_id="initial").receipt)
     module = tmp_path / "calculations.py"
     module.write_text(
-        "class Total:\n"
+        "import acquirium as aq\n"
+        "class Total(aq.App):\n"
         "    def calculate(self, inputs, context):\n"
         "        frame = inputs['input']\n"
         "        return {'total': frame['value'].sum() if frame.height else None}\n"
-        "class Double:\n"
+        "class Double(aq.App):\n"
         "    def calculate(self, inputs, context):\n"
         "        frame = inputs['total']\n"
         "        return {'double': frame['value'][0] * 2 if frame.height else None}\n"

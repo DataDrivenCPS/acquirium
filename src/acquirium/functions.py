@@ -1,10 +1,12 @@
 """The calling convention between the epoch worker and a calculation class.
 
-An ``aq.App`` subclass defines ``calculate(self, inputs, context)``, or
-``calculate(self, inputs, context, previous)`` for a sequential app, which
-runs its windows in time order. An ``aq.Canonical`` subclass defines
-``calculate(self, readings, context)``. The worker calls it once per window
-and instance with:
+The worker calls ``_results(inputs, context, previous)`` once per window and
+instance, and gets ``{port: value}`` back. ``aq.App`` implements it by
+calling ``calculate(self, inputs, context)``, or ``calculate(self, inputs,
+context, previous)`` for a sequential app, which runs its windows in time
+order. ``aq.Canonical`` calls ``calculate(self, readings, context)`` and
+keeps the row of the frame it returns at the output time (``value_at``).
+The arguments are:
 
 ``inputs``
     A dict with one Polars frame per declared input label. Each has ``time``
@@ -27,11 +29,10 @@ and instance with:
     The instance's earlier results: ``previous.output_time`` (None before
     the first window) and ``previous.value(port, default=None)``.
 
-An ``aq.App`` returns ``{port: value}`` with every declared port, each value
-a number, a string, or None, all at ``output_time``; None clears that
-window's result. An ``aq.Canonical`` returns a frame with ``time`` and
-``value`` or ``text``; only the rows at the window's output time are kept,
-and a window without one has no canonical reading.
+The results hold every declared port, each value a number, a string, or
+None, all at ``output_time``; None clears that window's result. A port that
+replaces an input takes a number or a string, since it continues that
+input's stream; any other port takes what its value kind says.
 
 This module is part of the worker's runtime identity (see
 ``function_runtime.runtime_manifest``): changing it requires reinstalling apps with ``acquirium reload``.
@@ -197,10 +198,11 @@ def _call_input(frame, context, window, roles):
 
 
 def _scalar(port, kind, value, output_time):
-    """One App port's result row at the window's output time."""
+    """One port's result row at the window's output time. ``kind`` is None
+    for a port that replaces an input, which keeps text and numbers alike."""
     if value is None:
         return pl.DataFrame(schema=SCHEMA)
-    if kind == "text":
+    if kind == "text" or (kind is None and isinstance(value, str)):
         if not isinstance(value, str):
             raise TypeError(f"text output {port!r} must be a string or None, not {type(value).__name__}")
         row = {"time": [output_time], "value": [None], "text": [value]}
@@ -212,7 +214,7 @@ def _scalar(port, kind, value, output_time):
 
 
 def _app_outputs(outputs, ports, output_time):
-    """Validate an App's ``{port: value}`` result; every declared port is required."""
+    """Validate a ``{port: value}`` result; every declared port is required."""
     if not isinstance(outputs, dict):
         raise TypeError(f"an app function returns a dict of its outputs, not {type(outputs).__name__}")
     missing, unexpected = ports.keys() - outputs.keys(), outputs.keys() - ports.keys()
@@ -225,8 +227,12 @@ def _app_outputs(outputs, ports, output_time):
     return {port: _scalar(port, ports[port], outputs[port], output_time) for port in ports}
 
 
-def _canonical_output(output, port, output_time):
-    """Validate a Canonical's frame and keep its row at the output time."""
+def value_at(output, output_time):
+    """The value of a canonical's frame at the output time, or None.
+
+    The frame has ``time`` and ``value`` or ``text``. A row with text keeps
+    it, as a numeric stream keeps a fault code.
+    """
     if not isinstance(output, pl.DataFrame):
         raise TypeError(f"a canonical function returns a Polars DataFrame, not {type(output).__name__}")
     if "time" not in output.columns or not {"value", "text"} & set(output.columns):
@@ -238,38 +244,34 @@ def _canonical_output(output, port, output_time):
     us = output["time"].dt.epoch("us")
     if ((us < -((2**63) // 1000)) | (us > (2**63 - 1) // 1000)).any():
         raise ValueError("output timestamp is outside the engine's supported range")
-    output = output.with_columns(pl.col("time").cast(_TIME)).filter(pl.col("time") == output_time)
-    columns = [pl.col(name).cast(dtype) if name in output.columns else pl.lit(None, dtype).alias(name)
-               for name, dtype in SCHEMA.items()]
-    return {port: output.select(columns)}
+    rows = output.with_columns(pl.col("time").cast(_TIME)).filter(pl.col("time") == output_time)
+    if rows.height > 1:
+        raise ValueError("a canonical function returns at most one row per time")
+    if rows.is_empty():
+        return None
+    row = rows.row(0, named=True)
+    if row.get("text") is not None:
+        return row["text"]
+    return row.get("value")
 
 
-def calculation(cls, window, ports, roles, *, canonical=False, sequential=False):
+def calculation(cls, window, ports, roles, *, sequential=False):
     """Adapt a calculation class to the worker's per-window call.
 
-    ``ports`` maps each output port to its value kind and ``roles`` each
-    input label to ``{"collection": bool, "aliases": [...]}``. Each call
-    builds the class without running ``__init__``, the way the declaration
-    describes it: ``self`` carries the class's attributes and methods only,
-    so no state leaks from one window to the next. A canonical has one port
-    and one input; its result is a frame, not a scalar.
+    ``ports`` maps each output port to its value kind, or None for a port
+    that replaces an input, and ``roles`` each input label to
+    ``{"collection": bool, "aliases": [...]}``. Each call builds the class
+    without running ``__init__``, the way the declaration describes it:
+    ``self`` carries the class's attributes and methods only, so no state
+    leaks from one window to the next.
     """
     def call(frame, context):
         inputs, public_context, previous = _call_input(frame, context, window, roles)
         instance = object.__new__(cls)
-        if canonical:
-            (readings,) = inputs.values()
-            arguments = (readings, public_context)
-        else:
-            arguments = (inputs, public_context, previous) if sequential else (inputs, public_context)
-        outputs = instance.calculate(*arguments)
-        output_time = public_context["output_time"]
-        if canonical:
-            (port,) = ports
-            return _canonical_output(outputs, port, output_time)
-        return _app_outputs(outputs, ports, output_time)
+        outputs = instance._results(inputs, public_context, previous if sequential else None)
+        return _app_outputs(outputs, ports, public_context["output_time"])
 
     return call
 
 
-__all__ = ["Previous", "SCHEMA"]
+__all__ = ["Previous", "SCHEMA", "value_at"]

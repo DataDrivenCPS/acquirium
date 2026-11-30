@@ -6,6 +6,7 @@ import polars as pl
 import pytest
 
 from acquirium import functions as f
+from acquirium.declarations import App, Canonical
 
 TIME = pl.Datetime("us", "UTC")
 AT = datetime(2026, 1, 1, 10, 0, 40, 123456, tzinfo=timezone.utc)
@@ -39,14 +40,20 @@ def native_context(anchor=NS, inputs=None, parameters=None):
 ROLES = {"raw": {"collection": False, "aliases": []}}
 
 
-def calculation_class(calculate):
-    """A calculation class whose ``calculate`` calls ``calculate`` without ``self``."""
-    return type("Calculation", (), {"calculate": lambda self, *arguments: calculate(*arguments)})
+def calculation_class(calculate, base=App):
+    """An ``aq.App`` (or ``base``) subclass whose ``calculate`` calls
+    ``calculate`` without ``self``."""
+    return type("Calculation", (base,), {"calculate": lambda self, *arguments: calculate(*arguments)})
 
 
-def run(calculate, ports=None, *, frame=None, context=None, window=POINTWISE, roles=ROLES, **options):
-    adapter = f.calculation(calculation_class(calculate), window, ports or {"out": "numeric"}, roles, **options)
+def run(calculate, ports=None, *, frame=None, context=None, window=POINTWISE, roles=ROLES, base=App, **options):
+    adapter = f.calculation(calculation_class(calculate, base), window, ports or {"out": "numeric"}, roles,
+                            **options)
     return adapter(native_frame() if frame is None else frame, context or native_context())
+
+
+# A canonical's one port replaces its input, so it takes numbers and text.
+CANONICAL = {"canonical": None}
 
 
 def test_inputs_have_one_frame_per_label_and_collections_add_alias_columns():
@@ -86,7 +93,7 @@ def test_ordinary_inputs_have_no_alias_columns():
 
 
 def test_each_window_builds_the_class_without_running_init():
-    class Calculation:
+    class Calculation(App):
         def __init__(self):
             raise AssertionError("the worker never runs __init__")
 
@@ -147,16 +154,18 @@ def test_canonical_results_keep_the_row_at_the_output_time():
     def calculate(readings, context):
         return readings.select("time", pl.col("value").fill_null(0) * 2)
 
-    (port, output), = run(calculate, {"clean": "numeric"}, canonical=True).items()
-    assert port == "clean" and output.row(0) == (AT, 24.0, None)
-    empty = run(lambda readings, context: readings.select("time", "value").head(0), {"clean": "numeric"},
-                canonical=True)["clean"]
+    (port, output), = run(calculate, CANONICAL, base=Canonical).items()
+    assert port == "canonical" and output.row(0) == (AT, 24.0, None)
+    # A text row stays text, as a numeric stream keeps a fault code.
+    fault = run(lambda readings, context: readings.select("time", text=pl.lit("E7")), CANONICAL, base=Canonical)
+    assert fault["canonical"].row(0) == (AT, None, "E7")
+    empty = run(lambda readings, context: readings.select("time", "value").head(0), CANONICAL,
+                base=Canonical)["canonical"]
     assert empty.is_empty() and empty.schema == f.SCHEMA
     with pytest.raises(TypeError, match="Polars DataFrame"):
-        run(lambda readings, context: {"clean": 1.0}, {"clean": "numeric"}, canonical=True)
+        run(lambda readings, context: {"canonical": 1.0}, CANONICAL, base=Canonical)
     with pytest.raises(ValueError, match="unexpected canonical columns"):
-        run(lambda readings, context: readings.select("time", "value", "stream"), {"clean": "numeric"},
-            canonical=True)
+        run(lambda readings, context: readings.select("time", "value", "stream"), CANONICAL, base=Canonical)
 
 
 def test_canonical_inputs_are_converted_to_the_declared_unit():
@@ -169,8 +178,7 @@ def test_canonical_inputs_are_converted_to_the_declared_unit():
     # Celsius to Fahrenheit: (value + 273.15) * 1 / (5/9) - 459.67
     conversion = {"from_multiplier": "1", "from_offset": "273.15",
                   "to_multiplier": str(5 / 9), "to_offset": "459.67"}
-    run(calculate, {"clean": "numeric"}, canonical=True,
-        context=native_context(inputs=[binding(conversion=conversion)]))
+    run(calculate, CANONICAL, base=Canonical, context=native_context(inputs=[binding(conversion=conversion)]))
     assert seen["values"][0] == pytest.approx(53.6)
 
 
@@ -213,7 +221,7 @@ def test_canonical_output_dates_cannot_overflow_the_engine_timestamp_range():
     far = pl.DataFrame({"time": [datetime(3000, 1, 1, tzinfo=timezone.utc)], "value": [1.0]},
                        schema={"time": pl.Datetime("us", "UTC"), "value": pl.Float64})
     with pytest.raises(ValueError, match="supported range"):
-        f._canonical_output(far, "clean", AT)
+        f.value_at(far, AT)
 
 
 def test_app_declaration_rejects_sub_microsecond_windows():
@@ -225,7 +233,7 @@ def test_app_declaration_rejects_sub_microsecond_windows():
     from acquirium.apps import Declaration, Output, Selection
 
     window = FixedBucket(pd.Timedelta(1001, "ns"))
-    app = Declaration(name="precision", kind="app", inputs={"in": Selection("SELECT ?stream WHERE {}")},
+    app = Declaration(name="precision", inputs={"in": Selection("SELECT ?stream WHERE {}")},
                       outputs={"mean": Output()}, function=PythonFunction("calculation.py", "0" * 64, "Mean"),
                       window=window)
     with pytest.raises(ValueError, match="microsecond precision"):

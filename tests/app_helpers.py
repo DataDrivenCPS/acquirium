@@ -50,7 +50,7 @@ def declaration(name, inputs, outputs, function, window=None, *, scope=None, **o
     if isinstance(scope, str):
         scope = fixed_scope(scope)
     options.setdefault("attach", "none" if scope is None else "entity")
-    return Declaration(name=name, kind="app", inputs=inputs, outputs=outputs, function=function,
+    return Declaration(name=name, inputs=inputs, outputs=outputs, function=function,
                        window=window or Pointwise(), scope=scope, **options)
 
 

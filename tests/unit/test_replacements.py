@@ -45,7 +45,7 @@ def selection(ref, *, scope=TANK, unit=None, **kwargs):
 def canonical(name, ref, function, *, unit=None, window=None, **kwargs):
     """A canonical whose one instance, for the test tank, replaces the stream ``ref``."""
     return Declaration(
-        name=name, kind="canonical", inputs={CANONICAL_INPUT: selection(ref)},
+        name=name, inputs={CANONICAL_INPUT: selection(ref)},
         outputs={CANONICAL_PORT: Replacement(of=CANONICAL_INPUT, unit=unit)},
         function=function, window=window or Pointwise(), **kwargs,
     )
@@ -58,17 +58,15 @@ def test_declaration_roundtrip():
     app = canonical("clean", "urn:raw", FUNCTION)
     assert app.to_dict()["outputs"] == {"canonical": {"replaces": "measurement", "unit": None, "label": None}}
     assert Declaration.from_dict(app.to_dict()).to_dict() == app.to_dict()
-    ordinary = replace(app, kind="app", outputs={"out": Output()})
+    ordinary = replace(app, outputs={"out": Output()})
     assert "replaces" not in ordinary.to_dict()["outputs"]["out"]
-    # A canonical has one input, which its one port replaces, and is not sequential.
-    with pytest.raises(ValueError, match="one input, 'measurement'"):
+    # A replacement port replaces its app's one input, and the app is not sequential.
+    with pytest.raises(ValueError, match="replaces its app's one input"):
         replace(app, inputs={"missing": selection("urn:raw")}).to_dict()
-    with pytest.raises(ValueError, match="one input, 'measurement'"):
+    with pytest.raises(ValueError, match="replaces its app's one input"):
         replace(app, outputs={"canonical": Replacement(of=CANONICAL_INPUT), "count": Output()}).to_dict()
     with pytest.raises(ValueError, match="not sequential"):
         replace(app, function=replace(FUNCTION, sequential=True)).to_dict()
-    with pytest.raises(ValueError, match="each app output is an aq.Output"):
-        replace(app, kind="app").to_dict()
 
 
 @pytest.mark.parametrize("inputs", [
@@ -135,32 +133,33 @@ def runtime(tmp_path_factory):
     root = tmp_path_factory.mktemp("replacements")
     module = root / "functions.py"
     module.write_text('''import polars as pl
+import acquirium as aq
 
-class Double:
+class Double(aq.Canonical):
     def calculate(self, readings, context):
         if context["parameters"].get("fail"):
             raise ValueError("broken replacement")
         return readings.select("time", pl.col("value") * 2).drop_nulls("value")
 
-class Empty:
+class Empty(aq.Canonical):
     def calculate(self, readings, context):
         return readings.select("time", "value").head(0)
 
-class Passthrough:
+class Passthrough(aq.Canonical):
     def calculate(self, readings, context):
         return readings.select("time", "value", "text")
 
-class Text:
+class Text(aq.App):
     def calculate(self, inputs, context):
         frame = inputs["raw"]
         return {"out": frame["text"][0] if frame.height else None}
 
-class Reading:
+class Reading(aq.App):
     def calculate(self, inputs, context):
         frame = inputs["temperature"]
         return {"temperature": frame["value"][0] if frame.height else None}
 
-class Celsius:
+class Celsius(aq.Canonical):
     def calculate(self, readings, context):
         return readings.select("time", (pl.col("value") - 32) * 5 / 9)
 ''')

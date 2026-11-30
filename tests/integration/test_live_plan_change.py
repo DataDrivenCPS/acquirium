@@ -23,7 +23,8 @@ def test_live_ingest_through_plan_changes_stays_coherent_across_restart(tmp_path
     module.write_text(
         "import time\n"
         "from pathlib import Path\n"
-        "class Calculate:\n"
+        "import acquirium as aq\n"
+        "class Calculate(aq.App):\n"
         "    def calculate(self, inputs, context):\n"
         "        if context['scope'] == 'urn:test:new':\n"
         f"            Path({str(started)!r}).touch()\n"
