@@ -43,6 +43,7 @@ from acquirium.app_spec import duration
 from acquirium.core import Core, time_ns
 from acquirium.internals.models import compute_stream_uri
 from acquirium.internals.timestamps import datetime_from_ns
+from acquirium.replacements import input_view
 from acquirium.Storage.graph_store import OxigraphGraphStore, sparql_results_to_rows
 from acquirium.Storage.values import typed_value_series
 
@@ -350,7 +351,8 @@ class ActorSupervisor:
                 matches, *_ = _parse_sparql_bindings(query, include_dependencies=True)
                 streams = tuple(sorted({stream for _, _, stream in matches}))
                 key = _match_key(query.execute()) if track_changes else None
-                inputs[name] = _BoundInput(streams, query.metadata(include_internals=True), key)
+                inputs[name] = _BoundInput(streams, query.metadata(include_internals=True), key,
+                                           view=input_view(declaration.selected_view))
         return InputSnapshot(snapshot, inputs, revision)
 
     def _run_messages(self, actor: Actor, graph_handler, wake: Event, halt: Event):

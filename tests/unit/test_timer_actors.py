@@ -409,3 +409,24 @@ def test_actor_handles_relevant_graph_changes_before_using_new_bindings(tmp_path
         output = str(compute_stream_uri(actor.source_id, "changed"))
         # Only the three relevant changes published an output.
         assert readings(manager.core.engine.snapshot(), output) == [1, 2, 3]
+
+
+def test_a_query_input_reads_the_stage_its_view_selects():
+    from unittest.mock import Mock
+
+    import pyarrow as pa
+
+    from acquirium.actors import InputSnapshot, _BoundInput
+
+    # urn:raw is replaced by urn:clean; each stream holds one reading named after it.
+    plan = {"instances": [{"outputs": {"canonical": "urn:clean"},
+                           "annotations": {"replaces": {"canonical": "urn:raw"}}}]}
+    snapshot = Mock(epoch=1)
+    snapshot.plan.return_value = plan
+    snapshot.read.side_effect = lambda streams, **_: pa.table({
+        "time": pa.array([0], pa.timestamp("ns", "UTC")), "number": [None], "text": streams,
+    })
+    for view, stage in (("canonical", "urn:clean"), ("raw", "urn:raw")):
+        inputs = {"probe": _BoundInput(("urn:raw",), pl.DataFrame(), view=view)}
+        frame = InputSnapshot(snapshot, inputs).read("probe")
+        assert frame.select("stream_uri", "text").row(0) == ("urn:raw", stage)

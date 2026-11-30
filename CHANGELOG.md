@@ -159,6 +159,8 @@ change in any release.
   recorded an inferred kind. Declare `value_kind="text"` for text streams.
   `acquirium migrate` registers a legacy stream that held text with
   `value_kind="text"`.
+- An actor's query input selected with `.view("raw")` reads the original
+  readings. Before, actors read the canonical stage whatever the view.
 - Installing the configuration, at startup or with `acquirium reload`,
   resolves the text in its queries and registers actor outputs in process,
   instead of through a client of the server's own HTTP API.

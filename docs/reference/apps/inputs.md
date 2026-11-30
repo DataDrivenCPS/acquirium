@@ -18,10 +18,12 @@ An input can also be bound to:
 - another app's output, `upstream.output("port")`. See
   [Reading another app's output](#reading-another-apps-output).
 
-A query whose measurement names a stream (`stream=`), a point (`uri=`) or an
-app (`app=`) reads exactly that stage. Any other query reads the measurement's
-[canonical](outputs.md#canonical-measurements) stage. An app never reads its
-own outputs, even when its query would match them.
+An input query reads each measurement's
+[canonical](outputs.md#canonical-measurements) stage, even when it names a
+stream (`stream=`), a point (`uri=`) or an app (`app=`), and its original
+readings with `.view("raw")`. Only `upstream.output("port")` reads exactly
+the stage that app writes. An app never reads its own outputs, even when its
+query would match them.
 
 ## Scopes
 

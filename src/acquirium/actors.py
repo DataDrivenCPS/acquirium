@@ -31,6 +31,9 @@ class _BoundInput:
     streams: tuple[str, ...]
     metadata: pl.DataFrame | None = None
     match_key: tuple | None = None
+    # The stage each stream reads: "canonical", or "raw" for a query with
+    # .view("raw"); see replacements.input_view.
+    view: str = "canonical"
 
 
 @dataclass(frozen=True)
@@ -49,7 +52,7 @@ class InputSnapshot:
              end: Timestamp | None = None) -> pl.DataFrame:
         """Read a named input over [start, end), with stream URIs for query inputs."""
         binding = self._inputs[name]
-        frame = self._read_streams(binding.streams, time_ns(start), time_ns(end))
+        frame = self._read_streams(binding, time_ns(start), time_ns(end))
         return frame.drop("stream_uri") if binding.metadata is None else frame
 
     def metadata(self, name: str) -> pl.DataFrame:
@@ -71,15 +74,16 @@ class InputSnapshot:
     def _plan(self):
         return self._snapshot.plan()
 
-    def _read_streams(self, streams: tuple[str, ...], start: int | None,
+    def _read_streams(self, binding: _BoundInput, start: int | None,
                       end: int | None) -> pl.DataFrame:
-        # Each measurement reads its canonical stage at this snapshot, under
-        # the stream URI the input bound. One read per stream keeps the rows
-        # in binding order. A stream with no readings yet, such as a new
-        # graph binding, reads as empty.
+        # Each measurement reads the stage its input selects at this
+        # snapshot, under the stream URI the input bound. One read per
+        # stream keeps the rows in binding order. A stream with no readings
+        # yet, such as a new graph binding, reads as empty.
         from acquirium.replacements import resolve
 
-        stages = resolve(self._plan, streams)
+        streams = binding.streams
+        stages = resolve(self._plan, streams, view=binding.view)
         frames = [
             pl.from_arrow(
                 pa.RecordBatchReader.from_stream(self._snapshot.read([stages[stream]], start=start, end=end)).read_all()
@@ -101,7 +105,7 @@ class SnapshotQuery:
         """Collect rows over [start, end), labeled by input name and stream URI."""
         start_ns, end_ns = time_ns(start), time_ns(end)
         frames = [
-            self._snapshot._read_streams(self._snapshot._inputs[name].streams, start_ns, end_ns)
+            self._snapshot._read_streams(self._snapshot._inputs[name], start_ns, end_ns)
             .select(pl.lit(name).alias("input"), *_STREAM_SCHEMA)
             for name in self._names
         ]

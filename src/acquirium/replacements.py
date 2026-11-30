@@ -26,28 +26,36 @@ def _instances(plan):
     return (plan or {}).get("instances", ())
 
 
-def input_views(declarations):
-    """The view each app input binds through, keyed by ``(app, input name)``.
+def input_view(view, *, exact=False):
+    """The stage an app or actor input binds: one rule for both.
 
-    An unset view follows the chain to its final stage, except for a
-    selection of an upstream app's output, which names one stage. An input an output
-    replaces always binds the stream it selects: that is how stages are
-    ordered, and following the chain would lead back to the app itself.
+    ``exact`` inputs bind the stage they name (``"stored"``): an upstream
+    app's ``output(port)``, and the input a replacement continues. Anything
+    else reads ``view``, the stage its query selected: ``"raw"`` for the
+    original readings, or by default ``"canonical"``, the chain's final
+    stage.
+    """
+    return "stored" if exact else view or "canonical"
+
+
+def input_views(declarations):
+    """The view each app input binds through, keyed by ``(app, input name)``;
+    see ``input_view``.
+
+    An input an output replaces always binds the stream it selects: that is
+    how stages are ordered, and following the chain would lead back to the
+    app itself.
     """
     views = {}
     for name, declaration in declarations.items():
         claimed = set(declaration.claimed().values())
         for role, selection in declaration.inputs.items():
-            view = selection.view
-            if role in claimed:
-                if view is not None:
-                    raise ValueError(
-                        f"app {name!r} replacement input {role!r} binds the stream it selects; "
-                        f"it cannot use view {view!r}"
-                    )
-                view = "stored"
-            elif view is None:
-                view = "stored" if selection.upstream else "canonical"
+            if role in claimed and selection.view is not None:
+                raise ValueError(
+                    f"app {name!r} replacement input {role!r} binds the stream it selects; "
+                    f"it cannot use view {selection.view!r}"
+                )
+            view = input_view(selection.view, exact=role in claimed or selection.upstream is not None)
             if views.setdefault((name, role), view) != view:
                 raise ValueError(f"app {name!r} input {role!r} is read through different views")
     return views
