@@ -76,9 +76,9 @@ def load_calculation(namespace, source, path, entrypoint, window, ports, roles, 
 
     The class's file runs under the wrapper module's name, never
     ``__main__``, so its ``if __name__ == "__main__":`` block does not run on
-    the worker. Module-level code does run, so a file that also builds its
-    deployment does that inside a factory function, where the worker never
-    calls it.
+    the worker. Module-level code does run, so it must not need the server:
+    instances declared there with ``aq.Query()`` leave their text unresolved
+    until the server installs them.
     """
     actual = runtime_manifest(manifest["distributions"])
     if actual != manifest:

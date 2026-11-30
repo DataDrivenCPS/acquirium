@@ -13,7 +13,7 @@ from rdflib import URIRef
 
 from acquirium.Client.explore.core import Query
 from acquirium.Client.explore.expr import AttrProxy
-from acquirium.declarations import App, Canonical, bind_queries, install_order
+from acquirium.declarations import App, Canonical, bind_queries
 from acquirium.internals._names import accepts_old_names, new_names
 from acquirium.Client.client import AcquiriumClient, CAPACITY_RETRY_S, DEFAULT_HEALTH_REQUEST_TIMEOUT
 from acquirium.Client.streams import Stream
@@ -418,10 +418,13 @@ class Acquirium:
         and the windows its installation would recompute. Reports come in
         the order the declarations were given.
         """
-        ordered = install_order(declarations)
+        for declaration in declarations:
+            if not isinstance(declaration, (App, Canonical)):
+                raise TypeError(f"expected aq.App and aq.Canonical instances, not {type(declaration).__name__}")
         # Resolve text in queries declared with aq.Query(), as the server will.
+        # The server orders them by what each reads.
         result = self.client.preview_apps([bind_queries(declaration, self.client).to_dict()
-                                           for declaration in ordered])
+                                           for declaration in declarations])
         by_name = {report["name"]: report for report in result["apps"]}
         return [by_name[declaration.name] for declaration in declarations]
 

@@ -35,8 +35,9 @@ import types
 from acquirium.app_spec import PythonFunction
 
 
-def class_file(cls) -> Path:
-    """The ``.py`` file that defines ``cls`` at its top level.
+def class_file(cls) -> tuple[Path, bytes, ast.Module]:
+    """The ``.py`` file that defines ``cls`` at its top level, with its bytes
+    and parse tree, so the caller need not read it again.
 
     Raises ``ValueError`` for a class nested in a function or another class,
     or one defined in a REPL or notebook.
@@ -60,10 +61,11 @@ def class_file(cls) -> Path:
             f"class {name!r} must be defined in a .py file; "
             "classes from a REPL or notebook cannot be installed"
         )
-    tree = ast.parse(path.read_bytes(), str(path))
+    source = path.read_bytes()
+    tree = ast.parse(source, str(path))
     if not any(isinstance(node, ast.ClassDef) and node.name == name for node in tree.body):
         raise ValueError(f"{path} does not define class {name!r} at its top level")
-    return path
+    return path, source, tree
 
 
 def positional_parameters(function, what) -> list[str]:
@@ -84,9 +86,8 @@ def capture(cls, *, sequential: bool = False) -> PythonFunction:
     ``ValueError`` when the class has no file of its own or an import cannot
     be resolved.
     """
-    path = class_file(cls)
-    source = path.read_bytes()
-    helpers, dependencies = _imports(path, ast.parse(source, str(path)))
+    path, source, tree = class_file(cls)
+    helpers, dependencies = _imports(path, tree)
     return PythonFunction(
         str(path), sha256(source).hexdigest(), cls.__name__, sequential,
         tuple(sorted(helpers)), tuple(sorted(dependencies)),

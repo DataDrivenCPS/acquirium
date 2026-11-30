@@ -27,7 +27,7 @@ from requests.exceptions import ChunkedEncodingError
 from urllib3.exceptions import HTTPError as TransportError
 
 from acquirium.Client.client import AcquiriumClient
-from acquirium.Storage.graph_registry import DERIVED_SOURCE_PREFIX
+from acquirium.Storage.graph_registry import DERIVED_SOURCE_PREFIX, EXPERIMENT_SOURCE_PREFIX
 from acquirium.internals.models import MAX_REQUEST_ROWS, compute_stream_uri
 
 
@@ -213,7 +213,7 @@ def _catalog(
         if only is not None and uri not in only:
             continue
         source, name = registration["source_id"], registration["stream_name"]
-        if legacy and source.startswith((DERIVED_SOURCE_PREFIX, "experiment/")):
+        if legacy and source.startswith((DERIVED_SOURCE_PREFIX, EXPERIMENT_SOURCE_PREFIX)):
             continue
         if uri != str(compute_stream_uri(source, name)):
             raise ValueError(f"Stream {source}/{name} has a noncanonical URI: {uri}")

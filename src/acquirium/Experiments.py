@@ -31,6 +31,7 @@ import polars as pl
 from escapement import Capacity, Refused
 from acquirium.internals.atomic_file import is_sha256
 from acquirium.internals.models import compute_stream_uri
+from acquirium.Storage.graph_registry import EXPERIMENT_SOURCE_PREFIX
 from acquirium.Storage.migrations import EXPERIMENT_MIGRATIONS, migrate
 from acquirium.Storage.metadata_outbox import enqueue, execute
 from acquirium.ExperimentSamples import sample_frame
@@ -373,7 +374,7 @@ class ExperimentStore:
     def _acknowledge_recording(self, run_id, recording_id, sequence):
         """Release engine deduplication after the receipt is durable; retry after faults."""
         try:
-            self.store.samples.acknowledge_group(f"experiment/{run_id}", recording_id, sequence)
+            self.store.samples.acknowledge_group(f"{EXPERIMENT_SOURCE_PREFIX}{run_id}", recording_id, sequence)
             with self.store._lock, self.store._write_conn() as conn:
                 self._execute(conn, "UPDATE experiment_recordings SET acknowledged=TRUE "
                               "WHERE run_id=? AND recording_id=?", [run_id, recording_id])
@@ -407,7 +408,7 @@ class ExperimentStore:
             template_id, declarations = self._recording_variables(conn, run_id, (e["variable_id"] for e in entries))
         series = [identifier for identifier, (_, kind) in declarations.items() if kind == "timeseries"]
         definitions = self._metadata(EXPERIMENT.Variable, series) if series else {}
-        source = f"experiment/{run_id}"
+        source = f"{EXPERIMENT_SOURCE_PREFIX}{run_id}"
         stream_ids = set()
         forms = {"value": "value", "artifact": "artifact", "artifact_reference": "artifact_digest",
                  "samples": "samples", "reference": "stream_uri"}
@@ -519,7 +520,7 @@ class ExperimentStore:
         group_sequence = None
         if series:
             # A batch of references writes nothing and only notes the sequence.
-            source = f"experiment/{run_id}"
+            source = f"{EXPERIMENT_SOURCE_PREFIX}{run_id}"
             if batch.frame is not None:
                 try:
                     accepted = group_sequence = self.store.samples.write_group(source, recording_id, batch.frame)
@@ -947,7 +948,7 @@ class ExperimentStore:
         return ",".join("?" for _ in values)
 
     def _run_sources(self, run_ids):
-        return [f"experiment/{run_id}" for run_id in run_ids]
+        return [f"{EXPERIMENT_SOURCE_PREFIX}{run_id}" for run_id in run_ids]
 
     def _owned_refs(self, conn, run_ids) -> list[str]:
         """Streams a run's recording created, as opposed to streams it used."""

@@ -19,7 +19,7 @@ from acquirium.Storage.graph_store import OxigraphGraphStore
 from acquirium.core import Core, IngestResult
 from acquirium.apps import MODULE_DIRECTORY, Apps
 from acquirium.Storage.graph_store import select_values
-from acquirium.Storage.graph_registry import DERIVED_SOURCE_PREFIX, METADATA_SOURCE_ID
+from acquirium.Storage.graph_registry import DERIVED_SOURCE_PREFIX, EXPERIMENT_SOURCE_PREFIX, METADATA_SOURCE_ID
 from acquirium.Storage.ledger import is_postgres, open_ledger
 from acquirium.Storage.logbook import Logbook
 from acquirium.Storage.values import (
@@ -644,7 +644,7 @@ class Manager:
     def _editing_source(self, source_id: str):
         """Hold the experiment metadata edit while writing a source graph it
         owns; any other source needs nothing."""
-        owned = source_id in {METADATA_SOURCE_ID, "experiments"} or source_id.startswith("experiment/")
+        owned = source_id in {METADATA_SOURCE_ID, "experiments"} or source_id.startswith(EXPERIMENT_SOURCE_PREFIX)
         return self.experiments.metadata.edit() if owned else nullcontext()
 
     # App changes write derived stream metadata to the graph, which the next

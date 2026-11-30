@@ -95,11 +95,14 @@ def _raise_for_status(response: requests.Response) -> None:
         detail = str(parsed.get("detail", parsed))
     except ValueError:
         pass
-    raise HTTPError(
+    error = HTTPError(
         f"{response.status_code} error for {response.url}; response body: {detail}",
         response=response,
         request=response.request,
     )
+    # The server's message alone, for callers such as the CLI that print it.
+    error.detail = detail
+    raise error
 
 
 #: RDF serialisations Acquirium accepts, keyed by file suffix.
@@ -637,9 +640,7 @@ class AcquiriumClient:
     def node_uri(self, text: Any) -> str:
         """A node given as a full URI or a bound CURIE, as a full URI string."""
         s = str(text)
-        if s.startswith(("urn:", "http://", "https://")):
-            return s
-        return self.expand_uri(s)
+        return s if looks_like_uri(s) else self.expand_uri(s)
 
     def _expand_curie(self, text: str) -> Optional[str]:
         """Expand ``prefix:local`` when the server binds the prefix, else None."""
@@ -1102,7 +1103,7 @@ class AcquiriumClient:
                 raise ValueError("each stream registration requires a non-empty source_id")
             # a property_uri may be a CURIE, as metadata() prints them
             given = stream.get("property_uri")
-            if given is not None and not str(given).startswith(("urn:", "http://", "https://")):
+            if given is not None and not looks_like_uri(given):
                 expanded = self._expand_curie(str(given))
                 if expanded is not None:
                     stream["property_uri"] = expanded

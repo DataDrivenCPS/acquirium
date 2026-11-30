@@ -504,7 +504,7 @@ async def _start_config_drivers(supervisor: DriverSupervisor, cfg: dict) -> None
 
 
 def _self_client(cfg: dict):
-    """A client of this server, for the factories that build configured declarations."""
+    """A client of this server, which resolves the text in configured declarations' queries."""
     from acquirium.Client.acquirium import Acquirium
 
     host, port, use_ssl = _self_connect_cfg(cfg)

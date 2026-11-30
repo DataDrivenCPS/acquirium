@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import polars as pl
@@ -27,6 +27,7 @@ SCHEMA = pa.schema(
 # Text and coalesced reads return the value column as strings.
 TEXT_SCHEMA = SCHEMA.set(1, pa.field("value", pa.string()))
 END_OF_EPOCH = 2**64 - 1
+_UTC_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 @dataclass(frozen=True)
@@ -116,7 +117,7 @@ def time_ns(value: int | datetime | str | None) -> int | None:
     if isinstance(value, datetime):
         if value.tzinfo is None:
             value = value.replace(tzinfo=timezone.utc)
-        micros = pa.array([value], type=pa.timestamp("us", tz="UTC")).cast(pa.int64())[0].as_py()
+        micros = (value - _UTC_EPOCH) // timedelta(microseconds=1)
         # Timestamp subclasses such as pandas.Timestamp can carry sub-microsecond precision.
         value = micros * 1000 + getattr(value, "nanosecond", 0)
     if not -(2**63) <= value < 2**63:
@@ -215,10 +216,13 @@ class Core:
             frame = frame.with_columns(pl.lit("numeric").alias("value_kind"))
         # Splitting deletes from values must not change which mutation wins
         # when the request addresses the same key more than once.
-        frame = frame.select(
-            "stream_uri", "ts", "operation", "value", "value_kind"
-        ).with_row_index("_row")
+        frame = frame.select("stream_uri", "ts", "operation", "value", "value_kind")
         deleted = frame["operation"].eq("delete")
+        if not deleted.any():
+            # split_values keeps row order, so the usual all-upsert request
+            # needs no row index to restore it.
+            return self._write_readings(source, request_id, split_values(frame), replace, catalog_revision)
+        frame = frame.with_row_index("_row")
         rows = pl.concat([
             frame.filter(deleted).select(
                 "_row", "stream_uri", "ts", "operation",

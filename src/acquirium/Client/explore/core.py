@@ -40,6 +40,7 @@ from acquirium.Client.explore.typed import (
     result_datatypes,
 )
 from acquirium.Client.query_graph import DataNodeInfo, QueryEdge, QueryGraph, QueryNode
+from acquirium.internals.atomic_file import canonical_json
 from acquirium.internals.internals_namespaces import OUTPUT_SCOPE, S223
 from acquirium.internals._names import accepts_old_names, warn_deprecated
 
@@ -71,7 +72,7 @@ _UNRESOLVED = "urn:acquirium:unresolved:"
 
 def _placeholder(**request: Any) -> str:
     """A placeholder IRI holding ``request``; see ``Query._answer``."""
-    return _UNRESOLVED + quote(json.dumps(request, sort_keys=True, separators=(",", ":")), safe="")
+    return _UNRESOLVED + quote(canonical_json(request), safe="")
 
 
 def _map_strings(value: Any, swap: Callable[[str], str]) -> Any:
@@ -2317,7 +2318,7 @@ Query.property = _property
 def _local_name(value: Any) -> str:
     """The part of a URI after its last ``#`` or ``/``; other values as text."""
     text = str(value)
-    if "://" in text or text.startswith("urn:"):
+    if _is_uri(text):
         return text.rstrip("#/").replace("#", "/").rsplit("/", 1)[-1] or text
     return text
 

@@ -14,7 +14,7 @@ import pyarrow as pa
 
 from acquirium.Client.explore.core import Query
 from acquirium.Client.streams import Stream
-from acquirium.app_spec import duration_ns, is_simple_name
+from acquirium.app_spec import duration, duration_ns, is_simple_name
 from acquirium.core import time_ns
 
 State = TypeVar("State")
@@ -221,7 +221,7 @@ class Actor:
                 raise ValueError("an actor needs at least one positive timer interval")
             if ns % 1000:
                 raise ValueError("actor timer intervals must have microsecond precision")
-            intervals[timer] = timedelta(microseconds=ns // 1000)
+            intervals[timer] = duration(ns)
         if cls.state_codec is not None:
             from acquirium.ObjectCodecs import codec_path
             codec_path(cls.state_codec)

@@ -308,21 +308,28 @@ app_app = typer.Typer(help="Inspect the apps installed on an Acquirium server.",
 app.add_typer(app_app, name="app")
 
 
-def _read_apps(base: str, name: str | None = None) -> dict:
-    """Fetch deployment inspection data with bounded waits and CLI errors."""
-    import requests
-    from urllib.parse import quote
+def _server_client(config: Optional[Path], server_url: Optional[str], server_port: Optional[int]):
+    """A client of the server the CLI options or the configuration name."""
+    from acquirium.Client.client import AcquiriumClient
 
-    path = "/apps" if name is None else f"/apps/{quote(name, safe='')}"
+    host, port, use_ssl = _config_server_address(load_config(config).data)
+    return AcquiriumClient(server_url or host, server_port or port, use_ssl)
+
+
+def _read_apps(client, name: str | None = None) -> dict:
+    """Fetch deployment inspection data, exiting with a CLI error on failure."""
+    import requests
+
     try:
-        response = requests.get(f"{base}{path}", timeout=30)
-        if response.status_code == 404 and name is not None:
-            typer.echo(f"Unknown app {name!r} at {base}", err=True)
+        return client.list_apps() if name is None else client.inspect_app(name)
+    except requests.HTTPError as error:
+        if error.response.status_code == 404 and name is not None:
+            typer.echo(f"Unknown app {name!r} at {client.base_url}", err=True)
             raise typer.Exit(1)
-        response.raise_for_status()
-        return response.json()
+        typer.echo(f"Could not inspect apps at {client.base_url}: {error.detail}", err=True)
+        raise typer.Exit(1)
     except (requests.RequestException, ValueError) as error:
-        typer.echo(f"Could not inspect apps at {base}: {error}", err=True)
+        typer.echo(f"Could not inspect apps at {client.base_url}: {error}", err=True)
         raise typer.Exit(1)
 
 
@@ -334,7 +341,7 @@ def app_list(
     server_port: _ServerPortOpt = None,
 ) -> None:
     """List installed apps, including apps with waiting instances or planning errors."""
-    result = _read_apps(_server_base_url(load_config(config).data, server_url, server_port))
+    result = _read_apps(_server_client(config, server_url, server_port))
     if as_json:
         typer.echo(json.dumps(result, indent=2))
         return
@@ -359,7 +366,7 @@ def app_inspect(
     server_port: _ServerPortOpt = None,
 ) -> None:
     """Show each instance's bindings, the stage each input reads, settings, and progress."""
-    result = _read_apps(_server_base_url(load_config(config).data, server_url, server_port), name)
+    result = _read_apps(_server_client(config, server_url, server_port), name)
     if as_json:
         typer.echo(json.dumps(result, indent=2))
         return
@@ -381,20 +388,15 @@ def reload_command(
     """
     import requests
 
-    base = _server_base_url(load_config(config).data, server_url, server_port)
+    client = _server_client(config, server_url, server_port)
     try:
-        response = requests.post(f"{base}/reload", json={"dry_run": dry_run}, timeout=None)
+        result = client.reload(dry_run=dry_run)
+    except requests.HTTPError as error:
+        typer.echo(f"Reload failed; nothing changed:\n{error.detail}", err=True)
+        raise typer.Exit(1)
     except requests.RequestException as error:
-        typer.echo(f"Could not reach {base}: {error}", err=True)
+        typer.echo(f"Could not reach {client.base_url}: {error}", err=True)
         raise typer.Exit(1)
-    if response.status_code >= 400:
-        try:
-            detail = response.json().get("detail", response.text)
-        except ValueError:
-            detail = response.text
-        typer.echo(f"Reload failed; nothing changed:\n{detail}", err=True)
-        raise typer.Exit(1)
-    result = response.json()
     apps, actors = result["apps"], result.get("actors", {})
     lines = [f"{label}: app {name}" for label in ("added", "removed") for name in apps[label]]
     lines += [f"{label}: actor {name}" for label in ("added", "removed", "changed") for name in actors.get(label, [])]

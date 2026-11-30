@@ -12,7 +12,7 @@ for ``client.preview``. Compilation freezes each query as
 SPARQL and records which result columns hold the stream, the scope, the
 measurement point, the units, and each query alias. The server runs those
 queries again whenever the graph changes, so new equipment gains an
-instance without rerunning the configuration's factories.
+instance without a reload.
 
 Instances are installed by listing them in the configuration's ``[[apps]]``
 entries; ``client.preview`` checks one against the live graph without
@@ -304,19 +304,6 @@ class App:
             raise ValueError(f"{self.name} has no output {port!r}; its outputs are {sorted(type(self).outputs)}")
         return OutputRef(self, port)
 
-    def reads(self) -> set[str]:
-        """The apps this one's inputs and scope name, which install before it."""
-        names = set()
-        for value in [*self.bindings.values(), self.for_each]:
-            if isinstance(value, OutputRef):
-                names.add(value.app.name)
-            elif isinstance(value, _query_type()):
-                names |= _apps_named(value)
-        return names
-
-    def _scoped(self):
-        return self.for_each is not None
-
     def to_dict(self) -> dict:
         """Compile to the server's declaration form."""
         cls = type(self)
@@ -333,12 +320,7 @@ class App:
         for label, value in self.bindings.items():
             what = f"{self.name}: input {label!r}"
             if isinstance(value, OutputRef):
-                if value.app._scoped() and not self._scoped():
-                    raise ValueError(
-                        f"{what} reads {value.app.name}.output({value.port!r}), which has one instance "
-                        "per scope, but this app has no for_each; select those outputs with a query "
-                        "and bind it to a collection input"
-                    )
+                # The server checks the pairing of scopes, since only it sees every app.
                 selections[label] = value.selection(self.name, label)
             elif isinstance(value, _stream_type()):
                 selections[label] = Selection(stream_query(str(value)))
@@ -402,15 +384,6 @@ class Canonical:
         """This stage's cleaned series, for a later stage or an app to read exactly."""
         return OutputRef(self, CANONICAL_PORT)
 
-    def reads(self) -> set[str]:
-        """The apps this one reads: the stage before it, or those its query names."""
-        if isinstance(self.measurement, OutputRef):
-            return {self.measurement.app.name}
-        return _apps_named(self.measurement)
-
-    def _scoped(self):
-        return not isinstance(self.measurement, OutputRef) or self.measurement.app._scoped()
-
     def to_dict(self) -> dict:
         """Compile to the server's declaration form: one replacement port."""
         cls = type(self)
@@ -436,19 +409,3 @@ class Canonical:
             parameters=self.parameters, scope_parameters=self.scope_parameters,
         ).to_dict()
 
-
-def install_order(declarations):
-    """Order declarations so each comes after the apps it reads among them."""
-    from graphlib import CycleError, TopologicalSorter
-
-    by_name = {}
-    for declaration in declarations:
-        if not isinstance(declaration, (App, Canonical)):
-            raise TypeError(f"expected aq.App and aq.Canonical instances, not {type(declaration).__name__}")
-        if by_name.setdefault(declaration.name, declaration) is not declaration:
-            raise ValueError(f"two declarations are named {declaration.name!r}")
-    graph = {name: declaration.reads() & by_name.keys() for name, declaration in by_name.items()}
-    try:
-        return [by_name[name] for name in TopologicalSorter(graph).static_order()]
-    except CycleError as error:
-        raise ValueError(f"app dependency cycle: {' -> '.join(error.args[1])}") from error

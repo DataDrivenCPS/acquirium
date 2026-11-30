@@ -272,8 +272,9 @@ def test_scoped_outputs_cannot_feed_an_unscoped_app(system):
     measurements = turbidity(tanks(client))
     counts = module.Count(name="counts", for_each=measurements, inputs={"turbidity": measurements})
     total = module.Count(name="total", inputs={"turbidity": counts.output("count")})
+    # The server checks how scopes pair, since only it sees both apps.
     with pytest.raises(ValueError, match="no for_each.*collection input"):
-        total.to_dict()
+        install(manager, counts, total)
 
 
 def test_parameters_and_scope_parameters(system):

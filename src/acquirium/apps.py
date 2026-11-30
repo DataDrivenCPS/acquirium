@@ -71,11 +71,10 @@ from acquirium.internals.internals_namespaces import (
 )
 
 
-_json = canonical_json
 
 
 def _digest(value):
-    return sha256(_json(value).encode()).hexdigest()
+    return sha256(canonical_json(value).encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -196,7 +195,7 @@ def _json_parameters(values, what):
     if not isinstance(values, Mapping) or any(not isinstance(key, str) or not key for key in values):
         raise ValueError(f"{what} map names to values")
     try:
-        _json(dict(values))
+        canonical_json(dict(values))
     except (TypeError, ValueError) as error:
         raise ValueError(f"{what} values must be JSON") from error
     return dict(values)
@@ -401,7 +400,7 @@ def _output_metadata(rdf, name, scope, port, reference, spec, attach, resolved=N
         value_kind, on_scope = spec.value_kind, attach == "entity"
     ref, point = URIRef(reference), URIRef(f"{reference}__point")
     rdf.add((ref, ACQUIRIUM_SOURCE_ID, Literal(_source_id(name))))
-    rdf.add((ref, ACQUIRIUM_REF_NAME, Literal(_json([scope, port]))))
+    rdf.add((ref, ACQUIRIUM_REF_NAME, Literal(canonical_json([scope, port]))))
     rdf.add((ref, ACQUIRIUM_VALUE_KIND, Literal(value_kind)))
     rdf.add((point, RDF.type, VIRTUAL_POINT))
     rdf.add((point, RDF.type, S223.Property))
@@ -424,7 +423,7 @@ def _output_metadata(rdf, name, scope, port, reference, spec, attach, resolved=N
 
 def output_reference(app: str, scope: str, port: str) -> str:
     """The stream an app instance publishes ``port`` to."""
-    return str(compute_stream_uri(_source_id(app), _json([scope, port])))
+    return str(compute_stream_uri(_source_id(app), canonical_json([scope, port])))
 
 
 # An app's operators are "<app>:<scope digest>", one per installed instance.
@@ -739,7 +738,7 @@ class Apps:
                             )
                         context["conversion"] = conversion(unit)
                     row = {"template": name, "role": role, "stream": stream,
-                           "valid_from": None, "valid_to": None, "context": _json(context)}
+                           "valid_from": None, "valid_to": None, "context": canonical_json(context)}
                     found = {"selected": stream, "point": point, "aliases": aliases}
                     (shared_rows if scope is None else scoped_rows.setdefault(scope, [])).append(
                         (row, conversion, found))
@@ -791,7 +790,7 @@ class Apps:
                 return dict(binding, stream=target)
             context = json.loads(binding["context"])
             context["conversion"] = conversion(unit)
-            return dict(binding, stream=target, context=_json(context))
+            return dict(binding, stream=target, context=canonical_json(context))
 
         resolved = replacements.compile(
             plan, bindings, declarations, views, streams=streams, previous_plan=self.state["plan"],
@@ -1103,24 +1102,13 @@ class Apps:
         accepted before the restart. While those are pending, the plan they
         may publish is adopted, and the graph recompiled against it, by the
         next change or snapshot read, which waits for them.
-
-        A plan whose declarations predate the class-based form cannot be
-        adopted; the error says to start from a fresh data directory.
         """
         with self.lock:
             status = self.core.engine.status()
             snapshot = self.core.engine.snapshot()
             if self.catalog is not None:
                 self._catalog_revision = snapshot.catalog_revision
-            plan = snapshot.plan()
-            for template in plan["templates"]:
-                declaration = (template.get("annotations") or {}).get("app")
-                if isinstance(declaration, Mapping) and "kind" not in declaration:
-                    raise ValueError(
-                        f"app {template['id']!r} was installed by an earlier Acquirium whose app "
-                        "declarations cannot be upgraded; start from a new data directory"
-                    )
-            self._adopt(plan)
+            self._adopt(snapshot.plan())
             if status["pending"]:
                 self._pending = Receipt(status["accepted"]), None
             else:
@@ -1238,23 +1226,18 @@ class Apps:
             self._settle()
             declarations = self._definitions(apps)
             installed = set(self.state["apps"])
-            if dry_run:
-                plan, _, _, report = self._candidate(declarations, redeploy=set(declarations))
-                return {
-                    "dry_run": True,
-                    "added": sorted(declarations.keys() - installed),
-                    "removed": sorted(installed - declarations.keys()),
-                    "kept": sorted(declarations.keys() & installed),
-                    "apps": self._previews(plan, report, declarations),
-                }
-            self._install(declarations, redeploy=set(declarations), strict=True)
-            return {
-                "dry_run": False,
+            summary = {
+                "dry_run": dry_run,
                 "added": sorted(declarations.keys() - installed),
                 "removed": sorted(installed - declarations.keys()),
                 "kept": sorted(declarations.keys() & installed),
-                "apps": [self.inspect(name) for name in sorted(declarations)],
             }
+            if dry_run:
+                plan, _, _, report = self._candidate(declarations, redeploy=set(declarations))
+                return summary | {"apps": self._previews(plan, report, declarations)}
+            self._install(declarations, redeploy=set(declarations), strict=True)
+            # One snapshot for every app's report.
+            return summary | {"apps": self._inspect(sorted(declarations))}
 
     def preview(self, apps):
         """Report what installing ``apps`` beside the installed set would do, changing nothing.

@@ -28,6 +28,8 @@ SOURCE_GRAPH_PREFIX = "urn:acquirium:graph:data:source:"
 METADATA_SOURCE_ID = "metadata"
 # Each app owns the source "derived:<app>", which holds its output metadata.
 DERIVED_SOURCE_PREFIX = "derived:"
+# Each experiment run writes its samples as the source "experiment/<run id>".
+EXPERIMENT_SOURCE_PREFIX = "experiment/"
 
 
 def source_graph_uri(source_id: str, *, plant_graph_uri: str = PLANT_GRAPH_URI) -> URIRef:

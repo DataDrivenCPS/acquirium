@@ -34,6 +34,7 @@ from oxrdflib.store import from_ox
 from acquirium.internals.internals_namespaces import *
 
 from acquirium.internals._log import timed_debug
+from acquirium.internals.atomic_file import write_atomic
 from acquirium._ontologies import (
     BUNDLED_FILES,
     load_bundled_graph,
@@ -958,7 +959,8 @@ class OxigraphGraphStore:
         if declared == self._saved_prefixes:
             return
         try:
-            self._prefix_file().write_text(json.dumps(declared, indent=2, sort_keys=True))
+            # Atomic, so a crash never leaves a torn file that loads as no bindings.
+            write_atomic(self._prefix_file(), json.dumps(declared, indent=2, sort_keys=True).encode())
             self._saved_prefixes = declared
         except OSError:
             _logger.warning("could not save prefix bindings to %s", self._prefix_file(), exc_info=True)
