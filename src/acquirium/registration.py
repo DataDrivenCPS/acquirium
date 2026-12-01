@@ -396,11 +396,36 @@ class GraphReads:
         return self.sparql_update(update, source_id=METADATA_SOURCE_ID)
 
 
-class ManagerReads(GraphReads):
+class GraphStoreReads(GraphReads):
+    """``GraphReads`` directly over an ``OxigraphGraphStore``: the read
+    methods ``Query`` needs in process when no ``Manager`` is involved."""
+
+    def __init__(self, graph):
+        self._graph = graph
+
+    def graph_version(self) -> int:
+        return self._graph.graph_status()["published_version"]
+
+    def sparql_query(self, sparql: str, include_dependencies: bool = True, *, wait_for_fresh: bool = False) -> dict:
+        from acquirium.Storage.graph_store import sparql_results_to_rows
+
+        serialized = self._graph.sparql_query_json(
+            sparql, include_dependencies=include_dependencies, wait_for_fresh=wait_for_fresh,
+        )
+        if serialized is None:
+            raise ValueError("queries must return tabular SPARQL results")
+        return sparql_results_to_rows(serialized)
+
+    def namespace_manager(self):
+        return self._graph.namespace_manager()
+
+
+class ManagerReads(GraphStoreReads):
     """``GraphReads`` over a ``Manager``, in process: what a query needs to
     resolve its text and run, without the server's HTTP API."""
 
     def __init__(self, manager):
+        super().__init__(manager.graph_store)
         self._manager = manager
 
     def graph_version(self) -> int:
@@ -425,9 +450,6 @@ class ManagerReads(GraphReads):
 
     def metadata_documents(self, subjects: Iterable[str]) -> dict[str, dict]:
         return self._manager.experiments.metadata.documents(list(subjects))
-
-    def namespace_manager(self):
-        return self._manager.namespace_manager()
 
 
 class Registrar(ManagerReads):

@@ -24,6 +24,7 @@ import uuid
 
 from acquirium.Server import deployment
 from acquirium.Server.config import load_active_config
+from acquirium.Server.actors import DEFAULT_MAX_STATE_BYTES, ActorSupervisor
 from acquirium.Server.manager import Manager
 from acquirium.Storage.graph_store import sparql_results_to_rows as _sparql_results_to_rows
 from escapement import Capacity, Closed, Fault, NotFound, Refused, Timeout
@@ -469,9 +470,9 @@ async def _start_config_drivers(supervisor: DriverSupervisor, cfg: dict) -> None
             log.exception("Config driver %s failed to start", spec)
 
 
-def _reload_config(cfg: dict, *, dry_run: bool = False) -> dict:
-    """Install the configured transforms; see ``acquirium.Server.deployment``."""
-    return deployment.reload(app.state.manager, cfg, dry_run=dry_run)
+def _reload_config(cfg: dict, actors: ActorSupervisor, *, dry_run: bool = False) -> dict:
+    """Install the configured transforms and actors; see ``acquirium.Server.deployment``."""
+    return deployment.reload(app.state.manager, actors, cfg, dry_run=dry_run)
 
 
 class Health(BaseModel):
@@ -560,9 +561,16 @@ async def lifespan(app: FastAPI):
     _host, _port, _use_ssl = _self_connect_cfg(_cfg)
     supervisor = DriverSupervisor(server_url=_host, server_port=_port, use_ssl=_use_ssl)
     app.state.drivers = supervisor
+    # Encoded actor states live beside the engine's data; an actor's
+    # directory there also records that it has run (see reconcile).
+    actors = ActorSupervisor(
+        m.core, m.graph_store, directory=m.data_dir,
+        max_state_bytes=int(os.getenv("ACQUIRIUM_ACTOR_STATE_MAX_BYTES", DEFAULT_MAX_STATE_BYTES)),
+    )
+    app.state.actors = actors
 
     # Once the server answers /health, start configured drivers, then install
-    # the configured apps. Drivers load their plant models during
+    # the configured actors and apps. Drivers load their plant models during
     # setup, so application queries resolve against the intended graph. A
     # configuration that fails to install leaves the recovered apps running.
     app.state.startup = {"installed": False, "error": None}
@@ -575,9 +583,9 @@ async def lifespan(app: FastAPI):
                 return
             await _start_config_drivers(supervisor, _cfg)
             try:
-                await asyncio.to_thread(_reload_config, _cfg)
+                await asyncio.to_thread(_reload_config, _cfg, actors)
             except Exception as error:
-                log.exception("The configured transforms could not be installed; the recovered ones keep running")
+                log.exception("The configured transforms and actors could not be installed; the recovered ones keep running")
                 app.state.startup["error"] = str(error)
         finally:
             app.state.startup["installed"] = True
@@ -599,6 +607,7 @@ async def lifespan(app: FastAPI):
             await asyncio.to_thread(supervisor.stop_all)
         except Exception:
             log.exception("Error stopping drivers during shutdown")
+        await asyncio.to_thread(actors.close, m.drain_timeout)
         try:
             m.close()
         except Exception:
@@ -798,13 +807,13 @@ def preview_transforms(request: TransformPreview) -> dict[str, Any]:
 @app.post("/reload")
 @_engine_errors
 def reload_config(request: Reload) -> dict[str, Any]:
-    """Install the configuration's transforms as the file now lists them.
+    """Install the configuration's transforms and actors as the file now lists them.
 
     Nothing changes when any entry fails to load or the transforms cannot be
     installed; the error is the response.
     """
     cfg = load_active_config().data
-    return {"ok": True, **_reload_config(cfg, dry_run=request.dry_run)}
+    return {"ok": True, **_reload_config(cfg, app.state.actors, dry_run=request.dry_run)}
 
 
 @app.get("/engine/status")

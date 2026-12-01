@@ -356,7 +356,7 @@ def reload_command(
     """Install the [[transforms]] the server's configuration lists now.
 
     Entries no longer listed are removed. Nothing changes if any entry
-    fails; --dry-run lists the transforms added and removed, and every
+    fails; --dry-run lists the transforms and actors added and removed, and every
     instance and binding change.
     """
     import requests
@@ -370,8 +370,9 @@ def reload_command(
     except requests.RequestException as error:
         typer.echo(f"Could not reach {client.base_url}: {error}", err=True)
         raise typer.Exit(1)
-    transforms = result["transforms"]
+    transforms, actors = result["transforms"], result.get("actors", {})
     lines = [f"{label}: transform {name}" for label in ("added", "removed") for name in transforms[label]]
+    lines += [f"{label}: actor {name}" for label in ("added", "removed", "changed") for name in actors.get(label, [])]
     for item in transforms["transforms"]:
         lines += [f"{item['name']}: {change['message']}" for change in item.get("changes", [])]
         lines += [f"{item['name']}: {warning}" for warning in item.get("warnings", [])]
