@@ -27,7 +27,10 @@ reading changes every window whose span covers it, which can mean several
 results at later timestamps.
 
 Those revised results are inputs to any app downstream, and the same rule
-applies there.
+applies there. In the [turbidity tutorial](../tutorials/turbidity.md), two late
+readings change one minute of the clean stream, which changes every window of
+the sustained alarm whose fifteen minutes include it. Nothing else is
+recomputed.
 
 This is also why apps cannot choose arbitrary output timestamps or run on a
 clock. If an app could emit whenever it liked, there would be no way to know

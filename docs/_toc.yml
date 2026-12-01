@@ -12,6 +12,7 @@ chapters:
   - file: tutorials/inserting-plant-model.md
   - file: tutorials/a-full-example.md
   - file: tutorials/advanced/first-app.md
+  - file: tutorials/turbidity.md
   - file: tutorials/acquirium-at-a-glance.md
   - file: tutorials/advanced/_index.md
     sections:

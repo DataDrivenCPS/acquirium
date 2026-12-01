@@ -235,7 +235,11 @@ class RunningTotal(aq.Transform):
 ```
 
 To restart state each day, compare `previous.output_time.date()` with
-`context["output_time"].date()`.
+`context["output_time"].date()`. The
+[membrane-monitoring example](https://github.com/DataDrivenCPS/acquirium/tree/main/examples/membrane_monitoring)
+uses sequential apps for drift detection and parameter estimation, and the
+[daily flow totalizer](https://github.com/DataDrivenCPS/acquirium/blob/main/examples/soft_sensors/flow_totalizer.py)
+carries its previous rate on a second port.
 
 For diagrams connecting scopes, windows, timestamps, and calls, see
 [Soft sensor inputs](../../explanation/soft-sensor-inputs.md).
