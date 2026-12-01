@@ -74,13 +74,6 @@ class Previous:
         return f"Previous(output_time={self.output_time!r}, values={self._values!r})"
 
 
-def _check_datetime(value):
-    if not isinstance(value, datetime) or value.utcoffset() is None:
-        raise TypeError("function timestamps must be timezone-aware datetimes")
-    if getattr(value, "nanosecond", 0):
-        raise ValueError("transform timestamps must have microsecond precision")
-
-
 def _check_time_column(series):
     if not isinstance(series.dtype, pl.Datetime) or series.dtype.time_zone is None:
         raise TypeError(f"{series.name!r} must be a timezone-aware datetime column")

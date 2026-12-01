@@ -15,7 +15,7 @@ from acquirium.Server.app import (
 from acquirium.Server.manager import pick_convertible_pair
 
 
-def test_windows_content_store_uses_write_through_rename(tmp_path, monkeypatch):
+def test_windows_write_atomic_uses_write_through_rename(tmp_path, monkeypatch):
     import ctypes
     import os
     from types import SimpleNamespace
@@ -32,9 +32,9 @@ def test_windows_content_store_uses_write_through_rename(tmp_path, monkeypatch):
     monkeypatch.setattr(ctypes, "WinDLL", windows, raising=False)
     monkeypatch.setattr(atomic_file, "sys", SimpleNamespace(platform="win32"))
 
-    store = atomic_file.ContentStore(tmp_path / "state", ".bin")
-    digest = store.put(b"payload")
-    assert store.get(digest) == b"payload"
+    target = tmp_path / "payload.bin"
+    atomic_file.write_atomic(target, b"payload")
+    assert target.read_bytes() == b"payload"
     assert windows.call_count == 1
 
 
