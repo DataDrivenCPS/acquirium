@@ -424,7 +424,8 @@ def test_a_query_input_reads_the_stage_its_view_selects():
     snapshot = Mock(epoch=1)
     snapshot.plan.return_value = plan
     snapshot.read.side_effect = lambda streams, **_: pa.table({
-        "time": pa.array([0], pa.timestamp("ns", "UTC")), "number": [None], "text": streams,
+        "stream": streams, "time": pa.array([0] * len(streams), pa.timestamp("ns", "UTC")),
+        "number": [None] * len(streams), "text": streams,
     })
     for view, stage in (("canonical", "urn:clean"), ("raw", "urn:raw")):
         inputs = {"probe": _BoundInput(("urn:raw",), pl.DataFrame(), view=view)}

@@ -10,7 +10,6 @@ from typing import Generic, TypeVar
 
 from escapement import Snapshot
 import polars as pl
-import pyarrow as pa
 
 from acquirium.Client.explore.core import Query
 from acquirium.Client.streams import Stream
@@ -76,21 +75,33 @@ class InputSnapshot:
 
     def _read_streams(self, binding: _BoundInput, start: int | None,
                       end: int | None) -> pl.DataFrame:
-        # Each measurement reads the stage its input selects at this
-        # snapshot, under the stream URI the input bound. One read per
-        # stream keeps the rows in binding order. A stream with no readings
-        # yet, such as a new graph binding, reads as empty.
+        # Read all resolved stages in one storage call, then relabel each row
+        # with the bound stream URI in binding order. Unwritten streams return
+        # no rows.
         from acquirium.replacements import resolve
 
         streams = binding.streams
+        if not streams:
+            return pl.DataFrame(schema=_STREAM_SCHEMA)
         stages = resolve(self._plan, streams, view=binding.view)
-        frames = [
-            pl.from_arrow(
-                pa.RecordBatchReader.from_stream(self._snapshot.read([stages[stream]], start=start, end=end)).read_all()
-            ).select(pl.lit(stream).alias("stream_uri"), "time", pl.col("number").alias("value"), "text")
-            for stream in streams
-        ]
-        return pl.concat(frames) if frames else pl.DataFrame(schema=_STREAM_SCHEMA)
+        unique_stages = list(dict.fromkeys(stages.values()))
+        raw = pl.DataFrame(self._snapshot.read(unique_stages, start=start, end=end))
+        if raw.is_empty():
+            return pl.DataFrame(schema=_STREAM_SCHEMA)
+        mapping = pl.DataFrame({
+            "stream_uri": list(streams),
+            "stage": [stages[stream] for stream in streams],
+            "_order": list(range(len(streams))),
+        })
+        return (
+            mapping.join(
+                raw.select(pl.col("stream").cast(pl.String).alias("stage"),
+                           "time", pl.col("number").alias("value"), "text"),
+                on="stage", how="inner",
+            )
+            .sort("_order", "time")
+            .select("stream_uri", "time", "value", "text")
+        )
 
 
 @dataclass(frozen=True)

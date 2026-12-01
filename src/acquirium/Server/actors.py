@@ -30,7 +30,6 @@ from uuid import uuid4
 
 from escapement import Capacity, Closed, Refused, Timeout
 import polars as pl
-import pyarrow as pa
 
 from acquirium.actors import Actor, GraphChange, InputChange, InputSnapshot, TimerFired, Transition, _BoundInput
 from acquirium.internals.atomic_file import ContentStore
@@ -43,9 +42,9 @@ from acquirium.app_spec import duration
 from acquirium.core import Core, time_ns
 from acquirium.internals.models import compute_stream_uri
 from acquirium.internals.timestamps import datetime_from_ns
+from acquirium.registration import GraphStoreReads
 from acquirium.replacements import input_view
-from acquirium.Storage.graph_store import OxigraphGraphStore, sparql_results_to_rows
-from acquirium.Storage.values import typed_value_series
+from acquirium.Storage.graph_store import OxigraphGraphStore
 
 log = logging.getLogger(__name__)
 SECOND = 1_000_000_000
@@ -70,29 +69,6 @@ class _ActorRegistry(Registry):
         if self._found is None:
             self._known.update(super()._discovered())
         return self._known
-
-
-class _ActorQueryClient:
-    """The read methods the explore builder needs while binding actor inputs."""
-
-    def __init__(self, graph: OxigraphGraphStore):
-        self._graph = graph
-        self.base_url = f"actor-graph:{uuid4()}"
-
-    def sparql_query(self, query: str, include_dependencies: bool = True, *, wait_for_fresh: bool = False) -> dict:
-        result = self._graph.sparql_query_json(
-            query, include_dependencies=include_dependencies, wait_for_fresh=wait_for_fresh,
-        )
-        if result is None:
-            raise ValueError("actor input queries must select metadata rows")
-        return sparql_results_to_rows(result)
-
-    def graph_version(self) -> int:
-        return self._graph.graph_status()["published_version"]
-
-    @staticmethod
-    def compact_uri(uri: str) -> str:
-        return uri
 
 
 def checkpoint_stream(name: str) -> str:
@@ -215,7 +191,7 @@ class ActorSupervisor:
         self.graph = graph
         self.directory = None if directory is None else Path(directory) / STATE_DIRECTORY
         self.max_state_bytes = int(max_state_bytes)
-        self._query_client = _ActorQueryClient(graph) if graph is not None else None
+        self._query_client = GraphStoreReads(graph) if graph is not None else None
         self.stop = Event()
         self.lock = Lock()
         self.workers: dict[str, _Worker] = {}
@@ -328,7 +304,7 @@ class ActorSupervisor:
                         known_attributes: dict[str, Attr], *, track_changes: bool) -> InputSnapshot:
         """Pin a data epoch and reuse semantic bindings while the graph revision holds."""
         if all(isinstance(value, Stream) for value in actor.bindings.values()):
-            snapshot = self.core.engine.pinned_snapshot()
+            snapshot = self.core.engine.snapshot()
             return InputSnapshot(snapshot, {
                 name: _BoundInput((str(stream),)) for name, stream in actor.bindings.items()
             })
@@ -336,7 +312,7 @@ class ActorSupervisor:
         # Pin data once the inferred graph is fresh. Release the graph lock
         # before calling user code, while keeping the data epoch pinned.
         with self.graph.current_query_view() as revision:
-            snapshot = self.core.engine.pinned_snapshot()
+            snapshot = self.core.engine.snapshot()
             if previous is not None and previous.revision == revision:
                 return InputSnapshot(snapshot, previous.inputs, revision)
             registry = _ActorRegistry(self._query_client, known_attributes)
@@ -370,7 +346,7 @@ class ActorSupervisor:
         # Pending requests from the previous server can contain the last checkpoint.
         if not self._wait_for_publication(self.core.engine.status()["accepted"], halt):
             return
-        snapshot = self.core.engine.pinned_snapshot()
+        snapshot = self.core.engine.snapshot()
         saved = _load_checkpoint(snapshot, checkpoint)
         del snapshot
         if saved is None:
@@ -413,7 +389,7 @@ class ActorSupervisor:
                     # Keep any wakeup for a newer graph revision pending.
                     timer_turn = False
                     snapshot = InputSnapshot(
-                        self.core.engine.pinned_snapshot(), previous.inputs, previous.revision,
+                        self.core.engine.snapshot(), previous.inputs, previous.revision,
                     )
                 else:
                     wake.clear()
@@ -485,7 +461,7 @@ class ActorSupervisor:
         """Admit the output rows and checkpoint together and wait for publication."""
         while not halt.is_set():
             try:
-                receipt = self.core.ingest(actor.source_id, request_id, frame).receipt
+                receipt = self.core.ingest_stored(actor.source_id, request_id, frame).receipt
             except Capacity:
                 halt.wait(0.2)
             except (ValueError, Refused):
@@ -534,14 +510,14 @@ def _graph_change(previous: _ActorBindings | None, snapshot: InputSnapshot) -> G
 
 def _load_checkpoint(snapshot, stream):
     """The actor's saved checkpoint text, or None before its first save."""
-    checkpoint = pa.RecordBatchReader.from_stream(snapshot.read([stream], limit=1, values="text")).read_all()
-    return checkpoint["text"][0].as_py() if checkpoint.num_rows else None
+    frame = pl.DataFrame(snapshot.read([stream], limit=1, values="text"))
+    return frame["text"][0] if frame.height else None
 
 
 def _prepare(actor, transition, checkpoint, saved):
     """Validate an actor's output rows and include its checkpoint as a text reading."""
     kinds_by_port = actor.value_kinds()
-    streams, times, values, kinds = [checkpoint], [0], [saved], ["text"]
+    streams, times, numbers, texts = [checkpoint], [0], [None], [saved]
     for port, readings in transition.writes.items():
         if port not in kinds_by_port:
             raise ValueError(f"actor {actor.name!r} has no output {port!r}")
@@ -551,15 +527,24 @@ def _prepare(actor, transition, checkpoint, saved):
             ts = time_ns(timestamp)
             if ts is None:
                 raise ValueError("actor outputs require a timestamp")
-            if kind == "numeric" and (type(value) not in (int, float) or not isfinite(value)):
-                raise ValueError(f"actor output {port!r} requires a finite number")
-            if kind == "text" and not isinstance(value, str):
-                raise ValueError(f"actor output {port!r} requires text")
+            if kind == "numeric":
+                if type(value) not in (int, float) or not isfinite(value):
+                    raise ValueError(f"actor output {port!r} requires a finite number")
+                number = float(value)
+                if type(value) is int and number != value:
+                    raise ValueError("integer reading cannot be represented exactly as Float64")
+                numbers.append(number)
+                texts.append(None)
+            else:
+                if not isinstance(value, str):
+                    raise ValueError(f"actor output {port!r} requires text")
+                numbers.append(None)
+                texts.append(value)
             streams.append(stream)
             times.append(ts)
-            values.append(value)
-            kinds.append(kind)
     return pl.DataFrame({
-        "stream_uri": streams, "ts": pl.Series(times, dtype=pl.Int64).cast(pl.Datetime("ns", "UTC")),
-        "value": typed_value_series(values), "value_kind": kinds,
+        "stream_uri": pl.Series(streams, dtype=pl.String),
+        "ts": pl.Series(times, dtype=pl.Int64).cast(pl.Datetime("ns", "UTC")),
+        "number": pl.Series(numbers, dtype=pl.Float64),
+        "text": pl.Series(texts, dtype=pl.String),
     })
