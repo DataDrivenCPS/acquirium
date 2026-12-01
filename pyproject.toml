@@ -84,10 +84,6 @@ acquirium = "acquirium.cli:main"
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
-[tool.uv.sources]
-# Resolve from the local checkout until the 0.2.0 wheels are available on PyPI.
-escapement-db = { path = "escapement/crates/python" }
-
 # Ship bundled ontology TTL files inside the wheel/sdist so
 # `importlib.resources.files("acquirium._ontologies")` works after
 # `pip install acquirium` — no reliance on a sibling `ontologies/` dir.
