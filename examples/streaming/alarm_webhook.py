@@ -22,7 +22,7 @@ WEBHOOK = os.environ["WEBHOOK"]
 SAVED = Path("alarm-cursor.json")
 
 client = aq.Acquirium(server_url="127.0.0.1", server_port=8000)
-alarm = client.query().measurement(alias="alarm", app="high-mean")
+alarm = client.query().measurement(alias="alarm", transform="high-mean")
 stream = alarm.data().stream_info()["stream_uri"][0]
 
 if SAVED.exists():

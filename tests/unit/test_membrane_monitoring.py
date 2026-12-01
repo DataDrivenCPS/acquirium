@@ -5,7 +5,7 @@ import math
 import pyarrow as pa
 import pytest
 
-from acquirium.apps import output_reference
+from acquirium.transforms import output_reference
 from examples.membrane_monitoring.declarations import (
     DRIFT,
     DRIFT_LIMITS,

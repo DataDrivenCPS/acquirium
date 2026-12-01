@@ -43,7 +43,7 @@ def test_config_installs_the_sine_driver_and_python_threshold(tmp_path):
                 .replace("interval = 1.0", "interval = 0.05")
                 .replace("publish.py:SineWaveDriver", "publish.py:ConfiguredSineWaveDriver")
                 .replace("[[drivers]]", "[driver]\ninsert_batch_rows = 100\n\n[[drivers]]\ninsert_batch_rows = 2"))
-    config.write_text(contents + '\n[[apps]]\nspec = "sine_threshold.py:high_wave"\n')
+    config.write_text(contents + '\n[[transforms]]\nspec = "sine_threshold.py:high_wave"\n')
 
     client = aq.init(config, timeout=60)
     try:
@@ -60,7 +60,7 @@ def test_config_installs_the_sine_driver_and_python_threshold(tmp_path):
         # Wait for a full cycle so the comparison exercises both sides of the threshold.
         while time.monotonic() < deadline:
             wave = client.query().measurement(alias="wave", uri="urn:example:sine-wave")
-            high = client.query().measurement(app="high-wave")
+            high = client.query().measurement(transform="high-wave")
             if wave.dataframe().height >= 8 and high.dataframe().height >= 3:
                 break
             time.sleep(0.1)
@@ -68,7 +68,7 @@ def test_config_installs_the_sine_driver_and_python_threshold(tmp_path):
             pytest.fail("driver and Python threshold did not publish a full cycle")
         assert (tmp_path / "batch-count").read_text() == "2"
 
-        instance, = client.inspect_app("high-wave")["app"]["instances"]
+        instance, = client.inspect_transform("high-wave")["transform"]["instances"]
         output = client.stream(instance["outputs"]["high"])
 
         # Compare the driver and app output at the same published epoch.

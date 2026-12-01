@@ -1,6 +1,6 @@
 """Semantic discovery and derived reads through a real local server.
 
-Each test writes a configuration whose [[apps]] install the soft-sensor
+Each test writes a configuration whose [[transforms]] install the soft-sensor
 apps, as a deployment would, and changes them with ``client.reload()``.
 """
 
@@ -12,7 +12,7 @@ import polars as pl
 import pytest
 
 import acquirium as aq
-from acquirium.apps import output_reference
+from acquirium.transforms import output_reference
 from examples.soft_sensors.declarations import (
     ALARM,
     DIRECTORY,
@@ -34,17 +34,17 @@ ALARM_STREAM = output_reference(ALARM, PLANT, "alarm")
 
 
 def configure(directory, spec, *, server=""):
-    """Write acquirium.toml with one [[apps]] entry and return its path."""
+    """Write acquirium.toml with one [[transforms]] entry and return its path."""
     config = directory / "acquirium.toml"
     config.write_text(
         f'[server]\ndata_dir = "data"\nexact_only = true\n{server}\n'
-        f'[[apps]]\nspec = {json.dumps(str(spec))}\n'
+        f'[[transforms]]\nspec = {json.dumps(str(spec))}\n'
     )
     return config
 
 
 def instances(client, name):
-    return [item for item in client.inspect_app(name)["app"]["instances"] if "id" in item]
+    return [item for item in client.inspect_transform(name)["transform"]["instances"] if "id" in item]
 
 
 def assert_outputs(client, expected, *, epoch=None):
@@ -64,7 +64,7 @@ def test_semantic_python_chain_repairs_the_discovered_outputs(tmp_path):
     try:
         # The configured tank means, plant maximum and alarm have no instances
         # until the three probes and the plant model are registered.
-        assert client.inspect_app(MEAN)["app"]["instances"] == []
+        assert client.inspect_transform(MEAN)["transform"]["instances"] == []
         register(client)
         assert [len(instances(client, name)) for name in (MEAN, HOTTEST, ALARM)] == [2, 1, 1]
         client.insert_timeseries_batch(SOURCE, {
@@ -81,7 +81,7 @@ def test_semantic_python_chain_repairs_the_discovered_outputs(tmp_path):
         first_epoch = assert_outputs(client, initial)
 
         # The calculated property is discoverable on tank A.
-        query = client.query().entity(uri=TANK_A, alias="tank").measurement(app=MEAN, alias="mean")
+        query = client.query().entity(uri=TANK_A, alias="tank").measurement(transform=MEAN, alias="mean")
         discovered = query.data().metadata(include_stream_uris=True)
         assert discovered["stream_uri"].unique().to_list() == [MEAN_A]
 
@@ -121,7 +121,7 @@ def test_semantic_python_chain_repairs_the_discovered_outputs(tmp_path):
         lowered = tmp_path / "lowered_declarations.py"
         lowered.write_text((DIRECTORY / "declarations.py").read_text().replace("THRESHOLD = 27.0", "THRESHOLD = 22.0"))
         configure(tmp_path, f"{lowered}:apps")
-        assert client.reload()["apps"]["kept"] == sorted([ALARM, HOTTEST, MEAN])
+        assert client.reload()["transforms"]["kept"] == sorted([ALARM, HOTTEST, MEAN])
         assert_outputs(client, {ALARM_STREAM: [(0, 23), (10, 22.5)]})
     finally:
         aq.shutdown()
@@ -131,7 +131,7 @@ ROLLING = f'''
 import acquirium as aq
 
 
-class RollingMean(aq.App):
+class RollingMean(aq.Transform):
     collection_inputs = ("temperature",)
     outputs = {{"mean": aq.Output()}}
     window = aq.Rolling(lookback="10s", step="5s")
@@ -153,7 +153,7 @@ def test_rolling_app_repairs_overlapping_windows_through_restart(tmp_path):
     try:
         # Three readings fall on the grid. The 10 s window includes both endpoints.
         register(client)
-        assert client.inspect_app(MEAN)["app"]["status"] == "active"
+        assert client.inspect_transform(MEAN)["transform"]["status"] == "active"
         client.insert_timeseries(SOURCE, "a1", [(0, 4), (5 * SECOND, 8), (10 * SECOND, 10)])
         assert_outputs(client, {MEAN_A: [(0, 4), (5, 6), (10, 22 / 3), (15, 9), (20, 10)]})
 
@@ -235,8 +235,8 @@ def test_native_warm_worker_failure_is_isolated_and_retryable(tmp_path, monkeypa
         assert any("test dependency unavailable" in item.get("message", "") for item in snapshot["failures"].values())
         assert_outputs(client, before)
         assert client.stream(SOURCE, "a2").dataframe()["value"].to_list() == [20]
-        assert client.inspect_app(MEAN)["app"]["status"] == "failed"
-        assert client.inspect_app(ALARM)["app"]["status"] == "stale"
+        assert client.inspect_transform(MEAN)["transform"]["status"] == "failed"
+        assert client.inspect_transform(ALARM)["transform"]["status"] == "stale"
 
         again, = client.insert_timeseries(SOURCE, "a2", correction, request_id="blocked")["receipts"]
         assert again["sequence"] == receipt["sequence"]

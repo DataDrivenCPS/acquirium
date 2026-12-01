@@ -2,5 +2,5 @@
 data_dir = ".acquirium"
 exact_only = true
 
-[[apps]]
+[[transforms]]
 spec = "declarations.py:apps"

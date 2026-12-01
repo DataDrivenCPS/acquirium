@@ -288,7 +288,7 @@ class AcquiriumClient(GraphReads):
         Insert RDF graph into an explicitly owned deployment data graph.
 
         The response confirms the RDF write and includes
-        ``app_reconciliation_error`` if rebuilding the app plan failed.
+        ``transform_reconciliation_error`` if rebuilding the transform plan failed.
 
         Args:
             rdf_graph: RDF graph content as text.
@@ -719,35 +719,37 @@ class AcquiriumClient(GraphReads):
         response.raise_for_status()
         return response.json()
 
-    def list_apps(self) -> dict:
-        """Read summaries of every installed app from the server."""
-        response = self._http.get(f"{self.base_url}/apps", timeout=30)
+    def list_transforms(self) -> dict:
+        """Read summaries of every installed transform from the server."""
+        response = self._http.get(f"{self.base_url}/transforms", timeout=30)
         _raise_for_status(response)
         return response.json()
 
-    def inspect_app(self, name: str) -> dict:
-        """Read declared schemas and the latest binding status for an app."""
+    def inspect_transform(self, name: str) -> dict:
+        """Read declared schemas and the latest binding status for a transform."""
         from urllib.parse import quote
         response = self._http.get(
-            f"{self.base_url}/apps/{quote(name, safe='')}", timeout=30
+            f"{self.base_url}/transforms/{quote(name, safe='')}", timeout=30
         )
         _raise_for_status(response)
         return response.json()
 
-    def preview_apps(self, definitions: list[dict]) -> dict:
-        """Preview compiled declarations beside the installed apps, changing nothing."""
-        response = self._http.post(f"{self.base_url}/apps/preview", json={"apps": definitions}, timeout=None)
+    def preview_transforms(self, definitions: list[dict]) -> dict:
+        """Preview compiled declarations beside the installed transforms, changing nothing."""
+        response = self._http.post(
+            f"{self.base_url}/transforms/preview", json={"transforms": definitions}, timeout=None
+        )
         _raise_for_status(response)
         return response.json()
 
     def startup_status(self) -> dict:
-        """Whether the server has finished installing its configured apps and actors."""
+        """Whether the server has finished installing its configured transforms."""
         response = self._http.get(f"{self.base_url}/startup", timeout=30)
         _raise_for_status(response)
         return response.json()
 
     def reload(self, *, dry_run: bool = False) -> dict:
-        """Install the server configuration's apps and actors, or report what that would change."""
+        """Install the server configuration's transforms, or report what that would change."""
         response = self._http.post(f"{self.base_url}/reload", json={"dry_run": dry_run}, timeout=None)
         _raise_for_status(response)
         return response.json()

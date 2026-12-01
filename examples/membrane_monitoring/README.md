@@ -35,7 +35,7 @@ Read these files in order:
   class, one instance per skid, and the parameters: the smoothing time
   constant, each skid's drift target, allowance and limit, and the fit's
   forgetting factor.
-- [acquirium.toml](acquirium.toml): the `[[apps]]` entry that installs them.
+- [acquirium.toml](acquirium.toml): the `[[transforms]]` entry that installs them.
 - [run.py](run.py): simulated readings, a late spike, its deletion, and a late
   flux reading.
 

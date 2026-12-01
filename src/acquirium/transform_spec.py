@@ -1,4 +1,4 @@
-"""Window and calculation declarations used by the Acquirium app API."""
+"""Window and calculation declarations used by the Acquirium transform API."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from acquirium.core import time_ns
 
 
 def is_simple_name(value) -> bool:
-    """Whether an app or actor name uses only letters, digits, ``_``, ``.`` and ``-``.
+    """Whether a transform name uses only letters, digits, ``_``, ``.`` and ``-``.
 
     Names become parts of source IDs, stream references and file names.
     """
@@ -125,7 +125,7 @@ class PythonFunction:
     def from_dict(cls, data):
         """Rebuild a function from its ``to_dict`` spec; other kinds are rejected."""
         if not isinstance(data, dict) or data.get("kind") != "python":
-            raise ValueError("apps require a Python function")
+            raise ValueError("transforms require a Python function")
         fields = {"kind", "path", "sha256", "entrypoint", "sequential", "helpers", "dependencies"}
         if not {"path", "sha256", "entrypoint"} <= data.keys() <= fields:
             raise ValueError(f"Python function fields must be among {sorted(fields)}")

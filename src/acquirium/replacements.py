@@ -60,12 +60,12 @@ def input_views(declarations):
         for role, selection in declaration.inputs.items():
             if role in claimed and selection.view is not None:
                 raise ValueError(
-                    f"app {name!r} replacement input {role!r} binds the stream it selects; "
+                    f"transform {name!r} replacement input {role!r} binds the stream it selects; "
                     f"it cannot use view {selection.view!r}"
                 )
             view = input_view(selection.view, exact=role in claimed or selection.upstream is not None)
             if views.setdefault((name, role), view) != view:
-                raise ValueError(f"app {name!r} input {role!r} is read through different views")
+                raise ValueError(f"transform {name!r} input {role!r} is read through different views")
     return views
 
 
@@ -88,7 +88,7 @@ def compile(plan, bindings, declarations, views, *, streams, rebind, previous_pl
         name = instance["template"]
         for item in bindings[name, instance["key"]]:
             if item["stream"] in removed and views[(name, item["role"])] == "stored":
-                raise ValueError(f"app {name!r} still uses removed output {item['stream']!r}; rebind its input")
+                raise ValueError(f"transform {name!r} still uses removed output {item['stream']!r}; rebind its input")
     resolved, sources = resolve_claims(instances, bindings, declarations, streams, compatible)
     for instance in instances:
         outputs = instance["outputs"]
@@ -111,7 +111,7 @@ def resolve_claims(instances, bindings, declarations, streams, compatible):
         for port, role in declarations[name].claimed().items():
             refs = {item["stream"] for item in inputs if item["role"] == role}
             if len(refs) != 1:
-                raise ValueError(f"app {name!r} replacement input {role!r} must select exactly one stream per instance")
+                raise ValueError(f"transform {name!r} replacement input {role!r} must select exactly one stream per instance")
             source = refs.pop()
             if source in claims:
                 raise ValueError(f"stream {source!r} has competing replacements: {claims[source]} and {name}.{port}")
@@ -138,7 +138,7 @@ def resolve_claims(instances, bindings, declarations, streams, compatible):
         if before is not None and after != before:
             if compatible is None or not compatible(before, after):
                 raise ValueError(
-                    f"app {name!r} replacement {port!r} unit {after!r} is not compatible "
+                    f"transform {name!r} replacement {port!r} unit {after!r} is not compatible "
                     f"with its input's unit {before!r}"
                 )
         resolved[ref] = {
@@ -186,8 +186,8 @@ def _follow(plan, bindings, views, removed, rebind, metadata):
             target = targets[view][item["stream"]]
             if target in own and target != item["stream"]:
                 raise ValueError(
-                    f"app {name!r} input {item['role']!r} follows its own output {target!r}; "
-                    "select it with view='raw' or by its app"
+                    f"transform {name!r} input {item['role']!r} follows its own output {target!r}; "
+                    "select it with view='raw' or by its transform"
                 )
             bound = item if target == item["stream"] else rebind(item, target, metadata.get(target, {}))
             key = (item["role"], target)

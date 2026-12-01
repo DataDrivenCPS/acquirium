@@ -4,7 +4,7 @@ import pandas as pd
 import pytest
 
 import acquirium as aq
-from acquirium.app_spec import duration_ns
+from acquirium.transform_spec import duration_ns
 
 
 @pytest.mark.parametrize("text, expected", [

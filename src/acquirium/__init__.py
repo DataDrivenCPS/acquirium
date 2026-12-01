@@ -10,9 +10,9 @@ epochs. Drivers feed the same write API that the Python client exposes.
 # acquirium.functions skip the client stack (~0.25 s per cold worker).
 from acquirium.Client.acquirium import Acquirium
 from acquirium.runtime import init, shutdown
-from acquirium.apps import Output
-from acquirium.declarations import App, Canonical
-from acquirium.app_spec import FixedBucket, Pointwise, Rolling
+from acquirium.transforms import Output
+from acquirium.declarations import CanonicalTransform, Transform
+from acquirium.transform_spec import FixedBucket, Pointwise, Rolling
 from acquirium.debug import console
 from acquirium.Client.streams import Stream, StreamInterval
 from acquirium.Experiments import timestamp

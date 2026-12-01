@@ -22,7 +22,7 @@ def test_arrow_batches_pin_the_epoch_before_iteration_until_close(tmp_path, monk
     ref = str(compute_stream_uri(source, name))
 
     with closing(Manager(data_dir=tmp_path, exact_only=True, history_epochs=1)) as manager:
-        manager.recover_apps()
+        manager.recover_transforms()
         graph = Graph()
         _build_stream_triples(graph, dict(source_id=source, stream_name=name, value_kind="numeric"),
                               {}, {}, lambda *_: True)
@@ -68,7 +68,7 @@ def test_historical_reads_keep_the_catalog_that_published_their_samples(tmp_path
 
     with closing(Manager(data_dir=tmp_path, exact_only=True)) as manager:
         empty_epoch = manager.core.engine.snapshot().epoch
-        manager.recover_apps()
+        manager.recover_transforms()
         register(manager, "first")
         before = manager.core.wait(manager.insert_timeseries_batch(source, {"first": [(1000, 6)]}).receipt).epoch
         receipt = manager.insert_timeseries_batch(source, {"first": [(2000, 7)]}, request_id="later").receipt
@@ -90,7 +90,7 @@ def test_historical_reads_keep_the_catalog_that_published_their_samples(tmp_path
             manager.resolve_storage_keys([point])
 
     with closing(Manager(data_dir=tmp_path, exact_only=True)) as manager:
-        manager.recover_apps()
+        manager.recover_transforms()
         assert manager.resolve_storage_keys([point], epoch=before) == {point: reference}
         assert values(manager, before) == [6.0]
 

@@ -38,7 +38,7 @@ def epoch_server(directory, *, read_batch_size=101, **options):
     from acquirium.Server.manager import Manager
 
     with closing(Manager(data_dir=directory, exact_only=True, **options)) as manager:
-        manager.recover_apps()
+        manager.recover_transforms()
         # The manager above owns startup and shutdown for this test.
         with pytest.MonkeyPatch.context() as patch, closing(TestClient(app)) as http:
             patch.setattr(app.state, "manager", manager, raising=False)

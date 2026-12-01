@@ -208,7 +208,7 @@ def test_metadata_edits_wait_for_pending_initialization_acknowledgment():
     import threading
     from types import SimpleNamespace
     manager = object.__new__(Manager)
-    manager.apps = SimpleNamespace(lock=threading.RLock())
+    manager.transforms = SimpleNamespace(lock=threading.RLock())
     manager.graph_store = Mock()
     manager.experiments = Mock()
     manager.experiments.metadata.edit.side_effect = OSError("ack failed")

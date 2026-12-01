@@ -7,7 +7,7 @@ Subcommands:
   acquirium server [--config FILE] [--host HOST] [--port PORT] [--reload]
       Start the Acquirium FastAPI server. [[drivers]] listed in the config
       are started as child processes that connect back over the API, then
-      the [[actors]] and [[apps]] it lists are installed.
+      the [[transforms]] it lists are installed.
 
       Set ``[server] enabled = false`` in the config to submit the
       [[drivers]] to the remote Acquirium instance declared in the
@@ -16,12 +16,10 @@ Subcommands:
   acquirium driver start CONFIG    Submit the config's [[drivers]] to a server.
   acquirium driver list            List drivers running on a server.
   acquirium driver stop --name X   Stop a running driver.
-  acquirium reload [--dry-run]     Install the server config's [[apps]] and [[actors]].
-  acquirium app list               List installed apps and instance status.
-  acquirium app inspect NAME       Inspect instances, bindings, settings, and progress.
+  acquirium reload [--dry-run]     Install the server config's [[transforms]].
+  acquirium transform list         List installed transforms and instance status.
+  acquirium transform inspect NAME Inspect instances, bindings, settings, and progress.
   acquirium config init [PATH]     Write a starter acquirium.toml.
-  acquirium migrate --from OLD --to NEW
-      Copy registered raw readings between running servers.
 """
 
 from collections import Counter
@@ -279,8 +277,8 @@ def driver_stop(
 # app subcommand
 # ---------------------------------------------------------------------------
 
-app_app = typer.Typer(help="Inspect the apps installed on an Acquirium server.", add_completion=False)
-app.add_typer(app_app, name="app")
+transform_app = typer.Typer(help="Inspect the transforms installed on an Acquirium server.", add_completion=False)
+app.add_typer(transform_app, name="transform")
 
 
 def _server_client(config: Optional[Path], server_url: Optional[str], server_port: Optional[int]):
@@ -291,38 +289,38 @@ def _server_client(config: Optional[Path], server_url: Optional[str], server_por
     return AcquiriumClient(server_url or host, server_port or port, use_ssl)
 
 
-def _read_apps(client, name: str | None = None) -> dict:
+def _read_transforms(client, name: str | None = None) -> dict:
     """Fetch deployment inspection data, exiting with a CLI error on failure."""
     import requests
 
     try:
-        return client.list_apps() if name is None else client.inspect_app(name)
+        return client.list_transforms() if name is None else client.inspect_transform(name)
     except requests.HTTPError as error:
         if error.response.status_code == 404 and name is not None:
-            typer.echo(f"Unknown app {name!r} at {client.base_url}", err=True)
+            typer.echo(f"Unknown transform {name!r} at {client.base_url}", err=True)
             raise typer.Exit(1)
-        typer.echo(f"Could not inspect apps at {client.base_url}: {error.detail}", err=True)
+        typer.echo(f"Could not inspect transforms at {client.base_url}: {error.detail}", err=True)
         raise typer.Exit(1)
     except (requests.RequestException, ValueError) as error:
-        typer.echo(f"Could not inspect apps at {client.base_url}: {error}", err=True)
+        typer.echo(f"Could not inspect transforms at {client.base_url}: {error}", err=True)
         raise typer.Exit(1)
 
 
-@app_app.command("list")
-def app_list(
+@transform_app.command("list")
+def transform_list(
     as_json: Annotated[bool, typer.Option("--json", help="Print the raw result document")] = False,
     config: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to acquirium.toml (for server address)")] = None,
     server_url: _ServerUrlOpt = None,
     server_port: _ServerPortOpt = None,
 ) -> None:
-    """List installed apps, including apps with waiting instances or planning errors."""
-    result = _read_apps(_server_client(config, server_url, server_port))
+    """List installed transforms, including transforms with waiting instances or planning errors."""
+    result = _read_transforms(_server_client(config, server_url, server_port))
     if as_json:
         typer.echo(json.dumps(result, indent=2))
         return
-    if not result["apps"]:
-        typer.echo("No apps installed.")
-    for item in result["apps"]:
+    if not result["transforms"]:
+        typer.echo("No transforms installed.")
+    for item in result["transforms"]:
         counts = Counter(instance["status"] for instance in item["instances"])
         summary = " ".join(f"{status}={count}" for status, count in sorted(counts.items())) or "no instances"
         typer.echo(f"{item['name']}  {item['status']}  {summary}  plan={item['active_plan']}")
@@ -332,20 +330,20 @@ def app_list(
             typer.echo(f"  {warning}")
 
 
-@app_app.command("inspect")
-def app_inspect(
-    name: Annotated[str, typer.Argument(help="Installed app name, as shown by 'app list'")],
+@transform_app.command("inspect")
+def transform_inspect(
+    name: Annotated[str, typer.Argument(help="Installed transform name, as shown by 'transform list'")],
     as_json: Annotated[bool, typer.Option("--json", help="Print the raw result document")] = False,
     config: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to acquirium.toml (for server address)")] = None,
     server_url: _ServerUrlOpt = None,
     server_port: _ServerPortOpt = None,
 ) -> None:
     """Show each instance's bindings, the stage each input reads, settings, and progress."""
-    result = _read_apps(_server_client(config, server_url, server_port), name)
+    result = _read_transforms(_server_client(config, server_url, server_port), name)
     if as_json:
         typer.echo(json.dumps(result, indent=2))
         return
-    typer.echo(json.dumps(result["app"], indent=2))
+    typer.echo(json.dumps(result["transform"], indent=2))
 
 
 @app.command("reload")
@@ -355,10 +353,10 @@ def reload_command(
     server_url: _ServerUrlOpt = None,
     server_port: _ServerPortOpt = None,
 ) -> None:
-    """Install the [[apps]] and [[actors]] the server's configuration lists now.
+    """Install the [[transforms]] the server's configuration lists now.
 
     Entries no longer listed are removed. Nothing changes if any entry
-    fails; --dry-run lists the apps added and removed, and every
+    fails; --dry-run lists the transforms added and removed, and every
     instance and binding change.
     """
     import requests
@@ -372,9 +370,9 @@ def reload_command(
     except requests.RequestException as error:
         typer.echo(f"Could not reach {client.base_url}: {error}", err=True)
         raise typer.Exit(1)
-    apps = result["apps"]
-    lines = [f"{label}: app {name}" for label in ("added", "removed") for name in apps[label]]
-    for item in apps["apps"]:
+    transforms = result["transforms"]
+    lines = [f"{label}: transform {name}" for label in ("added", "removed") for name in transforms[label]]
+    for item in transforms["transforms"]:
         lines += [f"{item['name']}: {change['message']}" for change in item.get("changes", [])]
         lines += [f"{item['name']}: {warning}" for warning in item.get("warnings", [])]
     for line in lines:

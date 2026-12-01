@@ -1,10 +1,10 @@
 """The calling convention between the epoch worker and a calculation class.
 
 The worker calls ``_results(inputs, context, previous)`` once per window and
-instance, and gets ``{port: value}`` back. ``aq.App`` implements it by
+instance, and gets ``{port: value}`` back. ``aq.Transform`` implements it by
 calling ``calculate(self, inputs, context)``, or ``calculate(self, inputs,
-context, previous)`` for a sequential app, which runs its windows in time
-order. ``aq.Canonical`` calls ``calculate(self, readings, context)`` and
+context, previous)`` for a sequential transform, which runs its windows in time
+order. ``aq.CanonicalTransform`` calls ``calculate(self, readings, context)`` and
 keeps the row of the frame it returns at the output time (``value_at``).
 The arguments are:
 
@@ -78,21 +78,21 @@ def _check_datetime(value):
     if not isinstance(value, datetime) or value.utcoffset() is None:
         raise TypeError("function timestamps must be timezone-aware datetimes")
     if getattr(value, "nanosecond", 0):
-        raise ValueError("app timestamps must have microsecond precision")
+        raise ValueError("transform timestamps must have microsecond precision")
 
 
 def _check_time_column(series):
     if not isinstance(series.dtype, pl.Datetime) or series.dtype.time_zone is None:
         raise TypeError(f"{series.name!r} must be a timezone-aware datetime column")
     if series.dtype.time_unit == "ns" and (series.cast(pl.Int64) % 1000 != 0).any():
-        raise ValueError("app timestamps must have microsecond precision")
+        raise ValueError("transform timestamps must have microsecond precision")
 
 
 def _datetime(ns, *, boundary=False):
     # Exclusive nanosecond bounds become exclusive microsecond bounds. With
     # microsecond-aligned readings, both select exactly the same samples.
     if not boundary and ns % 1000:
-        raise ValueError("app timestamps must have microsecond precision")
+        raise ValueError("transform timestamps must have microsecond precision")
     return datetime_from_ns(ns, round_up=boundary)
 
 
@@ -213,17 +213,17 @@ def _scalar(port, kind, value, output_time):
     return pl.DataFrame(row, schema=SCHEMA)
 
 
-def _app_outputs(outputs, ports, output_time):
+def _transform_outputs(outputs, ports, output_time):
     """Validate a ``{port: value}`` result; every declared port is required."""
     if not isinstance(outputs, dict):
-        raise TypeError(f"an app function returns a dict of its outputs, not {type(outputs).__name__}")
+        raise TypeError(f"a transform function returns a dict of its outputs, not {type(outputs).__name__}")
     missing, unexpected = ports.keys() - outputs.keys(), outputs.keys() - ports.keys()
     if missing or unexpected:
         detail = "; ".join(part for part in (
             f"missing {sorted(missing)}" if missing else "",
             f"unexpected {sorted(map(str, unexpected))}" if unexpected else "",
         ) if part)
-        raise ValueError(f"an app function returns every declared output: {detail}")
+        raise ValueError(f"a transform function returns every declared output: {detail}")
     return {port: _scalar(port, ports[port], outputs[port], output_time) for port in ports}
 
 
@@ -269,7 +269,7 @@ def calculation(cls, window, ports, roles, *, sequential=False):
         inputs, public_context, previous = _call_input(frame, context, window, roles)
         instance = object.__new__(cls)
         outputs = instance._results(inputs, public_context, previous if sequential else None)
-        return _app_outputs(outputs, ports, public_context["output_time"])
+        return _transform_outputs(outputs, ports, public_context["output_time"])
 
     return call
 

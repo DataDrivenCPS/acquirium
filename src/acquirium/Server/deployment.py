@@ -1,18 +1,18 @@
-"""Install the configuration's apps: the only way to deploy.
+"""Install the configuration's transforms: the only way to deploy.
 
-The ``[[apps]]`` entries of the server's configuration state what should run.
-Each entry's ``spec = "file.py:target"`` names a module-level instance or a
-list of them; ``spec`` is an entry's only key. Queries declared with
+The ``[[transforms]]`` entries of the server's configuration state what should
+run. Each entry's ``spec = "file.py:target"`` names a module-level instance or
+a list of them; ``spec`` is an entry's only key. Queries declared with
 ``aq.Query()`` can name classes and quantity kinds by text; ``load`` resolves
 them in process, against the manager's graph and resolver (``ManagerReads``),
 so a reload never calls the server over HTTP.
 
 ``reload`` reads the entries, builds every declaration, and installs exactly
-that set: apps no longer listed are removed. It is all or nothing. When any
-entry fails to load or build, or the plan would leave an input ambiguous,
+that set: transforms no longer listed are removed. It is all or nothing. When
+any entry fails to load or build, or the plan would leave an input ambiguous,
 nothing changes and the error propagates, so a typo never removes a working
-app. The server runs it at startup and for ``acquirium reload``; one lock
-keeps two reloads from interleaving.
+transform. The server runs it at startup and for ``acquirium reload``; one
+lock keeps two reloads from interleaving.
 """
 
 from __future__ import annotations
@@ -75,13 +75,13 @@ def load(config, reads, section, kinds):
 
 
 def reload(manager, config, *, dry_run=False):
-    """Install exactly the configured apps, or report what that would change.
+    """Install exactly the configured transforms, or report what that would change.
 
-    Returns ``{"apps": ...}``, the report from ``Apps.apply``.
+    Returns ``{"transforms": ...}``, the report from ``Transforms.apply``.
     """
-    from acquirium.declarations import App, Canonical
+    from acquirium.declarations import CanonicalTransform, Transform
 
     with _reloading:
         reads = ManagerReads(manager)
-        apps = load(config, reads, "apps", (App, Canonical))
-        return {"apps": manager.apply_apps(apps, dry_run=dry_run)}
+        transforms = load(config, reads, "transforms", (Transform, CanonicalTransform))
+        return {"transforms": manager.apply_transforms(transforms, dry_run=dry_run)}

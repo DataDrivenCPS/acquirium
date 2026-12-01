@@ -658,11 +658,11 @@ class Query:
 
             aq.query().measurement(uri="wbs:RO-in-pressure")
 
-        ``frm`` naming a measurement reaches the app outputs scoped by
-        that measurement's point (an ``aq.App`` whose ``for_each`` query
-        ends at a measurement)::
+        ``frm`` naming a measurement reaches the transform outputs scoped by
+        that measurement's point (an ``aq.Transform`` whose ``for_each``
+        query ends at a measurement)::
 
-            q.measurement(alias="turbidity").measurement(frm="turbidity", app="spikes", port="count")
+            q.measurement(alias="turbidity").measurement(frm="turbidity", transform="spikes", port="count")
 
         ``ref`` keeps only the given streams: a reference URI, a
         :class:`~acquirium.Client.streams.Stream`, or a list of either (an
@@ -1063,7 +1063,7 @@ class Query:
             q.include("tags", type="float", strict=False)
 
         ``"all"`` expands to the node's usual metadata attributes. ``type``,
-        ``cp_type`` and ``app`` are left out, and so is ``label`` on
+        ``cp_type`` and ``transform`` are left out, and so is ``label`` on
         measurement nodes, which already show it. A node with several values
         for one attribute (two media, say) yields one row per value::
 

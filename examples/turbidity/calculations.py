@@ -14,7 +14,7 @@ import acquirium as aq
 TURBIDITY = "http://qudt.org/vocab/quantitykind/Turbidity"
 
 
-class TurbidityClean(aq.Canonical):
+class TurbidityClean(aq.CanonicalTransform):
     """One clean turbidity value per minute, from the raw readings around it."""
 
     # Clean each minute using readings on either side.
@@ -40,7 +40,7 @@ class TurbidityClean(aq.Canonical):
         return filled
 
 
-class TurbidityAlarm(aq.App):
+class TurbidityAlarm(aq.Transform):
     """1 when clean turbidity stayed above the limit for the whole duration."""
 
     inputs = ("turbidity",)

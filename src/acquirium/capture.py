@@ -1,9 +1,9 @@
-"""Capture an app, canonical or actor class and the code it imports as an installable identity.
+"""Capture a transform class and the code it imports as an installable identity.
 
 A calculation's identity is the whole file that defines its class, the local
 modules that file imports, and the versions of the installed distributions
 it imports. Editing any captured file, or upgrading a pinned distribution,
-makes a new identity, and installing it recomputes the app's history.
+makes a new identity, and installing it recomputes the transform's history.
 
 Imports are read from the file's syntax tree, so every ``import`` statement
 counts, including those inside methods and the ``__main__`` block:
@@ -32,7 +32,7 @@ from pathlib import Path
 import sys
 import types
 
-from acquirium.app_spec import PythonFunction
+from acquirium.transform_spec import PythonFunction
 
 
 def class_file(cls) -> tuple[Path, bytes, ast.Module]:
@@ -144,7 +144,7 @@ def _imported(tree, package, file):
         elif isinstance(node, ast.ImportFrom):
             if node.level:
                 if package is None:
-                    raise ValueError(f"{file} uses a relative import; app files are run as top-level modules")
+                    raise ValueError(f"{file} uses a relative import; transform files are run as top-level modules")
                 base = util.resolve_name("." * node.level + (node.module or ""), package)
             else:
                 base = node.module

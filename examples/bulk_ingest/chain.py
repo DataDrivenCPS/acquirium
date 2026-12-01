@@ -50,7 +50,7 @@ TURBIDITY_OUTPUT = aq.Output(unit=NTU, quantity_kind=TURBIDITY)
 COUNT = aq.Output()
 
 
-class SnapToMinute(aq.App):
+class SnapToMinute(aq.Transform):
     """Average the raw readings in one 1-minute bucket."""
 
     inputs = ("turbidity",)
@@ -64,7 +64,7 @@ class SnapToMinute(aq.App):
         return {"turbidity": frame["value"].mean()}
 
 
-class FillGaps(aq.App):
+class FillGaps(aq.Transform):
     """Keep the snapped value at this minute, or interpolate across a gap
     shorter than the window looks back."""
 
@@ -93,7 +93,7 @@ class FillGaps(aq.App):
         return {"turbidity": v0 + (v1 - v0) * (t - t0) / (t1 - t0)}
 
 
-class PlantTurbidity(aq.App):
+class PlantTurbidity(aq.Transform):
     """Combine every location's filled turbidity at the same minute."""
 
     collection_inputs = ("filled",)
@@ -107,7 +107,7 @@ class PlantTurbidity(aq.App):
         return {"mean": frame["value"].mean(), "max": frame["value"].max(), "reporting": frame.height}
 
 
-class HighTurbidity(aq.App):
+class HighTurbidity(aq.Transform):
     """1 when turbidity is above this location's ``threshold``, otherwise 0."""
 
     inputs = ("filled",)
@@ -121,7 +121,7 @@ class HighTurbidity(aq.App):
         return {"alarm": 1 if frame["value"][0] > context["parameters"]["threshold"] else 0}
 
 
-class SustainedHighTurbidity(aq.App):
+class SustainedHighTurbidity(aq.Transform):
     """1 when the high alarm was on for every minute of the last ``sustained_minutes``."""
 
     inputs = ("high",)
@@ -141,7 +141,7 @@ class SustainedHighTurbidity(aq.App):
         return {"alarm": 1 if every_minute_high else 0}
 
 
-class PlantAlarms(aq.App):
+class PlantAlarms(aq.Transform):
     """Count locations in sustained alarm at this minute."""
 
     collection_inputs = ("sustained",)
@@ -163,7 +163,7 @@ fill = FillGaps(name="bulk-turbidity-fill", for_each=raw_turbidity, inputs={"sna
 # The plant-wide apps read every location's output.
 plant = PlantTurbidity(
     name="bulk-plant-turbidity",
-    inputs={"filled": aq.Query().measurement(alias="filled", app=fill.name, port="turbidity")},
+    inputs={"filled": aq.Query().measurement(alias="filled", transform=fill.name, port="turbidity")},
 )
 high = HighTurbidity(
     name="bulk-turbidity-high", for_each=raw_turbidity, inputs={"filled": fill.output("turbidity")},
@@ -175,7 +175,7 @@ sustained = SustainedHighTurbidity(
 )
 plant_alarms = PlantAlarms(
     name="bulk-plant-turbidity-alarms",
-    inputs={"sustained": aq.Query().measurement(alias="sustained", app=sustained.name, port="alarm")},
+    inputs={"sustained": aq.Query().measurement(alias="sustained", transform=sustained.name, port="alarm")},
 )
 
 soft_sensors = [snap, fill, plant, high, sustained, plant_alarms]

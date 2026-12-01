@@ -470,7 +470,7 @@ async def _start_config_drivers(supervisor: DriverSupervisor, cfg: dict) -> None
 
 
 def _reload_config(cfg: dict, *, dry_run: bool = False) -> dict:
-    """Install the configured apps; see ``acquirium.Server.deployment``."""
+    """Install the configured transforms; see ``acquirium.Server.deployment``."""
     return deployment.reload(app.state.manager, cfg, dry_run=dry_run)
 
 
@@ -543,8 +543,8 @@ async def lifespan(app: FastAPI):
     try:
         with startup.phase("Preparing the query graph and indexing stream references"):
             m._sync_stream_refs_from_graph()
-        with startup.phase("Recovering installed apps"):
-            m.recover_apps()
+        with startup.phase("Recovering installed transforms"):
+            m.recover_transforms()
     except Exception as e:
         log.exception("Startup failed: %s", e)
         try:
@@ -577,7 +577,7 @@ async def lifespan(app: FastAPI):
             try:
                 await asyncio.to_thread(_reload_config, _cfg)
             except Exception as error:
-                log.exception("The configured apps could not be installed; the recovered ones keep running")
+                log.exception("The configured transforms could not be installed; the recovered ones keep running")
                 app.state.startup["error"] = str(error)
         finally:
             app.state.startup["installed"] = True
@@ -760,47 +760,47 @@ def list_namespaces() -> dict[str, str]:
         raise HTTPException(status_code=400, detail=str(e))
     
 \
-#### APP API ENDPOINTS ####
+#### TRANSFORM API ENDPOINTS ####
 
 
-@app.get("/apps")
+@app.get("/transforms")
 @_engine_errors
-def list_apps() -> dict[str, Any]:
-    """List every installed app, including waiting, ambiguous and failed ones."""
-    return {"ok": True, "apps": app.state.manager.apps.list()}
+def list_transforms() -> dict[str, Any]:
+    """List every installed transform, including waiting, ambiguous and failed ones."""
+    return {"ok": True, "transforms": app.state.manager.transforms.list()}
 
 
-@app.get("/apps/{name}")
+@app.get("/transforms/{name}")
 @_engine_errors
-def inspect_app(name: str) -> dict[str, Any]:
-    """Read one installed app's declaration, instances, and progress."""
+def inspect_transform(name: str) -> dict[str, Any]:
+    """Read one installed transform's declaration, instances, and progress."""
     try:
-        return {"ok": True, "app": app.state.manager.apps.inspect(name)}
+        return {"ok": True, "transform": app.state.manager.transforms.inspect(name)}
     except KeyError:
-        raise HTTPException(status_code=404, detail=f"unknown app {name!r}")
+        raise HTTPException(status_code=404, detail=f"unknown transform {name!r}")
 
 
-class AppPreview(BaseModel):
-    apps: list[dict]
+class TransformPreview(BaseModel):
+    transforms: list[dict]
 
 
 class Reload(BaseModel):
     dry_run: bool = False
 
 
-@app.post("/apps/preview")
+@app.post("/transforms/preview")
 @_engine_errors
-def preview_apps(request: AppPreview) -> dict[str, Any]:
-    """Report what installing declarations beside the installed apps would do."""
-    return {"ok": True, "apps": app.state.manager.apps.preview(request.apps)}
+def preview_transforms(request: TransformPreview) -> dict[str, Any]:
+    """Report what installing declarations beside the installed transforms would do."""
+    return {"ok": True, "transforms": app.state.manager.transforms.preview(request.transforms)}
 
 
 @app.post("/reload")
 @_engine_errors
 def reload_config(request: Reload) -> dict[str, Any]:
-    """Install the configuration's apps as the file now lists them.
+    """Install the configuration's transforms as the file now lists them.
 
-    Nothing changes when any entry fails to load or the apps cannot be
+    Nothing changes when any entry fails to load or the transforms cannot be
     installed; the error is the response.
     """
     cfg = load_active_config().data

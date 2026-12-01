@@ -65,7 +65,7 @@ def run(client):
     alarm_uri = (
         client.query()
         .entity(uri="urn:turbidity:filter-3")
-        .measurement(app="turbidity-alarm")
+        .measurement(transform="turbidity-alarm")
         .data()
         .stream_info()["stream_uri"]
         .item()

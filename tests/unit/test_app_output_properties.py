@@ -4,7 +4,7 @@ import pytest
 from rdflib import Graph, Literal, RDF, RDFS, URIRef
 import shifty
 
-from acquirium.apps import Output, output_reference
+from acquirium.transforms import Output, output_reference
 from acquirium._ontologies import S223_IRI, load_bundled_graph
 from acquirium.internals.internals_namespaces import QUDT, S223
 from acquirium.Server.manager import Manager

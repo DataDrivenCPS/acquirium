@@ -1,4 +1,4 @@
-"""File specs in ``[[apps]]`` import by file stem, so a stem must name one file."""
+"""File specs in ``[[transforms]]`` import by file stem, so a stem must name one file."""
 import sys
 from pathlib import Path
 

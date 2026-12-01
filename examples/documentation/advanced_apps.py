@@ -3,7 +3,7 @@
 Then add the pump power app to that folder's acquirium.toml, creating the
 file if it does not exist:
 
-    [[apps]]
+    [[transforms]]
     spec = "plant_apps.py:pump_power_kw"
 """
 
@@ -14,10 +14,10 @@ from plant_apps import pump_power_kw
 acq = aq.init()
 try:
     # One instance per pump, each with the stream its input matched.
-    for instance in acq.inspect_app("pump-power-kw")["app"]["instances"]:
+    for instance in acq.inspect_transform("pump-power-kw")["transform"]["instances"]:
         print(instance["scope"], instance["status"], instance["inputs"]["power"]["matches"])
 
-    readings = acq.query().entity("pump", alias="pump").measurement(app="pump-power-kw")
+    readings = acq.query().entity("pump", alias="pump").measurement(transform="pump-power-kw")
     print(readings.dataframe(shape="narrow", limit=3))
 
     # A new reading is converted as it arrives.

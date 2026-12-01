@@ -167,7 +167,7 @@ def init(
     With no arguments, load ./acquirium.toml if present. An explicit data_dir
     selects local defaults instead, or, with config, replaces the config's
     data directory; config paths resolve relative to their file. The
-    server installs the config's [[apps]] and [[actors]] when it starts;
+    server installs the config's [[transforms]] when it starts;
     ``client.reload()`` installs them again after the file changes.
     A server started without exact_only and without cached embedding indexes
     waits at least an hour, since building them can take several minutes.

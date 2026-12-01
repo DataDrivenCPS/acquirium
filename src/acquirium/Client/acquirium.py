@@ -13,7 +13,7 @@ from rdflib import URIRef
 
 from acquirium.Client.explore.core import Query
 from acquirium.Client.explore.expr import AttrProxy
-from acquirium.declarations import App, Canonical, bind_queries
+from acquirium.declarations import CanonicalTransform, Transform, bind_queries
 from acquirium.internals._names import accepts_old_names, new_names
 from acquirium.Client.client import AcquiriumClient, CAPACITY_RETRY_S, DEFAULT_HEALTH_REQUEST_TIMEOUT
 from acquirium.Client.streams import Stream
@@ -407,11 +407,11 @@ class Acquirium:
         streams = [new_names(stream) for stream in streams]
         self.client.register_streams(streams)
 
-    def preview(self, *declarations: App | Canonical) -> list[dict[str, Any]]:
-        """Report what installing ``declarations`` beside the installed apps would do.
+    def preview(self, *declarations: Transform | CanonicalTransform) -> list[dict[str, Any]]:
+        """Report what installing ``declarations`` beside the installed transforms would do.
 
-        Nothing is installed: apps are deployed only by listing them in the
-        configuration's ``[[apps]]`` entries and running ``acquirium
+        Nothing is installed: transforms are deployed only by listing them in
+        the configuration's ``[[transforms]]`` entries and running ``acquirium
         reload``. Each report lists every instance, including those waiting
         for a match or with an ambiguous input, what each input matched and
         the stage it reads, the binding changes from the installed version,
@@ -419,17 +419,19 @@ class Acquirium:
         the order the declarations were given.
         """
         for declaration in declarations:
-            if not isinstance(declaration, (App, Canonical)):
-                raise TypeError(f"expected aq.App and aq.Canonical instances, not {type(declaration).__name__}")
+            if not isinstance(declaration, (Transform, CanonicalTransform)):
+                raise TypeError(
+                    f"expected aq.Transform and aq.CanonicalTransform instances, not {type(declaration).__name__}"
+                )
         # Resolve text in queries declared with aq.Query(), as the server will.
         # The server orders them by what each reads.
-        result = self.client.preview_apps([bind_queries(declaration, self.client).to_dict()
-                                           for declaration in declarations])
-        by_name = {report["name"]: report for report in result["apps"]}
+        result = self.client.preview_transforms([bind_queries(declaration, self.client).to_dict()
+                                                 for declaration in declarations])
+        by_name = {report["name"]: report for report in result["transforms"]}
         return [by_name[declaration.name] for declaration in declarations]
 
     def reload(self, *, dry_run: bool = False) -> dict[str, Any]:
-        """Install the server configuration's ``[[apps]]`` and ``[[actors]]``.
+        """Install the server configuration's ``[[transforms]]``.
 
         The server reads its configuration file again and installs exactly
         what it lists, all or nothing; ``dry_run`` reports the differences
@@ -459,15 +461,15 @@ class Acquirium:
         return self.client.delete_timeseries(source_id, stream_name, timestamps, request_id=request_id,
                                              wait=wait, timeout=timeout, retry_for=retry_for)
 
-    def list_apps(self) -> dict[str, Any]:
-        """Every installed app with its status, warnings, and instances, including
-        instances that are waiting for a match or have an ambiguous input."""
-        return self.client.list_apps()
+    def list_transforms(self) -> dict[str, Any]:
+        """Every installed transform with its status, warnings, and instances,
+        including instances that are waiting for a match or have an ambiguous input."""
+        return self.client.list_transforms()
 
-    def inspect_app(self, name: str) -> dict[str, Any]:
-        """One installed app's status, declaration, and instances: each one's
-        scope, what its inputs matched, its output streams, and any failure."""
-        return self.client.inspect_app(name)
+    def inspect_transform(self, name: str) -> dict[str, Any]:
+        """One installed transform's status, declaration, and instances: each
+        one's scope, what its inputs matched, its output streams, and any failure."""
+        return self.client.inspect_transform(name)
 
     # ------------------------------------------------------------------
     # LOGGING API (plant-level convenience methods)

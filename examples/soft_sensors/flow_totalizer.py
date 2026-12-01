@@ -12,7 +12,7 @@ import polars as pl
 import acquirium as aq
 
 
-class DailyVolume(aq.App):
+class DailyVolume(aq.Transform):
     inputs = ("flow",)
     outputs = {"volume": aq.Output(), "rate": aq.Output()}
     window = aq.Pointwise()

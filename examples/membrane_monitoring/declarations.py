@@ -58,7 +58,7 @@ def register(client):
     client.insert_graph_file(DIRECTORY / "metadata.ttl", source_id="membrane-layout")
 
 
-class Smoothed(aq.App):
+class Smoothed(aq.Transform):
     """Exponentially weighted mean with time constant ``tau_seconds``, weighted by
     the time since the previous reading."""
 
@@ -78,7 +78,7 @@ class Smoothed(aq.App):
         return {"smoothed": value}
 
 
-class Drift(aq.App):
+class Drift(aq.Transform):
     """Upper CUSUM of conductivity above ``target`` plus ``slack``, and an
     alarm carrying the statistic while it exceeds ``limit``.
 
@@ -100,7 +100,7 @@ class Drift(aq.App):
         return {"cusum": statistic, "alarm": alarm}
 
 
-class Permeability(aq.App):
+class Permeability(aq.Transform):
     """Recursive least-squares estimate of permeability in flux = A x TMP,
     from each window's mean flux and TMP. ``forgetting`` below 1 discounts
     older windows so the estimate follows fouling; the estimate's variance
@@ -127,7 +127,7 @@ class Permeability(aq.App):
         return {"permeability": estimate, "variance": variance}
 
 
-class Residual(aq.App):
+class Residual(aq.Transform):
     """Expected flux at the output time from the latest permeability estimate
     in the window, and the measured flux's departure from it."""
 

@@ -2,7 +2,7 @@
 
 Install it with a configuration entry::
 
-    [[apps]]
+    [[transforms]]
     spec = "temperature_conversion.py:fahrenheit_to_celsius"
 """
 import acquirium as aq
@@ -11,7 +11,7 @@ FAHRENHEIT = "http://qudt.org/vocab/unit/DEG_F"
 CELSIUS = "http://qudt.org/vocab/unit/DEG_C"
 
 
-class FahrenheitToCelsius(aq.App):
+class FahrenheitToCelsius(aq.Transform):
     inputs = ("temperature",)
     outputs = {"celsius": aq.Output(unit=CELSIUS)}
     window = aq.Pointwise()

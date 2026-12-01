@@ -29,7 +29,7 @@ BUCKET_NS = 10_000_000_000  # The streaming producer aligns integer timestamps t
 THRESHOLD = 27.0  # The alarm limit in Celsius.
 
 
-class TankMean(aq.App):
+class TankMean(aq.Transform):
     """Sample-weighted mean of every probe in one tank, per ten-second bucket."""
 
     collection_inputs = ("temperature",)
@@ -40,7 +40,7 @@ class TankMean(aq.App):
         return {"mean": inputs["temperature"]["value"].mean()}
 
 
-class HottestTank(aq.App):
+class HottestTank(aq.Transform):
     """Maximum of the plant's tank means at the same bucket timestamp."""
 
     collection_inputs = ("mean",)
@@ -51,7 +51,7 @@ class HottestTank(aq.App):
         return {"hottest": inputs["mean"]["value"].max()}
 
 
-class HighTemperature(aq.App):
+class HighTemperature(aq.Transform):
     """The hottest temperature while it is above the plant's threshold; otherwise clear."""
 
     inputs = ("hottest",)
@@ -92,7 +92,7 @@ hottest = HottestTank(
     name=HOTTEST, for_each=plants,
     # Each tank's mean, with the plant the tank is part of.
     inputs={"mean": tanks.related(PLANT_CLASS, alias="plant", via=[PART_OF])
-            .measurement(frm="tank", alias="mean", app=MEAN, port="mean")},
+            .measurement(frm="tank", alias="mean", transform=MEAN, port="mean")},
 )
 alarm = HighTemperature(
     name=ALARM, for_each=plants, inputs={"hottest": hottest.output("hottest")},

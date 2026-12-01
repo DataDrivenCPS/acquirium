@@ -9,8 +9,8 @@ from tests import app_calculations
 from tests.app_helpers import active, captured, declaration as App, deploy, load, remove, stream_input
 from tests.epoch_helpers import epoch_server, plan, value
 
-from acquirium.app_spec import Rolling
-from acquirium.apps import Apps, Declaration, Output, Selection, output_query, output_reference
+from acquirium.transform_spec import Rolling
+from acquirium.transforms import Transforms, Declaration, Output, Selection, output_query, output_reference
 from acquirium.Server.manager import Manager
 from acquirium.internals.models import compute_stream_uri
 
@@ -21,9 +21,9 @@ def test_list_settles_pending_removal_before_selecting_app_names(tmp_path):
     core.engine.snapshot.return_value.epoch = 2
     core.engine.snapshot.return_value.plan.return_value = {"templates": [], "instances": [], "bindings": []}
     core.engine.epochs_of.return_value = [2]
-    graph.project_app_sources.return_value = (1, 2)
-    apps = Apps(core, graph, Mock())
-    apps.state["apps"] = {"removed": Mock()}
+    graph.project_transform_sources.return_value = (1, 2)
+    apps = Transforms(core, graph, Mock())
+    apps.state["transforms"] = {"removed": Mock()}
     apps._pending = (object(), 1)
 
     assert apps.list() == []
@@ -77,7 +77,7 @@ def test_python_chain_repairs_history_and_recovers_without_source_files(tmp_path
     downstream = tmp_path / "downstream.py"
     downstream.write_text(
         "import acquirium as aq\n"
-        "class DoubleCelsius(aq.App):\n"
+        "class DoubleCelsius(aq.Transform):\n"
         "    inputs = ('celsius',)\n"
         "    outputs = {'double': aq.Output()}\n"
         "    window = aq.Pointwise()\n"
@@ -112,7 +112,7 @@ def test_python_chain_repairs_history_and_recovers_without_source_files(tmp_path
 
         # A second app finds the conversion's output from the point it is scoped by.
         temperature = client.query().measurement(alias="temperature", unit=temperature_conversion.FAHRENHEIT)
-        celsius = temperature.measurement(frm="temperature", alias="celsius", app=example.name, port="celsius")
+        celsius = temperature.measurement(frm="temperature", alias="celsius", transform=example.name, port="celsius")
         chained = load(downstream).DoubleCelsius(
             name="double-celsius", for_each=temperature, inputs={"celsius": celsius},
         )
@@ -148,7 +148,7 @@ def test_python_chain_repairs_history_and_recovers_without_source_files(tmp_path
         recovered = client.engine_snapshot()
         assert (recovered["epoch"], recovered["plan"]) == (published["epoch"], published["plan"])
         assert manager.graph_store.data_graph(f"derived:{declaration.name}")
-        assert client.inspect_app(declaration.name)["app"]["status"] == "active"
+        assert client.inspect_transform(declaration.name)["transform"]["status"] == "active"
         assert read(output) == read(chained_output) == []
         assert read(output, epoch=original_epoch) == [20]
         write(104)
@@ -185,13 +185,13 @@ def test_reading_graph_status_delivers_experiment_metadata_and_refreshes_apps(sy
     from acquirium.core import time_ns
 
     output = output_reference(name, name, "mean")
-    assert len(active(manager.apps.inspect(name))) == 1
+    assert len(active(manager.transforms.inspect(name))) == 1
     assert value(manager.core.engine.snapshot(), output, time_ns(when)) == 12.0
 
     # Deleting the run removes the binding and retracts its calculated value.
     experiments.finish(run, "succeeded")
     experiments.delete_runs([run])
-    assert active(manager.apps.inspect(name)) == []
+    assert active(manager.transforms.inspect(name)) == []
     assert value(manager.core.engine.snapshot(), output, time_ns(when)) is None
     remove(manager, name)
 
@@ -201,19 +201,19 @@ def test_experiment_metadata_retries_app_refresh_after_delivery(system, monkeypa
     experiments = manager.experiments
     deploy(manager, mean("retry-experiment-app", "urn:never-recorded"))
     experiments.define("retry-app-refresh")
-    install = manager.apps._install
+    install = manager.transforms._install
     with monkeypatch.context() as patch:
         def fail_install(*args, **options):
             raise ValueError("temporary app compilation failure")
 
-        patch.setattr(manager.apps, "_install", fail_install)
+        patch.setattr(manager.transforms, "_install", fail_install)
         with pytest.raises(ValueError, match="temporary app compilation failure"):
             experiments.sync_metadata_graph()
     # Delivery was already acknowledged, but the next sync still retries apps.
     with manager.ledger._own_conn() as conn:
         assert conn.execute("SELECT count(*) FROM experiment_metadata_outbox").fetchone()[0] == 0
     calls = []
-    monkeypatch.setattr(manager.apps, "_install",
+    monkeypatch.setattr(manager.transforms, "_install",
                         lambda *args, **options: (calls.append(True), install(*args, **options)))
     experiments.sync_metadata_graph()
     assert calls == [True]
@@ -223,7 +223,7 @@ def test_experiment_metadata_retries_app_refresh_after_delivery(system, monkeypa
 def test_app_declaration_rejects_unknown_fields():
     definition = mean("invalid-app", "urn:invalid:temperature").to_dict()
     definition["lookback"] = "all"
-    with pytest.raises(ValueError, match="app fields must be"):
+    with pytest.raises(ValueError, match="transform fields must be"):
         Declaration.from_dict(definition)
 
 
@@ -237,7 +237,7 @@ def test_asynchronous_app_publishes_with_its_readers_without_delaying_writes(tmp
         "import time\n"
         "from pathlib import Path\n"
         "import acquirium as aq\n"
-        "class Fit(aq.App):\n"
+        "class Fit(aq.Transform):\n"
         "    def calculate(self, inputs, context):\n"
         "        value = inputs['input']['value'][0]\n"
         "        if value == 4:\n"
@@ -277,9 +277,9 @@ def test_asynchronous_app_publishes_with_its_readers_without_delaying_writes(tmp
         fit_ref = output_reference(fit.name, "urn:tank", "mean")
         score_ref = output_reference(scorer.name, "urn:tank", "total")
 
-        invalid = http.post("/apps/preview", json={"apps": [{**fit.to_dict(), "freshness": "background"}]})
-        assert invalid.status_code == 400 and "app freshness" in invalid.text
-        assert manager.apps.preview([fit])[0]["freshness"] == "asynchronous"
+        invalid = http.post("/transforms/preview", json={"transforms": [{**fit.to_dict(), "freshness": "background"}]})
+        assert invalid.status_code == 400 and "transform freshness" in invalid.text
+        assert manager.transforms.preview([fit])[0]["freshness"] == "asynchronous"
         assert deploy(manager, fit)[0]["freshness"] == "asynchronous"
         assert deploy(manager, scorer)[0]["freshness"] == "synchronous"
 
@@ -292,7 +292,7 @@ def test_asynchronous_app_publishes_with_its_readers_without_delaying_writes(tmp
             receipt, = client.insert_timeseries("train", "temperature", [(timestamp, 4)], wait=5)["receipts"]
             assert receipt["published"]
             wait_until(started.exists)
-            status = client.inspect_app(fit.name)["app"]
+            status = client.inspect_transform(fit.name)["transform"]
             assert status["status"] == "refreshing" and status["stale"] and status["error"] is None
             assert {item["reason"] for item in status["failures"].values()} == {"refreshing"}
 
@@ -305,7 +305,7 @@ def test_asynchronous_app_publishes_with_its_readers_without_delaying_writes(tmp
             released.touch()
 
         # The completed fit and the repaired score are visible at the same epoch.
-        wait_until(lambda: client.inspect_app(fit.name)["app"]["status"] == "active")
+        wait_until(lambda: client.inspect_transform(fit.name)["transform"]["status"] == "active")
         refreshed = manager.core.engine.snapshot()
         assert value(refreshed, fit_ref, timestamp) == 4
         assert value(refreshed, score_ref, score_time) == 9
@@ -313,7 +313,7 @@ def test_asynchronous_app_publishes_with_its_readers_without_delaying_writes(tmp
 
     with epoch_server(directory) as (manager, _, client):
         # After restart the fit remains asynchronous and still repairs the scorer.
-        assert client.inspect_app(fit.name)["app"]["freshness"] == "asynchronous"
+        assert client.inspect_transform(fit.name)["transform"]["freshness"] == "asynchronous"
         client.insert_timeseries("train", "temperature", [(timestamp, 6)])
         wait_until(lambda: value(manager.core.engine.snapshot(), score_ref, score_time) == 11)
 
@@ -323,7 +323,7 @@ def test_python_reinstall_uses_the_declared_source_bytes(system, tmp_path):
     ref = register(system, "content-hash")
     module = tmp_path / "calculation.py"
     source = ("import acquirium as aq\n"
-              "class Calculate(aq.App):\n"
+              "class Calculate(aq.Transform):\n"
               "    def calculate(self, inputs, context):\n"
               "        return {'mean': inputs['input']['value'][0] * 2}\n")
     module.write_text(source)
@@ -337,7 +337,7 @@ def test_python_reinstall_uses_the_declared_source_bytes(system, tmp_path):
         return manager.core.wait(receipt)
 
     def version():
-        return active(manager.apps.inspect(base.name))[0]["version"]
+        return active(manager.transforms.inspect(base.name))[0]["version"]
 
     deploy(manager, app())
     original = version()
@@ -382,7 +382,7 @@ def test_python_apps_isolate_captured_helpers_and_can_reinstall_stale_runtime(tm
     from contextlib import closing
     from rdflib import Graph
 
-    from acquirium import apps as compiler
+    from acquirium import transforms as compiler
     from acquirium.Storage import graph_store
     from acquirium.StreamMetadata import _build_stream_triples
 
@@ -399,7 +399,7 @@ def test_python_apps_isolate_captured_helpers_and_can_reinstall_stale_runtime(tm
         (directory / "calculation.py").write_text(
             "from calculation_gain import GAIN\n"
             "import acquirium as aq\n"
-            "class Measure(aq.App):\n"
+            "class Measure(aq.Transform):\n"
             "    def calculate(self, inputs, context):\n"
             "        import calculation_gain\n"
             "        assert GAIN == calculation_gain.GAIN\n"
@@ -420,7 +420,7 @@ def test_python_apps_isolate_captured_helpers_and_can_reinstall_stale_runtime(tm
         return value(snapshot, output_reference(name, name, "out"), when)
 
     with closing(Manager(data_dir=data, exact_only=True, engine_workers=1)) as manager:
-        manager.recover_apps()
+        manager.recover_transforms()
         graph = Graph()
         _build_stream_triples(graph, dict(source_id=source, stream_name="reading", value_kind="numeric"),
                               {}, {}, lambda *_: True)
@@ -435,7 +435,7 @@ def test_python_apps_isolate_captured_helpers_and_can_reinstall_stale_runtime(tm
     (tmp_path / "left" / "calculation_gain.py").write_text("GAIN = 4\n")
     right = declaration("right")
     with closing(Manager(data_dir=data, exact_only=True, engine_workers=1)) as manager:
-        manager.recover_apps()
+        manager.recover_transforms()
         snapshot = write(manager, 2000, 10)
         assert (output(snapshot, "left", 2000), output(snapshot, "right", 2000)) == (20., 30.)
         del snapshot
@@ -463,7 +463,7 @@ def test_invalid_cycle_keeps_the_previous_plan_and_projection(system):
     reference = output_reference(name, scope, "mean")
     previous = manager.core.engine.snapshot().plan()
     declaration = mean(name, reference, scope)
-    response = http.post("/apps/preview", json={"apps": [declaration.to_dict()]})
+    response = http.post("/transforms/preview", json={"transforms": [declaration.to_dict()]})
     assert response.status_code == 400
     with pytest.raises(Exception):
         deploy(manager, declaration)
@@ -480,7 +480,7 @@ def test_activation_failure_and_later_writes_can_be_retried_across_restart(tmp_p
     module.write_text(
         "from pathlib import Path\n"
         "import acquirium as aq\n"
-        "class Calculate(aq.App):\n"
+        "class Calculate(aq.Transform):\n"
         "    def calculate(self, inputs, context):\n"
         f"        if Path({str(flag)!r}).exists():\n"
         "            raise RuntimeError('sensor offline')\n"
@@ -491,7 +491,7 @@ def test_activation_failure_and_later_writes_can_be_retried_across_restart(tmp_p
         """Retry without another reading and wait for the repaired app to become active."""
         manager.core.wait(manager.core.engine.retry(request_id))
         deadline = time.monotonic() + 10
-        while manager.apps.inspect(declaration.name)["status"] != "active":
+        while manager.transforms.inspect(declaration.name)["status"] != "active":
             assert time.monotonic() < deadline
             time.sleep(0.01)
         return manager.core.engine.snapshot()
@@ -511,9 +511,9 @@ def test_activation_failure_and_later_writes_can_be_retried_across_restart(tmp_p
             flag.touch()
             failed, = deploy(manager, declaration)
             assert failed["status"] == "failed" and "sensor offline" in failed["error"]
-            assert any(row["annotations"]["app"] == declaration.to_dict() for row in manager.core.engine.snapshot().plan()["templates"])
+            assert any(row["annotations"]["transform"] == declaration.to_dict() for row in manager.core.engine.snapshot().plan()["templates"])
             accepted = manager.core.engine.status()["accepted"]
-            manager.apps.refresh()
+            manager.transforms.refresh()
             assert manager.core.engine.status()["accepted"] == accepted
             flag.unlink()
             assert value(retry(manager, "retry-activation"), output, 1000) == 10
@@ -528,7 +528,7 @@ def test_activation_failure_and_later_writes_can_be_retried_across_restart(tmp_p
             assert value(snapshot, output, 1000) == 10
             assert value(snapshot, output, 2000) is None
             assert value(snapshot, ref, 3000) == 30
-            assert manager.apps.inspect(declaration.name)["status"] == "failed"
+            assert manager.transforms.inspect(declaration.name)["status"] == "failed"
             status = manager.core.engine.status()
             assert status["fault"] is None and status["pending"] == 0
             del snapshot
@@ -539,7 +539,7 @@ def test_activation_failure_and_later_writes_can_be_retried_across_restart(tmp_p
     flag.unlink()
     module.unlink()
     with epoch_server(tmp_path / "data") as (manager, _, _):
-        assert manager.apps.inspect(declaration.name)["status"] == "failed"
+        assert manager.transforms.inspect(declaration.name)["status"] == "failed"
         snapshot = retry(manager, "retry-after-restart")
         assert [value(snapshot, output, time) for time in (1000, 2000, 3000)] == [10, 20, 30]
         assert manager.core.engine.status()["pending"] == 0
@@ -611,7 +611,7 @@ def test_scope_output_links_are_owned_and_removed_with_membership(system):
     # With no tank, the app has no instances.
     client.insert_graph("", source_id="attached-layout", replace=True)
     assert not list(manager.graph_store.data_graph("derived:attached-mean"))
-    assert client.inspect_app(declaration.name)["app"]["instances"] == []
+    assert client.inspect_transform(declaration.name)["transform"]["instances"] == []
     assert client.stream(new_output).dataframe().is_empty()
     # The app owns only its derived links, not the stream registration graph.
     assert ref in str(
@@ -632,7 +632,7 @@ def test_output_attachment_rejects_literal_scopes_without_changing_active_plan(s
         attach=True,
     )
     previous = manager.core.engine.snapshot().plan()
-    response = http.post("/apps/preview", json={"apps": [declaration.to_dict()]})
+    response = http.post("/transforms/preview", json={"transforms": [declaration.to_dict()]})
     assert response.status_code == 400
     assert "must be a URI" in response.text
     with pytest.raises(ValueError, match="must be a URI"):
@@ -655,7 +655,7 @@ def test_outputs_chain_by_port_pair_by_scope_and_guard_dependencies(system):
         return App(name, {"mean": outputs_of(first, "mean")}, {"mean": Output()}, calculation,
                    scope="urn:tank")
 
-    response = http.post("/apps/preview", json={"apps": [downstream("ports-early").to_dict()]})
+    response = http.post("/transforms/preview", json={"transforms": [downstream("ports-early").to_dict()]})
     assert response.status_code == 400
     assert "not configured" in response.text
 
@@ -687,7 +687,7 @@ def test_outputs_chain_by_port_pair_by_scope_and_guard_dependencies(system):
     # An app that others read cannot be removed alone.
     with pytest.raises(ValueError, match="not configured"):
         remove(manager, first.name)
-    assert manager.apps.inspect(first.name)["status"] == "active"
+    assert manager.transforms.inspect(first.name)["status"] == "active"
     remove(manager, "ports-same", "ports-combined", first.name)
 
     empty = App("ports-empty", {"input": Selection("SELECT ?stream WHERE { FILTER(false) }")},
@@ -698,7 +698,7 @@ def test_outputs_chain_by_port_pair_by_scope_and_guard_dependencies(system):
 
 
 def test_explicit_output_chain_compiles_when_its_first_source_appears(source_graph):
-    apps = Apps(Mock(), source_graph, Mock())
+    apps = Transforms(Mock(), source_graph, Mock())
     calculation = captured(app_calculations.__file__, "Mean")
     selection = Selection("SELECT ?stream WHERE { ?stream a <urn:chain:source> . }")
     declarations = {}
@@ -725,7 +725,7 @@ def test_explicit_output_chain_compiles_when_its_first_source_appears(source_gra
     ] + ["urn:chain:raw"]
 
     declarations["chain-9"] = App("chain-9", {"input": selection}, {"mean": Output()}, calculation)
-    with pytest.raises(ValueError, match="app dependency cycle"):
+    with pytest.raises(ValueError, match="transform dependency cycle"):
         apps._candidate(declarations)
 
 
@@ -736,7 +736,7 @@ def test_parameters_are_constants_with_per_scope_overrides(system, tmp_path):
     module = tmp_path / "scaled.py"
     module.write_text(
         "import acquirium as aq\n"
-        "class Scaled(aq.App):\n"
+        "class Scaled(aq.Transform):\n"
         "    def calculate(self, inputs, context):\n"
         "        assert set(context) == {'output_time', 'window_start', 'window_end', 'scope', 'parameters'}\n"
         "        return {'mean': inputs['input']['value'][0] * context['parameters']['scale']}\n"
@@ -779,10 +779,10 @@ def test_context_names_the_scope(system, tmp_path, scope, sequential):
     module = tmp_path / "identity.py"
     module.write_text(
         "import acquirium as aq\n"
-        "class Identify(aq.App):\n"
+        "class Identify(aq.Transform):\n"
         "    def calculate(self, inputs, context):\n"
         "        return {'identity': context['scope']}\n"
-        "class IdentifyAfter(aq.App):\n"
+        "class IdentifyAfter(aq.Transform):\n"
         "    def calculate(self, inputs, context, previous):\n"
         "        return {'identity': context['scope']}\n"
     )
@@ -809,11 +809,11 @@ def test_a_chain_repairs_corrections_and_deletions(system, tmp_path):
     module = tmp_path / "calculations.py"
     module.write_text(
         "import acquirium as aq\n"
-        "class Total(aq.App):\n"
+        "class Total(aq.Transform):\n"
         "    def calculate(self, inputs, context):\n"
         "        frame = inputs['input']\n"
         "        return {'total': frame['value'].sum() if frame.height else None}\n"
-        "class Double(aq.App):\n"
+        "class Double(aq.Transform):\n"
         "    def calculate(self, inputs, context):\n"
         "        frame = inputs['total']\n"
         "        return {'double': frame['value'][0] * 2 if frame.height else None}\n"
@@ -835,10 +835,10 @@ def test_a_chain_repairs_corrections_and_deletions(system, tmp_path):
         snapshot = manager.core.wait(manager.core.clear(source, "deleted", [ref]))
         assert value(snapshot, out, 1000) is None
         assert value(snapshot, out, 2000) is None
-        assert client.inspect_app(first.name)["app"]["status"] == "active"
-        assert client.inspect_app(second.name)["app"]["status"] == "active"
+        assert client.inspect_transform(first.name)["transform"]["status"] == "active"
+        assert client.inspect_transform(second.name)["transform"]["status"] == "active"
     finally:
-        remove(manager, *[name for name in (second.name, first.name) if name in manager.apps.state["apps"]])
+        remove(manager, *[name for name in (second.name, first.name) if name in manager.transforms.state["transforms"]])
 
 
 def test_a_flow_totalizer_repairs_every_later_volume(system):
@@ -879,7 +879,7 @@ def test_preview_reports_the_work_of_an_install_without_making_it(system):
 
     def preview(app):
         """Preview one declaration through the HTTP API."""
-        (result,) = client.client.preview_apps([app.to_dict()])["apps"]
+        (result,) = client.client.preview_transforms([app.to_dict()])["transforms"]
         return result
 
     report = preview(declaration)
@@ -889,7 +889,7 @@ def test_preview_reports_the_work_of_an_install_without_making_it(system):
     assert (added["work"]["windows"], added["work"]["input_rows"], added["work"]["output_rows"]) == (2, 2, 0)
     assert [match["stream"] for match in added["inputs"]["input"]["matches"]] == [ref]
     # Nothing was installed, published or activated.
-    assert "dry-run-mean" not in {item["name"] for item in client.list_apps()["apps"]}
+    assert "dry-run-mean" not in {item["name"] for item in client.list_transforms()["transforms"]}
     assert not list(manager.graph_store.data_graph("derived:dry-run-mean"))
 
     # Against the installed app, a new function recalculates every window;
@@ -905,7 +905,7 @@ def test_preview_reports_the_work_of_an_install_without_making_it(system):
     missing = App("dry-run-missing", {"raw": stream_input("urn:dry-run")}, {"mean": Output()}, declaration.function)
     dependent = App("dry-run-dependent", {"mean": outputs_of(missing, "mean")}, {"mean": Output()},
                     declaration.function)
-    response = http.post("/apps/preview", json={"apps": [dependent.to_dict()]})
+    response = http.post("/transforms/preview", json={"transforms": [dependent.to_dict()]})
     assert response.status_code == 400 and "not configured" in response.text
     remove(manager, declaration.name)
 
@@ -948,14 +948,14 @@ def test_engine_snapshot_waits_for_the_plan_to_catch_up_with_the_graph(system):
 
 
 def test_startup_refuses_an_engine_plan_without_acquirium_annotations(tmp_path):
-    from acquirium.apps import Apps
+    from acquirium.transforms import Transforms
     from acquirium.core import Core
     module = tmp_path / "calculation.py"
     module.write_text("def calculate(frame, context): return {}\n")
     core = Core(tmp_path / "engine.duckdb", module_paths=[str(tmp_path)])
     try:
         core.wait(core.engine.activate("deploy", plan(module)))
-        apps = Apps(core, graph=None, catalog=Mock())
+        apps = Transforms(core, graph=None, catalog=Mock())
         with pytest.raises(ValueError, match="no Acquirium declaration"):
             apps.recover()
         assert len(core.engine.snapshot().plan()["templates"]) == 1
@@ -965,7 +965,7 @@ def test_startup_refuses_an_engine_plan_without_acquirium_annotations(tmp_path):
 
 def test_conversions_resolve_each_unit_once():
     from types import SimpleNamespace
-    from acquirium.apps import Apps
+    from acquirium.transforms import Transforms
 
     resolved = []
 
@@ -978,7 +978,7 @@ def test_conversions_resolve_each_unit_once():
         def check_compatible(source, target):
             return source.kind == target.kind
 
-    apps = Apps.__new__(Apps)
+    apps = Transforms.__new__(Transforms)
     apps.converter = Converter
     convert = apps._conversions("degC")
     assert resolved == []  # nothing resolves until an input needs it
@@ -996,7 +996,7 @@ def test_text_in_a_declared_query_is_resolved_with_the_installing_client(tmp_pat
     path = tmp_path / "text_apps.py"
     path.write_text(
         "import acquirium as aq\n\n"
-        "class Copy(aq.App):\n"
+        "class Copy(aq.Transform):\n"
         "    inputs = ('level',)\n    outputs = {'level': aq.Output()}\n    window = aq.Pointwise()\n\n"
         "    def calculate(self, inputs, context):\n        return {'level': inputs['level']['value'].first()}\n\n"
         "tanks = aq.Query().entity('tank', alias='tank')\n"

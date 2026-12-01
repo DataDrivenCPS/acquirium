@@ -1,20 +1,20 @@
-"""Compile app declarations into complete Escapement plans and keep them current.
+"""Compile transform declarations into complete Escapement plans and keep them current.
 
 Acquirium owns declarations and RDF discovery. Escapement owns validation,
 execution, history, publication, and recovery of accepted computation.
 
-A declaration names a calculation class, its input selections, and, for an
-app with ``for_each``, a scope selection. Compilation runs every selection
-against the graph:
+A declaration names a calculation class, its input selections, and, for a
+transform with ``for_each``, a scope selection. Compilation runs every
+selection against the graph:
 
-1. The scope selection enumerates the app's instances, one per distinct
-   scope URI, whether or not their inputs match anything yet. An app without
-   ``for_each`` has one instance, keyed by its name, unless its port replaces
-   its input, as a canonical's does: then it has one per measurement that
-   input matches.
+1. The scope selection enumerates the transform's instances, one per distinct
+   scope URI, whether or not their inputs match anything yet. A transform
+   without ``for_each`` has one instance, keyed by its name, unless its port
+   replaces its input, as a canonical transform's does: then it has one per
+   measurement that input matches.
 2. Each input row binds a stream to the instance whose scope the row names.
-   A row without a scope (a named stream, or any input of an unscoped app)
-   binds to every instance.
+   A row without a scope (a named stream, or any input of an unscoped
+   transform) binds to every instance.
 3. Canonical chains are resolved, so an input that follows canonical reads
    the last stage of each logical measurement (``replacements``).
 4. Each instance is checked for readiness: an ordinary input must bind
@@ -22,7 +22,7 @@ against the graph:
    instance is left out of the plan, and so are instances that read its
    outputs, until the graph resolves the match.
 
-``Apps`` holds the adopted declarations and plan. ``apply`` installs the
+``Transforms`` holds the adopted declarations and plan. ``apply`` installs the
 whole configured set, as ``acquirium reload`` does; ``refresh`` recompiles
 the same set when the graph changes. Both install through one engine
 activation, and the adopted state changes only once that plan publishes.
@@ -43,7 +43,7 @@ from threading import RLock
 from typing import Any, Mapping
 from typing import Literal as TypeLiteral
 
-from acquirium.app_spec import (
+from acquirium.transform_spec import (
     FixedBucket, Pointwise, PythonFunction, Rolling, duration, is_simple_name,
 )
 from escapement import Receipt
@@ -81,10 +81,10 @@ def _digest(value):
 class Selection:
     """One compiled input or scope query: the SPARQL and the columns that matter.
 
-    ``aq.App`` and ``aq.Canonical`` build these from query-DSL inputs, named
-    streams, and upstream outputs. Each result row binds the stream in
-    ``stream`` to the instance whose scope URI is in ``scope``; with no
-    scope column, the row binds to every instance. ``aliases`` pairs each
+    ``aq.Transform`` and ``aq.CanonicalTransform`` build these from query-DSL
+    inputs, named streams, and upstream outputs. Each result row binds the
+    stream in ``stream`` to the instance whose scope URI is in ``scope``; with
+    no scope column, the row binds to every instance. ``aliases`` pairs each
     query alias with the column naming the entity or point it matched, and
     ``point`` names the measurement point's column.
     """
@@ -96,11 +96,11 @@ class Selection:
     point_unit: str | None = None
     point: str | None = None
     aliases: tuple[tuple[str, str], ...] = ()
-    # A canonical's unit: the worker converts each stream's values to it.
+    # A canonical transform's unit: the worker converts each stream's values to it.
     target_unit: str | None = None
-    # Never bind this app's own outputs; set to the declaring app.
-    exclude_app: str | None = None
-    # A direct output reference reads exactly this app's port.
+    # Never bind this transform's own outputs; set to the declaring transform.
+    exclude_transform: str | None = None
+    # A direct output reference reads exactly this transform's port.
     upstream: str | None = None
     upstream_port: str | None = None
     # Which stage each selected measurement binds: "canonical" (the chain's
@@ -108,16 +108,16 @@ class Selection:
     # query matched). Unset means canonical, except for a direct output
     # reference, which pins its stage; see replacements.input_view.
     view: str | None = None
-    # The apps whose candidate output metadata the query sees beside the
-    # plant graph: those its measurements name with app=.
+    # The transforms whose candidate output metadata the query sees beside the
+    # plant graph: those its measurements name with transform=.
     depends_on: tuple[str, ...] = ()
 
 
-def output_query(app, port):
-    """The query a direct output reference records: one app port, by scope."""
+def output_query(transform, port):
+    """The query a direct output reference records: one transform port, by scope."""
     return f"""
             SELECT * WHERE {{
-                ?point <{PRODUCED_BY}> {Literal(app).n3()} ;
+                ?point <{PRODUCED_BY}> {Literal(transform).n3()} ;
                        <{OUTPUT_PORT}> {Literal(port).n3()} ;
                        <{OUTPUT_SCOPE}> ?scope ;
                        <{HAS_EXTERNAL_REFERENCE}> ?stream .
@@ -170,8 +170,8 @@ class Output:
 
 @dataclass(frozen=True)
 class Replacement:
-    """A port that continues the measurement one of its app's inputs reads,
-    as an ``aq.Canonical``'s single port does.
+    """A port that continues the measurement one of its transform's inputs reads,
+    as an ``aq.CanonicalTransform``'s single port does.
 
     The quantity kind and value kind come from the replaced stream, and so
     does the unit unless ``unit`` names a compatible one.
@@ -224,13 +224,13 @@ def _window_from_dict(window):
 
 @dataclass(frozen=True, kw_only=True)
 class Declaration:
-    """An app as the server compiles, stores and recompiles it.
+    """A transform as the server compiles, stores and recompiles it.
 
-    This is the only form the compiler works with: ``aq.App`` and
-    ``aq.Canonical`` build one with ``declaration()``, a client sends its
+    This is the only form the compiler works with: ``aq.Transform`` and
+    ``aq.CanonicalTransform`` build one with ``declaration()``, a client sends its
     ``to_dict`` form, and the plan annotation stores that form, which
-    ``from_dict`` reads back. Building one validates it. A canonical is an
-    app whose one port is a ``Replacement`` of its one input.
+    ``from_dict`` reads back. Building one validates it. A canonical transform
+    is a transform whose one port is a ``Replacement`` of its one input.
 
     ``inputs`` maps each input label to its selection, and ``collections``
     lists the labels that accept more than one stream. An app with ``scope``
@@ -257,17 +257,17 @@ class Declaration:
     def __post_init__(self):
         if not is_simple_name(self.name) or not self.outputs:
             raise ValueError(
-                "apps require a simple name (letters, digits, _, ., -) and declared outputs"
+                "transforms require a simple name (letters, digits, _, ., -) and declared outputs"
             )
         if not isinstance(self.window, (Pointwise, FixedBucket, Rolling)):
             raise ValueError("window must be aq.Pointwise(), aq.FixedBucket(...) or aq.Rolling(...)")
         if self.freshness not in ("synchronous", "asynchronous"):
-            raise ValueError("app freshness must be 'synchronous' or 'asynchronous'")
+            raise ValueError("transform freshness must be 'synchronous' or 'asynchronous'")
         if not isinstance(self.function, PythonFunction):
-            raise ValueError(f"app {self.name!r} requires a PythonFunction")
+            raise ValueError(f"transform {self.name!r} requires a PythonFunction")
         self.function.to_dict()
         if not isinstance(self.inputs, Mapping) or not self.inputs:
-            raise ValueError("an app declares at least one input")
+            raise ValueError("a transform declares at least one input")
         for label, selection in self.inputs.items():
             if not isinstance(label, str) or not label:
                 raise ValueError("input labels must be nonempty strings")
@@ -277,19 +277,19 @@ class Declaration:
         if any(not isinstance(key, str) or not key for key in self.outputs):
             raise ValueError("output port names must be nonempty")
         if any(not isinstance(spec, (Output, Replacement)) for spec in self.outputs.values()):
-            raise ValueError("each app output is an aq.Output or a Replacement")
+            raise ValueError("each transform output is an aq.Output or a Replacement")
         replaced = [spec.of for spec in self.outputs.values() if isinstance(spec, Replacement)]
         if replaced:
             # A replacement continues one stream per instance, in step with it.
             if (len(self.inputs) != 1 or len(self.outputs) != 1 or replaced != list(self.inputs)
                     or self.collections):
-                raise ValueError("a replacement port replaces its app's one input, which is not a collection")
+                raise ValueError("a replacement port replaces its transform's one input, which is not a collection")
             if self.function.sequential or self.scope is not None or self.freshness != "synchronous":
-                raise ValueError("an app with a replacement port is synchronous, not sequential, and has no for_each")
+                raise ValueError("a transform with a replacement port is synchronous, not sequential, and has no for_each")
         if not isinstance(self.attach, bool):
             raise ValueError("attach is True or False")
         if self.attach and self.scope is None:
-            raise ValueError("an app attaches its outputs only to a for_each scope")
+            raise ValueError("a transform attaches its outputs only to a for_each scope")
         if self.scope is not None:
             _check_selection(self.scope, "for_each")
             if self.scope.scope is None:
@@ -301,7 +301,7 @@ class Declaration:
             _json_parameters(values, f"scope_parameters[{scope!r}]")
         window = self.window.to_dict()
         if any(value % 1000 for key, value in window.items() if key.endswith("_ns")):
-            raise ValueError("app windows must have microsecond precision")
+            raise ValueError("transform windows must have microsecond precision")
 
     def claimed(self):
         """Each replacement port, mapped to the input it replaces."""
@@ -331,7 +331,7 @@ class Declaration:
         required = {"name", "scope", "inputs", "outputs", "function", "window", "freshness",
                     "parameters", "scope_parameters", "attach"}
         if not isinstance(data, Mapping) or set(data) != required:
-            raise ValueError(f"app fields must be {sorted(required)}")
+            raise ValueError(f"transform fields must be {sorted(required)}")
         inputs, collections = {}, []
         for item in data["inputs"]:
             item = dict(item)
@@ -411,7 +411,7 @@ def _output_records(declaration, instances, resolved):
                 value_kind, attach = spec.value_kind, declaration.attach
             if attach and not looks_like_uri(scope):
                 raise ValueError(
-                    f"app {declaration.name!r} attaches outputs to its scope, so scope {scope!r} must be a URI"
+                    f"transform {declaration.name!r} attaches outputs to its scope, so scope {scope!r} must be a URI"
                 )
             records.append({
                 "stream": stream, "scope": scope, "port": port,
@@ -460,24 +460,24 @@ def output_graph(name, records):
     return rdf
 
 
-def output_reference(app: str, scope: str, port: str) -> str:
-    """The stream an app instance publishes ``port`` to."""
-    return str(compute_stream_uri(_source_id(app), canonical_json([scope, port])))
+def output_reference(transform: str, scope: str, port: str) -> str:
+    """The stream a transform instance publishes ``port`` to."""
+    return str(compute_stream_uri(_source_id(transform), canonical_json([scope, port])))
 
 
-# An app's operators are "<app>:<scope digest>", one per installed instance.
-def _operator_id(app: str, scope: str) -> str:
-    return f"{app}:{_digest(scope)}"
+# A transform's operators are "<transform>:<scope digest>", one per installed instance.
+def _operator_id(transform: str, scope: str) -> str:
+    return f"{transform}:{_digest(scope)}"
 
 
-def _definition(app) -> Declaration:
-    """An app's declaration, from an ``aq.App`` or ``aq.Canonical``, a
-    ``Declaration``, or the dict form a client sends."""
-    if isinstance(app, Declaration):
-        return app
-    if hasattr(app, "declaration"):
-        return app.declaration()
-    return Declaration.from_dict(app)
+def _definition(transform) -> Declaration:
+    """A transform's declaration, from an ``aq.Transform`` or
+    ``aq.CanonicalTransform``, a ``Declaration``, or the dict form a client sends."""
+    if isinstance(transform, Declaration):
+        return transform
+    if hasattr(transform, "declaration"):
+        return transform.declaration()
+    return Declaration.from_dict(transform)
 
 
 def _window_and_roles(declaration):
@@ -583,11 +583,11 @@ class AmbiguousInputs(ValueError):
     """Installing would leave instances whose ordinary inputs match several streams."""
 
 
-class Apps:
-    """The installed app declarations, their compiled plan, and its reports.
+class Transforms:
+    """The installed transform declarations, their compiled plan, and its reports.
 
     ``state`` holds the adopted declarations and plan; ``report`` holds the
-    compiler's per-instance readiness for each app. Every change goes
+    compiler's per-instance readiness for each transform. Every change goes
     through ``_install`` under ``lock``, and is adopted only once the engine
     publishes the plan, so readers never see declarations the engine has not
     accepted.
@@ -604,9 +604,9 @@ class Apps:
         self._catalog_revision = None
         self._revision = -1
         self.error = None
-        # The installed compilation's instances and bindings, per app.
+        # The installed compilation's instances and bindings, per transform.
         self.report = {}
-        self.state = {"apps": {}, "plan": None}
+        self.state = {"transforms": {}, "plan": None}
         self._pending = None
 
     @staticmethod
@@ -621,23 +621,23 @@ class Apps:
             raise ValueError(f"cannot read Python calculation {function['path']!r}: {error}") from error
         if sha256(code).hexdigest() != digest:
             raise ValueError(
-                f"{function['path']} changed since its app was declared; "
-                "build the app again before installing it"
+                f"{function['path']} changed since its transform was declared; "
+                "build the transform again before installing it"
             )
         return code
 
     def _rows(self, name, role, selection, declarations, outputs, bindings, binding_info, candidate_sources, graph):
         """The ``(scope, stream, aliases, unit, point)`` rows one selection matches.
 
-        A scope of None binds the row to every instance of the app.
+        A scope of None binds the row to every instance of the transform.
         """
         if _direct_output(selection):
             upstream, port = selection.upstream, selection.upstream_port
             scoped = _scoped(declarations, upstream)
             if scoped and not _scoped(declarations, name):
                 raise ValueError(
-                    f"app {name!r} input {role!r} reads {upstream!r}.output({port!r}), which has one "
-                    "instance per scope, but this app has no for_each; select those outputs with a "
+                    f"transform {name!r} input {role!r} reads {upstream!r}.output({port!r}), which has one "
+                    "instance per scope, but this transform has no for_each; select those outputs with a "
                     "query and bind it to a collection input"
                 )
             declared = declarations[upstream].outputs[port]
@@ -660,7 +660,7 @@ class Apps:
         if selection.stream not in columns or (selection.scope and selection.scope not in columns):
             raise ValueError("selection must return its declared stream and scope columns")
         excluded = {
-            ref for ports in outputs.get(selection.exclude_app, {}).values() for ref in ports.values()
+            ref for ports in outputs.get(selection.exclude_transform, {}).values() for ref in ports.values()
         }
         rows = []
         for values in result.get("rows", []):
@@ -683,25 +683,26 @@ class Apps:
         return rows
 
     def _scopes(self, name, declaration, candidate_sources, graph):
-        """The distinct scope URIs an app's ``for_each`` selection enumerates."""
+        """The distinct scope URIs a transform's ``for_each`` selection enumerates."""
         selection = declaration.scope
         result = graph.query_with_sources(selection.query, candidate_sources(selection.depends_on))
         columns = result.get("columns", [])
         if selection.scope not in columns:
-            raise ValueError(f"app {name!r} for_each selection must return its scope column")
+            raise ValueError(f"transform {name!r} for_each selection must return its scope column")
         index = columns.index(selection.scope)
         return sorted({str(row[index]) for row in result.get("rows", []) if row[index] is not None})
 
     def _compile(self, declarations, graph):
         """Resolve declared scopes and inputs against the graph into a plan.
 
-        Apps compile in dependency order, so a query that names another app
-        with ``app=`` sees that app's candidate outputs, and a direct output
-        reference can link to the instances before it. Each binding's
-        context holds the aliases its query row matched, which a collection
-        frame shows as columns, and a canonical's unit conversion. Returns
-        the plan of ready instances, each app's output records (see
-        ``_output_records``), and a report of every instance, ready or not.
+        Transforms compile in dependency order, so a query that names another
+        transform with ``transform=`` sees that transform's candidate outputs,
+        and a direct output reference can link to the instances before it.
+        Each binding's context holds the aliases its query row matched, which
+        a collection frame shows as columns, and a canonical transform's unit
+        conversion. Returns the plan of ready instances, each transform's
+        output records (see ``_output_records``), and a report of every
+        instance, ready or not.
         """
         dependencies = {name: set() for name in sorted(declarations)}
         for name, declaration in declarations.items():
@@ -713,22 +714,22 @@ class Apps:
                 for dependency in selection.depends_on:
                     if dependency not in declarations:
                         raise ValueError(
-                            f"app {name!r} input {label!r} reads app {dependency!r}, "
-                            "which is not configured; list both in [[apps]]"
+                            f"transform {name!r} input {label!r} reads transform {dependency!r}, "
+                            "which is not configured; list both in [[transforms]]"
                         )
                     dependencies[name].add(dependency)
                 if upstream is None:
                     continue
                 if upstream not in declarations or port not in declarations[upstream].outputs:
                     raise ValueError(
-                        f"app {name!r} input {label!r} needs output {port!r} "
-                        f"of app {upstream!r}, which is not configured"
+                        f"transform {name!r} input {label!r} needs output {port!r} "
+                        f"of transform {upstream!r}, which is not configured"
                     )
                 dependencies[name].add(upstream)
         try:
             order = tuple(TopologicalSorter(dependencies).static_order())
         except CycleError as error:
-            raise ValueError(f"app dependency cycle: {' -> '.join(error.args[1])}") from error
+            raise ValueError(f"transform dependency cycle: {' -> '.join(error.args[1])}") from error
 
         plan = {"templates": [], "instances": [], "bindings": []}
         bindings = {}
@@ -778,7 +779,7 @@ class Apps:
                     if conversion is not None:
                         if not unit or self.converter is None:
                             raise ValueError(
-                                f"app {name!r} converts to {selection.target_unit}, "
+                                f"transform {name!r} converts to {selection.target_unit}, "
                                 f"but stream {stream} has no unit"
                             )
                         context["conversion"] = conversion(unit)
@@ -930,8 +931,8 @@ class Apps:
                 listed = "; ".join(f"{unit}: {', '.join(sorted(set(streams)))}"
                                    for unit, streams in sorted(by_unit.items()))
                 raise ValueError(
-                    f"app {name!r} input {role!r} reads streams in different units for {scope} ({listed}); "
-                    "normalize them with an aq.Canonical that sets unit="
+                    f"transform {name!r} input {role!r} reads streams in different units for {scope} ({listed}); "
+                    "normalize them with an aq.CanonicalTransform that sets unit="
                 )
 
     def _compatible_units(self, before, after):
@@ -1048,7 +1049,7 @@ class Apps:
             f"{sequential!r}, {runtime!r}, {helpers!r})\n"
         ).encode()
         digest = sha256(code).hexdigest()
-        module = f"aq_app_{digest}"
+        module = f"aq_transform_{digest}"
         return {
             "module": module, "name": "__acquirium_calculate",
             "digest": digest, "mode": "per_window",
@@ -1062,19 +1063,19 @@ class Apps:
             empty = {"templates": [], "instances": [], "bindings": []}
             return empty, [], self.graph.graph_status()["source_version"], {}
         desired = {_source_id(name) for name in declarations}
-        sources = self.graph.app_sources() | desired
+        sources = self.graph.transform_sources() | desired
         with self.graph.selection_snapshot(sources) as view:
             view.stage({source: Graph() for source in sources - desired})
             plan, records, report = self._compile(declarations, view)
 
         old_templates = {row["id"]: row for row in (self.state["plan"] or {}).get("templates", [])}
-        old_declarations = self.state["apps"]
+        old_declarations = self.state["transforms"]
         wrappers = []
         for name, declaration in sorted(declarations.items()):
-            function, app_wrappers, runtime = self._function(
+            function, transform_wrappers, runtime = self._function(
                 declaration, old_declarations.get(name), old_templates.get(name), redeploy=name in redeploy,
             )
-            wrappers += app_wrappers
+            wrappers += transform_wrappers
             window, roles = _window_and_roles(declaration)
             ports = sorted(declaration.outputs)
             if declaration.function.sequential:
@@ -1092,7 +1093,7 @@ class Apps:
                     "ports": ports, "freshness": declaration.freshness,
                 },
                 "annotations": {
-                    "app": declaration.to_dict(),
+                    "transform": declaration.to_dict(),
                     "outputs": records[name],
                     "report": report[name],
                     "runtime": runtime,
@@ -1105,13 +1106,13 @@ class Apps:
         declarations, sources, report = {}, {}, {}
         for template in plan["templates"]:
             name, annotation = template["id"], template["annotations"]
-            if not annotation or "app" not in annotation:
+            if not annotation or "transform" not in annotation:
                 raise ValueError(f"template {name!r} has no Acquirium declaration")
-            declarations[name] = Declaration.from_dict(annotation["app"])
+            declarations[name] = Declaration.from_dict(annotation["transform"])
             sources[_source_id(name)] = output_graph(name, annotation["outputs"])
             report[name] = annotation["report"]
-        before, after = self.graph.project_app_sources(sources)
-        self.state = {"apps": declarations, "plan": plan}
+        before, after = self.graph.project_transform_sources(sources)
+        self.state = {"transforms": declarations, "plan": plan}
         self.report = report
         self._revision = after if revision == before else -1
         self.error = None
@@ -1158,7 +1159,7 @@ class Apps:
             ambiguous = [line for name in sorted(report) for line in _warnings(report[name])
                          if "several measurements" in line]
             if ambiguous:
-                raise AmbiguousInputs("ambiguous app inputs:\n  " + "\n  ".join(ambiguous))
+                raise AmbiguousInputs("ambiguous transform inputs:\n  " + "\n  ".join(ambiguous))
         changed = plan != self.state["plan"]
         catalog_revision, catalog_payload = self.catalog(plan)
         if changed or catalog_revision != self._catalog_revision:
@@ -1177,7 +1178,7 @@ class Apps:
                 self._settle()
                 if self._revision == self.graph.graph_status()["source_version"]:
                     return
-                self._install(dict(self.state["apps"]))
+                self._install(dict(self.state["transforms"]))
             except Exception as error:
                 self.error = f"{type(error).__name__}: {error}"
                 raise
@@ -1191,8 +1192,8 @@ class Apps:
             try:
                 self.refresh()
             except Exception:
-                logging.getLogger(__name__).warning("App reconciliation failed: %s", self.error)
-                return {"app_reconciliation_error": self.error}
+                logging.getLogger(__name__).warning("Transform reconciliation failed: %s", self.error)
+                return {"transform_reconciliation_error": self.error}
         return {}
 
     def catch_up(self, timeout: float = 30.0) -> bool:
@@ -1224,29 +1225,29 @@ class Apps:
         """Whether the adopted plan was compiled for the requested graph view."""
         return self._revision == revision
 
-    def _definitions(self, apps):
-        definitions = [_definition(app) for app in apps]
+    def _definitions(self, transforms):
+        definitions = [_definition(transform) for transform in transforms]
         names = [definition.name for definition in definitions]
         duplicates = sorted(name for name, count in Counter(names).items() if count > 1)
         if duplicates:
             raise ValueError(f"two declarations are named {', '.join(map(repr, duplicates))}")
         return dict(zip(names, definitions))
 
-    def apply(self, apps, *, dry_run=False):
-        """Install exactly ``apps``, as the configuration lists them.
+    def apply(self, transforms, *, dry_run=False):
+        """Install exactly ``transforms``, as the configuration lists them.
 
-        Apps not listed are removed; listed apps whose declaration is
-        unchanged keep their outputs, and each is rechecked against its
+        Transforms not listed are removed; listed transforms whose declaration
+        is unchanged keep their outputs, and each is rechecked against its
         runtime, so a pinned distribution's upgrade takes effect. Nothing
         changes if any declaration fails to compile or leaves an instance
-        ambiguous. ``dry_run`` reports the differences instead: the apps
-        added, removed and kept, and each app's instance and binding
+        ambiguous. ``dry_run`` reports the differences instead: the transforms
+        added, removed and kept, and each transform's instance and binding
         changes.
         """
         with self.lock:
             self._settle()
-            declarations = self._definitions(apps)
-            installed = set(self.state["apps"])
+            declarations = self._definitions(transforms)
+            installed = set(self.state["transforms"])
             summary = {
                 "dry_run": dry_run,
                 "added": sorted(declarations.keys() - installed),
@@ -1255,13 +1256,13 @@ class Apps:
             }
             if dry_run:
                 plan, *_, report = self._candidate(declarations, redeploy=set(declarations))
-                return summary | {"apps": self._previews(plan, report, declarations)}
+                return summary | {"transforms": self._previews(plan, report, declarations)}
             self._install(declarations, redeploy=set(declarations), strict=True)
-            # One snapshot for every app's report.
-            return summary | {"apps": self._inspect(sorted(declarations))}
+            # One snapshot for every transform's report.
+            return summary | {"transforms": self._inspect(sorted(declarations))}
 
-    def preview(self, apps):
-        """Report what installing ``apps`` beside the installed set would do, changing nothing.
+    def preview(self, transforms):
+        """Report what installing ``transforms`` beside the installed set would do, changing nothing.
 
         Each report lists every instance, ready or not, with what each input
         matched and the stage it reads, the binding changes from the
@@ -1269,8 +1270,8 @@ class Apps:
         """
         with self.lock:
             self._settle()
-            definitions = self._definitions(apps)
-            declarations = {**self.state["apps"], **definitions}
+            definitions = self._definitions(transforms)
+            declarations = {**self.state["transforms"], **definitions}
             plan, *_, report = self._candidate(declarations, redeploy=set(definitions))
             return self._previews(plan, report, definitions)
 
@@ -1308,7 +1309,7 @@ class Apps:
         with self.lock:
             snapshot = self.core.engine.snapshot()
             self._settle(snapshot=snapshot)
-            declarations, plan = self.state["apps"], self.state["plan"]
+            declarations, plan = self.state["transforms"], self.state["plan"]
             report, pending, error = self.report, self._pending is not None, self.error
         names = sorted(declarations) if names is None else names
         if not names:

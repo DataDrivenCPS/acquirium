@@ -22,5 +22,5 @@ The code of the tutorial pages, as Python scripts and Jupyter notebooks.
 | Installing apps | `plant_apps.py`, `advanced_apps.py`, `advanced_apps.ipynb` |
 | Running experiments | `advanced_experiments.py`, `advanced_experiments.ipynb` |
 
-- The apps and experiments pages continue from page 5. Run them in the same folder, after `5_a_full_example`. The apps page also needs the `[[apps]]` entry its script's docstring shows, in that folder's `acquirium.toml`.
+- The apps and experiments pages continue from page 5. Run them in the same folder, after `5_a_full_example`. The apps page also needs the `[[transforms]]` entry its script's docstring shows, in that folder's `acquirium.toml`.
 - The driver page uses a server of its own. Run it in the `driver/` folder.

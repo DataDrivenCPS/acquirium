@@ -17,7 +17,7 @@ CALIBRATE = '''import polars as pl
 import acquirium as aq
 
 
-class Calibrate(aq.Canonical):
+class Calibrate(aq.CanonicalTransform):
     window = aq.Pointwise()
 
     def calculate(self, readings, context):
@@ -25,14 +25,14 @@ class Calibrate(aq.Canonical):
 
 
 # A second stage after the cleaner, selected by the cleaner's name.
-calibrate = Calibrate(name="calibrate", measurement=aq.Query().measurement(app="turbidity-clean"))
+calibrate = Calibrate(name="calibrate", measurement=aq.Query().measurement(transform="turbidity-clean"))
 '''
 
 
 def configure(directory, *specs):
-    """List ``specs`` as the configuration's [[apps]] and return its path."""
+    """List ``specs`` as the configuration's [[transforms]] and return its path."""
     config = directory / "acquirium.toml"
-    entries = "".join(f"\n[[apps]]\nspec = {json.dumps(str(spec))}\n" for spec in specs)
+    entries = "".join(f"\n[[transforms]]\nspec = {json.dumps(str(spec))}\n" for spec in specs)
     config.write_text(f'[server]\ndata_dir = "server"\nexact_only = true\n{entries}')
     return config
 
@@ -60,15 +60,15 @@ def test_replacement_discovery_physical_inputs_and_history_survive_restart(tmp_p
         assert all_turbidity.total_rows == 100
         # A calibration stage becomes the canonical view without adding a new measurement.
         configure(tmp_path, turbidity_apps, "calibrate.py:calibrate")
-        assert client.reload()["apps"]["added"] == ["calibrate"]
+        assert client.reload()["transforms"]["added"] == ["calibrate"]
         expected = cleaned.with_columns(pl.col("value") + .1)
         assert raw.dataframe().equals(expected)
         # Adding a matching downstream stage did not rebind the cleaner.
-        bound = {match["stream"] for item in client.inspect_app("turbidity-clean")["app"]["instances"]
+        bound = {match["stream"] for item in client.inspect_transform("turbidity-clean")["transform"]["instances"]
                  for match in item["inputs"]["measurement"]["matches"]}
         assert bound == {str(client.stream(SOURCE, location)) for location in LOCATIONS}
         assert raw.dataframe(epoch=first_epoch).equals(cleaned)
-        specific = client.query().measurement(alias="clean", app="turbidity-clean").data()
+        specific = client.query().measurement(alias="clean", transform="turbidity-clean").data()
         assert len(specific.bindings) == 4 and specific.total_rows == 100
         assert len(client.query().measurement(quantity_kind=TURBIDITY).data().bindings) == 4
         # Reopen the same store and check the latest, historical, and raw views.
@@ -80,10 +80,10 @@ def test_replacement_discovery_physical_inputs_and_history_survive_restart(tmp_p
         assert raw.dataframe(view="raw", value_mode="coalesce").equals(original)
         # Removing the calibration stage makes the cleaner current again.
         configure(tmp_path, turbidity_apps)
-        assert client.reload()["apps"]["removed"] == ["calibrate"]
+        assert client.reload()["transforms"]["removed"] == ["calibrate"]
         assert raw.dataframe().equals(cleaned)
         configure(tmp_path)
-        assert client.reload()["apps"]["removed"] == ["turbidity-alarm", "turbidity-clean"]
+        assert client.reload()["transforms"]["removed"] == ["turbidity-alarm", "turbidity-clean"]
         assert raw.dataframe(view="raw", value_mode="coalesce").equals(original)
     finally:
         aq.shutdown()

@@ -1,6 +1,6 @@
 """Compiler-level app declarations for tests whose inputs are raw SPARQL.
 
-``aq.App`` and ``aq.Canonical`` instances compile query-DSL inputs to these
+``aq.Transform`` and ``aq.CanonicalTransform`` instances compile query-DSL inputs to these
 same ``Declaration`` objects, so tests of the compiler, the plan, and
 recovery can build them directly with hand-written selections. Apps are
 installed as a configuration lists them: ``deploy`` adds to the installed
@@ -11,8 +11,8 @@ import importlib.util
 from pathlib import Path
 import sys
 
-from acquirium.app_spec import Pointwise
-from acquirium.apps import Declaration, Selection, stream_query
+from acquirium.transform_spec import Pointwise
+from acquirium.transforms import Declaration, Selection, stream_query
 from acquirium.capture import capture, positional_parameters
 
 
@@ -67,21 +67,21 @@ def _declaration(app):
 
 def deploy(manager, *apps):
     """Install ``apps`` beside the installed ones and return their inspections."""
-    declarations = dict(manager.apps.state["apps"])
+    declarations = dict(manager.transforms.state["transforms"])
     names = []
     for app in map(_declaration, apps):
         declarations[app.name] = app
         names.append(app.name)
-    manager.apply_apps(list(declarations.values()))
-    return [manager.apps.inspect(name) for name in names]
+    manager.apply_transforms(list(declarations.values()))
+    return [manager.transforms.inspect(name) for name in names]
 
 
 def remove(manager, *names):
     """Remove the named apps from the installed set."""
-    declarations = dict(manager.apps.state["apps"])
+    declarations = dict(manager.transforms.state["transforms"])
     for name in names:
         del declarations[name]
-    return manager.apply_apps(list(declarations.values()))
+    return manager.apply_transforms(list(declarations.values()))
 
 
 def active(inspection):

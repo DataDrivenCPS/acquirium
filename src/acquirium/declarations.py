@@ -1,22 +1,22 @@
-"""App and canonical classes: a class defines a calculation, an instance installs it.
+"""Transform and canonical transform classes: a class defines a calculation, an instance installs it.
 
-A subclass of ``aq.App`` names the input labels it consumes, the outputs it
-publishes, its window and freshness, and defines ``calculate``. An instance
-binds each label to a query, a named stream, or another app's output, and
-optionally names a ``for_each`` scope query. ``aq.Canonical`` is the same
-for a cleaned measurement that replaces the one it reads.
+A subclass of ``aq.Transform`` names the input labels it consumes, the outputs
+it publishes, its window and freshness, and defines ``calculate``. An instance
+binds each label to a query, a named stream, or another transform's output, and
+optionally names a ``for_each`` scope query. ``aq.CanonicalTransform`` is the
+same for a cleaned measurement that replaces the one it reads.
 
-``to_dict`` compiles an instance to the server's ``acquirium.apps.Declaration``
-form: in the server, for the apps its configuration lists, or in a client,
-for ``client.preview``. Compilation freezes each query as
-SPARQL and records which result columns hold the stream, the scope, the
-measurement point, the units, and each query alias. The server runs those
-queries again whenever the graph changes, so new equipment gains an
+``to_dict`` compiles an instance to the server's
+``acquirium.transforms.Declaration`` form: in the server, for the transforms
+its configuration lists, or in a client, for ``client.preview``. Compilation
+freezes each query as SPARQL and records which result columns hold the stream,
+the scope, the measurement point, the units, and each query alias. The server
+runs those queries again whenever the graph changes, so new equipment gains an
 instance without a reload.
 
-Instances are installed by listing them in the configuration's ``[[apps]]``
-entries; ``client.preview`` checks one against the live graph without
-installing it.
+Instances are installed by listing them in the configuration's
+``[[transforms]]`` entries; ``client.preview`` checks one against the live
+graph without installing it.
 """
 
 from __future__ import annotations
@@ -25,8 +25,8 @@ import copy
 from dataclasses import dataclass, replace
 from typing import Any, Mapping
 
-from acquirium.app_spec import FixedBucket, Pointwise, Rolling, is_simple_name
-from acquirium.apps import (
+from acquirium.transform_spec import FixedBucket, Pointwise, Rolling, is_simple_name
+from acquirium.transforms import (
     CANONICAL_INPUT, CANONICAL_PORT, Declaration, Output, Replacement, Selection, output_query, stream_query,
 )
 from acquirium.capture import capture, positional_parameters
@@ -73,11 +73,11 @@ def _measurement(query, what):
     return nodes[0], dropped
 
 
-def _apps_named(query):
-    """The apps a query's measurements name with ``app=``; they install first."""
+def _transforms_named(query):
+    """The transforms a query's measurements name with ``transform=``; they install first."""
     names = set()
     for info in query.query_graph.data_nodes.values():
-        value = info.filters.get("app")
+        value = info.filters.get("transform")
         if isinstance(value, str):
             names.add(value)
         elif isinstance(value, (list, tuple, set, frozenset)):
@@ -91,12 +91,12 @@ def _resolved(query, what):
         names = ", ".join(repr(text) for text in query.unresolved)
         raise ValueError(
             f"{what} names {names}, which only a client can resolve; the server resolves them "
-            "when it installs the app, and client.preview does with your client"
+            "when it installs the transform, and client.preview does with your client"
         )
 
 
 def bind_queries(declaration, client):
-    """A copy of an app, canonical or actor whose queries resolve their text with ``client``.
+    """A copy of a transform whose queries resolve their text with ``client``.
 
     Queries declared with ``aq.Query()`` keep texts such as ``"pump"``
     unresolved (see ``Query.bind``). The server calls this with its
@@ -117,12 +117,12 @@ def bind_queries(declaration, client):
     return result
 
 
-def _query_selection(query, what, *, scope_alias, exclude_app, target_unit=None, scope_measurement=False):
+def _query_selection(query, what, *, scope_alias, exclude_transform, target_unit=None, scope_measurement=False):
     """Compile one input query.
 
     ``scope_alias`` names the alias whose match is the row's scope, or is
     None for an input that binds to every instance; ``scope_measurement``
-    scopes by the measurement itself, as a canonical does.
+    scopes by the measurement itself, as a canonical transform does.
     """
     _resolved(query, what)
     graph = query.query_graph
@@ -149,11 +149,11 @@ def _query_selection(query, what, *, scope_alias, exclude_app, target_unit=None,
         aliases=tuple((alias, f"v{nid}") for nid, alias in sorted(graph.aliases_reverse.items())
                       if nid not in dropped),
         target_unit=target_unit,
-        exclude_app=exclude_app,
+        exclude_transform=exclude_transform,
         # Every measurement follows canonical unless the query selects
         # "raw" or "exact"; see replacements.input_view.
         view=query.selected_view,
-        depends_on=tuple(sorted(_apps_named(query))),
+        depends_on=tuple(sorted(_transforms_named(query))),
     )
 
 
@@ -173,28 +173,28 @@ def _scope_selection(query, what):
         raise ValueError(f"{what} must end at the entity or measurement each instance is for")
     selection = Selection(
         query.to_sparql(), scope=f"v{focus}",
-        depends_on=tuple(sorted(_apps_named(query))),
+        depends_on=tuple(sorted(_transforms_named(query))),
     )
     return selection, graph.aliases_reverse[focus], focus not in graph.data_nodes
 
 
 @dataclass(frozen=True)
 class OutputRef:
-    """One app's output port, read exactly: ``upstream.output("port")``.
+    """One transform's output port, read exactly: ``upstream.output("port")``.
 
-    Unlike a query naming ``app=`` and ``port=``, a reference does not
-    follow a canonical that later replaces the output.
+    Unlike a query naming ``transform=`` and ``port=``, a reference does not
+    follow a canonical transform that later replaces the output.
     """
 
-    app: Any
+    transform: Any
     port: str
 
     def selection(self, reader, label):
-        if self.app.name == reader:
-            raise ValueError(f"app {reader!r} input {label!r} cannot read its own output")
+        if self.transform.name == reader:
+            raise ValueError(f"transform {reader!r} input {label!r} cannot read its own output")
         return Selection(
-            output_query(self.app.name, self.port), scope="scope",
-            upstream=self.app.name, upstream_port=self.port, depends_on=(self.app.name,),
+            output_query(self.transform.name, self.port), scope="scope",
+            upstream=self.transform.name, upstream_port=self.port, depends_on=(self.transform.name,),
         )
 
 
@@ -220,7 +220,7 @@ def _labels(value, what):
     return value
 
 
-class App:
+class Transform:
     """A calculation class; each instance installs it once.
 
     Subclasses set these class attributes and define ``calculate``:
@@ -238,7 +238,7 @@ class App:
         ``"synchronous"`` (the default) or ``"asynchronous"``.
 
     ``calculate(self, inputs, context)`` returns ``{port: value}``; adding a
-    fourth parameter named ``previous`` makes the app sequential (see
+    fourth parameter named ``previous`` makes the transform sequential (see
     ``acquirium.functions``). The worker builds the class without calling
     ``__init__``, so ``calculate`` can use class attributes and helper
     methods, and an instance's values reach it only through ``context``.
@@ -248,7 +248,7 @@ class App:
     final node is the entity or measurement each instance is for, plus
     ``parameters`` and ``scope_parameters`` (``{scope URI: {...}}``).
     Outputs attach to the scope entity, so a query reaches them as
-    ``.measurement(app=name, port=port)``.
+    ``.measurement(transform=name, port=port)``.
     """
 
     inputs: tuple[str, ...] = ()
@@ -259,8 +259,8 @@ class App:
 
     def __init__(self, *, name, inputs, for_each=None, parameters=None, scope_parameters=None):
         cls = type(self)
-        if cls is App:
-            raise TypeError("subclass aq.App and define calculate()")
+        if cls is Transform:
+            raise TypeError("subclass aq.Transform and define calculate()")
         _check_name(cls, name)
         labels = _labels(cls.inputs, f"{cls.__name__}.inputs")
         collections = _labels(cls.collection_inputs, f"{cls.__name__}.collection_inputs")
@@ -307,7 +307,7 @@ class App:
         return self.calculate(inputs, context, previous)
 
     def output(self, port: str) -> OutputRef:
-        """This app's ``port``, read exactly by another app or a canonical."""
+        """This transform's ``port``, read exactly by another transform."""
         if port not in type(self).outputs:
             raise ValueError(f"{self.name} has no output {port!r}; its outputs are {sorted(type(self).outputs)}")
         return OutputRef(self, port)
@@ -332,14 +332,14 @@ class App:
         for label, value in self.bindings.items():
             what = f"{self.name}: input {label!r}"
             if isinstance(value, OutputRef):
-                # The server checks the pairing of scopes, since only it sees every app.
+                # The server checks the pairing of scopes, since only it sees every transform.
                 selections[label] = value.selection(self.name, label)
             elif isinstance(value, _stream_type()):
                 selections[label] = Selection(stream_query(str(value)))
             elif isinstance(value, _query_type()):
-                selections[label] = _query_selection(value, what, scope_alias=scope_alias, exclude_app=self.name)
+                selections[label] = _query_selection(value, what, scope_alias=scope_alias, exclude_transform=self.name)
             else:
-                raise TypeError(f"{what} must be a query, a stream, or an app's output(port)")
+                raise TypeError(f"{what} must be a query, a stream, or a transform's output(port)")
         return Declaration(
             name=self.name, inputs=selections, outputs=dict(cls.outputs),
             function=capture(cls, sequential=len(parameters) == 4), window=cls.window,
@@ -348,7 +348,7 @@ class App:
         )
 
 
-class Canonical:
+class CanonicalTransform:
     """A calculation class that cleans a measurement into its authoritative version.
 
     Subclasses set ``window`` and define ``calculate(self, readings,
@@ -360,9 +360,9 @@ class Canonical:
     measurement, each of whose matches gets its own instance, or an
     upstream's ``output(...)``, one instance per upstream instance. Every
     other reader of that measurement then reads the canonical values,
-    including apps whose queries match it. ``unit`` converts each stream to
-    a compatible unit before ``calculate`` sees it. ``parameters`` and
-    ``scope_parameters`` (keyed by measurement point) reach it through
+    including transforms whose queries match it. ``unit`` converts each
+    stream to a compatible unit before ``calculate`` sees it. ``parameters``
+    and ``scope_parameters`` (keyed by measurement point) reach it through
     ``context``. A later stage takes this one's ``output()`` as its
     ``measurement``.
     """
@@ -371,8 +371,8 @@ class Canonical:
 
     def __init__(self, *, name, measurement, parameters=None, scope_parameters=None, unit=None):
         cls = type(self)
-        if cls is Canonical:
-            raise TypeError("subclass aq.Canonical and define calculate()")
+        if cls is CanonicalTransform:
+            raise TypeError("subclass aq.CanonicalTransform and define calculate()")
         _check_name(cls, name)
         if not isinstance(cls.window, _WINDOWS):
             raise TypeError(f"{cls.__name__}.window is aq.Pointwise(), aq.FixedBucket(...) or aq.Rolling(...)")
@@ -393,7 +393,7 @@ class Canonical:
         return f"{type(self).__name__}(name={self.name!r})"
 
     def output(self) -> OutputRef:
-        """This stage's cleaned series, for a later stage or an app to read exactly."""
+        """This stage's cleaned series, for a later stage or a transform to read exactly."""
         return OutputRef(self, CANONICAL_PORT)
 
     def _results(self, inputs, context, previous):
@@ -409,7 +409,7 @@ class Canonical:
         return self.declaration().to_dict()
 
     def declaration(self) -> Declaration:
-        """Compile to the server's declaration form: an app whose one port
+        """Compile to the server's declaration form: a transform whose one port
         replaces its one input, with one instance per measurement matched or
         per upstream instance."""
         cls = type(self)
@@ -421,12 +421,12 @@ class Canonical:
         else:
             if self.measurement.selected_view:
                 raise ValueError(
-                    f"{self.name}: a canonical cleans the measurement its query selects and "
+                    f"{self.name}: a canonical transform cleans the measurement its query selects and "
                     "takes no view; pass an earlier stage's output() as measurement= to chain"
                 )
             selection = _query_selection(
                 self.measurement, f"{self.name}: measurement", scope_alias=None,
-                exclude_app=self.name, target_unit=self.unit, scope_measurement=True,
+                exclude_transform=self.name, target_unit=self.unit, scope_measurement=True,
             )
         return Declaration(
             name=self.name, inputs={CANONICAL_INPUT: selection},

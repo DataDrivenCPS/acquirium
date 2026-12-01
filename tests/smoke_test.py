@@ -7,8 +7,7 @@ runtime checks (server, drivers) are out of scope here.
 
 from acquirium import (
     Acquirium,
-    App,
-    Canonical,
+    CanonicalTransform,
     DataObject,
     Driver,
     EventIngestDriver,
@@ -19,6 +18,7 @@ from acquirium import (
     Rolling,
     PollingIngestDriver,
     Query,
+    Transform,
     console,
 )
 
@@ -26,8 +26,7 @@ from acquirium import (
 def main() -> None:
     exports = (
         Acquirium,
-        App,
-        Canonical,
+        CanonicalTransform,
         DataObject,
         Driver,
         EventIngestDriver,
@@ -38,6 +37,7 @@ def main() -> None:
         Rolling,
         PollingIngestDriver,
         Query,
+        Transform,
         console,
     )
     for obj in exports:

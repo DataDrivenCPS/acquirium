@@ -83,7 +83,7 @@ def load_calculation(namespace, source, path, entrypoint, window, ports, roles, 
     actual = runtime_manifest(manifest["distributions"])
     if actual != manifest:
         changed = ", ".join(key for key in manifest if manifest[key] != actual[key])
-        raise RuntimeError(f"calculation runtime changed ({changed}); run acquirium reload to install the apps for this runtime")
+        raise RuntimeError(f"calculation runtime changed ({changed}); run acquirium reload to install the transforms for this runtime")
     loader = _HelperModules(helpers)
     namespace["__file__"] = path
     with loader.installed():

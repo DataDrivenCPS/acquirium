@@ -2,14 +2,14 @@
 
 Install it by adding an entry to acquirium.toml and running ``acquirium reload``::
 
-    [[apps]]
+    [[transforms]]
     spec = "sine_threshold.py:high_wave"
 """
 
 import acquirium as aq
 
 
-class Threshold(aq.App):
+class Threshold(aq.Transform):
     """The complete threshold result for one input timestamp."""
 
     inputs = ("wave",)

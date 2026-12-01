@@ -17,7 +17,7 @@ The run:
    Every column loses two spans of rows: 78 minutes, which the fill covers, and
    3 hours, which it leaves empty.
 2. Starts a local server whose `BulkIngestDriver` watches an empty directory and
-   declares the four turbidity streams up front. The server's `[[apps]]` entry
+   declares the four turbidity streams up front. The server's `[[transforms]]` entry
    installs the six apps in `chain.py`, and the script waits until each has
    its instances:
 

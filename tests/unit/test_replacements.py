@@ -1,6 +1,6 @@
 """Replacement identity, output ownership, and reads across plan changes.
 
-These tests build compiler-level declarations: an ``aq.Canonical`` compiles to
+These tests build compiler-level declarations: an ``aq.CanonicalTransform`` compiles to
 a ``Declaration`` of kind "canonical" whose one port replaces its one input,
 ``measurement``. Each canonical here has one instance, for the test tank.
 """
@@ -11,8 +11,8 @@ import pytest
 from escapement import NotFound
 
 from acquirium import replacements
-from acquirium.app_spec import FixedBucket, Pointwise, PythonFunction, Rolling
-from acquirium.apps import (
+from acquirium.transform_spec import FixedBucket, Pointwise, PythonFunction, Rolling
+from acquirium.transforms import (
     CANONICAL_INPUT, CANONICAL_PORT, Declaration, Output, Replacement, Selection, output_query, output_reference,
 )
 from acquirium.internals.models import compute_stream_uri
@@ -61,9 +61,9 @@ def test_declaration_roundtrip():
     ordinary = replace(app, outputs={"out": Output()})
     assert "replaces" not in ordinary.to_dict()["outputs"]["out"]
     # A replacement port replaces its app's one input, and the app is not sequential.
-    with pytest.raises(ValueError, match="replaces its app's one input"):
+    with pytest.raises(ValueError, match="replaces its transform's one input"):
         replace(app, inputs={"missing": selection("urn:raw")}).to_dict()
-    with pytest.raises(ValueError, match="replaces its app's one input"):
+    with pytest.raises(ValueError, match="replaces its transform's one input"):
         replace(app, outputs={"canonical": Replacement(of=CANONICAL_INPUT), "count": Output()}).to_dict()
     with pytest.raises(ValueError, match="not sequential"):
         replace(app, function=replace(FUNCTION, sequential=True)).to_dict()
@@ -135,31 +135,31 @@ def runtime(tmp_path_factory):
     module.write_text('''import polars as pl
 import acquirium as aq
 
-class Double(aq.Canonical):
+class Double(aq.CanonicalTransform):
     def calculate(self, readings, context):
         if context["parameters"].get("fail"):
             raise ValueError("broken replacement")
         return readings.select("time", pl.col("value") * 2).drop_nulls("value")
 
-class Empty(aq.Canonical):
+class Empty(aq.CanonicalTransform):
     def calculate(self, readings, context):
         return readings.select("time", "value").head(0)
 
-class Passthrough(aq.Canonical):
+class Passthrough(aq.CanonicalTransform):
     def calculate(self, readings, context):
         return readings.select("time", "value", "text")
 
-class Text(aq.App):
+class Text(aq.Transform):
     def calculate(self, inputs, context):
         frame = inputs["raw"]
         return {"out": frame["text"][0] if frame.height else None}
 
-class Reading(aq.App):
+class Reading(aq.Transform):
     def calculate(self, inputs, context):
         frame = inputs["temperature"]
         return {"temperature": frame["value"][0] if frame.height else None}
 
-class Celsius(aq.Canonical):
+class Celsius(aq.CanonicalTransform):
     def calculate(self, readings, context):
         return readings.select("time", (pl.col("value") - 32) * 5 / 9)
 ''')
@@ -179,7 +179,7 @@ def system(runtime, request):
     try:
         yield manager, http, client, module, source, point, ref
     finally:
-        manager.apply_apps([])
+        manager.apply_transforms([])
 
 
 def put(system, rows, request="data"):
@@ -251,7 +251,7 @@ def test_replacement_views_and_consumers_follow_plan_changes(system):
         frame = data.dataframe(shape="narrow", compact=False).sort("time")
         for alias in ("matched", "named"):
             assert frame.filter(pl.col("data_alias") == alias)["value_numeric"].to_list() == expected
-    stage = client.query().measurement(app="first")
+    stage = client.query().measurement(transform="first")
     assert stage.dataframe(shape="narrow").sort("time")["value_numeric"].to_list() == [4., 8.]
     exact = stage.view("exact").data()
     assert exact.view == "stored"
@@ -263,7 +263,7 @@ def test_replacement_views_and_consumers_follow_plan_changes(system):
     follower = reader(ref, clean, head)
     deploy(manager, follower)
     assert bound(manager, "reader") == [head]
-    assert active(manager.apps.inspect("reader"))[0]["inputs"]["turbidity"]["status"] == "bound"
+    assert active(manager.transforms.inspect("reader"))[0]["inputs"]["turbidity"]["status"] == "bound"
     out = output_reference("reader", TANK, "mean")
     assert values(client, out) == [4., 8.]
 
@@ -283,9 +283,9 @@ def test_replacement_views_and_consumers_follow_plan_changes(system):
     with pytest.raises(ValueError, match="removed output"):
         remove(manager, "first")
     # Rebinding the consumer and removing the old stage can be one reload.
-    old_version = active(manager.apps.inspect("second"))[0]["version"]
-    manager.apply_apps([canonical("second", ref, function), follower])
-    assert active(manager.apps.inspect("second"))[0]["version"] != old_version
+    old_version = active(manager.transforms.inspect("second"))[0]["version"]
+    manager.apply_transforms([canonical("second", ref, function), follower])
+    assert active(manager.transforms.inspect("second"))[0]["version"] != old_version
     assert values(client, ref) == [2., 4.]
     assert bound(manager, "reader") == [head]
     assert values(client, out) == [2., 4.]
@@ -415,15 +415,15 @@ def test_committed_graph_edit_reports_app_failure_and_can_recover(system, edit):
             source_id=source,
         )
     assert result["ok"] is True
-    assert "not compatible" in result["app_reconciliation_error"]
+    assert "not compatible" in result["transform_reconciliation_error"]
     assert DEG_C in manager.graph_store.data_graph(source).serialize(format="nt")
 
     # Startup can adopt the previous published plan, and a later graph edit repairs it.
-    manager.recover_apps()
+    manager.recover_transforms()
     assert manager.core.engine.snapshot().plan() == plan
-    assert "not compatible" in client.inspect_app("clean")["app"]["error"]
-    assert "app_reconciliation_error" not in client.insert_graph(graph, source_id=source)
-    assert client.inspect_app("clean")["app"]["error"] is None
+    assert "not compatible" in client.inspect_transform("clean")["transform"]["error"]
+    assert "transform_reconciliation_error" not in client.insert_graph(graph, source_id=source)
+    assert client.inspect_transform("clean")["transform"]["error"] is None
 
 
 def test_failed_new_head_stale_values_and_successful_empty_result(system):

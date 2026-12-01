@@ -113,13 +113,13 @@ REGISTRY: dict[str, Attr] = {
         # Origin tag literal on a data node (e.g. "Lab", "SCADA").
         Attr("data_source", (str(DATA_SOURCE),), "any", DATA, literal=True,
              doc='origin tag literal, matched verbatim ("Lab", "SCADA")'),
-        # Name of the app that derived this measurement, recorded by the
-        # app compiler. Absent on measurements that came from a driver.
-        Attr("app", (str(PRODUCED_BY),), "any", DATA, literal=True,
-             doc='app that derived the measurement ("normalize-temperatures")'),
-        # The output port of that app, recorded with it.
+        # Name of the transform that derived this measurement, recorded by the
+        # transform compiler. Absent on measurements that came from a driver.
+        Attr("transform", (str(PRODUCED_BY),), "any", DATA, literal=True,
+             doc='transform that derived the measurement ("normalize-temperatures")'),
+        # The output port of that transform, recorded with it.
         Attr("port", (str(OUTPUT_PORT),), "any", DATA, literal=True,
-             doc='output port of the app that derived the measurement ("max")'),
+             doc='output port of the transform that derived the measurement ("max")'),
         # true on the property generated for a stream that was registered
         # without a property_uri; gone once the stream is connected.
         Attr("is_disconnected", (str(IS_DISCONNECTED),), "any", DATA, literal=True,
@@ -141,7 +141,7 @@ REGISTRY: dict[str, Attr] = {
 # saved, and metadata_objects() carries it regardless.
 NOT_IN_ALL = {
     "entity": frozenset({"type", "cp_type", "id", "is_disconnected"}),
-    "data": frozenset({"type", "app", "port", "label", "id", "is_disconnected"}),
+    "data": frozenset({"type", "transform", "port", "label", "id", "is_disconnected"}),
 }
 
 

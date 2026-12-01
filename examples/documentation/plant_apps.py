@@ -3,14 +3,14 @@
 List it in the acquirium.toml beside this file; the server installs it when
 it starts, and ``acquirium reload`` installs it again after an edit::
 
-    [[apps]]
+    [[transforms]]
     spec = "plant_apps.py:pump_power_kw"
 """
 
 import acquirium as aq
 
 
-class WattsToKilowatts(aq.App):
+class WattsToKilowatts(aq.Transform):
     inputs = ("power",)
     outputs = {"power": aq.Output(
         unit="http://qudt.org/vocab/unit/KiloW",

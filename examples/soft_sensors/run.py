@@ -17,7 +17,7 @@ def show(client, label):
     epoch = client.engine_snapshot()["epoch"]
     print(f"\n{label} (published epoch {epoch})")
     for name in (MEAN, HOTTEST, ALARM):
-        for instance in client.inspect_app(name)["app"]["instances"]:
+        for instance in client.inspect_transform(name)["transform"]["instances"]:
             for port, reference in instance.get("outputs", {}).items():
                 data = client.client.timeseries_df(reference, epoch=epoch)
                 print(f"  {name}/{port}: {data.to_dicts()}")
@@ -61,7 +61,7 @@ def run(client):
     )
     client.wait(response)
     show(client, "delete-reading")
-    data = client.query().measurement(app=ALARM).dataframe(shape="narrow")
+    data = client.query().measurement(transform=ALARM).dataframe(shape="narrow")
     print(f"\nAlarm semantic query: {data.to_dicts()}")
 
 

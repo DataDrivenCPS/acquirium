@@ -6,7 +6,7 @@ Pass --engine-path postgres://... to keep the engine's store in PostgreSQL.
 
 Generates one wide CSV per day (4 turbidity columns plus filler columns, one
 row every 10 s), starts a local server whose driver watches an empty
-directory and installs the chain from its [[apps]], then moves the files in
+directory and installs the chain from its [[transforms]], then moves the files in
 and times the insert.
 Every output is checked against an independent recomputation from the
 generated values.
@@ -21,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import acquirium as aq
-from acquirium.apps import output_reference
+from acquirium.transforms import output_reference
 from acquirium.internals.models import compute_stream_uri
 
 from .chain import MAX_GAP, SOURCE, SUSTAINED_MINUTES, THRESHOLDS_NTU, TURBIDITY
@@ -89,7 +89,7 @@ format    = "wide"
 time_col  = "time"
 timezone  = "UTC"
 
-[[apps]]
+[[transforms]]
 spec = "{DIRECTORY / 'chain.py'}:soft_sensors"
 """)
     return path
@@ -180,7 +180,7 @@ def run(args):
 
         def installed():
             """Whether every app has its instances, now that the points exist."""
-            apps = client.list_apps()["apps"]
+            apps = client.list_transforms()["transforms"]
             return len(apps) == 6 and all(
                 app["status"] == "active" and not app["error"] and not app["warnings"] and app["instances"]
                 for app in apps

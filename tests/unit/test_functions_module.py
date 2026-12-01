@@ -6,7 +6,7 @@ import polars as pl
 import pytest
 
 from acquirium import functions as f
-from acquirium.declarations import App, Canonical
+from acquirium.declarations import CanonicalTransform, Transform
 
 TIME = pl.Datetime("us", "UTC")
 AT = datetime(2026, 1, 1, 10, 0, 40, 123456, tzinfo=timezone.utc)
@@ -40,13 +40,13 @@ def native_context(anchor=NS, inputs=None, parameters=None):
 ROLES = {"raw": {"collection": False, "aliases": []}}
 
 
-def calculation_class(calculate, base=App):
-    """An ``aq.App`` (or ``base``) subclass whose ``calculate`` calls
+def calculation_class(calculate, base=Transform):
+    """An ``aq.Transform`` (or ``base``) subclass whose ``calculate`` calls
     ``calculate`` without ``self``."""
     return type("Calculation", (base,), {"calculate": lambda self, *arguments: calculate(*arguments)})
 
 
-def run(calculate, ports=None, *, frame=None, context=None, window=POINTWISE, roles=ROLES, base=App, **options):
+def run(calculate, ports=None, *, frame=None, context=None, window=POINTWISE, roles=ROLES, base=Transform, **options):
     adapter = f.calculation(calculation_class(calculate, base), window, ports or {"out": "numeric"}, roles,
                             **options)
     return adapter(native_frame() if frame is None else frame, context or native_context())
@@ -93,7 +93,7 @@ def test_ordinary_inputs_have_no_alias_columns():
 
 
 def test_each_window_builds_the_class_without_running_init():
-    class Calculation(App):
+    class Calculation(Transform):
         def __init__(self):
             raise AssertionError("the worker never runs __init__")
 
@@ -154,18 +154,18 @@ def test_canonical_results_keep_the_row_at_the_output_time():
     def calculate(readings, context):
         return readings.select("time", pl.col("value").fill_null(0) * 2)
 
-    (port, output), = run(calculate, CANONICAL, base=Canonical).items()
+    (port, output), = run(calculate, CANONICAL, base=CanonicalTransform).items()
     assert port == "canonical" and output.row(0) == (AT, 24.0, None)
     # A text row stays text, as a numeric stream keeps a fault code.
-    fault = run(lambda readings, context: readings.select("time", text=pl.lit("E7")), CANONICAL, base=Canonical)
+    fault = run(lambda readings, context: readings.select("time", text=pl.lit("E7")), CANONICAL, base=CanonicalTransform)
     assert fault["canonical"].row(0) == (AT, None, "E7")
     empty = run(lambda readings, context: readings.select("time", "value").head(0), CANONICAL,
-                base=Canonical)["canonical"]
+                base=CanonicalTransform)["canonical"]
     assert empty.is_empty() and empty.schema == f.SCHEMA
     with pytest.raises(TypeError, match="Polars DataFrame"):
-        run(lambda readings, context: {"canonical": 1.0}, CANONICAL, base=Canonical)
+        run(lambda readings, context: {"canonical": 1.0}, CANONICAL, base=CanonicalTransform)
     with pytest.raises(ValueError, match="unexpected canonical columns"):
-        run(lambda readings, context: readings.select("time", "value", "stream"), CANONICAL, base=Canonical)
+        run(lambda readings, context: readings.select("time", "value", "stream"), CANONICAL, base=CanonicalTransform)
 
 
 def test_canonical_inputs_are_converted_to_the_declared_unit():
@@ -178,7 +178,7 @@ def test_canonical_inputs_are_converted_to_the_declared_unit():
     # Celsius to Fahrenheit: (value + 273.15) * 1 / (5/9) - 459.67
     conversion = {"from_multiplier": "1", "from_offset": "273.15",
                   "to_multiplier": str(5 / 9), "to_offset": "459.67"}
-    run(calculate, CANONICAL, base=Canonical, context=native_context(inputs=[binding(conversion=conversion)]))
+    run(calculate, CANONICAL, base=CanonicalTransform, context=native_context(inputs=[binding(conversion=conversion)]))
     assert seen["values"][0] == pytest.approx(53.6)
 
 
@@ -229,8 +229,8 @@ def test_app_declaration_rejects_sub_microsecond_windows():
 
     import pandas as pd
 
-    from acquirium.app_spec import FixedBucket, PythonFunction
-    from acquirium.apps import Declaration, Output, Selection
+    from acquirium.transform_spec import FixedBucket, PythonFunction
+    from acquirium.transforms import Declaration, Output, Selection
 
     window = FixedBucket(pd.Timedelta(1001, "ns"))
     with pytest.raises(ValueError, match="microsecond precision"):

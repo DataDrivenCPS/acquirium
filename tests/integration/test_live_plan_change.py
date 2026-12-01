@@ -7,7 +7,7 @@ from time import monotonic, sleep
 import polars as pl
 import pytest
 
-from acquirium.apps import Output, Selection, output_query, output_reference
+from acquirium.transforms import Output, Selection, output_query, output_reference
 from acquirium.internals.internals_namespaces import OUTPUT_SCOPE, PRODUCED_BY
 from tests import app_calculations
 from tests.app_helpers import captured, declaration as App, deploy
@@ -24,7 +24,7 @@ def test_live_ingest_through_plan_changes_stays_coherent_across_restart(tmp_path
         "import time\n"
         "from pathlib import Path\n"
         "import acquirium as aq\n"
-        "class Calculate(aq.App):\n"
+        "class Calculate(aq.Transform):\n"
         "    def calculate(self, inputs, context):\n"
         "        if context['scope'] == 'urn:test:new':\n"
         f"            Path({str(started)!r}).touch()\n"

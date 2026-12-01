@@ -517,8 +517,8 @@ class OxigraphGraphStore:
         with self._lock:
             return Graph() + self.source_dataset.graph(self.source_graph_uri(source_id))
 
-    def app_sources(self):
-        """Source IDs of the published app output graphs."""
+    def transform_sources(self):
+        """Source IDs of the published transform output graphs."""
         prefix = str(self.source_graph_uri(DERIVED_SOURCE_PREFIX))
         with self._lock:
             return {
@@ -574,7 +574,7 @@ class OxigraphGraphStore:
         with self._lock:
             _replace_named_graph(self.query_dataset, Graph(), _SELECTION_GRAPH)
 
-    def project_app_sources(self, sources):
+    def project_transform_sources(self, sources):
         """Install the active plan's output graphs and drop obsolete outputs.
 
         Return the source generation before and after projection. Equal
@@ -583,7 +583,7 @@ class OxigraphGraphStore:
         with self._lock:
             revision = self._source_version
             changed = False
-            for source in sorted(self.app_sources() | sources.keys()):
+            for source in sorted(self.transform_sources() | sources.keys()):
                 old = self.data_graph(source)
                 new = sources.get(source, Graph())
                 if not _same_triples(old, new):

@@ -19,7 +19,7 @@ from rdflib.namespace import NamespaceManager
 from acquirium.Storage.graph_store import OxigraphGraphStore
 
 from acquirium.core import Core, IngestResult
-from acquirium.apps import Apps, output_point
+from acquirium.transforms import Transforms, output_point
 from acquirium.Storage.graph_store import select_values
 from acquirium.Storage.graph_registry import DERIVED_SOURCE_PREFIX, EXPERIMENT_SOURCE_PREFIX, METADATA_SOURCE_ID
 from acquirium.Storage.ledger import is_postgres, open_ledger
@@ -83,7 +83,7 @@ def _wipe_dir_contents(base: Path) -> None:
 def semantic_operation(method):
     @wraps(method)
     def locked(self, *args, **kwargs):
-        with self.apps.lock:
+        with self.transforms.lock:
             return method(self, *args, **kwargs)
     return locked
 
@@ -174,10 +174,10 @@ class Manager:
                     max_pending=max_pending_requests,
                     history_epochs=history_epochs,
                 )
-            # App installation and experiment metadata delivery share one lock:
-            # delivery may reconcile apps, while installation may edit metadata.
+            # Transform installation and experiment metadata delivery share one
+            # lock: delivery may reconcile transforms, while installation may edit metadata.
             semantic_lock = RLock()
-            self.apps = Apps(
+            self.transforms = Transforms(
                 self.core, graph, self._catalog_candidate,
                 converter=self._ensure_qudt_converter, lock=semantic_lock,
             )
@@ -192,7 +192,7 @@ class Manager:
                 self._logbook_lock = Lock()
                 self.experiments = ExperimentStore(
                     self.ledger, graph_store=graph, resolve=self._resolve_experiment_metadata,
-                    metadata_lock=semantic_lock, on_metadata_published=self._refresh_experiment_apps,
+                    metadata_lock=semantic_lock, on_metadata_published=self._refresh_experiment_transforms,
                 )
         except BaseException:
             if hasattr(self, "ledger"):
@@ -647,7 +647,7 @@ class Manager:
         except Exception as e:
             logging.error("acquirium: failed to insert graph: %s", e)
             raise
-        return self.apps.reconcile()
+        return self.transforms.reconcile()
 
     def _editing_source(self, source_id: str):
         """Hold the experiment metadata edit while writing a source graph it
@@ -655,25 +655,25 @@ class Manager:
         owned = source_id in {METADATA_SOURCE_ID, "experiments"} or source_id.startswith(EXPERIMENT_SOURCE_PREFIX)
         return self.experiments.metadata.edit() if owned else nullcontext()
 
-    # App changes write derived stream metadata to the graph, which the next
-    # _current_refs() call picks up.
-    def recover_apps(self) -> None:
-        self.apps.recover()
+    # Transform changes write derived stream metadata to the graph, which the
+    # next _current_refs() call picks up.
+    def recover_transforms(self) -> None:
+        self.transforms.recover()
         try:
             self.experiments.recover_recordings()
         except Exception:
             logger.exception("experiment recording recovery will be retried on the next recording")
 
-    def _refresh_experiment_apps(self) -> None:
-        with self.apps.lock:
-            # Delivery without installed apps must not submit an empty plan:
+    def _refresh_experiment_transforms(self) -> None:
+        with self.transforms.lock:
+            # Delivery without installed transforms must not submit an empty plan:
             # it would consume capacity reserved for experiment samples.
-            if self.apps.state["apps"]:
-                self.apps.refresh()
+            if self.transforms.state["transforms"]:
+                self.transforms.refresh()
 
-    def apply_apps(self, apps, *, dry_run=False):
-        """Install exactly ``apps``, the configured set; see ``Apps.apply``."""
-        result = self.apps.apply(apps, dry_run=dry_run)
+    def apply_transforms(self, transforms, *, dry_run=False):
+        """Install exactly ``transforms``, the configured set; see ``Transforms.apply``."""
+        result = self.transforms.apply(transforms, dry_run=dry_run)
         # Installing projects new output metadata. Publish the matching query
         # view before a client can query those outputs using the result.
         self._current_refs()
@@ -766,11 +766,11 @@ class Manager:
     def sparql_snapshot(self, query, include_dependencies, stream_columns):
         """Resolve a semantic query and capture its stream views at one epoch."""
         self.experiments.publish_queued_metadata()
-        if not self.apps.catch_up():
+        if not self.transforms.catch_up():
             return {"plan_current": False}
         with self.graph_store.current_query_view() as revision:
             snapshot = self.core.engine.snapshot()
-            if not self.apps.reflects_revision(revision):
+            if not self.transforms.reflects_revision(revision):
                 return {"plan_current": False}
             catalog = self._catalog_at(snapshot)
             result = self.graph_store.sparql_query(
@@ -787,11 +787,11 @@ class Manager:
         Readers that resolve streams in the graph and then pin an epoch take
         it here. They wait only while a graph write is ahead of the published
         plan, and at most ``timeout`` seconds for an install under way."""
-        current = self.apps.catch_up(timeout)
+        current = self.transforms.catch_up(timeout)
         if not current:
             logger.warning(
                 "engine snapshot: the published plan does not reflect the latest "
-                "metadata yet; reads at it may miss or include app outputs"
+                "metadata yet; reads at it may miss or include transform outputs"
             )
         return self.core.engine.snapshot(), current
 
@@ -922,7 +922,7 @@ class Manager:
             graph_uri = self.graph_store.source_graph_uri(source_id)
             result = self.graph_store.sparql_update(update, graph_uri=graph_uri)
         self._sync_stream_refs_from_graph()
-        return {**result, **self.apps.reconcile()}
+        return {**result, **self.transforms.reconcile()}
 
     @semantic_operation
     def register_streams(self, streams) -> dict[str, Any]:
@@ -930,11 +930,11 @@ class Manager:
 
         ``Registrar`` reads the graph and plans every write before any is
         applied, so a conflict raises ``ValueError`` and changes nothing.
-        The writes then run in order under the apps lock, which keeps a
+        The writes then run in order under the transforms lock, which keeps a
         concurrent registration or install from planning against a graph
         half written by this one. One resync makes the new references
         visible to ingest before this returns, and one reconcile recompiles
-        the apps that read them. Returns ``{"warnings": [...], **reconcile}``.
+        the transforms that read them. Returns ``{"warnings": [...], **reconcile}``.
         """
         from acquirium.registration import Registrar
 
@@ -950,7 +950,7 @@ class Manager:
         if not writes:
             return {"warnings": registrar.warnings}
         self._sync_stream_refs_from_graph()
-        return {"warnings": registrar.warnings, **self.apps.reconcile()}
+        return {"warnings": registrar.warnings, **self.transforms.reconcile()}
 
     def validate_graph(self) -> dict[str, str | bool]:
         """Validate all registered deployment data against ontology shapes."""
