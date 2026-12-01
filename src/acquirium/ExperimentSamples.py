@@ -9,7 +9,7 @@ import uuid
 
 import polars as pl
 from escapement import Receipt
-from acquirium.core import Core, latest_per_key
+from acquirium.core import Core, arrow_readings
 from acquirium.internals.models import MAX_REQUEST_ROWS
 
 
@@ -30,13 +30,10 @@ class EscapementSamples:
 
     def write_group(self, source: str, recording_id: str, frame: pl.DataFrame) -> int:
         """Admit every normalized sample under one recoverable request identity."""
-        rows = (
-            latest_per_key(frame)
-            .select(pl.col("stream_uri").alias("stream"), pl.col("ts").alias("time"),
-                    pl.col("value").alias("number"), pl.lit(None, pl.String).alias("text"))
-            .to_arrow()
+        rows = arrow_readings(
+            frame.select("stream_uri", "ts", pl.col("value").alias("number"), pl.lit(None, pl.String).alias("text"))
         )
-        return self.core.write_group(source, recording_id, rows).sequence
+        return self.core.engine.write_group(source, recording_id, rows).sequence
 
     def acknowledge_group(self, source: str, recording_id: str, sequence: int) -> None:
         """Release a group identity after the ledger commits its final result."""

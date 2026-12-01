@@ -115,7 +115,7 @@ def pause_publication(core, directory, stream):
     # Engines without module paths, such as a Manager's, need the source.
     code = module.read_bytes()
     supplied = [(module.stem, sha256(code).hexdigest(), str(module), False, code)]
-    core.wait(core.activate("pause-publication", plan(module, source=stream), modules=supplied))
+    core.wait(core.engine.activate("pause-publication", plan(module, source=stream), modules=supplied))
     flag.touch()
     try:
         yield

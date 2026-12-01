@@ -2,8 +2,6 @@
 
 from copy import deepcopy
 
-from acquirium.core import END_OF_EPOCH
-
 from .state import key, load, save
 
 
@@ -13,7 +11,7 @@ class ChangeConsumer:
         self.state = load(
             path,
             {
-                "cursor": {"epoch": 0, "ordinal": 0},
+                "cursor": {"after": 0, "skip": 0},
                 "complete_through": 0,
                 "rows": [],
                 "changes": 0,
@@ -49,7 +47,7 @@ class ChangeConsumer:
                 else:
                     raise RuntimeError("unsupported change weight")
             state["rows"] = [rows[slot] for slot in sorted(rows)]
-            state["cursor"] = {"epoch": complete, "ordinal": END_OF_EPOCH}
+            state["cursor"] = {"after": complete, "skip": 0}
             state["changes"] += len(ready)
             state["complete_through"] = complete
             # Cursor and visible rows share one durable replacement. Partial

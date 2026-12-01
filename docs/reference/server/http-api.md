@@ -242,7 +242,7 @@ The server reads the graph and checks the whole call before it writes anything, 
 | `POST /timeseries_exists` | Same read selectors; returns `{uris: [...]}` with rows present |
 | `GET /engine/status` | Accepted/applied frontiers, backlog, per-operator failures, processor error, timings, worker queue/RSS, server PID and peak RSS |
 | `GET /engine/snapshot` | Published epoch, applied sequence, complete active plan, per-operator failures. Returns once the plan reflects the metadata graph as of the request; while an app install is under way it waits up to 30 s, and `plan_current` is `false` if the plan is still behind |
-| `GET /engine/changes` | Bounded signed change-feed pages with exclusive epoch/ordinal cursor and complete-epoch frontier |
+| `GET /engine/changes` | Bounded signed change-feed pages with `(after, skip)` cursor and complete-epoch frontier |
 | `POST /engine/retry` | Request another attempt for failed operators |
 
 For migration, `POST /insert_timeseries_arrow?stored=true` accepts `number`
@@ -285,13 +285,13 @@ after admission remains accepted/pending;
 inspect the receipt and engine status before retrying with the same identity.
 Admission capacity rejection returns HTTP 503 with `Retry-After: 1`.
 
-The change-feed endpoint accepts `epoch=0`, `ordinal=0`, and `limit=1000`
+The change-feed endpoint accepts `after=0`, `skip=0`, and `limit=1000`
 (maximum 10,000), and returns:
 
 | Field | Meaning |
 | --- | --- |
 | `changes` | signed rows, in epoch and ordinal order |
-| `cursor` | exclusive resume position, either the last row in a partial epoch or the end of the last completed epoch (ordinal `18446744073709551615`) |
+| `cursor` | `{"after", "skip"}` resume position: `{"after": complete_through, "skip": 0}` after a complete epoch, or `{"after": epoch - 1, "skip": ordinal + 1}` inside a partial epoch |
 | `published_epoch` | the publication frontier when the page was cut |
 | `complete_through` | every change up to this epoch has now been returned |
 | `has_more` | more rows remain at or below `published_epoch` |
@@ -301,8 +301,7 @@ Pages can split epochs and correction pairs; see
 checkpointing or publishing a consumer view.
 
 When retention expires a cursor, rebuild from a current snapshot. To follow
-changes strictly after the rebuilt epoch, send that epoch with ordinal
-`18446744073709551615`.
+changes strictly after the rebuilt epoch, pass `after=<epoch>` and `skip=0`.
 
 `GET /engine/status` reports the published epoch, admitted and applied
 request sequences, current backlog, retention point, and any engine fault.

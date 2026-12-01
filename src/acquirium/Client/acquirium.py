@@ -450,9 +450,9 @@ class Acquirium:
         """Retry failed soft sensors after repairing their code or environment."""
         return self.client.retry_engine()
 
-    def changes(self, *, epoch=0, ordinal=0, limit=1000, timeout=30):
-        """Page committed native changes; persist the cursor with sink updates."""
-        return self.client.changes(epoch=epoch, ordinal=ordinal, limit=limit, timeout=timeout)
+    def changes(self, *, after=0, skip=0, limit=1000, timeout=30):
+        """Page committed changes after epoch ``after``; persist the cursor with sink updates."""
+        return self.client.changes(after=after, skip=skip, limit=limit, timeout=timeout)
 
     def delete_timeseries(self, source_id, stream_name, timestamps, *, request_id=None, wait=30, timeout=60,
                           retry_for=CAPACITY_RETRY_S):

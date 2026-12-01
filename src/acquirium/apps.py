@@ -52,7 +52,7 @@ from rdflib import Graph, Literal, RDF, RDFS, URIRef
 from acquirium import replacements
 from acquirium.function_runtime import runtime_manifest
 from acquirium.functions import RESERVED_COLUMNS
-from acquirium.internals.atomic_file import ContentStore, canonical_json, is_sha256
+from acquirium.internals.atomic_file import canonical_json, is_sha256
 from acquirium.internals.models import compute_stream_uri, looks_like_uri
 from acquirium.Storage.graph_registry import DERIVED_SOURCE_PREFIX
 from acquirium.Storage.values import normalize_value_kind
@@ -503,12 +503,17 @@ def _plan_id(plan):
     return f"acquirium:{_digest(plan)}"
 
 
-# Keep original source bytes available when compiling a later declaration.
-MODULE_DIRECTORY = "app-functions"
-
-
 def _source_id(name):
     return f"{DERIVED_SOURCE_PREFIX}{name}"
+
+
+@dataclass(frozen=True)
+class _BindingInfo:
+    """Compiler-side metadata for one bound ``(app, instance, role, stream)``."""
+
+    unit: str | None
+    conversion: Any
+    matched: dict[str, Any]
 
 
 def _describe(match):
@@ -587,18 +592,14 @@ class Apps:
     publishes the plan, so readers never see declarations the engine has not
     accepted.
 
-    ``catalog(plan)`` stages the stream catalog for a candidate plan and
-    returns its revision; every install publishes the plan with it, so
-    readers resolve streams and the plan at the same cut.
+    ``catalog(plan)`` builds ``(revision, payload_bytes)`` for a candidate
+    plan; every install publishes the plan and catalog payload together in
+    Escapement, so readers resolve streams and the plan at the same cut.
     """
 
-    def __init__(self, core, graph, directory, catalog, *, converter=None, lock=None):
+    def __init__(self, core, graph, catalog, *, converter=None, lock=None):
         self.core, self.graph, self.converter = core, graph, converter
         self.lock = lock if lock is not None else RLock()
-        self.directory = Path(directory)
-        # Captured calculation and helper sources. Escapement writes the
-        # generated wrapper modules beside them under their own names.
-        self._modules = ContentStore(self.directory / MODULE_DIRECTORY, ".py")
         self.catalog = catalog
         self._catalog_revision = None
         self._revision = -1
@@ -608,30 +609,24 @@ class Apps:
         self.state = {"apps": {}, "plan": None}
         self._pending = None
 
-    def _artifact(self, code):
-        """Durably retain immutable module bytes under their content hash."""
-        self._modules.put(code)
-
-    def _source(self, function):
-        """Read the declared source at its content hash, from the module
-        cache or else from the file the declaration was built from."""
+    @staticmethod
+    def _source(function):
+        """Read the declared source file and verify its recorded SHA-256 digest."""
         digest = function["sha256"]
         if not is_sha256(digest):
             raise ValueError("Python calculations require a SHA-256 content hash")
-        code = self._modules.get(digest)
-        if code is None:
-            try:
-                code = Path(function["path"]).read_bytes()
-            except OSError as error:
-                raise ValueError(f"cannot read Python calculation {function['path']!r}: {error}") from error
-            if sha256(code).hexdigest() != digest:
-                raise ValueError(
-                    f"{function['path']} changed since its app was declared; "
-                    "build the app again before installing it"
-                )
+        try:
+            code = Path(function["path"]).read_bytes()
+        except OSError as error:
+            raise ValueError(f"cannot read Python calculation {function['path']!r}: {error}") from error
+        if sha256(code).hexdigest() != digest:
+            raise ValueError(
+                f"{function['path']} changed since its app was declared; "
+                "build the app again before installing it"
+            )
         return code
 
-    def _rows(self, name, role, selection, declarations, outputs, bindings, units, candidate_sources, graph):
+    def _rows(self, name, role, selection, declarations, outputs, bindings, binding_info, candidate_sources, graph):
         """The ``(scope, stream, aliases, unit, point)`` rows one selection matches.
 
         A scope of None binds the row to every instance of the app.
@@ -654,8 +649,10 @@ class Apps:
                 upstream_rows = bindings.get((upstream, scope), [])
                 aliases, unit = {}, declared.unit
                 if len(upstream_rows) == 1:
-                    aliases = json.loads(upstream_rows[0]["context"])["aliases"]
-                    unit = unit or units.get((upstream, upstream_rows[0]["role"], upstream_rows[0]["stream"]))
+                    first = upstream_rows[0]
+                    aliases = json.loads(first["context"])["aliases"]
+                    info = binding_info.get((upstream, scope, first["role"], first["stream"]))
+                    unit = unit or (info.unit if info is not None else None)
                 rows.append((scope if scoped else None, stream, aliases, unit, output_point(stream)))
             return rows
         result = graph.query_with_sources(selection.query, candidate_sources(selection.depends_on))
@@ -738,6 +735,7 @@ class Apps:
         outputs = {name: {} for name in declarations}
         metadata = {}
         instances_by_app = {name: [] for name in declarations}
+        cached_streams = {}
 
         def candidate_sources(names):
             """Build output RDF after the named predecessor instances exist."""
@@ -752,19 +750,20 @@ class Apps:
                 instances = [row for row in plan["instances"] if row["template"] in ancestors]
                 resolved = {}
                 if any(declarations[name].claimed() for name in missing):
-                    streams = self._replacement_metadata(instances, bindings, declarations, graph)
+                    cached_streams.update(
+                        self._replacement_metadata(instances, bindings, declarations, graph, cached_streams)
+                    )
                     resolved, _ = replacements.resolve_claims(
-                        instances, bindings, declarations, streams, self._compatible_units,
+                        instances, bindings, declarations, cached_streams, self._compatible_units,
                     )
                 for name in missing:
                     metadata[name] = output_graph(
                         name, _output_records(declarations[name], instances_by_app[name], resolved))
             return {_source_id(name): metadata[name] for name in names}
 
-        # The selection and unit behind each bound input, so a rebound input
-        # can convert from, and report, the unit it ends up reading; and what
-        # each binding matched, for preview and inspection.
-        selected, units, matched = {}, {}, {}
+        # Metadata per bound ``(app, instance, role, stream)`` so rebinding
+        # updates conversion, unit checks, and compile reports together.
+        binding_info: dict[tuple[str, str, str, str], _BindingInfo] = {}
         for name in order:
             declaration = declarations[name]
             scoped_rows, shared_rows = {}, []
@@ -772,7 +771,7 @@ class Apps:
                 conversion = (
                     self._conversions(selection.target_unit) if selection.target_unit else None
                 )
-                rows = self._rows(name, role, selection, declarations, outputs, bindings, units,
+                rows = self._rows(name, role, selection, declarations, outputs, bindings, binding_info,
                                   candidate_sources, graph)
                 for scope, stream, aliases, unit, point in rows:
                     context = {"aliases": aliases}
@@ -785,10 +784,8 @@ class Apps:
                         context["conversion"] = conversion(unit)
                     row = {"template": name, "role": role, "stream": stream,
                            "valid_from": None, "valid_to": None, "context": canonical_json(context)}
-                    found = {"selected": stream, "point": point, "aliases": aliases}
-                    (shared_rows if scope is None else scoped_rows.setdefault(scope, [])).append(
-                        (row, conversion, found))
-                    units[name, role, stream] = unit
+                    info = _BindingInfo(unit, conversion, {"selected": stream, "point": point, "aliases": aliases})
+                    (shared_rows if scope is None else scoped_rows.setdefault(scope, [])).append((row, info))
             if declaration.scope is not None:
                 keys = self._scopes(name, declaration, candidate_sources, graph)
             elif _scoped(declarations, name):
@@ -799,15 +796,14 @@ class Apps:
                 keys = [name]
             for key in keys:
                 rows, seen = [], set()
-                for row, conversion, found in scoped_rows.get(key, []) + shared_rows:
+                for row, info in scoped_rows.get(key, []) + shared_rows:
                     # A query can return one stream on several rows, such as
                     # two paths to the same point; it is still one binding.
                     if (row["role"], row["stream"]) in seen:
                         continue
                     seen.add((row["role"], row["stream"]))
                     rows.append(dict(row, instance=key))
-                    selected.setdefault((name, key, row["role"], row["stream"]), conversion)
-                    matched[(name, key, row["role"], row["stream"])] = found
+                    binding_info[(name, key, row["role"], row["stream"])] = info
                 bindings[name, key] = rows
                 parameters = {**declaration.parameters, **declaration.scope_parameters.get(key, {})}
                 ports = {port: output_reference(name, key, port) for port in sorted(declaration.outputs)}
@@ -820,27 +816,27 @@ class Apps:
                 plan["instances"].append(instance)
 
         plan["instances"].sort(key=lambda row: (row["template"], row["key"]))
-        streams = {}
         if any(declaration.claimed() for declaration in declarations.values()):
-            streams = self._replacement_metadata(plan["instances"], bindings, declarations, graph)
+            cached_streams.update(
+                self._replacement_metadata(plan["instances"], bindings, declarations, graph, cached_streams)
+            )
         views = replacements.input_views(declarations)
 
         def rebind(binding, target, metadata):
             # The input now reads the stage's unit, and a canonical's
             # conversion starts from it.
             name, role, key = binding["template"], binding["role"], binding["instance"]
-            unit = metadata.get("unit") or units.get((name, role, binding["stream"]))
-            units[name, role, target] = unit
-            matched[(name, key, role, target)] = matched[(name, key, role, binding["stream"])]
-            conversion = selected[(name, key, role, binding["stream"])]
-            if conversion is None or not unit:
+            info = binding_info[(name, key, role, binding["stream"])]
+            unit = metadata.get("unit") or info.unit
+            binding_info[(name, key, role, target)] = _BindingInfo(unit, info.conversion, info.matched)
+            if info.conversion is None or not unit:
                 return dict(binding, stream=target)
             context = json.loads(binding["context"])
-            context["conversion"] = conversion(unit)
+            context["conversion"] = info.conversion(unit)
             return dict(binding, stream=target, context=canonical_json(context))
 
         resolved = replacements.compile(
-            plan, bindings, declarations, views, streams=streams, previous_plan=self.state["plan"],
+            plan, bindings, declarations, views, streams=cached_streams, previous_plan=self.state["plan"],
             compatible=self._compatible_units, rebind=rebind,
         )
         statuses = self._readiness(plan, bindings, declarations)
@@ -851,7 +847,7 @@ class Apps:
             (row for key, rows in bindings.items() if key in installed for row in rows),
             key=lambda row: (row["template"], row["instance"], row["role"], row["stream"], row["context"]),
         )
-        self._check_units(declarations, plan["bindings"], units)
+        self._check_units(declarations, plan["bindings"], binding_info)
         for name in instances_by_app:
             instances_by_app[name] = [row for row in instances_by_app[name]
                                       if (row["template"], row["key"]) in installed]
@@ -867,8 +863,10 @@ class Apps:
                     rows = [row for row in bindings[name, key] if row["role"] == role]
                     inputs[role] = {
                         "status": problems.get(role, "bound"),
-                        "matches": [{"stream": row["stream"], **matched[(name, key, role, row["stream"])]}
-                                    for row in rows],
+                        "matches": [
+                            {"stream": row["stream"], **binding_info[(name, key, role, row["stream"])].matched}
+                            for row in rows
+                        ],
                     }
                 items.append({"scope": key, "status": status, "inputs": inputs})
             report[name] = {"instances": items}
@@ -910,7 +908,7 @@ class Apps:
         return statuses
 
     @staticmethod
-    def _check_units(declarations, bindings, units):
+    def _check_units(declarations, bindings, binding_info):
         """Refuse a collection that reads streams in different units.
 
         A calculation sees bare values, so one input must have one unit. A
@@ -923,7 +921,8 @@ class Apps:
             name, role = row["template"], row["role"]
             if declarations[name].claimed():
                 continue
-            unit = units.get((name, role, row["stream"]))
+            info = binding_info.get((name, row["instance"], role, row["stream"]))
+            unit = info.unit if info is not None else None
             if unit:
                 found.setdefault((name, row["instance"], role), {}).setdefault(unit, []).append(row["stream"])
         for (name, scope, role), by_unit in sorted(found.items()):
@@ -942,7 +941,7 @@ class Apps:
         converter = self.converter()
         return converter.check_compatible(converter.resolve_unit(before), converter.resolve_unit(after))
 
-    def _replacement_metadata(self, instances, bindings, declarations, graph):
+    def _replacement_metadata(self, instances, bindings, declarations, graph, known=()):
         # Candidate ordinary outputs need no graph lookup; replacement outputs
         # inherit theirs in replacements.compile. Read missing source metadata
         # in one batch, without inspecting unrelated registrations.
@@ -958,7 +957,7 @@ class Apps:
                     }
             roles = set(claimed.values())
             sources.update(row["stream"] for row in bindings[name, scope] if row["role"] in roles)
-        missing = sources - streams.keys()
+        missing = sources - streams.keys() - set(known)
         if not missing:
             return streams
         refs = " ".join(URIRef(ref).n3() for ref in sorted(missing))
@@ -1009,13 +1008,12 @@ class Apps:
 
         return context
 
-    def _function(self, declaration, previous, *, redeploy=False):
-        """Return ``(function, sources, wrappers, runtime)`` for one app.
+    def _function(self, declaration, old_declaration, previous, *, redeploy=False):
+        """Return ``(function, wrappers, runtime)`` for one app.
 
-        ``sources`` are the calculation and helper bytes to retain;
-        ``wrappers`` are the generated modules to hand the engine, as
+        ``wrappers`` are the generated modules to hand Escapement, as
         ``publish_catalog`` takes them. An unchanged app keeps its published
-        function and needs neither.
+        function and needs none.
         """
         function = declaration.function.to_dict()
         # The worker checks each port's results against its value kind (None
@@ -1027,16 +1025,17 @@ class Apps:
         sequential = declaration.function.sequential
         window = declaration.window.to_dict()
         runtime = None
-        if previous is not None:
-            old = Declaration.from_dict(previous["annotations"]["app"])
+        if previous is not None and old_declaration is not None:
             old_runtime = previous["annotations"]["runtime"]
-            if (old.function.identity() == declaration.function.identity() and _roles(old) == roles
-                    and old.outputs == declaration.outputs and old.window.to_dict() == window):
+            if (old_declaration.function.identity() == declaration.function.identity()
+                    and _roles(old_declaration) == roles
+                    and old_declaration.outputs == declaration.outputs
+                    and old_declaration.window.to_dict() == window):
                 if not redeploy:
-                    return previous["definition"]["function"], [], [], old_runtime
+                    return previous["definition"]["function"], [], old_runtime
                 runtime = runtime_manifest(function.get("dependencies", ()))
                 if old_runtime == runtime:
-                    return previous["definition"]["function"], [], [], old_runtime
+                    return previous["definition"]["function"], [], old_runtime
 
         runtime = runtime if runtime is not None else runtime_manifest(function.get("dependencies", ()))
         source = self._source(function)
@@ -1050,33 +1049,31 @@ class Apps:
         ).encode()
         digest = sha256(code).hexdigest()
         module = f"aq_app_{digest}"
-        file = str((self.directory / MODULE_DIRECTORY / f"{module}.py").absolute())
         return {
             "module": module, "name": "__acquirium_calculate",
             "digest": digest, "mode": "per_window",
-        }, [source, *(contents for _, contents in helpers.values())], \
-            [(module, digest, file, False, code)], runtime
+        }, [(module, digest, f"<acquirium:{declaration.name}>", False, code)], runtime
 
     def _candidate(self, declarations, *, redeploy=()):
-        """Return ``(plan, sources, wrappers, revision, report)``: a candidate
-        plan, the module bytes it needs (see ``_function``), the graph
-        revision it was compiled at, and its compile report."""
+        """Return ``(plan, wrappers, revision, report)``: a candidate plan,
+        the module bytes it needs (see ``_function``), the graph revision it
+        was compiled at, and its compile report."""
         if not declarations:
             empty = {"templates": [], "instances": [], "bindings": []}
-            return empty, [], [], self.graph.graph_status()["source_version"], {}
+            return empty, [], self.graph.graph_status()["source_version"], {}
         desired = {_source_id(name) for name in declarations}
         sources = self.graph.app_sources() | desired
         with self.graph.selection_snapshot(sources) as view:
             view.stage({source: Graph() for source in sources - desired})
             plan, records, report = self._compile(declarations, view)
 
-        old = {row["id"]: row for row in (self.state["plan"] or {}).get("templates", [])}
-        sources, wrappers = [], []
+        old_templates = {row["id"]: row for row in (self.state["plan"] or {}).get("templates", [])}
+        old_declarations = self.state["apps"]
+        wrappers = []
         for name, declaration in sorted(declarations.items()):
-            function, app_sources, app_wrappers, runtime = self._function(
-                declaration, old.get(name), redeploy=name in redeploy,
+            function, app_wrappers, runtime = self._function(
+                declaration, old_declarations.get(name), old_templates.get(name), redeploy=name in redeploy,
             )
-            sources += app_sources
             wrappers += app_wrappers
             window, roles = _window_and_roles(declaration)
             ports = sorted(declaration.outputs)
@@ -1101,7 +1098,7 @@ class Apps:
                     "runtime": runtime,
                 },
             })
-        return plan, sources, wrappers, view.revision, report
+        return plan, wrappers, view.revision, report
 
     def _adopt(self, plan, revision=None):
         """Project a published plan's declarations and output metadata back into Acquirium."""
@@ -1156,19 +1153,18 @@ class Apps:
         ``strict`` refuses a plan that would leave an instance ambiguous,
         as installing a configuration does; a graph change only reports it.
         """
-        plan, sources, wrappers, revision, report = self._candidate(declarations, redeploy=redeploy)
+        plan, wrappers, revision, report = self._candidate(declarations, redeploy=redeploy)
         if strict:
             ambiguous = [line for name in sorted(report) for line in _warnings(report[name])
                          if "several measurements" in line]
             if ambiguous:
                 raise AmbiguousInputs("ambiguous app inputs:\n  " + "\n  ".join(ambiguous))
         changed = plan != self.state["plan"]
-        catalog_revision = self.catalog(plan)
+        catalog_revision, catalog_payload = self.catalog(plan)
         if changed or catalog_revision != self._catalog_revision:
-            for code in sources:
-                self._artifact(code)
-            receipt = self.core.publish_catalog(uuid4().hex, catalog_revision, plan if changed else None,
-                                                modules=wrappers)
+            receipt = self.core.engine.publish_catalog(
+                uuid4().hex, catalog_payload, plan if changed else None, modules=wrappers,
+            )
             self._pending = receipt, revision
             self._settle()
         else:
@@ -1177,10 +1173,10 @@ class Apps:
     def refresh(self):
         """Recompile the adopted declarations when the source graph has changed."""
         with self.lock:
-            self._settle()
-            if self._revision == self.graph.graph_status()["source_version"]:
-                return
             try:
+                self._settle()
+                if self._revision == self.graph.graph_status()["source_version"]:
+                    return
                 self._install(dict(self.state["apps"]))
             except Exception as error:
                 self.error = f"{type(error).__name__}: {error}"
@@ -1194,8 +1190,7 @@ class Apps:
         with self.lock:
             try:
                 self.refresh()
-            except Exception as error:
-                self.error = f"{type(error).__name__}: {error}"
+            except Exception:
                 logging.getLogger(__name__).warning("App reconciliation failed: %s", self.error)
                 return {"app_reconciliation_error": self.error}
         return {}

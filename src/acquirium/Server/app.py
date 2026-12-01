@@ -773,12 +773,14 @@ def list_namespaces() -> dict[str, str]:
 
 
 @app.get("/apps")
+@_engine_errors
 def list_apps() -> dict[str, Any]:
     """List every installed app, including waiting, ambiguous and failed ones."""
     return {"ok": True, "apps": app.state.manager.apps.list()}
 
 
 @app.get("/apps/{name}")
+@_engine_errors
 def inspect_app(name: str) -> dict[str, Any]:
     """Read one installed app's declaration, instances, and progress."""
     try:
@@ -796,26 +798,22 @@ class Reload(BaseModel):
 
 
 @app.post("/apps/preview")
+@_engine_errors
 def preview_apps(request: AppPreview) -> dict[str, Any]:
     """Report what installing declarations beside the installed apps would do."""
-    try:
-        return {"ok": True, "apps": app.state.manager.apps.preview(request.apps)}
-    except Exception as error:
-        raise HTTPException(status_code=400, detail=str(error))
+    return {"ok": True, "apps": app.state.manager.apps.preview(request.apps)}
 
 
 @app.post("/reload")
+@_engine_errors
 def reload_config(request: Reload) -> dict[str, Any]:
     """Install the configuration's apps and actors as the file now lists them.
 
     Nothing changes when any entry fails to load or the apps cannot be
     installed; the error is the response.
     """
-    try:
-        cfg = load_active_config().data
-        return {"ok": True, **_reload_config(cfg, app.state.actors, dry_run=request.dry_run)}
-    except Exception as error:
-        raise HTTPException(status_code=400, detail=str(error))
+    cfg = load_active_config().data
+    return {"ok": True, **_reload_config(cfg, app.state.actors, dry_run=request.dry_run)}
 
 
 @app.get("/engine/status")
@@ -853,11 +851,11 @@ def engine_retry():
 @app.get("/engine/changes")
 @_engine_errors
 def engine_changes(
-    epoch: int = Query(0, ge=0, lt=2**64),
-    ordinal: int = Query(0, ge=0, lt=2**64),
+    after: int = Query(0, ge=0, lt=2**64),
+    skip: int = Query(0, ge=0, lt=2**64),
     limit: int = Query(1000, ge=1, le=10_000),
 ):
-    return app.state.manager.core.changes(epoch=epoch, ordinal=ordinal, limit=limit)
+    return app.state.manager.core.changes(after=after, skip=skip, limit=limit)
 
 
 #### DRIVERS API ENDPOINTS ####
@@ -946,14 +944,10 @@ class StreamViewsRequest(BaseModel):
 
 
 @app.post("/resolve_storage_keys")
+@_engine_errors
 def resolve_storage_keys(req: TimeseriesInfoRequest) -> dict[str, str]:
-    """Map each semantic property_uri (or already-canonical stream_uri) in *uris*
-    to its canonical stream_uri. Callers do this before reading or subscribing;
-    the database's internal integer stream_id is never exposed."""
-    try:
-        return app.state.manager.resolve_storage_keys(req.uris, view=req.view, epoch=req.epoch)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    """Resolve each property or stream URI in ``uris`` to its view at ``epoch``."""
+    return app.state.manager.resolve_storage_keys(req.uris, view=req.view, epoch=req.epoch)
 
 
 @app.post("/stream_views")
@@ -1148,11 +1142,9 @@ def timeseries_info(req: TimeseriesInfoRequest) -> dict[str, Any]:
 
 
 @app.post("/timeseries_exists")
+@_engine_errors
 def timeseries_exists(req: TimeseriesInfoRequest) -> dict[str, Any]:
-    try:
-        return {"uris": app.state.manager.timeseries_exists_batch(req.uris, view=req.view, epoch=req.epoch)}
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    return {"uris": app.state.manager.timeseries_exists_batch(req.uris, view=req.view, epoch=req.epoch)}
 
 
 @app.get("/sparql_json")

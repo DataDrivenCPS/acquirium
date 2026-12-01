@@ -11,7 +11,7 @@ from pathlib import Path
 
 import polars as pl
 import pyarrow as pa
-from escapement import Engine, Receipt, Refused
+from escapement import Engine, Receipt
 
 from acquirium.internals.models import MAX_REQUEST_ROWS
 from acquirium.internals.timestamps import UTC_EPOCH
@@ -26,7 +26,6 @@ SCHEMA = pa.schema(
 )
 # Text and coalesced reads return the value column as strings.
 TEXT_SCHEMA = SCHEMA.set(1, pa.field("value", pa.string()))
-END_OF_EPOCH = 2**64 - 1
 
 
 @dataclass(frozen=True)
@@ -149,6 +148,15 @@ def latest_per_key(rows: pl.DataFrame) -> pl.DataFrame:
     return rows.unique(subset=["stream_uri", "ts"], keep="last").sort(["stream_uri", "ts"])
 
 
+def arrow_readings(rows: pl.DataFrame):
+    """Deduplicate by key and project to Escapement's ``(stream, time, number, text)`` Arrow table."""
+    return (
+        latest_per_key(rows)
+        .select(pl.col("stream_uri").alias("stream"), pl.col("ts").alias("time"), "number", "text")
+        .to_arrow()
+    )
+
+
 # The Escapement value filter behind each read mode. A coalesced read keeps
 # both kinds and stringifies the numbers in ``_selected``.
 _VALUES = {"numeric": "number", "text": "text", "coalesce": None}
@@ -253,18 +261,6 @@ class Core:
         receipt = self.engine.write(source, request_id, payload, deletes=deletes)
         return IngestResult(receipt, count)
 
-    def activate(self, request_id: str, plan, *, modules=()):
-        """Admit activation of a complete plan and any supplied modules."""
-        return self.engine.activate_modules(request_id, plan, modules)
-
-    def publish_catalog(self, request_id: str, revision: str, plan=None, *, modules=()):
-        """Admit a durable semantic revision with the optional plan it prepared."""
-        return self.engine.publish_catalog(request_id, revision, plan, modules=modules)
-
-    def write_group(self, source: str, request_id: str, rows):
-        """Admit an already-normalized Arrow recording as one inbox request."""
-        return self.engine.write_group(source, request_id, rows)
-
     def clear(self, source: str, request_id: str, streams):
         """Delete every reading of ``streams`` in one request."""
         deletes = [(stream, None, None) for stream in sorted(set(streams))]
@@ -348,24 +344,18 @@ class Core:
             )
         return result
 
-    def changes(self, *, epoch=0, ordinal=0, limit=1000):
-        """Page signed changes derived from the engine's version rows."""
-        if any(type(value) is not int or not 0 <= value < 2**64 for value in (epoch, ordinal)):
-            raise ValueError("epoch and ordinal must be unsigned 64-bit integers")
+    def changes(self, *, after=0, skip=0, limit=1000):
+        """Page signed changes published after epoch ``after``, skipping the
+        first ``skip`` changes of epoch ``after + 1``."""
+        if any(type(value) is not int or not 0 <= value < 2**64 for value in (after, skip)):
+            raise ValueError("after and skip must be unsigned 64-bit integers")
         if type(limit) is not int or not 1 <= limit <= 10_000:
             raise ValueError("limit must be between 1 and 10,000")
-        status = self.engine.status()
-        frontier, retention = status["published"], status["retention"]
-        if epoch > frontier or (epoch == 0 and ordinal != 0):
+        snapshot = self.engine.snapshot()
+        frontier = snapshot.epoch
+        if after > frontier:
             raise ValueError("cursor must refer to published history")
-        if epoch < retention:
-            raise Refused(f"cursor epoch {epoch} is before retention epoch {retention}")
-        if retention and epoch == retention and ordinal != END_OF_EPOCH:
-            raise Refused(f"change ordinals at retention epoch {retention} are unavailable")
-        first = max(1, retention + 1, epoch)
-        # Resuming inside the cursor's epoch skips the changes it has seen.
-        skip = min(ordinal + 1, END_OF_EPOCH) if first == epoch else 0
-        feed = self.engine.snapshot(frontier).changes(first - 1, skip=skip, limit=limit + 1)
+        feed = snapshot.changes(after, skip=skip, limit=limit + 1)
         with pa.RecordBatchReader.from_stream(feed) as reader:
             table = reader.read_all()
         columns = {name: table[name].to_pylist() for name in
@@ -382,13 +372,20 @@ class Core:
             }
             for row in (dict(zip(columns, values)) for values in zip(*columns.values()))
         ]
-        # One change past the page tells where the complete epochs end.
-        complete = frontier if len(page) <= limit else page.pop()["epoch"] - 1
-        last = page[-1] if page else {"epoch": epoch, "ordinal": ordinal}
-        if complete and last["epoch"] <= complete:
-            last = {"epoch": complete, "ordinal": END_OF_EPOCH}
+        # One change past the page tells whether the last epoch on the page is complete.
+        if len(page) <= limit:
+            complete = frontier
+            cursor = {"after": frontier, "skip": 0}
+        else:
+            overflow = page.pop()
+            complete = overflow["epoch"] - 1
+            cursor = (
+                {"after": complete, "skip": 0}
+                if overflow["epoch"] > page[-1]["epoch"]
+                else {"after": complete, "skip": page[-1]["ordinal"] + 1}
+            )
         return {
-            "changes": page, "cursor": {"epoch": last["epoch"], "ordinal": last["ordinal"]},
+            "changes": page, "cursor": cursor,
             "published_epoch": frontier, "complete_through": complete, "has_more": complete != frontier,
         }
 

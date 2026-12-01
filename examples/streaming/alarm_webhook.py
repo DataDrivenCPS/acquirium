@@ -17,7 +17,6 @@ from pathlib import Path
 import requests
 
 import acquirium as aq
-from acquirium.core import END_OF_EPOCH
 
 WEBHOOK = os.environ["WEBHOOK"]
 SAVED = Path("alarm-cursor.json")
@@ -30,11 +29,11 @@ if SAVED.exists():
     cursor = json.loads(SAVED.read_text())
     catching_up = False
 else:
-    cursor = {"epoch": 0, "ordinal": 0}
+    cursor = {"after": 0, "skip": 0}
     catching_up = True
 
 waiting = []
-saved_through = cursor["epoch"]
+saved_through = cursor["after"]
 while True:
     page = client.changes(**cursor, limit=1000)
     cursor = page["cursor"]
@@ -74,7 +73,7 @@ while True:
         ).raise_for_status()
 
     if done > saved_through:
-        SAVED.write_text(json.dumps({"epoch": done, "ordinal": END_OF_EPOCH}))
+        SAVED.write_text(json.dumps({"after": done, "skip": 0}))
         saved_through = done
 
     if not page["has_more"]:

@@ -137,10 +137,10 @@ backup_dir=$(mktemp -d "$backup_root/acquirium-backup.XXXXXX") &&
   printf 'Backup directory: %s\n' "$backup_dir"
 ```
 
-This copies the default graph and DuckDB databases along with saved app
-functions, stream catalogs, and driver state.
-Keep `stream-catalogs/` with its matching engine database even when the
-database is external or uses PostgreSQL. The `-L` option copies the targets
+This copies the default graph and DuckDB databases along with actor state and
+driver state. App modules and stream catalogs live inside the Escapement engine
+database, so external or PostgreSQL engine backups already include them. The
+`-L` option copies the targets
 of symbolic links. For any of the following paths configured outside
 `data_dir`, run the matching lines with your actual paths.
 

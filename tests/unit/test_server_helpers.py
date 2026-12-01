@@ -15,14 +15,12 @@ from acquirium.Server.app import (
 from acquirium.Server.manager import pick_convertible_pair
 
 
-def test_windows_artifacts_and_catalogs_use_write_through_rename(tmp_path, monkeypatch):
+def test_windows_content_store_uses_write_through_rename(tmp_path, monkeypatch):
     import ctypes
     import os
     from types import SimpleNamespace
 
-    from acquirium.apps import Apps, MODULE_DIRECTORY
     from acquirium.internals import atomic_file
-    from acquirium.Server.stream_catalog import StreamCatalogs
 
     def move(source, destination, flags):
         """Stand in for MoveFileExW on the host filesystem."""
@@ -34,14 +32,10 @@ def test_windows_artifacts_and_catalogs_use_write_through_rename(tmp_path, monke
     monkeypatch.setattr(ctypes, "WinDLL", windows, raising=False)
     monkeypatch.setattr(atomic_file, "sys", SimpleNamespace(platform="win32"))
 
-    Apps(None, None, tmp_path, None)._artifact(b"calculation")
-    catalog = StreamCatalogs(tmp_path)
-    revision = catalog.stage({"points": {}})
-
-    [artifact] = (tmp_path / MODULE_DIRECTORY).iterdir()
-    assert artifact.read_bytes() == b"calculation"
-    assert catalog.load(revision) == {"points": {}}
-    assert windows.call_count == 2
+    store = atomic_file.ContentStore(tmp_path / "state", ".bin")
+    digest = store.put(b"payload")
+    assert store.get(digest) == b"payload"
+    assert windows.call_count == 1
 
 
 def test_engine_fault_returns_retryable_http_status():

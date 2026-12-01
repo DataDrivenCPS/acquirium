@@ -57,16 +57,15 @@ Everything the server stores is in one folder, `.acquirium` by default:
 .acquirium/
   .oxigraph/           the graph store
   .ontoenv/            the catalog of the loaded ontologies
-  escapement-epoch.duckdb  the time-series engine store
+  escapement-epoch.duckdb  the time-series engine store (readings, plans, modules, catalogs)
   experiments.duckdb     the experiment and logbook ledger
-  stream-catalogs/     stream metadata revisions
-  app-functions/       saved Python calculation and helper source
+  actor-state/         encoded state for actors using a state_codec
   drivers/             the state files of the drivers
   embedding_cache/     the embeddings of the text matcher
   .runtime/            the log and lock files of a server started by aq.init()
 ```
 
-`drivers`, `embedding_cache` and `.runtime` only exist when they are used.
+`actor-state`, `drivers`, `embedding_cache` and `.runtime` only exist when they are used.
 
 `acquirium clear` erases the data of the folder and keeps the embeddings, because they take long to build and do not depend on your data.
 It refuses to run while a server is using the folder.
@@ -74,12 +73,12 @@ It refuses to run while a server is using the folder.
 ## The time-series store
 
 [Escapement](escapement-core.md) stores readings, the durable write queue, published
-epochs, and app plans. The default is a DuckDB file. Set `engine_path` to a
-PostgreSQL URL to store the same engine state in PostgreSQL.
+epochs, app plans, captured Python modules, and stream catalogs. The default is
+a DuckDB file. Set `engine_path` to a PostgreSQL URL to store the same engine
+state in PostgreSQL.
 
 The separate SQL ledger stores experiment records and logbook entries. The graph
-stores live registrations and logbook links. Keep `stream-catalogs/` with the
-engine store in a backup so restored epochs can resolve their stream metadata.
+stores live registrations and logbook links.
 [Storage upgrades and backups](../reference/server/storage-migrations.md#backup-and-restore)
 covers local files and PostgreSQL.
 

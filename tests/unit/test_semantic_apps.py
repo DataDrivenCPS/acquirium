@@ -22,7 +22,7 @@ def test_list_settles_pending_removal_before_selecting_app_names(tmp_path):
     core.engine.snapshot.return_value.plan.return_value = {"templates": [], "instances": [], "bindings": []}
     core.engine.epochs_of.return_value = [2]
     graph.project_app_sources.return_value = (1, 2)
-    apps = Apps(core, graph, tmp_path, Mock())
+    apps = Apps(core, graph, Mock())
     apps.state["apps"] = {"removed": Mock()}
     apps._pending = (object(), 1)
 
@@ -108,7 +108,7 @@ def test_python_chain_repairs_history_and_recovers_without_source_files(tmp_path
         })
         output = output_reference(declaration.name, point, "celsius")
         assert client.preview(example)[0]["within_limits"]
-        assert not list((data / "app-functions").iterdir())
+        assert not (data / "app-functions").exists()
 
         # A second app finds the conversion's output from the point it is scoped by.
         temperature = client.query().measurement(alias="temperature", unit=temperature_conversion.FAHRENHEIT)
@@ -139,10 +139,10 @@ def test_python_chain_repairs_history_and_recovers_without_source_files(tmp_path
         # Only the active engine plan should be needed to rebuild this graph
         # and run the captured Python module after restarting.
         assert not (data / "apps.json").exists()
+        assert not (data / "app-functions").exists()
+        assert not (data / "stream-catalogs").exists()
         module.rename(module.with_suffix(".removed"))
         downstream.rename(downstream.with_suffix(".removed"))
-        for artifact in (data / "app-functions").glob("*.py"):
-            artifact.rename(artifact.with_suffix(".removed"))
         manager.graph_store.clear_graphs([manager.graph_store.source_graph_uri(f"derived:{declaration.name}")])
     with epoch_server(data) as (manager, _, client):
         recovered = client.engine_snapshot()
@@ -367,7 +367,9 @@ def test_python_reinstall_uses_the_declared_source_bytes(system, tmp_path):
     same_content.write_bytes(module.read_bytes())
     deploy(manager, app(same_content))
     assert version() == updated
-    # An older declaration still identifies its stored bytes, even after editing.
+    # Restoring the original file reinstalls the earlier calculation; once
+    # installed, Escapement runs its stored module even if the files disappear.
+    module.write_text(source)
     deploy(manager, declaration)
     assert value(manager.core.engine.snapshot(), output, 1000) == 40
     module.unlink()
@@ -427,7 +429,7 @@ def test_python_apps_isolate_captured_helpers_and_can_reinstall_stale_runtime(tm
         snapshot = write(manager, 1000, 10)
         assert (output(snapshot, "left", 1000), output(snapshot, "right", 1000)) == (20., 30.)
         del snapshot
-        assert not list((data / "app-functions").glob("aq_app_*.py"))
+        assert not (data / "app-functions").exists()
 
     # Changing a helper on disk and restarting still uses each captured helper.
     (tmp_path / "left" / "calculation_gain.py").write_text("GAIN = 4\n")
@@ -695,8 +697,8 @@ def test_outputs_chain_by_port_pair_by_scope_and_guard_dependencies(system):
     remove(manager, empty.name)
 
 
-def test_explicit_output_chain_compiles_when_its_first_source_appears(source_graph, tmp_path):
-    apps = Apps(Mock(), source_graph, tmp_path, Mock())
+def test_explicit_output_chain_compiles_when_its_first_source_appears(source_graph):
+    apps = Apps(Mock(), source_graph, Mock())
     calculation = captured(app_calculations.__file__, "Mean")
     selection = Selection("SELECT ?stream WHERE { ?stream a <urn:chain:source> . }")
     declarations = {}
@@ -952,8 +954,8 @@ def test_startup_refuses_an_engine_plan_without_acquirium_annotations(tmp_path):
     module.write_text("def calculate(frame, context): return {}\n")
     core = Core(tmp_path / "engine.duckdb", module_paths=[str(tmp_path)])
     try:
-        core.wait(core.activate("deploy", plan(module)))
-        apps = Apps(core, graph=None, directory=tmp_path, catalog=Mock())
+        core.wait(core.engine.activate("deploy", plan(module)))
+        apps = Apps(core, graph=None, catalog=Mock())
         with pytest.raises(ValueError, match="no Acquirium declaration"):
             apps.recover()
         assert len(core.engine.snapshot().plan()["templates"]) == 1

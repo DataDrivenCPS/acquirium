@@ -12,7 +12,7 @@ title: Apps and engine status
 | `engine_snapshot()` | Capture a published epoch and active plan |
 | `retry_engine()` | Request another attempt for failed operators |
 | `wait(receipt, timeout=30)` | Wait for an accepted write to publish |
-| `changes(epoch=0, ordinal=0, limit=1000, timeout=30)` | Read a page of signed changes |
+| `changes(after=0, skip=0, limit=1000, timeout=30)` | Read a page of signed changes |
 
 Inspection can report `pending` during plan activation. Apps are installed
 only from the configuration; see [installing apps](../apps/deploying.md) for details and [the change feed guide](../../how-to/consume-streaming-changes.md) for cursor handling.

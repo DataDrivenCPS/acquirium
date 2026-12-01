@@ -87,7 +87,7 @@ def test_epoch_arrow_transport_repairs_and_follows_versions(epoch_core, tmp_path
         '    return {"out": frame.select("time", "value", "text")}\n',
         encoding="utf-8",
     )
-    core.wait(core.activate("application", plan(module)))
+    core.wait(core.engine.activate("application", plan(module)))
     old = core.wait(core.ingest("gateway", "initial", frame([1001, 2002], [10, 20])).receipt)
     assert next(core.batches("urn:derived"))["value"].to_pylist() == [10, 20]
 
@@ -145,9 +145,9 @@ def test_configured_retention_advances_and_drops_expired_history(tmp_path):
         assert value(core.engine.snapshot(), "urn:sensor", 1001) == 2
         with pytest.raises(Refused, match="retention"):
             core.engine.snapshot(first)
-        with pytest.raises(Refused, match="ordinals"):
-            core.changes(epoch=latest)
-        assert core.changes(epoch=latest, ordinal=2**64 - 1)["changes"] == []
+        with pytest.raises(Refused, match="retention"):
+            core.changes(after=first)
+        assert core.changes(after=latest)["changes"] == []
     finally:
         core.close()
 
@@ -207,7 +207,7 @@ from tests.unit.test_escapement_core import frame
 
 path, module, flag = map(Path, sys.argv[1:])
 core = Core(path, module_paths=[str(module.parent)])
-core.wait(core.activate("deploy", plan(module, output="urn:out")))
+core.wait(core.engine.activate("deploy", plan(module, output="urn:out")))
 open(flag, "w").close()
 core.ingest("gateway", "one", frame([1], [10]))
 core.ingest("gateway", "two", frame([2], [20]))
@@ -342,7 +342,7 @@ def test_fixed_buckets_repair_complete_groups_and_clear_downstream(epoch_core, t
     )
     first = plan(module, name="bucket", output="urn:bucket", width=1000)
     second = plan(module, name="child", source="urn:bucket", output="urn:child")
-    core.wait(core.activate("deploy-buckets", {key: first[key] + second[key] for key in first}))
+    core.wait(core.engine.activate("deploy-buckets", {key: first[key] + second[key] for key in first}))
     snapshot = core.wait(
         core.ingest(
             "gateway",

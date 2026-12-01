@@ -7,7 +7,7 @@ import polars as pl
 import pytest
 from escapement import Capacity
 
-from acquirium.core import Core, END_OF_EPOCH
+from acquirium.core import Core
 from acquirium.internals.models import compute_stream_uri
 from tests.epoch_helpers import epoch_server, pause_publication
 
@@ -36,7 +36,7 @@ def test_paged_feed_resumes_after_completed_epochs_and_retention(core):
     core.wait(submit(core, "correct", [(1, 40.0)]))
     core.wait(submit(core, "delete", [(2, None)], operation="delete"))
     # Read one change at a time, carrying the server's cursor to the next request.
-    cursor, rows, complete = {"epoch": 0, "ordinal": 0}, [], 0
+    cursor, rows, complete = {"after": 0, "skip": 0}, [], 0
     while True:
         page = core.changes(**cursor, limit=1)
         assert page["complete_through"] >= complete
@@ -59,8 +59,8 @@ def test_paged_feed_resumes_after_completed_epochs_and_retention(core):
     core.wait(submit(core, "identical", [(1, 40.0)]))
     empty = core.changes(**cursor)
     assert empty["changes"] == []
-    assert empty["cursor"] == {"epoch": empty["complete_through"], "ordinal": END_OF_EPOCH}
-    assert empty["cursor"]["epoch"] > cursor["epoch"]
+    assert empty["cursor"] == {"after": empty["complete_through"], "skip": 0}
+    assert empty["cursor"]["after"] > cursor["after"]
     # Prune the older epochs and resume from the last completed epoch.
     core.engine.prune(empty["complete_through"])
     core.wait(submit(core, "next", [(2, 30.0)]))
@@ -75,10 +75,11 @@ def test_page_excludes_publications_after_its_captured_frontier(core, monkeypatc
     snapshot = native.snapshot
 
     def growing_feed(*args, **kwargs):
-        """Publish a new reading as the feed opens its snapshot."""
+        """Publish a new reading after the feed captures its snapshot."""
         monkeypatch.setattr(native, "snapshot", snapshot)
+        captured = snapshot(*args, **kwargs)
         core.wait(submit(core, "later", [(2, 30.0)]))
-        return snapshot(*args, **kwargs)
+        return captured
 
     monkeypatch.setattr(native, "snapshot", growing_feed)
     page = core.changes(limit=1)
@@ -100,7 +101,7 @@ def test_consumer_resumes_checkpoints_with_old_native_fields(tmp_path):
         "data": {"value": 20., "quality": 0}, "revision": 1,
     }
     checkpoint.write_text(json.dumps({
-        "cursor": {"epoch": 1, "ordinal": 0}, "complete_through": 1,
+        "cursor": {"after": 1, "skip": 0}, "complete_through": 1,
         "rows": [old], "changes": 1,
     }))
     public = {
@@ -109,7 +110,7 @@ def test_consumer_resumes_checkpoints_with_old_native_fields(tmp_path):
     }
     page = {
         "changes": [{"epoch": 2, "ordinal": 0, "weight": -1, "row": public}],
-        "cursor": {"epoch": 2, "ordinal": END_OF_EPOCH}, "complete_through": 2, "has_more": False,
+        "cursor": {"after": 2, "skip": 0}, "complete_through": 2, "has_more": False,
     }
     consumer = ChangeConsumer(SimpleNamespace(changes=lambda **kwargs: page), checkpoint)
     assert consumer.values() == {("urn:probe", 1000): 20.}
@@ -120,10 +121,10 @@ def test_consumer_resumes_checkpoints_with_old_native_fields(tmp_path):
 
 
 @pytest.mark.parametrize("options", [
-    pytest.param({"epoch": 1}, id="unpublished-epoch"),
-    pytest.param({"ordinal": 1}, id="unpublished-ordinal"),
-    pytest.param({"epoch": -1}, id="negative-epoch"),
-    pytest.param({"ordinal": 2**64}, id="ordinal-overflow"),
+    pytest.param({"after": 1}, id="unpublished-epoch"),
+    pytest.param({"after": -1}, id="negative-after"),
+    pytest.param({"skip": -1}, id="negative-skip"),
+    pytest.param({"skip": 2**64}, id="skip-overflow"),
     pytest.param({"limit": 0}, id="zero-limit"),
     pytest.param({"limit": 10_001}, id="limit-overflow"),
     pytest.param({"limit": True}, id="boolean-limit"),
@@ -139,7 +140,7 @@ def test_http_capacity_is_retryable_and_unpublished_admission_is_not_in_feed(tmp
         client.register_streams([
             {"source_id": "pressure", "stream_name": "probe", "value_kind": "numeric"}
         ])
-        with pause_publication(manager.core, tmp_path / "app-functions", ref):
+        with pause_publication(manager.core, tmp_path, ref):
             payload = {"source_id": "pressure", "stream_name": "probe", "values": [[1, 20]]}
 
             def write(request_id):
@@ -160,7 +161,7 @@ def test_http_capacity_is_retryable_and_unpublished_admission_is_not_in_feed(tmp
             assert retried.status_code == 200
             assert retried.json()["receipts"][0]["sequence"] == receipt["sequence"]
             assert http.get("/engine/changes", params={"limit": 10_001}).status_code == 422
-            assert http.get("/engine/changes", params={"epoch": 999}).status_code == 400
+            assert http.get("/engine/changes", params={"after": 999}).status_code == 400
 
 
 def test_a_recording_refused_at_capacity_is_retryable_and_left_uncommitted(tmp_path, monkeypatch):

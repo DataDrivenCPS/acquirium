@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import gc
+from hashlib import sha256
+import json
 import uuid
 from contextlib import nullcontext
 from functools import partial, wraps
@@ -17,7 +19,7 @@ from rdflib.namespace import NamespaceManager
 from acquirium.Storage.graph_store import OxigraphGraphStore
 
 from acquirium.core import Core, IngestResult
-from acquirium.apps import MODULE_DIRECTORY, Apps, output_point
+from acquirium.apps import Apps, output_point
 from acquirium.Storage.graph_store import select_values
 from acquirium.Storage.graph_registry import DERIVED_SOURCE_PREFIX, EXPERIMENT_SOURCE_PREFIX, METADATA_SOURCE_ID
 from acquirium.Storage.ledger import is_postgres, open_ledger
@@ -25,10 +27,9 @@ from acquirium.Storage.logbook import Logbook
 from acquirium.Storage.values import normalize_value_kind, normalize_value_mode, typed_value_series
 from acquirium.Experiments import ExperimentStore
 from acquirium.ExperimentSamples import EscapementSamples
-from acquirium.internals.atomic_file import ensure_directory
+from acquirium.internals.atomic_file import canonical_json
 from acquirium.internals.qudt_units import QUDTUnitConverter
 from acquirium.Server.config import OntologySource
-from acquirium.Server.stream_catalog import StreamCatalogs
 from acquirium.internals.models import LogEntry, TimeIntervalModel, compute_stream_uri
 from acquirium.internals.internals_namespaces import *
 
@@ -46,6 +47,7 @@ from acquirium.internals._log import StartupProgress, timed_debug
 logger = logging.getLogger("acquirium.manager")
 
 DEFAULT_DATA_DIR = Path(".acquirium")
+_EMPTY_CATALOG = {key: {} for key in ("points", "kinds", "raw_units", "canonical", "raw", "units")}
 RECREATE_WARNING = (
     "SERVER STARTED WITH recreate=True. Existing Acquirium data will be erased now. "
     "Restarting this server with recreate=True will erase data again."
@@ -156,10 +158,9 @@ class Manager:
         self._stream_refs = {}
         self._point_refs = {}
         self._stream_units = {}
-        self._catalogs = StreamCatalogs(base)
+        self._catalog_cache: dict[str, dict] = {}
         try:
             with phase("Opening the readings store and starting Escapement"):
-                ensure_directory(base / MODULE_DIRECTORY)
                 target = engine_path or base / "escapement-epoch.duckdb"
                 if is_postgres(target) and engine_schema is None:
                     options = parse_qs(urlsplit(str(target)).query).get("options", ())
@@ -177,7 +178,7 @@ class Manager:
             # delivery may reconcile apps, while installation may edit metadata.
             semantic_lock = RLock()
             self.apps = Apps(
-                self.core, graph, base, self._catalog_candidate,
+                self.core, graph, self._catalog_candidate,
                 converter=self._ensure_qudt_converter, lock=semantic_lock,
             )
             with phase("Opening the experiment and logbook ledger"):
@@ -360,8 +361,9 @@ class Manager:
         self._refs_revision = revision
         return len(stream_refs)
 
-    def _catalog_candidate(self, plan):
-        """Capture raw registrations and the candidate plan's derived points."""
+    def _catalog_candidate(self, plan) -> tuple[str, bytes]:
+        """Capture raw registrations and the candidate plan's derived points as
+        ``(sha256_revision, canonical_json_bytes)`` for Escapement to store."""
         from acquirium.replacements import resolve, units
 
         self._current_refs()
@@ -386,11 +388,29 @@ class Manager:
         for ref, source in raw.items():
             if ref != source and source in kinds:
                 kinds[ref] = kinds[source]
-        return self._catalogs.stage({
+        payload = canonical_json({
             "points": point_refs, "kinds": kinds, "raw_units": raw_units,
             "canonical": resolve(plan, kinds, view="canonical"), "raw": raw,
             "units": units(plan),
-        })
+        }).encode()
+        return sha256(payload).hexdigest(), payload
+
+    def _catalog_at(self, snapshot) -> dict:
+        """Decode the stream catalog published at ``snapshot``, cached by digest."""
+        revision = snapshot.catalog_revision
+        if revision is None:
+            return _EMPTY_CATALOG
+        cached = self._catalog_cache.get(revision)
+        if cached is not None:
+            return cached
+        payload = snapshot.catalog()
+        if payload is None:
+            raise RuntimeError(f"stream catalog {revision} is missing")
+        catalog = json.loads(payload)
+        if len(self._catalog_cache) >= 8:
+            self._catalog_cache.pop(next(iter(self._catalog_cache)))
+        self._catalog_cache[revision] = catalog
+        return catalog
 
     # ----- Embedding index methods -----
 
@@ -676,8 +696,8 @@ class Manager:
 
     def resolve_storage_keys(self, uris, *, view="canonical", epoch=None):
         """Resolve points and stream references against one published catalog."""
-        snapshot = self.core.engine.pinned_snapshot(epoch)
-        return self._resolve_at(uris, view, self._catalogs.at(snapshot))
+        snapshot = self.core.engine.snapshot(epoch)
+        return self._resolve_at(uris, view, self._catalog_at(snapshot))
 
     @staticmethod
     def _resolve_at(uris, view, catalog):
@@ -706,8 +726,8 @@ class Manager:
             if epoch is not None and epoch < self.core.epochs_of([after])[0]:
                 raise ValueError("epoch precedes the after receipt")
         def pinned_batches():
-            snapshot = self.core.engine.pinned_snapshot(epoch)
-            catalog = self._catalogs.at(snapshot)
+            snapshot = self.core.engine.snapshot(epoch)
+            catalog = self._catalog_at(snapshot)
             stream = self._resolve_at([uri], view, catalog)[uri]
             mode = normalize_value_mode(value_mode)
             if mode == "default":
@@ -715,7 +735,7 @@ class Manager:
             batches = self.core.batches(stream, start=start, end=end, limit=limit, order=order,
                                         batch_size=batch_size, snapshot=snapshot, mode=mode)
             # Resolve and validate before HTTP sends its headers. The
-            # pin then belongs to the iterator until exhaustion or close.
+            # snapshot lease then belongs to the iterator until exhaustion or close.
             yield
             yield from batches
 
@@ -727,9 +747,9 @@ class Manager:
         """Pin an epoch and resolve each stream's views at that snapshot."""
         if epoch is None:
             snapshot, _ = self.engine_snapshot()
-            epoch = snapshot.epoch
-        snapshot = self.core.engine.pinned_snapshot(epoch)
-        return self._catalog_stream_views(uris, snapshot, self._catalogs.at(snapshot))
+        else:
+            snapshot = self.core.engine.snapshot(epoch)
+        return self._catalog_stream_views(uris, snapshot, self._catalog_at(snapshot))
 
     @staticmethod
     def _catalog_stream_views(uris, snapshot, catalog):
@@ -749,10 +769,10 @@ class Manager:
         if not self.apps.catch_up():
             return {"plan_current": False}
         with self.graph_store.current_query_view() as revision:
-            snapshot = self.core.engine.pinned_snapshot()
+            snapshot = self.core.engine.snapshot()
             if not self.apps.reflects_revision(revision):
                 return {"plan_current": False}
-            catalog = self._catalogs.at(snapshot)
+            catalog = self._catalog_at(snapshot)
             result = self.graph_store.sparql_query(
                 query, include_dependencies=include_dependencies, wait_for_fresh=True,
             )
@@ -777,8 +797,8 @@ class Manager:
 
     def timeseries_info_batch(self, uris, *, view="canonical", epoch=None):
         """Resolve and count streams at the requested epoch or the latest snapshot."""
-        snapshot = self.core.engine.pinned_snapshot(epoch)
-        keys = self._resolve_at(uris, view, self._catalogs.at(snapshot))
+        snapshot = self.core.engine.snapshot(epoch)
+        keys = self._resolve_at(uris, view, self._catalog_at(snapshot))
         info = self.core.info(set(keys.values()), snapshot=snapshot)
         return {uri: info[key] for uri, key in keys.items()}
 

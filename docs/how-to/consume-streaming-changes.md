@@ -17,7 +17,7 @@ cleared. The finished program is
 ## Change pages and cursors
 
 ```python
-page = client.changes(epoch=0, ordinal=0, limit=3)
+page = client.changes(after=0, skip=0, limit=3)
 page["changes"][0]
 ```
 ```text
@@ -34,10 +34,11 @@ This is the wave's first reading. The `key` says which stream and which moment
 the row belongs to, and `data` holds the value. A `weight` of 1 means the row
 was inserted.
 
-`(0, 0)` starts at the beginning of the feed. Each page returns a `cursor`
-that advances through complete epochs, including those with no changes. If a
-page ends within an epoch, the cursor identifies the last change in that epoch.
-Passing it back continues from that position:
+`(after=0, skip=0)` starts at the beginning of the feed. Each page returns a
+`cursor` (`{"after", "skip"}`) that advances through complete epochs, including
+those with no changes. If a page ends within an epoch `e`, the cursor holds
+`{"after": e - 1, "skip": ordinal + 1}` so passing it back skips the changes
+already seen in epoch `e`:
 
 ```python
 page = client.changes(**page["cursor"], limit=1000)
@@ -174,12 +175,12 @@ announced.
 ## Cursor persistence and restart
 
 A consumer that stops must resume without missing an alarm. After handling
-the completed epochs, it saves the position just after the last complete epoch.
-The largest unsigned 64-bit ordinal represents the end of an epoch.
+the completed epochs, it saves the position right after the last complete
+epoch:
 
 ```python
 if done > saved_through:
-    SAVED.write_text(json.dumps({"epoch": done, "ordinal": 2**64 - 1}))
+    SAVED.write_text(json.dumps({"after": done, "skip": 0}))
     saved_through = done
 ```
 

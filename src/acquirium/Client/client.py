@@ -1115,10 +1115,10 @@ class AcquiriumClient(GraphReads):
         _raise_for_status(response)
         return response.json()
 
-    def changes(self, *, epoch=0, ordinal=0, limit=1000, timeout=30):
-        """Read a bounded page of committed changes after an exclusive cursor."""
+    def changes(self, *, after=0, skip=0, limit=1000, timeout=30):
+        """Read a bounded page of committed changes after epoch ``after``."""
         response = self._http.get(f"{self.base_url}/engine/changes",
-                                 params={"epoch": epoch, "ordinal": ordinal, "limit": limit},
+                                 params={"after": after, "skip": skip, "limit": limit},
                                  timeout=timeout)
         _raise_for_status(response)
         return response.json()
