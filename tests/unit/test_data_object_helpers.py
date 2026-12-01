@@ -18,28 +18,21 @@ def _tall(keys):
     })
 
 
-@pytest.mark.parametrize("getter, route", [
-    ("get", "timeseries_info_batch"),
-    ("with_rows", "timeseries_exists_batch"),
-])
-def test_stream_statistics_retry_all_views_after_failure(getter, route):
+def test_stream_statistics_retry_after_failure():
     from types import SimpleNamespace
     from unittest.mock import Mock
 
     from acquirium.Client.data_object import _StreamStats
 
     client = Mock()
-    targets = [("a", "current"), ("b", "raw")]
-    stats = _StreamStats(client, targets)
-    values = [{"a": SimpleNamespace(row_count=1)}, {"b": SimpleNamespace(row_count=1)}]
-    if getter == "with_rows":
-        values = [{"a"}, {"b"}]
-    request = getattr(client, route)
-    request.side_effect = [values[0], RuntimeError("HTTP failure"), *values]
+    refs = ["a", "b"]
+    stats = _StreamStats(client, refs, view="canonical")
+    values = {"a": SimpleNamespace(row_count=1), "b": SimpleNamespace(row_count=1)}
+    client.timeseries_info_batch.side_effect = [RuntimeError("HTTP failure"), values]
     with pytest.raises(RuntimeError, match="HTTP failure"):
-        getattr(stats, getter)()
-    assert set(getattr(stats, getter)()) == set(targets)
-    assert request.call_count == 4
+        stats.get()
+    assert set(stats.get()) == set(refs)
+    assert client.timeseries_info_batch.call_count == 2
 
 
 class TestWideColumnOrder:
@@ -423,19 +416,19 @@ class TestLazyStats:
         assert counts == {self.R1: 3, self.R2: 0}  # a stream without stats has no rows
         client.timeseries_info_batch.assert_called_once()
 
-    def test_is_empty_asks_only_which_streams_have_rows(self):
+    def test_is_empty_shares_the_stats_batch(self):
         data, client = self._data()
         assert not data.is_empty()
-        client.timeseries_exists_batch.return_value = set()
+        client.timeseries_info_batch.return_value = {}
         assert not data.is_empty()  # cached
-        client.timeseries_exists_batch.assert_called_once()
-        client.timeseries_info_batch.assert_not_called()
-        (uris,), _ = client.timeseries_exists_batch.call_args
+        assert data.total_rows == 3  # same cached batch
+        client.timeseries_info_batch.assert_called_once()
+        (uris,), _ = client.timeseries_info_batch.call_args
         assert sorted(uris) == [self.R1, self.R2]
 
     def test_is_empty_when_no_stream_has_rows(self):
         data, client = self._data()
-        client.timeseries_exists_batch.return_value = set()
+        client.timeseries_info_batch.return_value = {}
         assert data.is_empty()
 
     def test_lazy_repr_does_not_fetch(self):
@@ -458,9 +451,8 @@ class TestLazyStats:
             "urn:t#A": False, "urn:t#B": True,
         }
         assert not data.is_empty()
-        client.timeseries_exists_batch.assert_called_once()
-        client.timeseries_info_batch.assert_not_called()
-        (uris,), _ = client.timeseries_exists_batch.call_args
+        client.timeseries_info_batch.assert_called_once()
+        (uris,), _ = client.timeseries_info_batch.call_args
         assert sorted(uris) == [self.R1, self.R2]
 
     def test_by_loop_fetches_stats_once_for_the_whole_family(self):
@@ -521,11 +513,11 @@ class TestLazyStats:
         data, client = self._data()
         (_, sub), = data.by("a")
         assert not sub.is_empty()
-        client.timeseries_exists_batch.return_value = set()
+        client.timeseries_info_batch.return_value = {}
         assert not data.is_empty()  # cached
         data.refresh_stats()
         assert sub.is_empty()
-        assert client.timeseries_exists_batch.call_count == 2
+        assert client.timeseries_info_batch.call_count == 2
 
     def test_object_built_without_a_cache_fetches_its_own(self):
         from acquirium.Client.data_object import DataObject

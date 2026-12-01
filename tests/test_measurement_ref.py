@@ -125,19 +125,19 @@ def test_stats_are_fetched_once_on_first_read(hist, stats_calls):
     assert sorted(stats_calls[0]) == sorted(r.stream_uri for r in refs)
 
 
-def test_is_empty_asks_which_streams_have_rows(hist, stats_calls, exists_calls):
+def test_is_empty_shares_the_stats_batch(hist, stats_calls):
     hist.register_streams([{"property_uri": "urn:test:refstats#none", "source_id": SOURCE,
                             "stream_name": "FT_none", "value_kind": "numeric"}])
     feed, perm, none = (hist.stream(SOURCE, n) for n in ("FT_feed", "FT_perm", "FT_none"))
     data = hist.query().measurement(stream=[feed, perm, none]).data()
     assert not data.is_empty()
+    assert data.total_rows == 5  # answered from the same batch
     assert hist.query().measurement(stream=none).data().is_empty()
-    assert stats_calls == []
-    assert len(exists_calls) == 2
-    assert sorted(exists_calls[0]) == sorted(s.stream_uri for s in (feed, perm, none))
+    assert len(stats_calls) == 2
+    assert sorted(stats_calls[0]) == sorted(s.stream_uri for s in (feed, perm, none))
 
 
-def test_refresh_stats_keeps_the_sample_epoch(hist, stats_calls, exists_calls):
+def test_refresh_stats_keeps_the_sample_epoch(hist, stats_calls):
     hist.register_streams([{"property_uri": "urn:test:refstats#extra", "source_id": SOURCE,
                             "stream_name": "FT_extra", "value_kind": "numeric"}])
     query = hist.query().measurement(stream=hist.stream(SOURCE, "FT_extra"))
@@ -150,7 +150,6 @@ def test_refresh_stats_keeps_the_sample_epoch(hist, stats_calls, exists_calls):
     assert data.is_empty()
     assert data.total_rows == 0
     assert len(stats_calls) == 2
-    assert len(exists_calls) == 2
     assert data.dataframe().is_empty()
 
     # A new object uses the latest epoch for counts and values.

@@ -366,7 +366,6 @@ class BindingInfo:
     property_label: str | None = None      # rdfs:label on the property (display name)
     source_id: str | None = None        # acq:sourceId on the ext reference (the datasource)
     stream_name: str | None = None         # acq:refName on the ext reference (the driver's stream name)
-    view: str = "canonical"
 
 
 def _graph_data_aliases(qg: QueryGraph | None) -> list[str]:
@@ -391,47 +390,25 @@ class _StreamStats:
 
     The root ``DataObject`` owns one and hands the same instance to the
     sub-objects ``by()`` and ``convert_to()`` derive, so whichever of them
-    reads a statistic first fetches the whole family's in batches per read view,
-    and the rest share those results. ``exists`` is the cheaper answer
-    ``is_empty()`` needs, which streams have any row, cached the same way.
-    ``refresh()`` forgets both.
+    reads a statistic first fetches the whole family's in one batch, and the
+    rest share those results. ``refresh()`` clears the cache.
     """
     client: AcquiriumClient | None
-    targets: list[tuple[str, str]]  # (physical/logical reference, read view)
+    refs: list[str]
+    view: str = "canonical"
     epoch: int | None = None
-    info: dict[tuple[str, str], Any] | None = None
-    exists: set[tuple[str, str]] | None = None
-
-    def _groups(self):
-        for view in sorted({view for _, view in self.targets}):
-            yield view, sorted({ref for ref, mode in self.targets if mode == view})
+    info: dict[str, Any] | None = None
 
     def get(self):
         if self.info is None:
-            result = {}
-            if self.client is not None:
-                for view, refs in self._groups():
-                    info = self.client.timeseries_info_batch(refs, view=view, epoch=self.epoch)
-                    result.update({(ref, view): value for ref, value in info.items()})
-            self.info = result
+            self.info = (
+                self.client.timeseries_info_batch(self.refs, view=self.view, epoch=self.epoch)
+                if self.client is not None and self.refs else {}
+            )
         return self.info
-
-    def with_rows(self) -> set[tuple[str, str]]:
-        """The stream and view pairs that have any row."""
-        if self.info is not None:
-            return {target for target, info in self.info.items() if info.row_count > 0}
-        if self.exists is None:
-            result = set()
-            if self.client is not None:
-                for view, refs in self._groups():
-                    found = self.client.timeseries_exists_batch(refs, view=view, epoch=self.epoch)
-                    result.update((ref, view) for ref in found)
-            self.exists = result
-        return self.exists
 
     def refresh(self) -> None:
         self.info = None
-        self.exists = None
 
 
 @accepts_old_names
@@ -441,7 +418,7 @@ class DataObject:
 
     Construction resolves SPARQL bindings and pins an epoch for replacement
     resolution, units and sample reads.
-    Per-stream statistics (row count, time range) are fetched in batches per view the
+    Per-stream statistics (row count, time range) are fetched in one batch the
     first time ``total_rows``, ``time_range``, or ``bindings`` needs them;
     ``is_empty()`` (before materialization) asks only which streams have a
     row, a cheaper request. Each request covers every stream of the
@@ -552,8 +529,9 @@ class DataObject:
                 all_entity_cols.update(ctx.keys())
         entity_columns = sorted(all_entity_cols)
 
-        # By default, app and explicit reference selectors read the stored
-        # stage. Other selectors follow the replacement chain.
+        # Every measurement of a query follows one view rule: canonical by
+        # default, raw for original samples, or stored for view("exact").
+        storage_view = input_view(view)
         bindings: list[BindingInfo] = []
         for nid, property_uri, stream_uri in property_stream_uris:
             alias = qg.aliases_reverse.get(nid, str(nid))
@@ -571,16 +549,15 @@ class DataObject:
                 property_label=property_labels.get(key),
                 source_id=stream_ids.get(key, (None, None))[0],
                 stream_name=stream_ids.get(key, (None, None))[1],
-                view=input_view(view),
             ))
 
         resolved = (paired["views"] if paired is not None
                     else query.client.stream_views(sorted({b.stream_uri for b in bindings})))
         epoch, streams = resolved["epoch"], resolved["streams"]
-        redirected_raw = {
-            streams[b.stream_uri]["raw"] for b in bindings
-            if b.view == "raw" and streams[b.stream_uri]["raw"] != b.stream_uri
-        }
+        redirected_raw = (
+            {streams[b.stream_uri]["raw"] for b in bindings if streams[b.stream_uri]["raw"] != b.stream_uri}
+            if storage_view == "raw" else set()
+        )
         raw_units = {}
         for ref in redirected_raw:
             matches = resolved["raw_units"].get(ref, ())
@@ -595,18 +572,18 @@ class DataObject:
         merged = {}
         for binding in sorted(bindings, key=lambda b: b.stream_uri != streams[b.stream_uri]["raw"]):
             stream = streams[binding.stream_uri]
-            ref = binding.stream_uri if binding.view == "stored" else stream["raw"]
+            ref = binding.stream_uri if storage_view == "stored" else stream["raw"]
             # A canonical read returns the final stage's values, in that stage's unit.
-            unit = stream["unit"] if binding.view == "canonical" else None
+            unit = stream["unit"] if storage_view == "canonical" else None
             units = dict(property_unit=unit, stream_unit=unit) if unit else {}
-            if binding.view == "raw" and ref != binding.stream_uri:
+            if storage_view == "raw" and ref != binding.stream_uri:
                 property_unit, stream_unit = raw_units.get(ref, (None, None))
                 units = dict(property_unit=property_unit, stream_unit=stream_unit)
             for context in binding.entity_contexts or [{}]:
-                chain = (binding.nid, ref, binding.view, tuple(sorted(context.items())))
+                chain = (binding.nid, ref, tuple(sorted(context.items())))
                 if preferred_stage.setdefault(chain, binding.stream_uri) != binding.stream_uri:
                     continue
-                key = (binding.nid, binding.property_uri, ref, binding.view)
+                key = (binding.nid, binding.property_uri, ref)
                 if key in merged:
                     merged[key].entity_contexts.append(context)
                 else:
@@ -626,10 +603,11 @@ class DataObject:
                 "cast_value": cast_value,
                 "value_mode": value_mode,
                 "epoch": epoch,
+                "view": storage_view,
             },
             _tall=None,
             _materialized=False,
-            _stats=_StreamStats(query.client, sorted({(b.stream_uri, b.view) for b in bindings}), epoch),
+            _stats=_StreamStats(query.client, sorted({b.stream_uri for b in bindings}), storage_view, epoch),
         )
 
     def _stats_bindings(self) -> list[BindingInfo]:
@@ -645,7 +623,7 @@ class DataObject:
         stats = self._shared_stats().get()
         filled: list[BindingInfo] = []
         for b in self._bindings:
-            info = stats.get((b.stream_uri, b.view))
+            info = stats.get(b.stream_uri)
             filled.append(replace(
                 b,
                 row_count=info.row_count if info else 0,
@@ -658,10 +636,16 @@ class DataObject:
         """The statistics cache, made from this object's bindings if it has none."""
         if self._stats is None:
             self._stats = _StreamStats(
-                self._client, sorted({(b.stream_uri, b.view) for b in self._bindings}),
+                self._client, sorted({b.stream_uri for b in self._bindings}),
+                self._query_params.get("view", "canonical"),
                 self._query_params.get("epoch"),
             )
         return self._stats
+
+    @property
+    def view(self) -> str:
+        """The storage view this DataObject reads: ``'canonical'``, ``'raw'``, or ``'stored'``."""
+        return self._query_params.get("view", "canonical")
 
     @property
     def _stats_loaded(self) -> bool:
@@ -784,28 +768,28 @@ class DataObject:
         epoch = self._query_params.get("epoch")
         if epoch is None:
             epoch = self._client.engine_snapshot()["epoch"]
+        view = self._query_params.get("view", "canonical")
         bounds = inclusive_bounds(start, end)
         # One request per stream. A stream matched by several data nodes
         # (a pump's measurement node and its connection point's, say) has one
         # binding per node; they share the fetched frame and differ only in
         # alias, point, unit and entity columns below.
-        fetched: dict[tuple[str, str], pl.DataFrame] = {}
+        fetched: dict[str, pl.DataFrame] = {}
         for binding in bindings:
-            key = (binding.stream_uri, binding.view)
-            if key not in fetched:
-                fetched[key] = self._client.timeseries_df(
+            if binding.stream_uri not in fetched:
+                fetched[binding.stream_uri] = self._client.timeseries_df(
                     binding.stream_uri,
                     **bounds,
                     limit=limit,
                     order=order,
                     value_mode=value_mode,
                     epoch=epoch,
-                    view=binding.view,
+                    view=view,
                 )
 
         frames: list[pl.DataFrame] = []
         for binding in bindings:
-            df = fetched[(binding.stream_uri, binding.view)]
+            df = fetched[binding.stream_uri]
             if df.is_empty():
                 continue
 
@@ -1374,8 +1358,8 @@ class DataObject:
             return self._tall.is_empty()
         if not self._bindings:
             return True
-        with_rows = self._shared_stats().with_rows()
-        return not any((b.stream_uri, b.view) in with_rows for b in self._bindings)
+        stats = self._shared_stats().get()
+        return not any((info := stats.get(b.stream_uri)) is not None and info.row_count > 0 for b in self._bindings)
 
     # ------------------------------------------------------------------
     # Stats (fetched on first use, no materialization needed)
