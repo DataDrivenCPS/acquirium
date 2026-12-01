@@ -1,209 +1,148 @@
 ---
-title: Declaring and deploying Apps
+title: Build your first soft sensor
 ---
 
-In this article we'll describe apps.
-An app calculates new streams from the existing ones, and Acquirium keeps the result up to date as new data arrives.
-This is useful for soft sensors, unit conversions, averages and any other value you would otherwise calculate again and again.
+A soft sensor uses existing readings to calculate a new stream. Here you'll
+build a threshold detector that records a sine-wave reading whenever it
+exceeds 0.5. The driver generates the input, an app class checks each
+reading, and the server configuration installs an instance of it.
 
-The examples use the plant of [5 - A Full Example](../a-full-example.md).
-Run that page first, and run the examples of this page in the same folder.
+You'll need a checkout of the [Acquirium repository](https://github.com/DataDrivenCPS/acquirium)
+and uv. Run the commands from the repository root.
 
-This page is also available as a [Python script](https://github.com/DataDrivenCPS/acquirium/blob/main/examples/documentation/advanced_apps.py) and a [Jupyter notebook](https://github.com/DataDrivenCPS/acquirium/blob/main/examples/documentation/advanced_apps.ipynb). The app itself is in [plant_apps.py](https://github.com/DataDrivenCPS/acquirium/blob/main/examples/documentation/plant_apps.py).
+## Start the server
 
-## What an app is
+In the first terminal, start Acquirium with the example configuration.
 
-An app has three parts:
-
-- A **query** that selects its input streams. It is the same kind of query as in the tutorial.
-- A **calculation**, which is a plain Python function over dataframes.
-- One or more **outputs**. Each output is a new stream, registered by Acquirium.
-
-The difference from doing the calculation in a notebook is that the server runs the app.
-It runs when new data arrives, only on what changed, and the result is stored and can be queried like any other stream.
-
-## 1. Write the app
-
-The app below calculates the power of each pump in kilowatts.
-Save it as `plant_apps.py`:
-
-```python
-import polars as pl
-
-import acquirium as aq
-
-
-class PumpPowerKW(aq.App):
-    name = "pump-power-kw"
-    grouping = "per_match"      # one output stream per pump
-    backfill = True             # also calculate for the data already stored
-    outputs = {
-        "power": aq.output.stream(
-            value_kind="numeric",
-            unit="http://qudt.org/vocab/unit/KiloW",
-        )
-    }
-
-    def build_query(self, plant):
-        return plant.query().entity("pump").measurement(alias="power", quantity_kind="power")
-
-    def transform(self, inputs, output, context):
-        df = inputs["power"].df()
-        output["power"] = df.select("time", pl.col("value") / 1000)
+```sh
+uv run --locked acquirium server --config examples/transformation/acquirium.toml
 ```
 
-- `build_query()` returns the query. `alias="power"` is the name of the input in `transform()`.
-- `transform()` does the calculation. `inputs["power"].df()` is a dataframe with the columns `stream_uri`, `time` and `value`.
-- An output is assigned as a dataframe with a `time` and a `value` column.
-- `grouping = "per_match"` runs the app once for each match of the query. There are two pumps with a power stream, so there will be two output streams.
+The configuration starts the sine-wave driver in `examples/transformation/publish.py`.
+Wait for `Started config driver 'SineWaveDriver'` in the server log. The
+driver writes one reading per second. Leave the server running while you work.
 
-**Note:** The unit of an output has to be a full URI. Plain text such as "kW" is not matched here.
+## Read the input signal
 
-If the inputs of your app do not share timestamps, `aq.align()` puts them on the same time steps first (see the [app reference](../../reference/apps/inputs.md)).
-
-## 2. Check it
-
-`check_app()` runs the app on the stored data and returns what it calculated.
-Nothing is saved.
+In a second terminal, run `uv run --locked python` and connect to the server.
 
 ```python
 import acquirium as aq
-from plant_apps import PumpPowerKW
 
-acq = aq.init()
-
-result = acq.check_app(PumpPowerKW, limit=2)
-
-for binding in result["bindings"]:
-    print(binding["row"]["pump"], binding["error"])
-    print(binding["outputs"]["power"]["values"])
+client = aq.Acquirium(server_url="127.0.0.1", server_port=8000)
+wave = client.query().measurement(alias="wave", uri="urn:example:sine-wave")
+print(wave.dataframe().tail(8))
 ```
+
+Once the driver has collected eight readings, you should see the signal rise
+above 0.5 and fall again. If the table has fewer rows, wait a few seconds
+and run the last two lines again. The timestamps below are from one run.
+
 ```text
-urn:swro/P1 None
-[{'time': '2025-01-01T00:00:00+00:00', 'value': 1187.4115681745568}, {'time': '2025-01-01T01:00:00+00:00', 'value': 1181.6080107814955}]
-urn:swro/P2 None
-[{'time': '2025-01-01T00:00:00+00:00', 'value': 106.08985852963146}, {'time': '2025-01-01T01:00:00+00:00', 'value': 101.47394375763294}]
+shape: (8, 2)
+┌────────────────────────────────┬─────────────────────┐
+│ time                           ┆ wave__ns1:sine-wave │
+│ ---                            ┆ ---                 │
+│ datetime[ns, UTC]              ┆ f64                 │
+╞════════════════════════════════╪═════════════════════╡
+│ 2026-11-27 22:37:46.337206 UTC ┆ 0.0                 │
+│ 2026-11-27 22:37:47.365859 UTC ┆ 0.707107            │
+│ 2026-11-27 22:37:48.385850 UTC ┆ 1.0                 │
+│ 2026-11-27 22:37:49.409411 UTC ┆ 0.707107            │
+│ 2026-11-27 22:37:50.432213 UTC ┆ 1.2246e-16          │
+│ 2026-11-27 22:37:51.453819 UTC ┆ -0.707107           │
+│ 2026-11-27 22:37:52.477383 UTC ┆ -1.0                │
+│ 2026-11-27 22:37:53.497894 UTC ┆ -0.707107           │
+└────────────────────────────────┴─────────────────────┘
 ```
 
-There is one entry per pump, and no error.
-Check that the query matched the streams you expected, and that the values look right.
+## Define the threshold
 
-## 3. Deploy it
+Open `examples/transformation/sine_threshold.py`. This file contains the
+calculation the server will run.
 
-`deploy_app()` hands the app to the server:
-
-```python
-acq.deploy_app(PumpPowerKW)
+```{literalinclude} ../../../examples/transformation/sine_threshold.py
+:language: python
+:pyobject: Threshold
 ```
+
+The class declares one input label, `wave`, and one output port, `high`.
+`calculate` receives a frame for each input; its `value` column holds the
+numeric reading. It returns that reading on `high` when it exceeds 0.5.
+Returning `None` leaves the output empty at that timestamp. `Pointwise()`
+runs `calculate` at each input timestamp and publishes any result at that
+same time.
+
+## Connect the calculation to the stream
+
+The class says what to calculate, not which streams to read. An instance
+binds it to the plant. The same file creates one:
+
+```{literalinclude} ../../../examples/transformation/sine_threshold.py
+:language: python
+:start-at: wave = aq.Query()
+```
+
+The `wave` query is the one you just ran, built with `aq.Query()` instead of
+`client.query()`: the server runs it when it installs the app. `for_each=wave` makes one instance
+per stream the query matches; here there is one. `inputs` binds the class's
+`wave` label to that same query.
+
+The class must live in a `.py` file rather than be typed into the session.
+Installing captures that whole file, so the server keeps running the
+calculation after you exit Python, and editing the file changes nothing
+until you install it again.
+
+## Install and read the output
+
+The server installs the apps its configuration lists. Add the `high_wave`
+instance to the end of `examples/transformation/acquirium.toml`; the path is
+relative to that file:
+
+```toml
+[[transforms]]
+spec = "sine_threshold.py:high_wave"
+```
+
+In a third terminal, ask the running server to read its configuration again:
+
+```sh
+uv run --locked acquirium reload --config examples/transformation/acquirium.toml
+```
+
 ```text
-{'ok': True, 'name': 'pump-power-kw', 'status': 'deployed'}
+added: app high-wave
+Installed.
 ```
 
-The server starts calculating in the background.
-`list_apps()` shows the state of the deployed apps:
+Back in Python, query the new stream by app name.
 
 ```python
-acq.list_apps()["apps"][0]
+high = client.query().measurement(alias="high", transform="high-wave")
+print(high.dataframe().tail(4))
 ```
+
 ```text
-{'name': 'pump-power-kw',
- 'entrypoint': 'plant_apps:PumpPowerKW',
- 'grouping': 'per_match',
- 'status': 'idle',
- 'binding_count': 2,
- 'binding_statuses': {'idle': 2},
- 'graph_revision': 12,
- 'plan_current': True,
- 'error': None}
+shape: (3, 2)
+┌────────────────────────────────┬──────────────────────┐
+│ time                           ┆ high__high-wave high │
+│ ---                            ┆ ---                  │
+│ datetime[ns, UTC]              ┆ f64                  │
+╞════════════════════════════════╪══════════════════════╡
+│ 2026-11-27 22:37:47.365859 UTC ┆ 0.707107             │
+│ 2026-11-27 22:37:48.385850 UTC ┆ 1.0                  │
+│ 2026-11-27 22:37:49.409411 UTC ┆ 0.707107             │
+└────────────────────────────────┴──────────────────────┘
 ```
 
-`idle` means the app has caught up with the data.
+Compare the timestamps with the input table. The three readings above 0.5
+appear at their original times. Installing checks the readings already stored,
+and the server keeps evaluating new readings after you exit Python, and
+installs the app again whenever it restarts. Run the
+last Python line again a few seconds later to see new results. When you're
+finished, stop the server with Ctrl-C in the first terminal, and remove the
+`[[transforms]]` entry if you want to start the tutorial over.
 
-**Note:** The server runs the app, so it has to be able to import `plant_apps.py`. With `aq.init()` this works when the file is in the folder you run your script from. An app that is defined in the script itself cannot be deployed.
+## Next steps
 
-The deployment is kept. The next time Acquirium starts in this folder, the app is running again.
-
-## 4. Query the result
-
-The outputs are streams like any other.
-`where(app=...)` selects the streams of an app:
-
-```python
-q = acq.query().measurement().where(app="pump-power-kw")
-q.dataframe(limit=3)
-```
-```text
-shape: (3, 3)
-┌─────────────────────────┬─────────────────────────────────┬─────────────────────────────────┐
-│ time                    ┆ data__P1 mechanical power (pum… ┆ data__P2 mechanical power (pum… │
-│ ---                     ┆ ---                             ┆ ---                             │
-│ datetime[μs, UTC]       ┆ f64                             ┆ f64                             │
-╞═════════════════════════╪═════════════════════════════════╪═════════════════════════════════╡
-│ 2025-01-01 00:00:00 UTC ┆ 1187.411568                     ┆ 106.089859                      │
-│ 2025-01-01 01:00:00 UTC ┆ 1181.608011                     ┆ 101.473944                      │
-│ 2025-01-01 02:00:00 UTC ┆ 1165.345244                     ┆ 97.750261                       │
-└─────────────────────────┴─────────────────────────────────┴─────────────────────────────────┘
-```
-
-Now insert a new reading into one of the inputs:
-
-```python
-acq.insert_timeseries("csv-data", "P1-mechanical-power", [
-    ("2026-01-01", 1_200_000.0),
-])
-```
-
-A few seconds later the output has the new value, in kilowatts:
-
-```python
-q.dataframe(start="2026-01-01")
-```
-```text
-shape: (1, 2)
-┌─────────────────────────┬─────────────────────────────────┐
-│ time                    ┆ data__P1 mechanical power (pum… │
-│ ---                     ┆ ---                             │
-│ datetime[μs, UTC]       ┆ f64                             │
-╞═════════════════════════╪═════════════════════════════════╡
-│ 2026-01-01 00:00:00 UTC ┆ 1200.0                          │
-└─────────────────────────┴─────────────────────────────────┘
-```
-
-## Changing and removing an app
-
-After changing the code of an app, deploy it again.
-The new code is used for the data that arrives from then on:
-
-```python
-acq.deploy_app(PumpPowerKW)
-```
-
-To apply the new code to the old data as well, use `reprocess_app()` with a time range:
-
-```python
-acq.reprocess_app(
-    "pump-power-kw",
-    "2025-01-01",
-    "2026-01-02",
-)
-```
-```text
-{'ok': True, 'name': 'pump-power-kw', 'status': 'reprocessing', 'bindings': 2}
-```
-
-`remove_app()` stops an app:
-
-```python
-acq.remove_app("pump-power-kw")
-```
-```text
-{'ok': True, 'name': 'pump-power-kw', 'status': 'removed'}
-```
-
-The values it already calculated are kept.
-
-## Next
-
-- The [app reference](../../reference/apps/_index.md) describes every setting of an app, its inputs and outputs.
-- With a server started by `acquirium server`, the same steps are available as the `acquirium app` commands (see the [reference](../../reference/apps/cli.md)).
-- [Check and deploy apps](../../how-to/check-deploy-apps.md) covers checking, deploying and repairing in more detail.
+- [Write a soft sensor](../../how-to/write-soft-sensors.md) to use this server to calculate a windowed mean and chain another detector.
