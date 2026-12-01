@@ -232,8 +232,23 @@ Subscribes to MQTT topics and inserts the messages. The topics are not listed in
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `source_id` | `str` | required | The `source_id` of the streams |
-| `mqtt_qos` | `int` | `0` | Quality-of-service level of the subscriptions |
-| `mqtt_value_kind` | `str` | `"text"` | Value kind of streams whose graph node does not state one: `"numeric"` or `"text"` |
+| `mqtt_qos` | `int` | `1` | Quality-of-service level of the subscriptions |
+| `mqtt_client_id` | `str` | Generated from the deployment, source, and broker | Explicit MQTT session identity |
+| `mqtt_receive_maximum` | `int` | `65535` | Maximum unacknowledged deliveries the broker can send at once |
+| `mqtt_session_expiry` | `int` | `604800` (7 days) | Seconds the broker keeps the session after disconnect |
+| `mqtt_value_kind` | `str` | `"numeric"` | Value kind of streams whose graph node does not state one: `"numeric"` or `"text"` |
+
+The generated client ID stays stable across restarts of the same data directory.
+The deployment identifier is saved in `drivers/mqtt-deployment.id`. If you
+run a second deployment from a copy of the data directory against the same
+broker, give it a distinct `mqtt_client_id`. When upgrading from a version
+that generated the ID from the source and broker alone, set `mqtt_client_id`
+to the previous ID to resume its queued deliveries.
+
+The driver acknowledges a QoS 1 or 2 message after Acquirium accepts its
+readings. An ACK buffered before disconnect applies only to that delivery.
+If the broker starts a fresh session, the driver drops the old ACK callbacks
+so a reused packet ID can be acknowledged when its own readings are accepted.
 
 **Graph statements**
 
@@ -338,8 +353,8 @@ Note that relative paths in these keys are resolved against the working director
 spec                  = "acquirium.Drivers.BuiltInDrivers.watertap:WaterTAPDriver"
 interval              = 60.0
 watertap_mapping_path = "models/ro/watertap-mapping.json"
-watertap_build_spec   = "models/ro/build-and-solve.py:build"
-watertap_solve_spec   = "models/ro/build-and-solve.py:solve"
+watertap_build_spec   = "models/ro/build_and_solve.py:build"
+watertap_solve_spec   = "models/ro/build_and_solve.py:solve"
 ```
 
 ## `SystemMetricsDriver`

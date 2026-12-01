@@ -23,8 +23,7 @@ This is a reference for the vocabulary of the other guides.
 | Turtle | the text format RDF is written in (`.ttl` files, graph inserts) | `model.ttl` |
 | SPARQL | the query language for RDF graphs; every `Query` compiles to it | `q.to_sparql()` |
 
-
-## The plant model
+## Plant model
 
 | term | meaning | example |
 |---|---|---|
@@ -77,18 +76,16 @@ accepted as another name for `property_uri`.
 | `max_depth` | how many hops a traversal may take | `related("tank", max_depth=1)` |
 | `nearest` | keep only the closest match per source instead of every match in range; along a direction, the first place (own connection points, pipe, entity with its connection points, ...) holding a match | `related("pump", nearest=False)` |
 
-
 ## Data
 
 | term | meaning | example |
 |---|---|---|
 | observation | one reading: a timestamp and a value on one stream | `(2026-08-08 05:51:47, 7e6)` |
-| `value_kind` | whether a stream is numeric or text; declared at registration or inferred from its first numeric value | `"numeric"` |
+| `value_kind` | whether a stream is numeric or text; declared at registration; numeric when not given | `"numeric"` |
 | `value_mode` | which of the two value columns a read returns | `"default"`, `"numeric"`, `"text"`, `"coalesce"` |
 | `cast_value` | a client-side cast applied after the values arrive | `"float"`, `"int"`, `"str"`, `None` |
 | wide | one column per property, aligned on the timestamp | `time, m__wbs:RO-in-pressure, ...` |
 | narrow | one row per reading, with its property in its own column | `data_alias, property_id, time, value_numeric, ...` |
-
 
 ## Experiments
 
@@ -103,13 +100,16 @@ accepted as another name for `property_uri`.
 Experiment metadata uses the shared attribute registry and `.where()` syntax.
 See the [experiment reference](experiments/_index.md) for the interface and read formats.
 
-## The platform
+## Acquirium components
 
 | term | meaning | example |
 |---|---|---|
 | driver | a class the server runs on a schedule to ingest data | `PollingIngestDriver` |
 | tick | one scheduled run of a driver | `interval = 10.0` |
-| app | a class the server runs to compute on data and write results back | `App` |
+| app | a calculation class and the instances that bind it to input queries; Escapement runs each instance | `aq.Transform` |
+| instance | one binding of an app to one scope, with its inputs and outputs | `inspect_transform(name)["transform"]["instances"]` |
+| scope | what an app instance is for: a match of the `for_each` query's last node, or the app itself without one | `for_each=tanks` |
+| input label | a name the app class declares in `inputs` or `collection_inputs`; each instance binds it, and `calculate` receives its frame under it | `inputs = ("raw",)` |
+| canonical | the cleaned version of a measurement that reads and other apps see by default, declared with a subclass of `aq.CanonicalTransform`; `view("raw")` reads the original, and `view("exact")` the stage a query names | `class Clean(aq.CanonicalTransform)` |
 | graph store | the embedded Oxigraph store holding the model and the ontologies | `data_dir/.oxigraph` |
-| timeseries store | where observations are stored | duckdb (default) or timescale |
-| logbook | the event log stored alongside the timeseries | `POST /insert_log` |
+| engine store | where Escapement keeps observations, derived values and history | DuckDB file (default) or `postgres://` URL |

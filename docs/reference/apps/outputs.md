@@ -1,206 +1,122 @@
 ---
-title: Outputs
+title: App outputs
 ---
 
-An app declares its output streams in the class attribute `outputs` and fills them inside `transform`. Each entry of `outputs` has a port name, which is the key used in `transform`, and a declaration made with `aq.output.stream(...)` or `aq.output.named(...)`.
+## Outputs
 
-| Item | Purpose |
-|---|---|
-| [`output.stream`](#outputstream) | Declare an output whose stream name is generated |
-| [`output.named`](#outputnamed) | Declare an output with a stream name you choose |
-| [`OutputSpec`](#outputspec) | The declaration object both functions return |
-| [`OutputBuilder`](#outputbuilder) | The `output` argument of `transform` |
-| [How output streams are stored](#how-output-streams-are-stored) | `source_id`, `stream_name`, label |
+`aq.Output(unit=None, quantity_kind=None, label=None, value_kind="numeric")`
+describes a new measurement. The port name is the key in the class's
+`outputs` mapping and in the dict `calculate` returns. A text port sets
+`value_kind="text"`.
+
+Each instance gets its own output stream per port. Its reference depends on
+the app name, the scope, and the port, so a scope whose matches change keeps
+its output; the whole stored history follows the current bindings. See
+[Derived stream updates](../../explanation/apps.md). Derived source IDs are
+reserved as `derived:<app-name>`.
+
+## Where outputs attach
+
+An output's point is linked to the scope it was calculated for, so a query
+finds it the way it found the inputs:
+
+| `for_each` ends at | The output point | Find it with |
+| --- | --- | --- |
+| An entity | is a property of the entity (`s223:hasProperty`) | `.entity(...).measurement(transform=..., port=...)` |
+| A measurement | links to the source point (`acq:outputScope`) | `.measurement(alias="t", ...).measurement(frm="t", transform=..., port=...)` |
+| No `for_each` | attaches to nothing | `.measurement(transform=..., port=...)` |
+
+An entity scope must be a URI. Every output point also carries
+`acq:producedBy` (the app name), `acq:outputPort` (the port) and
+`acq:outputScope` (the scope).
 
 ```python
-import acquirium as aq
+analysers = aq.Query().measurement(alias="turbidity", quantity_kind=TURBIDITY)
+counts = Counts(name="counts", for_each=analysers, inputs={"turbidity": analysers})
 
-
-class Example(aq.App):
-    grouping = "all_matches"
-    outputs = {
-        "celsius": aq.output.stream(value_kind="numeric", unit="http://qudt.org/vocab/unit/DEG_C"),
-        "total": aq.output.named("plant-total", value_kind="numeric"),
-    }
+# Each analyser's count, found from the analyser's point.
+found = analysers.measurement(frm="turbidity", alias="count", transform="counts", port="count")
 ```
 
-## `output.stream`
+A query like `found` can be another app's input: with `for_each=analysers`,
+each instance reads that analyser's count. The measurement the chain starts
+from locates the output and is not read itself. Within one configuration,
+`counts.output("count")` reads the same streams and pins the `counts` stage;
+see [Reading another app's output](inputs.md#reading-another-apps-output).
+
+An app that another app reads is installed before it. A reload that removes
+an app another listed app still reads fails, and changes nothing.
+
+## Canonical measurements
+
+An `aq.CanonicalTransform` makes its cleaned series the canonical version of the
+measurement its query selects. Ordinary reads of that measurement, and apps
+whose queries match it, then see the canonical values, whenever they were
+installed.
 
 ```python
-output.stream(**kwargs)
+class TurbidityClean(aq.CanonicalTransform):
+    window = aq.Rolling(lookback="5m", step="1m", lookahead="5m")
+
+    def calculate(self, readings, context):
+        # readings has time, value, text and stream; return the cleaned series.
+        return readings.select("time", "value").filter(pl.col("value") >= 0)
+
+
+turbidity = aq.Query().measurement(alias="turbidity", quantity_kind=TURBIDITY)
+cleaner = TurbidityClean(name="turbidity-clean", measurement=turbidity)
 ```
 
-Declares an output whose `stream_name` is generated from the app name, the port name and the input streams of the call. With `grouping = "per_match"` every match gets its own output stream.
+Each stream the query matches is its own instance, and its scope is the
+stream's point, so `scope_parameters` are keyed by point URI. `calculate`
+returns the cleaned series as a frame; only its row at the output time is
+kept, and a window without one has no canonical reading.
 
-**Parameters**
+The canonical inherits its measurement's quantity kind and value kind. It
+inherits the unit too, unless `unit=` names another unit of the same
+dimension: each stream is converted to that unit before `calculate` sees it,
+and readers then see the new unit. A canonical can convert degrees Fahrenheit
+to Celsius, but not to NTU. Converting streams that arrive in different units
+to one unit lets an `aq.Transform` read them as one input.
 
-- `value_kind` (`str`): required. `"numeric"` or `"text"`.
-- `property_uri` (`str`, optional): URI of an existing property in the graph that the output belongs to. When omitted, a property is created for the output.
-- `label` (`str`, optional): readable name. When omitted, a label is generated, see [How output streams are stored](#how-output-streams-are-stored).
-- `unit` (`str`, optional): unit, as a URI.
-- `quantity_kind` (`str`, optional): quantity kind, as a URI.
-- `medium` (`str`, optional): medium, as a URI.
-- `substance` (`str`, optional): substance, as a URI.
-- `data_source` (`str`, optional): a tag that queries can filter on with `measurement(data_source=...)`.
-- `properties` (`dict`, optional): extra graph statements for the output, as a mapping of a predicate URI to a tuple of object URIs.
-
-Note that `unit`, `quantity_kind`, `medium` and `substance` are written to the graph as given. Unlike [`declare`](../drivers/helpers.md#ingestdriverdeclare) in a driver, plain text such as `"psi"` is not matched to a URI.
-
-**Returns**
-
-[`OutputSpec`](#outputspec).
-
-**Raises**
-
-- `TypeError`: when `stream_name` is passed. Use `output.named` for that.
-- `TypeError`: when `value_kind` is missing.
-- `ValueError`: when `value_kind` is not `"numeric"` or `"text"`.
-
-**Example**
+A later stage passes the earlier canonical's `output()` as its `measurement`.
+Each stage reads the one before it, and everyone else reads the last:
 
 ```python
-aq.output.stream(value_kind="numeric", unit="http://qudt.org/vocab/unit/DEG_C")
+calibrated = Calibrate(name="calibrate", measurement=cleaner.output())
 ```
 
 ```text
-OutputSpec(value_kind='numeric', property_uri=None, label=None, unit='http://qudt.org/vocab/unit/DEG_C', quantity_kind=None, medium=None, substance=None, data_source=None, properties=None, stream_name=None)
+raw ──> turbidity-clean ──> calibrate      (what readers see)
 ```
 
-## `output.named`
+A measurement has one chain. A second canonical of the same measurement fails
+the reload. Removing the last stage makes the stage before it canonical
+again; a stage another listed stage reads cannot be removed alone.
+
+### Reading stages
+
+Reads take a view. `canonical` is the default and follows the chain to its
+last stage; `raw` reads the original readings; and, for a query, `exact`
+reads the stage the query names:
 
 ```python
-output.named(stream_name, **kwargs)
+measurement.dataframe()                       # The last stage.
+measurement.view("raw").dataframe()           # The original readings.
+client.stream("turbidity-analysers", "filter-3").dataframe(view="raw")
+client.query().measurement(transform="turbidity-clean").view("exact").dataframe()  # This stage.
 ```
 
-Declares an output with a fixed `stream_name`. The stream keeps this name when the inputs of the app change. This is useful for a single result such as a plant total.
+A query reads the last stage however it names the measurement: by
+discovery, by stream, by point, or by an earlier stage's app. That way a
+stage added later reaches every reader. Normal discovery collapses the
+stages into one logical measurement per query node and entity context. App
+and actor inputs read the same way: the last stage by default, the original
+readings with `.view("raw")`, and the stage the query names with
+`.view("exact")`. An app input bound to `upstream.output()` always reads
+that app's stage.
 
-**Parameters**
-
-- `stream_name` (`str`): name of the output stream under the `source_id` `derived:<app name>`.
-- `**kwargs`: the same keyword arguments as [`output.stream`](#outputstream). `value_kind` is required.
-
-**Returns**
-
-[`OutputSpec`](#outputspec).
-
-**Raises**
-
-- `ValueError`: when `stream_name` is empty, or `value_kind` is not `"numeric"` or `"text"`.
-- `TypeError`: when `value_kind` is missing.
-
-Note that a named output is one stream with one writer. Two ports of an app cannot use the same name. An app with `grouping = "per_match"` and a named output cannot be deployed when its query has more than one match. Compute such a result in a second app with `grouping = "all_matches"`.
-
-**Example**
-
-```python
-aq.output.named("plant-total", value_kind="numeric")
-```
-
-```text
-OutputSpec(value_kind='numeric', property_uri=None, label=None, unit=None, quantity_kind=None, medium=None, substance=None, data_source=None, properties=None, stream_name='plant-total')
-```
-
-## `OutputSpec`
-
-```python
-OutputSpec(value_kind, property_uri=None, label=None, unit=None,
-           quantity_kind=None, medium=None, substance=None,
-           data_source=None, properties=None, stream_name=None)
-```
-
-The declaration of one output stream. `output.stream` and `output.named` create it; calling the class directly gives the same result. Instances cannot be changed after creation.
-
-**Parameters**
-
-The parameters are described under [`output.stream`](#outputstream). `stream_name` is described under [`output.named`](#outputnamed).
-
-The old name `point_uri` is accepted for `property_uri`.
-
-**Raises**
-
-- `ValueError`: when `value_kind` is not `"numeric"` or `"text"`, or `stream_name` is an empty string.
-
-## `OutputBuilder`
-
-```python
-output[port] = table
-```
-
-The `output` argument of [`transform`](app-class.md#apptransform). Assign one table to each port that this call computes. The app does not create this object.
-
-**Parameters**
-
-- `port` (`str`): a key of the class attribute `outputs`.
-- `table`: a Polars dataframe, a pandas dataframe, a PyArrow table, a PyArrow record batch, or a list of record batches. It must have exactly two columns, `time` and `value`.
-
-Rules for the table:
-
-| Column | Rule |
-|---|---|
-| `time` | Timestamps with a time zone. No empty values. No repeated times |
-| `value` | No empty values. Numbers for a `"numeric"` output, strings for a `"text"` output |
-
-What an assignment does when the app is deployed:
-
-| In `transform` | Effect on the stored output |
-|---|---|
-| A table with rows is assigned | Stored values in [`context.output_window`](app-class.md#time-windows-of-a-call) are replaced by the rows. Rows outside the window are dropped |
-| An empty table is assigned | Stored values in the window are removed |
-| The port is not assigned | Stored values are left as they are |
-
-**Raises**
-
-- `KeyError`: when `port` is not declared in `outputs`.
-- `ValueError`: when the same port is assigned twice in one call.
-- `TypeError`: when the value is not a table with exactly the columns `time` and `value`, or the values do not fit the declared `value_kind`.
-- `ValueError`: when a time is missing, has no time zone or is repeated, or a value is missing.
-
-**Example**
-
-```python
-def transform(self, inputs, output, context):
-    df = inputs["temp"].df()
-    output["celsius"] = df.select("time", "value")
-```
-
-Assigning a wrong table raises inside `transform`. The message names the port, for example:
-
-```text
-TypeError: output 'doubled': numeric output requires numeric values
-ValueError: output 'doubled': output timestamps must be unique
-KeyError: "output 'nope' is not declared in this app's outputs (declared: 'sum')"
-```
-
-## How output streams are stored
-
-Output streams are ordinary streams. They can be read and queried like any other, see [Streams](../client/streams.md) and [Building queries](../query/building.md).
-
-| Property of the stream | Value |
-|---|---|
-| `source_id` | `derived:<app name>` |
-| `stream_name`, from `output.named` | The name given |
-| `stream_name`, from `output.stream` | `<app name>:<port>:<hash of the input streams>`. It stays the same when the code of the app changes, and changes when the input streams change |
-| Label, when `label` is given | That label |
-| Label, when `property_uri` is given without `label` | None is written; the property keeps the label it has |
-| Label of a named output without `label` | The stream name |
-| Label, when a call has one input stream that has a label | `<input label> (<app name>[<port>])` |
-| Label, otherwise | `<app name>[<port>]` |
-| Stored type | Numeric values as 64-bit floats, text values as strings. Times in UTC |
-
-Each output is tagged with the name of its app. A query selects the outputs of one app with `measurement(app="<app name>")`:
-
-```python
-acq.query().measurement(app="doubler").metadata()
-```
-
-```text
-shape: (2, 2)
-┌─────────────────────────────────┬─────────────────────────────────┐
-│ data                            ┆ data.label                      │
-│ ---                             ┆ ---                             │
-│ str                             ┆ str                             │
-╞═════════════════════════════════╪═════════════════════════════════╡
-│ ns1:3f944465-d988-5dde-9466-ca… ┆ Tank temperature (doubler[doub… │
-│ ns1:49a59b2a-533d-5475-a281-c3… ┆ flow (doubler[doubled])         │
-└─────────────────────────────────┴─────────────────────────────────┘
-```
+The active plan chooses the last stage. If it fails, its last successful
+values remain visible with the app's stale status. A new stage that has never
+succeeded has no values, and a successful empty result is authoritative too.
+Historical reads resolve the chain from the plan active at their epoch.
