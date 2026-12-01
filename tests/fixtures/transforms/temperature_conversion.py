@@ -1,10 +1,5 @@
-"""Convert each Fahrenheit reading to a new Celsius measurement.
+"""Pointwise unit conversion fixture for a chained transform."""
 
-Install it with a configuration entry::
-
-    [[transforms]]
-    spec = "temperature_conversion.py:fahrenheit_to_celsius"
-"""
 import acquirium as aq
 
 FAHRENHEIT = "http://qudt.org/vocab/unit/DEG_F"

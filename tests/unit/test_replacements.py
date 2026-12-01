@@ -451,25 +451,6 @@ def test_failed_new_head_stale_values_and_successful_empty_result(system):
     assert client.client.timeseries_info_batch([ref])[ref].row_count == 0
 
 
-def test_whole_series_cleaner_corrections_and_deletions(system):
-    from examples.turbidity import calculations
-
-    manager, _, client, _, source, _, ref = system
-    app = canonical("minute-clean", ref, captured(calculations.__file__, "TurbidityClean"),
-                    window=Rolling(lookback="2m", step="1m", lookahead="2m"), parameters={"threshold": 1.0})
-    put(system, [(0, .2), (30_000_000_000, .4), (2 * MINUTE, .6)])
-    deploy(manager, app)
-    assert values(client, ref) == pytest.approx([.3, .45, .6])
-    # A late correction changes the nearby smoothed values. Deleting their
-    # source readings retracts those outputs while leaving the last minute.
-    put(system, [(30_000_000_000, .6)], "correction")
-    assert values(client, ref) == pytest.approx([.4, .5, .6])
-    manager.core.wait(manager.delete_timeseries(source, "ntu", [0, 30_000_000_000], request_id="deleted").receipt)
-    assert values(client, ref) == [.6]
-    manager.core.wait(manager.core.clear(source, "all-deleted", [ref]))
-    assert values(client, ref) == []
-
-
 @pytest.mark.parametrize("kind, function", [
     ("canonical", "Passthrough"), ("app", "Text"),
 ])

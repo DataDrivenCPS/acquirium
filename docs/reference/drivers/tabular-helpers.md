@@ -7,7 +7,7 @@ Two plain functions turn a table read from a file into the rows a driver inserts
 | Item | Purpose |
 |---|---|
 | [`to_observations`](#to_observations) | Reshape a wide or narrow table into `ts`, `stream_name`, `value` rows |
-| [`to_timestamp`](#to_timestamp) | Convert a timestamp column to UTC |
+| [`to_timestamp`](#to_timestamp) | Convert a timestamp or timestamp column to UTC |
 
 ```python
 import polars as pl
@@ -107,6 +107,10 @@ shape: (2, 3)
 ```
 
 ## `to_timestamp`
+
+A string or Python datetime returns a UTC datetime. For example,
+`aq.to_timestamp("2026-10-31T12:00:00Z")` returns a timezone-aware UTC datetime.
+
 
 ```python
 to_timestamp(date_or_timestamp, time=None, *, date_format=None,

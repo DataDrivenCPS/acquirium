@@ -115,13 +115,10 @@ def test_utc_suffix_on_a_column_preserves_name_and_invalid_entries():
     assert result.to_list() == [datetime(2026, 1, 1, 10, 0, 40, tzinfo=timezone.utc), None, None]
 
 
-def test_existing_timestamp_name_uses_the_same_conversion():
-    from acquirium import timestamp
+def test_experiment_samples_accept_the_same_timestamp_format():
     from acquirium.ExperimentValues import sample_rows
 
-    assert timestamp("2026-01-01T10:00:40 UTC") == to_timestamp("2026-01-01T10:00:40Z")
     expected = datetime(2026, 1, 1, 10, 0, 40, tzinfo=timezone.utc)
-    assert timestamp(datetime(2026, 1, 1, 10, 0, 40)) == expected
     assert sample_rows([("2026-01-01T10:00:40 UTC", 26.0)]) == [(expected, 26.0)]
 
 

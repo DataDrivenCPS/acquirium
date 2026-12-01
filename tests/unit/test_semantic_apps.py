@@ -69,7 +69,7 @@ def outputs_of(app, port):
 def test_python_chain_repairs_history_and_recovers_without_source_files(tmp_path):
     from pathlib import Path
 
-    from examples.transformation import temperature_conversion
+    from tests.fixtures.transforms import temperature_conversion
 
     data = tmp_path / "server"
     module = tmp_path / "temperature_conversion.py"
@@ -100,7 +100,7 @@ def test_python_chain_repairs_history_and_recovers_without_source_files(tmp_path
         manager, _, client = system
         register(system, "conversion")
         point = "urn:conversion:point"
-        # The example has one instance per Fahrenheit measurement, keyed by its point.
+        # The conversion has one instance per Fahrenheit measurement, keyed by its point.
         example = temperature_conversion.fahrenheit_to_celsius
         # Run the copy, so the test can remove its file before restarting.
         declaration = Declaration.from_dict({
@@ -842,7 +842,7 @@ def test_a_chain_repairs_corrections_and_deletions(system, tmp_path):
 
 
 def test_a_flow_totalizer_repairs_every_later_volume(system):
-    from examples.soft_sensors import flow_totalizer
+    from tests.fixtures.transforms import flow_totalizer
 
     manager, _, _ = system
     ref = register(system, "flow-totalizer")

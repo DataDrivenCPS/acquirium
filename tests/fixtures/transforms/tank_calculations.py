@@ -1,11 +1,4 @@
-"""Tank means, the hottest tank in the plant, and a high-temperature alarm.
-
-The classes define the calculations, and the instances at the end bind them
-to the plant model. Each tank mean collects that tank's probes, and its
-output attaches to the tank. The plant's hottest-tank app collects those
-means through the tank-to-plant relationship, and the alarm reads the
-hottest value of the same plant. ``acquirium.toml`` installs ``apps``.
-"""
+"""Calculations for the configured tank and plant regression tests."""
 
 from pathlib import Path
 
@@ -25,7 +18,6 @@ PART_OF = "urn:soft-sensors:partOf"
 UNIT = "http://qudt.org/vocab/unit/DEG_C"
 QUANTITY = "http://qudt.org/vocab/quantitykind/Temperature"
 BUCKET = "10s"
-BUCKET_NS = 10_000_000_000  # The streaming producer aligns integer timestamps to it.
 THRESHOLD = 27.0  # The alarm limit in Celsius.
 
 

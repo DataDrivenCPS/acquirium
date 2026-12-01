@@ -15,6 +15,8 @@ import numbers
 import io
 import base64
 import polars as pl
+
+from acquirium.Drivers.tabular import to_timestamp
 from typing import Any
 
 import numpy as np
@@ -99,13 +101,6 @@ def check_kind(kind: str, value: Any, *, label: str = "variable") -> None:
         raise TypeError(f"{label} is a {kind} variable; record it with record(), not a JSON value")
 
 
-def timestamp(value: datetime | str) -> datetime:
-    """Compatibility name for scalar ``acquirium.to_timestamp`` conversion."""
-    from acquirium.Drivers.tabular import to_timestamp
-
-    return to_timestamp(value)
-
-
 def parquet(value: Any) -> bytes:
     """Serialize a Polars, pandas, or Arrow table as Parquet bytes."""
     if isinstance(value, pl.DataFrame):
@@ -144,7 +139,7 @@ def sample_rows(rows: Any) -> list[tuple[datetime, Any]]:
             if column in rows.columns and rows[column].n_unique() > 1:
                 raise ValueError("these rows come from several streams; record one stream at a time")
         rows = zip(rows[time].to_list(), rows[value].to_list())
-    pairs = [(timestamp(when), to_json(value)) for when, value in rows]
+    pairs = [(to_timestamp(when), to_json(value)) for when, value in rows]
     if any(not isinstance(value, numbers.Real) for _, value in pairs):
         raise ValueError("time-series rows need a numeric value in every row")
     return pairs
@@ -168,7 +163,7 @@ def sampled_values(component, value):
 
 def value_entry(variable_id, kind, label, value, *, occurred_at=None):
     return {"form": "value", "variable_id": variable_id, "value": json_value(kind, value, label=repr(label)),
-            "occurred_at": timestamp(occurred_at).isoformat() if occurred_at else None}
+            "occurred_at": to_timestamp(occurred_at).isoformat() if occurred_at else None}
 
 
 def artifact_entry(variable_id, data, *, filename, media_type=None):

@@ -13,6 +13,3 @@ one reading per second. The [threshold app](sine_threshold.py) keeps values
 above 0.5.
 
 Stop the server with Ctrl-C. It stores readings under `.data/`.
-
-[temperature_conversion.py](temperature_conversion.py) is a separate app
-converting a registered Fahrenheit stream to Celsius.

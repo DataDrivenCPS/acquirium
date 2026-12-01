@@ -13,7 +13,7 @@ import pytest
 
 import acquirium as aq
 from acquirium.transforms import output_reference
-from examples.soft_sensors.declarations import (
+from tests.fixtures.transforms.tank_calculations import (
     ALARM,
     DIRECTORY,
     HOTTEST,
@@ -59,7 +59,7 @@ def assert_outputs(client, expected, *, epoch=None):
 
 
 def test_semantic_python_chain_repairs_the_discovered_outputs(tmp_path):
-    config = configure(tmp_path, DIRECTORY / "declarations.py:apps")
+    config = configure(tmp_path, DIRECTORY / "tank_calculations.py:apps")
     client = aq.init(config, timeout=180)
     try:
         # The configured tank means, plant maximum and alarm have no instances
@@ -118,8 +118,8 @@ def test_semantic_python_chain_repairs_the_discovered_outputs(tmp_path):
         })
         # Lowering the alarm threshold, in a copy of the file, also evaluates
         # previously published windows.
-        lowered = tmp_path / "lowered_declarations.py"
-        lowered.write_text((DIRECTORY / "declarations.py").read_text().replace("THRESHOLD = 27.0", "THRESHOLD = 22.0"))
+        lowered = tmp_path / "lowered_tank_calculations.py"
+        lowered.write_text((DIRECTORY / "tank_calculations.py").read_text().replace("THRESHOLD = 27.0", "THRESHOLD = 22.0"))
         configure(tmp_path, f"{lowered}:apps")
         assert client.reload()["transforms"]["kept"] == sorted([ALARM, HOTTEST, MEAN])
         assert_outputs(client, {ALARM_STREAM: [(0, 23), (10, 22.5)]})
@@ -202,7 +202,7 @@ def test_native_warm_worker_failure_is_isolated_and_retryable(tmp_path, monkeypa
     module = tmp_path / "soft_sensor_calculations.py"
     module.write_text(
         "import soft_sensor_test_dependency\n"
-        + (DIRECTORY / "declarations.py").read_text().replace(
+        + (DIRECTORY / "tank_calculations.py").read_text().replace(
             "        return {\"mean\": inputs",
             "        soft_sensor_test_dependency.check()\n        return {\"mean\": inputs",
         )

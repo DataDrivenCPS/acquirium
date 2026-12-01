@@ -37,7 +37,7 @@ import pyarrow.ipc as ipc
 import pyarrow as pa
 import polars as pl
 
-from acquirium.ExperimentValues import timestamp
+from acquirium.Drivers.tabular import to_timestamp
 from acquirium.internals.internals_namespaces import PLANT_URI
 from acquirium.Storage.values import normalize_value_mode
 from acquirium.Server.insert_stats import insert_stats, start_insert_summary_thread
@@ -1275,7 +1275,7 @@ def resolve_record(req: ResolveRecordRequest) -> dict[str, Any]:
 
 
 def _parse_dt(value: str | None) -> datetime | None:
-    return timestamp(value) if value is not None else None
+    return to_timestamp(value) if value is not None else None
 
 
 @app.post("/insert_log")
@@ -1288,7 +1288,7 @@ def insert_log(
     ) -> dict[str, Any]:
     try:
         uri = property_uri if property_uri else PLANT_URI
-        log_time = timestamp(log_timestamp)
+        log_time = to_timestamp(log_timestamp)
         obs_start = _parse_dt(observation_start)
         obs_end = _parse_dt(observation_end)
         log_entry = LogEntry(
