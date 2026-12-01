@@ -11,322 +11,130 @@ change in any release.
 ## [Unreleased]
 
 ### Removed
-- **Breaking:** `aq.Selection`, `aq.PythonFunction`, `aq.ReplacementOutput`,
-  `Output(on_group=)`, as-of inputs, `target_unit`, batch functions, pandas
-  frames, the `emit`/`empty`/`emit_windows`/`previous_value`/`same_period`
-  helpers, the reserved `group` parameter, `deploy_app`, `remove_app`,
-  `PUT /apps/{name}`, `DELETE /apps/{name}`, `POST /apps` and
-  `POST /apps/remove`. A rolling window takes the
-  latest value of a slower input; an `aq.Canonical` with `unit=` converts
-  units; `aq.Canonical` replaces a measurement. `examples/bulk_ingest` loses
-  `--batch`.
-- **Breaking:** apps are no longer deployed from a client. `client.deploy`,
-  `client.remove` and `acquirium app deploy` are removed; the configuration's
-  `[[apps]]` entries and `acquirium reload` install apps. Data directories
-  with apps declared by an earlier version cannot be upgraded; start from a
-  new one. `aq.Native` declarations and Python functions are replaced by app
-  classes, and actor `handler=` classes by `aq.Actor` subclasses.
-- The legacy materializer and its `check_app()`, `reprocess_app()`, and
-  `app_dag()` interfaces. Preview a change with `client.preview(*instances)`.
-  Escapement repairs affected windows as readings or definitions change.
+- **Breaking:** the legacy DuckDB/TimescaleDB time-series stores and the legacy
+  materializer (`check_app()`, `reprocess_app()`, `app_dag()`, `deploy_app()`,
+  `remove_app()`, `PUT/DELETE /apps/{name}`, `POST /apps`, `POST /apps/remove`,
+  `acquirium app deploy`). Preview changes with `client.preview(*instances)`,
+  and install transforms from `[[transforms]]` with `acquirium reload`.
+  Escapement repairs affected windows automatically as readings or definitions
+  change.
 - Upgrades of experiment ledgers from earlier releases. The ledger schema is
   now a single baseline migration. Earlier stores require a fresh data
   directory and database locations. Startup rejects legacy storage settings
   and legacy DuckDB stores in the data directory.
-- **Breaking:** `acquirium.functions.previous_rows` and
-  `context["previous"]["rows"]`. Escapement does not keep a window's input
-  rows; a sequential calculation reads its earlier results from `previous`,
-  and stores any input state it needs on an output port.
 - **Breaking:** the `python_pool_size` server setting and
   `ACQUIRIUM_PYTHON_POOL_SIZE`. `engine_workers` sets the Python worker count.
-- **Breaking:** the `instances`, `desired_plan` and `graph_revision` fields of
-  `inspect_app`. `operators` describes each instance, and `active_plan` is the
-  plan the app runs under.
 - The `examples/profiling` and `examples/model_workload` benchmarks, which
   measured the previous engine's Python worker pool. Their recorded results
   link to revision `8ae4694`, which still has them.
-- The `--batch-requests` option of the sustained-ingest harness. Concurrent
-  senders still share admission transactions.
 
 ### Fixed
-- Historical reads use the stream catalog saved at their epoch. Arrow
-  responses keep their epoch readable while open.
-- Migration preserves inferred numeric kinds and every property link, while
-  copying each physical stream once.
+- Historical reads use the stream catalog saved in Escapement at their epoch.
+  Snapshots and open Arrow responses keep their epoch pinned against retention
+  while open.
 - Experiment ledger recreation clears recording intents. Recordings validate
   artifact references before persisting an intent and admit batches as a
   single grouped write.
 - Deferred MQTT acknowledgments stay tied to their broker delivery across
   reconnects. Default client IDs distinguish deployments sharing a broker.
-- Calculation artifacts and stream catalogs persist on Windows.
-- `inspect_app` and `list_apps` no longer wait up to 30 seconds while an
-  installation is still publishing; they report the app as `pending`. A server
-  restarting with accepted requests still to publish starts without waiting
-  for them.
+- `inspect_transform` and `list_transforms` no longer wait up to 30 seconds
+  while an installation is still publishing; they report the transform as
+  `pending`. A server restarting with accepted requests still to publish starts
+  without waiting for them.
 - Deleting experiment runs no longer holds the experiment ledger lock while
   waiting for their samples to publish.
-- `retry_engine()` after a failed calculation never reached a corrected
-  deployment accepted more than `epoch_requests` writes behind the failure.
+- `retry_engine()` after a failed calculation reaches corrected deployments
+  accepted more than `epoch_requests` writes behind the failure.
 - `AcquiriumClient` inserts without a `request_id` failed with
   `NameError: name 'uuid' is not defined`, which broke every driver insert.
 - A driver's `source_id` from its `[[drivers]]` config is set before `setup()`
-  runs, as the error for a missing `source_id` said. Drivers had to read it
-  from `self.config` themselves. A value assigned in `setup()` still wins.
+  runs, as the error for a missing `source_id` said. A value assigned in
+  `setup()` still wins.
 
 ### Added
-- An app's class is captured with its whole file, the local modules it
-  imports, and the versions of the installed distributions it imports. The
-  worker checks the runtime and the pinned versions on load.
-- Canonical measurements: a subclass of `aq.Canonical` sets `window` and
-  `calculate(self, readings, context)`, and an instance
-  `Canonical(name, measurement, parameters=, scope_parameters=, unit=None)`
-  cleans a measurement in place instead of describing a new one.
-  Normal reads, and app inputs whose queries match that measurement, return
-  the last stage of its chain; `view("raw")` returns the original readings and
-  `view("exact")` the stage a query names. A canonical inherits its
-  measurement's quantity kind, value kind and unit, and `unit=` converts to a
-  compatible one before `calculate` runs. A later stage passes the earlier
-  canonical's `output()` as its `measurement`. Adding or removing the last stage rebinds
-  consumers and recalculates their history. The turbidity tutorial's cleaner
-  is a canonical, and its alarm reads it.
-- `examples/streaming/alarm_webhook.py`, a short change-feed consumer that posts
-  to a webhook when an alarm is raised or cleared.
-- Sequential apps: a `calculate` with a fourth parameter, `previous`, runs
-  once per window in time order, with the previous window's outputs as
-  `previous.value(port)`, for filters and recursive estimators. Escapement
-  evaluates runs of windows in one worker call, so a 3,000-window rebuild of
-  a simple filter takes about half a second.
-  `examples/membrane_monitoring` smooths conductivity, detects its drift with
-  a CUSUM, and re-estimates membrane permeability by recursive least squares.
-- Text values are back on the Escapement core. Each reading is a number or
-  text, stored as its stream's `value_kind`: a fault code such as `"Bad"` on a
-  numeric stream is kept as text. `value_mode` takes `numeric`, `text` and
-  `coalesce` again. App input frames have `value` and `text` columns, and
-  `calculate` can return text on a port declared with
-  `Output(value_kind="text")`. Null, blank and non-finite values are dropped.
-- `[server] engine_path` accepts a `postgres://` URL to keep the engine's store
-  in PostgreSQL; the tables go in the URL's `search_path` schema.
-  `examples/bulk_ingest` takes `--engine-path` to benchmark it.
-- `client.preview(*instances)` (`POST /apps/preview`) and
-  `acquirium reload --dry-run` report what installing would do, per app: every
-  instance with its scope and status (`ready`, `waiting` or `ambiguous`), what
-  each input matched and the stage it reads, whether it is new, redefined,
-  rebound or unchanged, the windows to re-evaluate, input rows read, rows
-  cleared, and apps downstream of a change. Nothing is published or
-  activated. Uses Escapement `Engine.preview`.
-- `[server] drain_timeout` (default 10 seconds, `ACQUIRIUM_DRAIN_TIMEOUT`)
-  bounds how long shutdown waits for Escapement to publish pending writes. A
-  function still running at the deadline is left to the process's exit, and
-  the unpublished writes are processed at the next start.
-- `engine_status()` includes Escapement's per-operator totals under
-  `stats.operators` and rolls them up per app under `apps` (windows, input rows,
-  changed rows, compute time).
-- `examples/bulk_ingest`: a CSV backfill through a six-app turbidity chain, with
-  throughput, per-app work, and a full recomputation check.
-- Queries find one output port of an app with `.measurement(app=..., port=...)`.
-  A reload rejects an input naming an app the configuration does not list,
-  and removing an upstream app whose dependents stay listed. Output points
-  record `acq:producedBy`, `acq:outputPort` and `acq:outputScope`.
-- App state lists every instance with its scope, status and `matches`
-  (streams selected per input), and a warning for each instance that is
-  waiting for an input.
-- `parameters=` and `scope_parameters={scope: {name: value}}` give each
-  instance typed JSON parameters, read as `context["parameters"]`.
-  Parameters are part of the instance's version, so a new value repairs that
-  instance's history.
-- `acquirium reload` (`client.reload()`, `POST /reload`) installs exactly the
-  `[[apps]]` and `[[actors]]` the server's configuration lists, all or
-  nothing: entries no longer listed are removed, changed ones reinstalled,
-  and a failing entry leaves everything as it was. `aq.init` waits for the
-  configured apps to install at startup (`GET /startup`).
-- Actors may set `state_codec` (such as `aq.PickleCodec`) to keep any object
-  as state. The encoded bytes are written under `actor-state/<name>/` in the
-  data directory before the checkpoint naming them publishes, so the state
-  and the outputs still commit together. A state over
-  `actor_state_max_bytes` (64 MiB by default) fails its callback, and a
-  checkpoint written by another codec, Python or library version stops the
-  actor instead of decoding it.
-- Apps accept `aq.Rolling(lookback, step, lookahead=timedelta(0), origin=0)`
-  windows. Each output at `t` on the fixed grid reads
-  `[t - lookback, t + lookahead]` and a correction repairs every window that
-  read it. Requires the Escapement rolling-window release.
+- **Breaking:** class-based transforms (`aq.Transform` and
+  `aq.CanonicalTransform`). A subclass of `aq.Transform` declares `inputs`
+  (labels that read one stream), `collection_inputs` (labels that read every
+  match), `outputs`, `window` and `freshness`, and defines
+  `calculate(self, inputs, context)` or
+  `calculate(self, inputs, context, previous)`, returning a dict with every
+  declared port. `inputs` maps each label to a Polars frame with `time`,
+  `value`, `text` and `stream`; a collection input's frame adds a column per
+  query alias. The worker constructs the class without running `__init__`.
+  Instances are declared at module level with `aq.Query()` and installed from
+  `[[transforms]]` via `acquirium reload` (`POST /reload`, `client.reload()`).
+  Each class is captured with its whole file, local module imports, and pinned
+  distribution versions, stored durably inside Escapement.
+- Canonical transforms (`aq.CanonicalTransform`): cleans a measurement in place
+  with `calculate(self, readings, context)` and optional `unit=` conversion.
+  Normal reads and transform inputs follow the canonical chain to its final
+  stage; `Query.view("raw")` reads the original readings and
+  `Query.view("exact")` reads the stage the query matched. A later stage takes
+  an earlier stage's `output()` as its `measurement`.
+- Sequential transforms: a `calculate(self, inputs, context, previous)` method
+  runs in time order with `previous.value(port)` from the previous window.
+  `examples/membrane_monitoring` demonstrates conductivity smoothing, CUSUM
+  drift detection, and recursive least-squares permeability estimation.
+- `aq.Rolling(lookback, step, lookahead="0s", origin=0)` and
+  `aq.FixedBucket(width, origin=0)` windows accepting duration strings such as
+  `"5m"` or `datetime.timedelta`.
+- `client.preview(*instances)` (`POST /transforms/preview`) and
+  `acquirium reload --dry-run` report what installing would do without
+  activating anything, using Escapement `Engine.preview`.
+- `list_transforms()` / `inspect_transform(name)` (`GET /transforms`,
+  `GET /transforms/{name}`, `acquirium transform list/inspect`). Queries
+  select transform outputs with `.measurement(transform=..., port=...)`.
+- `GET /engine/changes` (`client.changes(after=0, skip=0, limit=1000)`) streams
+  signed changes using Escapement's `(after, skip)` cursor.
+  `examples/streaming/alarm_webhook.py` demonstrates a resumable webhook
+  consumer.
+- `[server] engine_path` accepts a `postgres://` URL to keep the engine store
+  in PostgreSQL; `[server] drain_timeout` (default 10s) bounds shutdown drain.
+- Text values on Escapement: each reading is a number or text stored by the
+  stream's `value_kind`, keeping non-numeric values (such as fault codes) on
+  numeric streams as text.
 
 ### Changed
-- A stream registered without a `value_kind` is numeric, as is an MQTT
-  stream when `mqtt_value_kind` is not set. A numeric stream still keeps
-  values that are not numbers, such as fault codes, as text. Before, such a
-  stream read as text until its first number arrived, and the server then
-  recorded an inferred kind. Declare `value_kind="text"` for text streams.
-  `acquirium migrate` registers a legacy stream that held text with
-  `value_kind="text"`.
-- **Breaking:** one rule decides which stage a measurement is read at, for
-  client query reads, app inputs and actor inputs. A query reads the
-  canonical stage however it names the measurement, so a canonical added
-  later reaches every reader. `Query.view("exact")` reads the stage the query
-  names, such as an intermediate app's own output, and `view("raw")` the
-  original readings, now in actor inputs too. Before, a client query that
-  named an app (`app=`) or a stream (`stream=`) read exactly that stage, and
-  actors ignored the view.
-- **Breaking:** a query node given a class URI and no `alias=` is named by
-  the URI's local name (`Pump`), as a query declared with `aq.Query()`
-  already was; before, a query built with a client used its CURIE
-  (`s223:Pump`). In an `aq.Query()`, a `where(id=...)` value that looks like
-  a CURIE now also matches the URI it expands to once the server installs
-  the query, as it does in a query built with a client.
-- Installing the configuration, at startup or with `acquirium reload`,
-  resolves the text in its queries and registers actor outputs in process,
-  instead of through a client of the server's own HTTP API.
-- Drivers send booleans as booleans, and the server stores each by its
-  stream's kind. A boolean a driver sends to a text stream that another
-  registration declared is now stored as "True" instead of 1.0.
-- Driver specs and the WaterTAP `watertap_build_spec`,
-  `watertap_solve_spec` and `watertap_change_inputs_spec` load files as
-  `[[apps]]` entries do. A file name must be a Python module name, and a file
-  named like an installed module is refused instead of shadowing it.
-- Experiment endpoints map errors as the readings endpoints do: a bad
-  request is still 400, a busy server or a database failure is 503, which the
-  client retries, and a server fault is 500 instead of 400.
-- Stream registration runs on the server, in one request to the new
-  `POST /streams/register`. The server checks the whole call before writing,
-  so a conflict changes nothing, then applies the writes under one lock and
-  recompiles apps once. Before, the client sent up to six graph writes, each
-  of which recompiled apps. Actor outputs register the same way at reload.
-- **Breaking:** apps are classes. A subclass of `aq.App` declares `inputs`
-  (labels that read exactly one stream), `collection_inputs` (labels that read
-  every match), `outputs`, `window` and `freshness`, and defines
-  `calculate(self, inputs, context)` or `calculate(self, inputs, context,
-  previous)`, which returns a dict with every declared port. `inputs` maps
-  each label to a frame with `time`, `value`, `text` and `stream`; a
-  collection input's frame adds a column per query alias. The worker builds
-  the class without running `__init__`. An instance,
-  `App(name, inputs, for_each=None, parameters=, scope_parameters=)`, binds
-  each label to a query, a named stream, or another app's
-  `upstream.output(port)`, and `for_each` is a query whose matches are the
-  instances' scopes. An input with no match makes its instance wait; one with
-  several is an error. Outputs attach to an entity scope with
-  `s223:hasProperty`, link to a measurement scope's point through
-  `acq:outputScope`, and attach to nothing without `for_each`. The context
-  holds `output_time`, `window_start`, `window_end`, `scope` and `parameters`.
-  Instances are declared at module level with `aq.Query()` and installed
-  from `[[apps]]`, whose `spec` names an instance or a list of them. `spec`
-  is an entry's only key; an entry with any other key fails the reload. A query
-  built without a client keeps text such as `entity("pump")` or
-  `quantity_kind="power"` until the server resolves it at install, or
-  `client.preview` with the caller's client (`Query.bind`). An input whose streams
-  have different units is rejected; normalize them with an `aq.Canonical`
-  that sets `unit=`. The examples and the apps documentation use classes.
-- **Breaking:** actors are classes. A subclass of `aq.Actor` declares
-  `inputs` (labels), `outputs` (`{port: aq.Output()}`), `timers`
-  (`{name: "15m"}`) and optionally `state_codec`, and an instance
-  `Actor(name, inputs)` binds the labels. `acquirium reload` starts, restarts
-  and stops actors to match `[[actors]]`; removing an actor deletes its saved
-  state, and a failing entry no longer just logs and skips.
-- **Breaking:** The `current` read view is now `canonical`, the default. Readers
-  choose `canonical` or `raw`; a query that names an app or a stream reads that
-  stage. `stored` is no longer a public view.
-- **Breaking:** Timestamp text must be ISO 8601: a date, optionally a time
-  after `T` or a space, and optionally an offset. Text without an offset is
-  still UTC. Other forms that were inferred before, such as `2026/01/01` or
-  `01/02/2026`, are rejected. The client converts timestamps to nanoseconds
-  before sending, so an invalid one fails the call before any request.
-- Escapement enforces `history_epochs` and the shutdown drain timeout itself,
-  and filters reads by value kind before their row limit. Retention advances
-  as epochs publish, so history a closed read held is freed by the next write.
-- Acquirium requires Escapement 0.2.0 and uses its catalog publication,
-  snapshot pinning, module attachment, and grouped writes. The engine
-  requires [layout 6 storage](docs/reference/server/storage-migrations.md).
-- **Breaking:** app windows take durations as strings such as `"5m"` or as
-  `datetime.timedelta` values, instead of integer nanoseconds.
-  `FixedBucket(width, origin=0)` and `Rolling(lookback, step, lookahead, origin)`
-  replace the `_ns` parameters.
-- `aq.Query()` no longer needs `client=None` in an actor or app declaration.
-- Plant and property logbook entries use the same SQL store as experiment
-  records. Logbook client methods and HTTP endpoints stay available.
-- Acquirium depends on `escapement-db`, imported as `escapement`, in place of
-  `escapement-next`.
-- Acquirium requires DuckDB 2.0 (`duckdb>=2.0.0`) for the experiment ledger. An
-  new DuckDB ledger uses the 2.0 storage format.
-- `examples/transformation` is a sine-wave polling driver and a Python
-  threshold app, installed from `[[apps]]` in the config. The
-  first-app tutorial builds it step by step.
-- The MQTT driver no longer loses messages it had received but not stored. It
-  connects with MQTT 5 and a persistent session under a client ID that stays
-  the same across restarts, subscribes at QoS 1 by default (was 0), and
-  acknowledges each message only once the server has accepted it. A crash or
-  restart redelivers the rest. New settings: `mqtt_client_id`,
-  `mqtt_receive_maximum` (default 65535, the protocol's maximum, so one
-  driver keeps up with about 20,000 messages a second) and
-  `mqtt_session_expiry` (default 7 days).
-- The MQTT driver logs `mqtt falling behind` when a broker's receive window
-  stays full for most of 30 seconds, meaning the broker is queueing its
-  messages, and `mqtt caught up` once it recovers.
-- `max_pending_requests` defaults to 100,000 instead of 10,000, so the inbox
-  absorbs a longer stall in publication before inserts get 503.
-- The bundled Mosquitto config saves its queues every 60 s instead of every
-  30 min, and holds up to a million messages or 256 MiB per session instead of
-  1000 messages. The driver reference lists the broker settings to check.
-- Driver inserts return once the server accepts them, without waiting for
-  publication. Event drivers send readings within 0.1 s of arrival instead of
-  at the next tick. `IngestDriver.when_accepted(callback)` runs a callback once
-  everything added before it is accepted.
-- Reads take readings from Escapement as Arrow batches (`query_arrow`) instead
-  of one Python object per reading. Reading 1M numbers over HTTP takes 0.08 s
-  instead of 0.41 s. Requires the Escapement Arrow-query release.
-- Drivers send the requests of a large insert without waiting for each to
-  publish; only the last waits. Escapement can then apply many requests in one
-  epoch: the bulk-ingest example drops from 102 epochs to 4 (25.5 requests per
-  epoch). Requests refused at engine capacity (HTTP 503) are resent after
-  `Retry-After` for up to 5 minutes.
-- `insert_timeseries`, `insert_timeseries_batch`, `insert_timeseries_arrow` and
-  `delete_timeseries` resend a request refused with 503 after `Retry-After`,
-  for up to `retry_for` seconds (default 60), as experiment recordings do.
+- Acquirium requires `escapement-db~=0.3.0` (layout 7 storage). Stream catalogs
+  and compiled transform modules are stored durably inside Escapement (no
+  sidecar `stream-catalogs/` or `app-functions/` directories), and every
+  Escapement `Snapshot` pins its epoch until dropped.
+- A stream registered without a `value_kind` is numeric from the start (still
+  keeping non-numeric values as text). Declare `value_kind="text"` for text
+  streams.
+- **Breaking:** one view rule everywhere: a query reads the canonical stage by
+  default however it names the measurement (`transform=`, `stream=`, or
+  discovery); `Query.view("raw")` reads original samples and
+  `Query.view("exact")` pins the matched stage.
+- **Breaking:** a query node given a class URI with no `alias=` always uses the
+  URI's local name (`Pump`), with or without a client. In `aq.Query()`, a
+  `where(id=...)` CURIE expands when the server binds the query.
+- Stream registration runs on the server in one request (`POST /streams/register`),
+  validating before writing and recompiling transforms once under one lock.
+- Configuration reloads resolve query text in process via `ManagerReads`
+  instead of calling the server over HTTP.
+- Drivers send booleans typed, and the server stores them by each stream's
+  `value_kind`. Driver and WaterTAP file specs load through the shared
+  `load_target` loader.
+- Experiment, transform, and read endpoints share one error mapping (`400` for
+  invalid input, `503` with `Retry-After: 1` for capacity/engine/DB faults,
+  `500` for unexpected errors).
+- **Breaking:** Timestamp text must be ISO 8601 (`YYYY-MM-DD[T| ]HH:MM[:SS[.f]][Z|±HH:MM]`).
 - **Drivers run as plain child processes; Ray is no longer a dependency.**
-  Each `[[drivers]]` entry runs as `python -m acquirium.Drivers.runner`, which
-  imports the driver itself and reports setup success or failure back to the
-  server. A driver stops when its server stops, including when the server is
-  killed. `/drivers/list` now includes each driver's `pid`. The `[ray]`
-  config section is gone.
-- A write request carries at most 10,000 rows. `insert_timeseries_batch`,
-  `insert_timeseries_arrow` and driver inserts split larger inputs into
-  requests in order, each atomic, and list every request's receipt; only the
-  last waits for publication.
-- `insert_timeseries(replace=True)` keeps only the supplied rows, removing the
-  stream's readings at other timestamps, in the same request as the new rows.
-- Client HTTP errors include the server's error message for every endpoint
-  (previously some, including `insert_timeseries_arrow`, reported only the
-  status code).
-- `_import_driver_class` returns only the class.
-- Experiments keep their records (Studies, variables, runs, observations,
-  artifact bytes, and the graph-metadata outbox) in a SQL ledger, DuckDB or
-  PostgreSQL, set with `[server] experiments_path`; it defaults to the engine's
-  PostgreSQL database, or `data_dir/experiments.duckdb`. Samples a run records
-  are Escapement streams, published before the observations that point at
-  them; deleting runs clears their samples after the deletion commits.
-  Experiment data recorded with development builds of main, which kept
-  samples in SQL, is not migrated.
-- Time-series observations record the Escapement epoch they were recorded
-  at, as `observation.epoch`; it includes everything written to Escapement
-  before the recording. `observation.dataframe(epoch=observation.epoch)`
-  reads the samples as recorded, after later corrections.
-- Recording samples does not wait for Escapement to publish them: the
-  observation commits with the receipt, and reading observations waits for
-  it instead. Runs record without waiting on each other.
-- `GET /timeseries` accepts `after=<sequence>` to wait for a receipt; a
-  stream handle returned by `add()` uses it to read its own samples.
-- A recording refused because Escapement's inbox is full returns 503 before
-  anything commits, and the client resends it.
-- Deleting runs reports only their own samples and clears them with one
-  Escapement range delete per stream; `usage()` counts samples without
-  reading them. A failed clear at
-  server start is logged and retried later instead of stopping the server.
-- `Stream.dataframe(end=...)` and stream intervals include samples at `end`
-  again; reads are half-open underneath, so the client reads up to just after
-  it.
-- Query and `DataObject` reads include readings at `end` again, and read a
-  bound without an offset as UTC, as `Stream.dataframe` does.
-- The test suite runs with plain `pytest`, starting servers in-process with
-  `aq.init()`; `compose.testing.yaml`, `acquirium.testing.toml` and the
-  `testing-up`, `testing-down` and `integration-test` Make targets are gone.
+  Each `[[drivers]]` entry runs as `python -m acquirium.Drivers.runner` with
+  bounded setup and coordinated shutdown.
+- The MQTT driver uses MQTT 5 persistent sessions, QoS 1 by default, and
+  deferred acknowledgments tied to server admission, with lag warnings and
+  configurable `mqtt_client_id`, `mqtt_receive_maximum`, and
+  `mqtt_session_expiry`.
+- Reads stream Arrow batches directly from Escapement; writes split at 10,000
+  rows per atomic request and retry `503` responses automatically.
+- Experiments and logbook entries live in a SQL ledger (`[server] experiments_path`,
+  DuckDB 2.0 or PostgreSQL), with experiment time-series samples stored as
+  Escapement streams via grouped writes.
+- `DataObject` uses one view and one shared `timeseries_info_batch` stats cache
+  across `is_empty()`, `total_rows`, `time_range`, and `bindings`.
+- The test suite runs with plain `pytest` on in-process servers via `aq.init()`.
 
 ## [0.4.1] - 2026-11-25
 
