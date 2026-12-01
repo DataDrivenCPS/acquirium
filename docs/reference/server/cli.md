@@ -11,29 +11,14 @@ With uv, run it as `uv run acquirium ...`.
 | [`acquirium driver start`](#acquirium-driver-start) | start the drivers of a config file on a running server |
 | [`acquirium driver list`](#acquirium-driver-list) | list the drivers running on a server |
 | [`acquirium driver stop`](#acquirium-driver-stop) | stop one driver |
-| [`acquirium app list`](#acquirium-app-list) | list the installed apps |
-| [`acquirium app inspect`](#acquirium-app-inspect) | show the details of one installed app |
-| [`acquirium reload`](#acquirium-reload) | install the configured apps and actors, or preview the change |
+| [`acquirium app list`](#acquirium-app-list) | list the deployed apps |
+| [`acquirium app inspect`](#acquirium-app-inspect) | show the details of one deployed app |
+| [`acquirium app check`](#acquirium-app-check) | run an app on stored data without saving anything |
 | [`acquirium config init`](#acquirium-config-init) | write a starter `acquirium.toml` |
-| [`acquirium migrate`](#acquirium-migrate) | copy registered raw readings from a legacy server |
 | [`acquirium example init`](#acquirium-example-init) | create the files of the example plant |
 | [`acquirium clear`](#acquirium-clear) | erase the stored data of a data folder |
 
 Every command accepts `--help`.
-
-## `acquirium migrate`
-
-```sh
-acquirium migrate --from legacy.toml --to escapement.toml [--dry-run] [--workers N] [--retries N]
-```
-
-Connects to the two running servers identified by the configuration files.
-Use `--dry-run` to check the endpoints and count the source streams and
-readings without writing. `--workers N` processes up to N streams at once
-and defaults to one. `--retries N` repeats a server check or one stream's
-step up to N times after a lost connection, a timeout, or a 502, 503, or 504
-answer, and defaults to three. See [copy legacy readings](storage-migrations.md#copy-legacy-readings)
-for setup, verification, and retry steps.
 
 ## Choosing the server
 
@@ -116,9 +101,8 @@ Stops one driver.
 acquirium app list [--json] [--config PATH] [--server-url HOST] [--server-port PORT]
 ```
 
-Lists the installed apps with their status and how many instances are in each
-status. Apps whose instances are waiting or ambiguous, or that failed, are
-listed too, with their error and warnings.
+Lists the deployed apps with their status, grouping and number of bindings.
+Apps that matched nothing or failed to plan are listed too, with their error.
 
 | option | meaning |
 |---|---|
@@ -130,26 +114,38 @@ listed too, with their error and warnings.
 acquirium app inspect NAME [--json] [--config PATH] [--server-url HOST] [--server-port PORT]
 ```
 
-Shows the app's declaration and each instance's scope, bindings, the stage
-each input reads, output streams, and any warnings or failures.
+Shows one deployed app: its entrypoint, settings, declared outputs, and for each binding the input and output streams and its progress.
 
 | argument or option | meaning |
 |---|---|
 | `NAME` | the app name, as shown by `acquirium app list`. Required |
 | `--json` | print the raw result instead of the summary |
 
-## `acquirium reload`
+## `acquirium app check`
 
 ```bash
-acquirium reload [--dry-run] [--config PATH] [--server-url HOST] [--server-port PORT]
+acquirium app check SPEC [--params JSON] [--limit N] [--local] [--json]
+                         [--config PATH] [--server-url HOST] [--server-port PORT]
 ```
 
-Asks the server to read its configuration file again and install exactly the
-`[[apps]]` and `[[actors]]` it lists. Entries no longer listed are removed.
-Nothing changes if any entry fails, and the command exits with the error.
-With `--dry-run` the server reports the apps and actors added and removed and
-each instance's change, without installing anything. See
-[Installing apps](../apps/deploying.md).
+Runs an app on the stored data and prints what it computed.
+Nothing is saved: the app is not deployed, its streams are not created, and no progress is recorded.
+
+| argument or option | meaning |
+|---|---|
+| `SPEC` | the app class, as `module:ClassName` or `./file.py:ClassName`. Required |
+| `--params` `<str>` | constructor parameters as JSON, for example `'{"threshold": 3}'` |
+| `--limit`, `-n` `<int>` | number of rows printed per output. Default `5`; `0` prints every row |
+| `--local` | run the app in this terminal instead of on the server |
+| `--json` | print the raw result instead of the summary |
+
+Without `--local` the server runs the app, so the server must be able to import the class.
+With `--local` the app runs in your terminal and reads its inputs from the server.
+This is useful for debugging: `breakpoint()` opens in your terminal, and an error shows its traceback.
+
+```bash
+acquirium app check plant_apps:Celsius --local
+```
 
 ## `acquirium config init`
 
@@ -223,4 +219,5 @@ Erase the stored data in /home/you/my-plant/.acquirium? [y/N]: y
 Cleared /home/you/my-plant/.acquirium
 ```
 
-The command leaves PostgreSQL databases and files outside the selected folder available. It reports when the configuration points to one of those locations.
+Note that with the `timescale` backend the readings are stored in Postgres, and this command keeps them.
+To erase them, start the server once with `recreate = true` (see [server configuration](configuration.md)).

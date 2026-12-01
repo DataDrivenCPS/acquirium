@@ -19,12 +19,13 @@ It decides where a value goes:
 - In a numeric stream, a value that can be read as a number is stored as a number. This includes text such as "13.0", for example from a CSV file. Any other text is stored as text.
 - In a text stream, every value is stored as text, numbers included.
 - A boolean is stored as the number `1.0` or `0.0` in a numeric stream, and as the text "True" or "False" in a text stream.
-- An insert skips missing values (`None`) and blank strings. It also skips text such as `"NaN"` or `"inf"` when writing a numeric stream.
+- A missing value (`None`) is stored as a row with no value. In a numeric stream, an empty text and the texts "NaN" and "inf" are stored the same way.
 
 You do not have to give the value kind.
-A stream registered without `value_kind` is numeric.
+A stream registered without `value_kind` holds text until it receives its first number.
+From then on it is a numeric stream.
 
-Pass `"value_kind": "text"` to `register_streams()` for a stream whose values are text.
+Pass `"value_kind": "text"` or `"value_kind": "numeric"` to `register_streams()` to set the kind yourself.
 This is useful for a status stream that carries "1" next to "ON" and should stay text.
 
 **Note:** The value kind applies to the values inserted after it is set.
@@ -32,8 +33,8 @@ Values that are already stored are not moved to the other column.
 
 ## Choosing what is read
 
-The stream below is registered without a value kind, so it is numeric:
-"13.0" is stored as a number and "Bad" is stored as text.
+The stream below is registered without a value kind.
+It becomes numeric with its first value, so "13.0" is stored as a number and "Bad" is stored as text.
 
 ```python
 from datetime import datetime, timezone
@@ -53,20 +54,21 @@ flow = acq.stream("scada", "feed-flow")
 flow.dataframe()
 ```
 ```text
-shape: (3, 2)
+shape: (4, 2)
 ┌─────────────────────────┬───────┐
 │ time                    ┆ value │
 │ ---                     ┆ ---   │
-│ datetime[ns, UTC]       ┆ f64   │
+│ datetime[μs, UTC]       ┆ f64   │
 ╞═════════════════════════╪═══════╡
 │ 2026-08-08 10:00:00 UTC ┆ 12.5  │
 │ 2026-08-08 10:05:00 UTC ┆ 13.0  │
+│ 2026-08-08 10:10:00 UTC ┆ null  │
 │ 2026-08-08 10:15:00 UTC ┆ 14.0  │
 └─────────────────────────┴───────┘
 ```
 
-By default a read follows the stream's value kind at the selected epoch.
-The current stream is numeric, so the default read returns only the numbers.
+By default a read follows the value kind of the stream.
+The stream is numeric, so the numbers are returned and the row that holds "Bad" has no value.
 
 `value_mode` changes which values are read:
 
@@ -79,7 +81,7 @@ For the stream above:
 
 | `value_mode` | values |
 |---|---|
-| `"default"` | `12.5`, `13.0`, `14.0` |
+| `"default"` | `12.5`, `13.0`, null, `14.0` |
 | `"numeric"` | `12.5`, `13.0`, `14.0` |
 | `"text"` | `"Bad"` |
 | `"coalesce"` | `"12.5"`, `"13.0"`, `"Bad"`, `"14.0"` |
@@ -92,7 +94,7 @@ shape: (4, 2)
 ┌─────────────────────────┬───────┐
 │ time                    ┆ value │
 │ ---                     ┆ ---   │
-│ datetime[ns, UTC]       ┆ str   │
+│ datetime[μs, UTC]       ┆ str   │
 ╞═════════════════════════╪═══════╡
 │ 2026-08-08 10:00:00 UTC ┆ 12.5  │
 │ 2026-08-08 10:05:00 UTC ┆ 13.0  │

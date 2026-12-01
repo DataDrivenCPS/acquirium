@@ -32,12 +32,12 @@ This is why an insert only needs the `source_id` and the `stream_name`, and why 
 The stream is a node with its two names:
 
 ```text
-acq:d19c4dbc-0ecd-5223-819c-dd7caba3f790 ref:storedAt acq:Escapement
+acq:d19c4dbc-0ecd-5223-819c-dd7caba3f790 ref:storedAt acq:TimescaleDB
 acq:d19c4dbc-0ecd-5223-819c-dd7caba3f790 acq:refName 'P1-mechanical-power'
 acq:d19c4dbc-0ecd-5223-819c-dd7caba3f790 acq:sourceId 'csv-data'
 ```
 
-`acq:Escapement` identifies Acquirium’s readings store.
+**Note:** `acq:TimescaleDB` is the name of the timeseries store in the graph. It is the same when the data is stored in DuckDB.
 
 A stream is always linked to a property, because queries find streams through properties.
 
@@ -82,10 +82,10 @@ The rules for the metadata that moves are in the [streams reference](../referenc
 Note that registration only adds.
 Registering a connected stream again without `property_uri` keeps the connection.
 
-## Registration and storage
+## Registration and the streams table
 
 The graph is where streams are defined.
-The server builds a lookup from RDF registrations and refreshes it when the graph changes. Escapement uses the stream URI as its storage key.
+For fast checks the server also keeps a `streams` table next to the timeseries data, with one row per stream: `stream_uri`, `property_uri`, `source_id`, `stream_name` and `value_kind`.
 The table is filled from the graph after every graph insert, and again when the server starts.
 
 An insert is checked against this table.
@@ -114,32 +114,29 @@ An insert goes through these steps in the server:
 - Rows are identified by stream and timestamp. A row that already exists is overwritten.
 - The rows of one request are written in one transaction.
 
-When the `value_kind` was not given, the stream is numeric.
-A numeric stream keeps a value that is not a number, such as a fault code, as text:
+When the `value_kind` was not given, the stream becomes numeric when it receives its first numeric value.
+Until then its values are read as text:
 
 ```python
-acq.insert_timeseries("lab", "feed-temp", [
-    (datetime(2026, 1, 1, 0, tzinfo=timezone.utc), "n/a"),
-    (datetime(2026, 1, 1, 1, tzinfo=timezone.utc), 21.5),
-])
+acq.insert_timeseries("lab", "feed-temp", [(datetime(2026, 1, 1, 0, tzinfo=timezone.utc), "n/a")])
+acq.insert_timeseries("lab", "feed-temp", [(datetime(2026, 1, 1, 1, tzinfo=timezone.utc), 21.5)])
 
 acq.stream("lab", "feed-temp").dataframe()
 ```
 ```text
-shape: (1, 2)
+shape: (2, 2)
 ┌─────────────────────────┬───────┐
 │ time                    ┆ value │
 │ ---                     ┆ ---   │
-│ datetime[ns, UTC]       ┆ f64   │
+│ datetime[μs, UTC]       ┆ f64   │
 ╞═════════════════════════╪═══════╡
+│ 2026-01-01 00:00:00 UTC ┆ null  │
 │ 2026-01-01 01:00:00 UTC ┆ 21.5  │
 └─────────────────────────┴───────┘
 ```
 
-The default read returns only numbers. The `"n/a"` is available through
-`dataframe(value_mode="text")`, and `value_mode="coalesce"` returns every
-reading as text. Declare `value_kind="text"` for a stream whose values are
-text. See [Values](values.md) for the read modes.
+The text value is still stored.
+A numeric stream returns it as null, and `value_mode="coalesce"` returns every value as text (see [Values](values.md)).
 
 Since rows are overwritten by stream and timestamp, running an import twice does not duplicate anything.
 `replace=True` goes further and makes the stream contain exactly the rows of the call (see [1 - Inserting Data](../tutorials/inserting-data.md#inserting-the-same-data-twice)).
@@ -161,7 +158,7 @@ A property without a stream gives metadata but no data.
 ## Streams written by apps
 
 The outputs of an app are streams as well.
-The server registers them when the app is installed, with `derived:<app name>` as the `source_id`, and queries find them like any other stream.
+The server registers them when the app is deployed, with `derived:<app name>` as the `source_id`, and queries find them like any other stream.
 See [Apps](apps.md).
 
 ## Next

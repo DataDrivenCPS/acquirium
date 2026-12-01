@@ -1,18 +1,18 @@
-"""Install the configuration's apps and actors: the only way to deploy.
+"""Install the configuration's apps: the only way to deploy.
 
-The ``[[apps]]`` and ``[[actors]]`` entries of the server's configuration
-state what should run. Each entry's ``spec = "file.py:target"`` names a
-module-level instance or a list of them; ``spec`` is an entry's only key.
-Queries declared with ``aq.Query()`` can name classes and quantity kinds by
-text; ``load`` resolves them in process, against the manager's graph and
-resolver (``ManagerReads``), so a reload never calls the server over HTTP.
+The ``[[apps]]`` entries of the server's configuration state what should run.
+Each entry's ``spec = "file.py:target"`` names a module-level instance or a
+list of them; ``spec`` is an entry's only key. Queries declared with
+``aq.Query()`` can name classes and quantity kinds by text; ``load`` resolves
+them in process, against the manager's graph and resolver (``ManagerReads``),
+so a reload never calls the server over HTTP.
 
 ``reload`` reads the entries, builds every declaration, and installs exactly
-that set: apps and actors no longer listed are removed. It is all or
-nothing. When any entry fails to load or build, or the plan would leave an
-input ambiguous, nothing changes and the error propagates, so a typo never
-removes a working app. The server runs it at startup and for ``acquirium
-reload``; one lock keeps two reloads from interleaving.
+that set: apps no longer listed are removed. It is all or nothing. When any
+entry fails to load or build, or the plan would leave an input ambiguous,
+nothing changes and the error propagates, so a typo never removes a working
+app. The server runs it at startup and for ``acquirium reload``; one lock
+keeps two reloads from interleaving.
 """
 
 from __future__ import annotations
@@ -74,34 +74,14 @@ def load(config, reads, section, kinds):
     return found
 
 
-def reload(manager, actors, config, *, dry_run=False):
-    """Install exactly the configured apps and actors, or report what that would change.
+def reload(manager, config, *, dry_run=False):
+    """Install exactly the configured apps, or report what that would change.
 
-    Returns ``{"apps": ..., "actors": ...}``: the apps' report from
-    ``Apps.apply`` and the actors' from ``ActorSupervisor.reconcile``.
-    Both sections are loaded and checked before either is installed. Apps
-    install first, since an actor may read their outputs, after the actors'
-    output streams are registered, since an app may read those; an actor
-    whose callbacks cannot start fails in its own thread and is logged.
+    Returns ``{"apps": ...}``, the report from ``Apps.apply``.
     """
-    from acquirium.actors import Actor
     from acquirium.declarations import App, Canonical
 
     with _reloading:
         reads = ManagerReads(manager)
         apps = load(config, reads, "apps", (App, Canonical))
-        configured = load(config, reads, "actors", (Actor,))
-        # Check the actors (names, captured files) before changing any app.
-        planned = actors.reconcile(configured, dry_run=True)
-        if dry_run:
-            return {"apps": manager.apply_apps(apps, dry_run=True), "actors": planned}
-        if configured:
-            # Registering is idempotent; it gives each output its unit and kind.
-            manager.register_streams([
-                {"source_id": actor.source_id, "stream_name": port, "value_kind": spec.value_kind,
-                 **({"unit": spec.unit} if spec.unit else {}),
-                 **({"quantity_kind": spec.quantity_kind} if spec.quantity_kind else {})}
-                for actor in configured for port, spec in type(actor).outputs.items()
-            ])
-        result = manager.apply_apps(apps)
-        return {"apps": result, "actors": actors.reconcile(configured)}
+        return {"apps": manager.apply_apps(apps, dry_run=dry_run)}

@@ -6,7 +6,6 @@ runtime checks (server, drivers) are out of scope here.
 """
 
 from acquirium import (
-    Actor,
     Acquirium,
     App,
     Canonical,
@@ -26,7 +25,6 @@ from acquirium import (
 
 def main() -> None:
     exports = (
-        Actor,
         Acquirium,
         App,
         Canonical,

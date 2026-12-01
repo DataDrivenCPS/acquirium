@@ -358,7 +358,7 @@ def reload_command(
     """Install the [[apps]] and [[actors]] the server's configuration lists now.
 
     Entries no longer listed are removed. Nothing changes if any entry
-    fails; --dry-run lists the apps and actors added and removed, and every
+    fails; --dry-run lists the apps added and removed, and every
     instance and binding change.
     """
     import requests
@@ -372,9 +372,8 @@ def reload_command(
     except requests.RequestException as error:
         typer.echo(f"Could not reach {client.base_url}: {error}", err=True)
         raise typer.Exit(1)
-    apps, actors = result["apps"], result.get("actors", {})
+    apps = result["apps"]
     lines = [f"{label}: app {name}" for label in ("added", "removed") for name in apps[label]]
-    lines += [f"{label}: actor {name}" for label in ("added", "removed", "changed") for name in actors.get(label, [])]
     for item in apps["apps"]:
         lines += [f"{item['name']}: {change['message']}" for change in item.get("changes", [])]
         lines += [f"{item['name']}: {warning}" for warning in item.get("warnings", [])]
@@ -384,36 +383,6 @@ def reload_command(
         typer.echo("Installed.")
     elif not lines:
         typer.echo("Nothing would change.")
-
-
-@app.command("migrate")
-def migrate(
-    source: Annotated[Path, typer.Option("--from", exists=True, dir_okay=False,
-                                        help="Configuration for the running legacy server.")],
-    destination: Annotated[Path, typer.Option("--to", exists=True, dir_okay=False,
-                                             help="Configuration for the running Escapement server.")],
-    dry_run: Annotated[bool, typer.Option("--dry-run", help="Check and count readings without writing.")] = False,
-    workers: Annotated[int, typer.Option("--workers", min=1, help="Maximum streams to process concurrently.")] = 1,
-    retries: Annotated[int, typer.Option(
-        "--retries", min=0,
-        help="Times to repeat a server check or stream step after a lost connection, timeout, or 502/503/504.",
-    )] = 3,
-) -> None:
-    """Copy registered raw readings from an older Acquirium server."""
-    from requests import RequestException
-    from acquirium.Client.client import AcquiriumClient
-    from acquirium.migration import migrate_readings
-
-    try:
-        source_client = AcquiriumClient(*_config_server_address(load_config(source).data))
-        target_client = AcquiriumClient(*_config_server_address(load_config(destination).data))
-        migrate_readings(
-            source_client, target_client, dry_run=dry_run, report=typer.echo,
-            progress=lambda message: typer.echo(message, err=True), workers=workers, retries=retries,
-        )
-    except (OSError, RequestException, RuntimeError, ValueError) as error:
-        typer.echo(f"Migration failed: {error}", err=True)
-        raise typer.Exit(1) from None
 
 
 def _run_uvicorn(
