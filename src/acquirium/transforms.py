@@ -1052,7 +1052,7 @@ class Transforms:
         module = f"aq_transform_{digest}"
         return {
             "module": module, "name": "__acquirium_calculate",
-            "digest": digest, "mode": "per_window",
+            "digest": digest,
         }, [(module, digest, f"<acquirium:{declaration.name}>", False, code)], runtime
 
     def _candidate(self, declarations, *, redeploy=()):

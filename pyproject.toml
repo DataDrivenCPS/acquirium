@@ -37,7 +37,7 @@ dependencies = [
     # The experiment ledger runs on DuckDB or PostgreSQL.
     "duckdb>=2.0.0",
     "psycopg[binary]>=3.3.1",
-    "escapement-db~=0.3.0",
+    "escapement-db~=0.4.0",
     "typer>=0.12.0",
     "fastembed>=0.4.0",
     "filelock>=3.15",

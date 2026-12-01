@@ -77,7 +77,7 @@ def plan(module, *, name="app", source="urn:sensor", output="urn:derived", width
             "definition": {
                 "function": {
                     "module": module.stem, "name": "calculate",
-                    "digest": sha256(module.read_bytes()).hexdigest(), "mode": "per_window",
+                    "digest": sha256(module.read_bytes()).hexdigest(),
                 },
                 "window": ({"anchors": {"instant": {}}, "body": "point"} if width is None
                            else {"anchors": {"grid": {"origin": 0, "step": width}}, "body": "bucket"}),
