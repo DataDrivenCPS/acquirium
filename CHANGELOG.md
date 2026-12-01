@@ -13,6 +13,8 @@ change in any release.
 - Stream registration now sends one request to `POST /streams/register`.
   When a client and server are upgraded independently, upgrade the server
   first so the endpoint is available to the client.
+- Use `acquirium.to_timestamp()` for scalar timestamps and timestamp columns.
+  It replaces `acquirium.timestamp()`.
 
 ## [0.4.1] - 2026-11-25
 

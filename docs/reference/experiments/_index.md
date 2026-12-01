@@ -173,4 +173,4 @@ Checks made in your Python process raise built-in exceptions such as `ValueError
 | [`BytesCodec`](codecs-and-values.md#bytescodec) | Save bytes unchanged |
 | [Value conversion](codecs-and-values.md#value-conversion) | How recorded values and metadata become JSON |
 | [`register_value_handler`](codecs-and-values.md#register_value_handler) | Convert your own type to JSON when it is recorded |
-| [`timestamp`](codecs-and-values.md#timestamp) | Parse a time and convert it to UTC |
+| [`to_timestamp`](codecs-and-values.md#to_timestamp) | Parse a time and convert it to UTC |
