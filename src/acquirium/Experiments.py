@@ -20,12 +20,13 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 import polars as pl
+from acquirium.Drivers.tabular import to_timestamp
 from acquirium.internals.models import compute_stream_uri
 from acquirium.Storage.migrations import EXPERIMENT_MIGRATIONS, migrate
 from acquirium.Storage.metadata_outbox import enqueue, execute
 from acquirium.Storage.publication.revision import RevisionPublisher
 from acquirium.Client.streams import Stream, StreamInterval
-from acquirium.ExperimentValues import ARTIFACT_KINDS, TABLE_MEDIA_TYPE, check_kind, to_json, timestamp, parquet as _parquet, sample_rows as _sample_rows, value_entry, recording_entries, artifact_entry
+from acquirium.ExperimentValues import ARTIFACT_KINDS, TABLE_MEDIA_TYPE, check_kind, to_json, parquet as _parquet, sample_rows as _sample_rows, value_entry, recording_entries, artifact_entry
 from acquirium.ObjectCodecs import codec_path, encode as _encode, load_codec
 from acquirium.ModelAdapters import (
     AdapterDefinition, Component, ModelAdapter, UNSET, read_component,
@@ -50,7 +51,7 @@ UTC = timezone.utc
 def _now() -> datetime: return datetime.now(UTC)
 def _database_timestamp(value: datetime | str) -> datetime:
     """Store UTC wall time consistently in SQL TIMESTAMP columns."""
-    return timestamp(value).replace(tzinfo=None)
+    return to_timestamp(value).replace(tzinfo=None)
 def _json(value: Any) -> str:
     try: return json.dumps(value, sort_keys=True, default=str, allow_nan=False)
     except (TypeError, ValueError) as error: raise ValueError("experiment values must be JSON serializable, without NaN or infinity") from error
@@ -246,7 +247,7 @@ class ExperimentStore:
                 raise KeyError(template_id)
             rows = self._execute(conn, f"SELECT variable_id, label, role, kind, created_at FROM experiment_variables WHERE template_id=? AND label IN ({self._marks(labels)})", [template_id, *labels]).fetchall() if labels else []
         saved = self._metadata(EXPERIMENT.Variable, [row[0] for row in rows]) if rows else {}
-        existing = {row[1]: dict(variable_id=row[0], label=row[1], role=row[2], kind=row[3], metadata=saved[row[0]], created_at=timestamp(row[4]), created=False) for row in rows}
+        existing = {row[1]: dict(variable_id=row[0], label=row[1], role=row[2], kind=row[3], metadata=saved[row[0]], created_at=to_timestamp(row[4]), created=False) for row in rows}
         result, pending = [], []
         for declaration in declarations:
             label, role, kind = (declaration[name] for name in ("label", "role", "kind"))
@@ -339,7 +340,7 @@ class ExperimentStore:
             if occurred_at is not None:
                 if kind not in {"scalar", "text", "json", "log"}:
                     raise ValueError("occurred_at is only supported for JSON, text, scalar, and log values")
-                occurred_at = timestamp(occurred_at)
+                occurred_at = to_timestamp(occurred_at)
             item = _PreparedObservation(entry["variable_id"], key=key, occurred_at=occurred_at)
             if form == "samples":
                 if kind != "timeseries":
@@ -385,7 +386,7 @@ class ExperimentStore:
                 if interval is not None:
                     if len(interval) != 2:
                         raise ValueError("a stream interval requires start and end")
-                    item.interval = tuple(timestamp(t) for t in interval)
+                    item.interval = tuple(to_timestamp(t) for t in interval)
                     if item.interval[1] < item.interval[0]:
                         raise ValueError("a stream interval must have start <= end")
             elif form == "value":
@@ -466,8 +467,8 @@ class ExperimentStore:
         """Associate a live stream interval with a run without copying samples."""
         if not stream_uri or not stream_uri.strip():
             raise ValueError("a stream reference URI is required")
-        start_at = timestamp(start)
-        end_at = timestamp(end) if end is not None else None
+        start_at = to_timestamp(start)
+        end_at = to_timestamp(end) if end is not None else None
         if end_at is not None and end_at < start_at:
             raise ValueError("annotation end must be at or after start")
         metadata = {} if metadata is None else metadata
@@ -497,7 +498,7 @@ class ExperimentStore:
     @_publishes
     def close_stream_annotation(self, annotation_id: str, end: datetime | str) -> dict[str, Any]:
         """Set the end of an open interval, including after a run finishes."""
-        end_at = timestamp(end)
+        end_at = to_timestamp(end)
         run_id, separator, sequence_text = annotation_id.rpartition(":")
         if not separator or not sequence_text.isdecimal():
             raise KeyError(annotation_id)
@@ -511,7 +512,7 @@ class ExperimentStore:
                 raise KeyError(annotation_id)
             if row[1] is not None:
                 raise ValueError("stream annotation is already closed")
-            if end_at < timestamp(row[0]):
+            if end_at < to_timestamp(row[0]):
                 raise ValueError("annotation end must be at or after start")
             self._execute(conn, "UPDATE experiment_observations SET range_end=? WHERE run_id=? AND sequence=?", [_database_timestamp(end_at), run_id, int(sequence_text)])
             self._queue_metadata(conn, update)
@@ -521,7 +522,7 @@ class ExperimentStore:
                            stream_uri: str | None = None, start: datetime | str | None = None,
                            end: datetime | str | None = None) -> list[dict[str, Any]]:
         """Find annotations by experiment, Study, stream, or overlapping time."""
-        if start is not None and end is not None and timestamp(end) < timestamp(start):
+        if start is not None and end is not None and to_timestamp(end) < to_timestamp(start):
             raise ValueError("query end must be at or after start")
         clauses, parameters = ["o.variable_id IS NULL", "o.stream_uri IS NOT NULL"], []
         for clause, value in (("o.run_id=?", run_id), ("r.template_id=?", template_id), ("o.stream_uri=?", stream_uri)):
@@ -544,8 +545,8 @@ class ExperimentStore:
                 ORDER BY o.range_start, o.run_id, o.sequence
                 """, parameters).fetchall()
         items = [{"annotation_id": f"{row[0]}:{row[1]}", "run_id": row[0], "template_id": row[2], "stream_uri": row[3],
-                 "range_start": timestamp(row[4]), "range_end": timestamp(row[5]) if row[5] is not None else None,
-                 "metadata": {}, "created_at": timestamp(row[7])} for row in rows]
+                 "range_start": to_timestamp(row[4]), "range_end": to_timestamp(row[5]) if row[5] is not None else None,
+                 "metadata": {}, "created_at": to_timestamp(row[7])} for row in rows]
         return self.read_metadata(items, EXPERIMENT.StreamAnnotation, "annotation_id")
 
     def studies(self, name: str | None = None) -> list[dict[str, Any]]:
@@ -558,7 +559,7 @@ class ExperimentStore:
         with self.store._own_conn() as conn:
             rows = self._execute(conn, statement, parameters).fetchall()
         return [
-            {"template_id": row[0], "name": row[1], "created_at": timestamp(row[2])}
+            {"template_id": row[0], "name": row[1], "created_at": to_timestamp(row[2])}
             for row in rows
         ]
 
@@ -575,7 +576,7 @@ class ExperimentStore:
             ).fetchone()
         if row is None:
             raise KeyError(identifier)
-        return {"template_id": row[0], "name": row[1], "created_at": timestamp(row[2])}
+        return {"template_id": row[0], "name": row[1], "created_at": to_timestamp(row[2])}
 
     def variables(self, template_id: str) -> list[dict[str, Any]]:
         with self.store._own_conn() as conn:
@@ -603,7 +604,7 @@ class ExperimentStore:
                 "role": row[2],
                 "kind": row[3],
                 "metadata": {},
-                "created_at": timestamp(row[4]),
+                "created_at": to_timestamp(row[4]),
             }
             for row in rows
         ]
@@ -670,8 +671,8 @@ class ExperimentStore:
             "template_id": template_id,
             "status": row[1],
             "metadata": {},
-            "started_at": timestamp(row[2]),
-            "finished_at": timestamp(row[3]) if row[3] else None,
+            "started_at": to_timestamp(row[2]),
+            "finished_at": to_timestamp(row[3]) if row[3] else None,
             "error": json.loads(row[4]) if row[4] else None,
         }
 
@@ -730,16 +731,16 @@ class ExperimentStore:
                 "experiment_id": row[0],
                 "status": row[1],
                 "experiment_metadata": {},
-                "started_at": timestamp(row[2]),
-                "finished_at": timestamp(row[3]) if row[3] else None,
+                "started_at": to_timestamp(row[2]),
+                "finished_at": to_timestamp(row[3]) if row[3] else None,
                 "sequence": row[4],
-                "recorded_at": timestamp(row[5]),
-                "occurred_at": timestamp(row[6]) if row[6] else None,
+                "recorded_at": to_timestamp(row[5]),
+                "occurred_at": to_timestamp(row[6]) if row[6] else None,
                 "value": json.loads(row[7]) if row[7] is not None else None,
                 "artifact_digest": row[8],
                 "stream_uri": row[9],
-                "range_start": timestamp(row[10]) if row[10] else None,
-                "range_end": timestamp(row[11]) if row[11] else None,
+                "range_start": to_timestamp(row[10]) if row[10] else None,
+                "range_end": to_timestamp(row[11]) if row[11] else None,
                 "variable_id": row[12],
                 "variable": row[13],
                 "role": row[14],
@@ -991,13 +992,13 @@ class StreamAnnotation:
     @classmethod
     def from_item(cls, item: dict[str, Any], client: Any) -> "StreamAnnotation":
         return cls(item["annotation_id"], item["run_id"], item["template_id"], item["stream_uri"],
-                   timestamp(item["range_start"]),
-                   timestamp(item["range_end"]) if item.get("range_end") else None,
-                   dict(item["metadata"]), timestamp(item["created_at"]), client)
+                   to_timestamp(item["range_start"]),
+                   to_timestamp(item["range_end"]) if item.get("range_end") else None,
+                   dict(item["metadata"]), to_timestamp(item["created_at"]), client)
 
     def close(self, end: datetime | str) -> None:
-        result = self._client.close_experiment_stream_annotation(self.annotation_id, end=timestamp(end).isoformat())
-        self.range_end = timestamp(result["range_end"])
+        result = self._client.close_experiment_stream_annotation(self.annotation_id, end=to_timestamp(end).isoformat())
+        self.range_end = to_timestamp(result["range_end"])
 
     @property
     def stream(self) -> Stream:
@@ -1163,7 +1164,7 @@ class ExperimentVariable:
     ):
         self.study = study
         self.declaration = Declaration.from_document(label, role, kind, metadata or {}, variable_id=variable_id)
-        self.created_at = timestamp(created_at) if created_at is not None else None
+        self.created_at = to_timestamp(created_at) if created_at is not None else None
     @property
     def variable_id(self):
         return self.declaration.variable_id
@@ -1367,7 +1368,7 @@ class DeclaredVariables(Mapping):
     def sample(self, *, at: datetime | str, model_time=UNSET) -> list[dict]:
         """Read time-varying values, selecting model_time and storing them at at."""
         self._active()
-        when = timestamp(at)
+        when = to_timestamp(at)
         entries = [entry for c in self._components if c.kind == "timeseries"
                    for entry in read_component(self.adapter, c, sampling=True, model_time=model_time,
                        prepare=lambda value: recording_entries(self[c.label], value, at=when))]
@@ -1426,8 +1427,8 @@ class Experiment:
         self.run_id = item["run_id"]
         self.status = item.get("status", "running")
         self.metadata = dict(item.get("metadata") or {})
-        self.started_at = timestamp(item["started_at"]) if item.get("started_at") else None
-        self.finished_at = timestamp(item["finished_at"]) if item.get("finished_at") else None
+        self.started_at = to_timestamp(item["started_at"]) if item.get("started_at") else None
+        self.finished_at = to_timestamp(item["finished_at"]) if item.get("finished_at") else None
         self.error = item.get("error")
         self.output = ExperimentOutputs(self)
 
@@ -1460,8 +1461,8 @@ class Experiment:
                         metadata: dict[str, Any] | None = None) -> StreamAnnotation:
         """Tag historical or live samples from an existing stream as part of this run."""
         item = self.study.client.annotate_experiment_stream(
-            self.run_id, stream_uri, start=timestamp(start).isoformat(),
-            end=timestamp(end).isoformat() if end is not None else None,
+            self.run_id, stream_uri, start=to_timestamp(start).isoformat(),
+            end=to_timestamp(end).isoformat() if end is not None else None,
             metadata=to_json({} if metadata is None else metadata, path="metadata"),
         )
         return StreamAnnotation.from_item(item, self.study.client)
@@ -1474,7 +1475,7 @@ class Experiment:
     def finish(self):
         result = self.study.client.finish_experiment(self.run_id)
         self.status = result["status"]
-        self.finished_at = timestamp(result["finished_at"])
+        self.finished_at = to_timestamp(result["finished_at"])
         if self.study._experiment is not None and self.study._experiment.run_id == self.run_id:
             self.study._experiment = None
         return result
@@ -1482,7 +1483,7 @@ class Experiment:
     def fail(self, error: BaseException | Any):
         result = self.study.client.finish_experiment(self.run_id, failed=True, error={"type": type(error).__name__, "message": str(error)})
         self.status = result["status"]
-        self.finished_at = timestamp(result["finished_at"])
+        self.finished_at = to_timestamp(result["finished_at"])
         if self.study._experiment is not None and self.study._experiment.run_id == self.run_id:
             self.study._experiment = None
         return result
@@ -1688,9 +1689,9 @@ class ExperimentCollection:
         from acquirium.Client.explore.expr import AttrProxy
         attr = AttrProxy()
         if self._filters.get("started_after") is not None:
-            query = query.where(attr.started_at >= timestamp(self._filters["started_after"]))
+            query = query.where(attr.started_at >= to_timestamp(self._filters["started_after"]))
         if self._filters.get("started_before") is not None:
-            query = query.where(attr.started_at < timestamp(self._filters["started_before"]))
+            query = query.where(attr.started_at < to_timestamp(self._filters["started_before"]))
         return query
 
     def where(
@@ -1857,16 +1858,16 @@ class ObservationCollection:
                 experiment_id=item["experiment_id"],
                 variable=variable,
                 sequence=item["sequence"],
-                recorded_at=timestamp(item["recorded_at"]),
-                occurred_at=timestamp(item["occurred_at"]) if item.get("occurred_at") else None,
+                recorded_at=to_timestamp(item["recorded_at"]),
+                occurred_at=to_timestamp(item["occurred_at"]) if item.get("occurred_at") else None,
                 value=item.get("value"),
                 status=item["status"],
                 experiment_metadata=dict(item.get("experiment_metadata") or {}),
-                started_at=timestamp(item["started_at"]),
-                finished_at=timestamp(item["finished_at"]) if item.get("finished_at") else None,
+                started_at=to_timestamp(item["started_at"]),
+                finished_at=to_timestamp(item["finished_at"]) if item.get("finished_at") else None,
                 stream_uri=item.get("stream_uri"),
-                range_start=timestamp(item["range_start"]) if item.get("range_start") else None,
-                range_end=timestamp(item["range_end"]) if item.get("range_end") else None,
+                range_start=to_timestamp(item["range_start"]) if item.get("range_start") else None,
+                range_end=to_timestamp(item["range_end"]) if item.get("range_end") else None,
                 artifact_digest=item.get("artifact_digest"),
                 filename=item.get("filename"),
                 media_type=item.get("media_type"),
@@ -1897,7 +1898,7 @@ class Study:
     """Reusable variable declarations plus a single active Experiment."""
     def __init__(self, ac: Any, item: dict, variables: list[dict[str, Any]] | None = None):
         self.ac, self.client, self.study_id, self.name, self._experiment = ac, ac.client, item["template_id"], item["name"], None
-        self.created_at = timestamp(item["created_at"]) if item.get("created_at") else None
+        self.created_at = to_timestamp(item["created_at"]) if item.get("created_at") else None
         self.input = VariableCollection(self, "input")
         self.output = VariableCollection(self, "output")
         self.log = VariableCollection(self, "annotation")
@@ -2009,8 +2010,8 @@ class Study:
                            end: datetime | str | None = None) -> list[StreamAnnotation]:
         items = self.client.list_experiment_stream_annotations(
             template_id=self.study_id, run_id=run_id, stream_uri=stream_uri,
-            start=timestamp(start).isoformat() if start is not None else None,
-            end=timestamp(end).isoformat() if end is not None else None,
+            start=to_timestamp(start).isoformat() if start is not None else None,
+            end=to_timestamp(end).isoformat() if end is not None else None,
         )
         return [StreamAnnotation.from_item(item, self.client) for item in items]
 
@@ -2041,7 +2042,7 @@ class StudyService:
                            end: datetime | str | None = None) -> list[StreamAnnotation]:
         items = self.ac.client.list_experiment_stream_annotations(
             stream_uri=stream_uri,
-            start=timestamp(start).isoformat() if start is not None else None,
-            end=timestamp(end).isoformat() if end is not None else None,
+            start=to_timestamp(start).isoformat() if start is not None else None,
+            end=to_timestamp(end).isoformat() if end is not None else None,
         )
         return [StreamAnnotation.from_item(item, self.ac.client) for item in items]

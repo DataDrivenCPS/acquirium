@@ -825,12 +825,12 @@ class AcquiriumClient:
         return response.json()
 
     def reprocess_app(self, name: str, start: "datetime | str", end: "datetime | str") -> dict:
-        from acquirium.ExperimentValues import timestamp
+        from acquirium.Drivers.tabular import to_timestamp
 
         # A text such as "2025-01-01" is accepted, as in dataframe(start=...).
         response = self._http.post(
             f"{self.base_url}/apps/{name}/reprocess",
-            params={"start": timestamp(start).isoformat(), "end": timestamp(end).isoformat()},
+            params={"start": to_timestamp(start).isoformat(), "end": to_timestamp(end).isoformat()},
         )
         _raise_for_status(response)
         return response.json()

@@ -209,8 +209,8 @@ def test_recording_non_utc_postgres_preserves_sample_and_ledger_times(materializ
     assert observation["recorded_at"] == receipt["recorded_at"]
     with store._own_conn() as conn:
         stored = execute(conn, "SELECT ts FROM timeseries").fetchone()[0]
-    from acquirium.ExperimentValues import timestamp
-    assert timestamp(stored) == T0
+    from acquirium.Drivers.tabular import to_timestamp
+    assert to_timestamp(stored) == T0
 
 
 def test_stream_delivery_preserves_each_triples_subject(materialization_store, tmp_path):
