@@ -209,10 +209,28 @@ The server compares the graph's `owl:imports` and `owl:Ontology` triples before 
 
 ### `POST /streams/register`
 
-Registers a batch of source streams and their graph metadata. Use
-`Acquirium.register_streams()` to encode RDF terms and typed metadata for
-this endpoint. Validation conflicts return HTTP 400 before graph writes.
-A successful response includes `ok` and any registration `warnings`.
+Registers a batch of source streams and their graph metadata. The body is a
+JSON list of registrations with the fields `Acquirium.register_streams()`
+takes. Values are plain JSON. A value that needs an RDF type is a JSON-LD
+value object: `{"@id": iri}` for a URI, `{"@value": text, "@type": datatype}`
+for a typed literal or a date, and `{"@value": text}` or
+`{"@value": text, "@language": tag}` for text that must stay a literal. The
+keys of `properties` are predicate IRIs.
+
+```json
+[
+  {
+    "source_id": "lab",
+    "stream_name": "t1",
+    "unit": "http://qudt.org/vocab/unit/DEG_C",
+    "properties": {"urn:ex:gain": {"@value": "1.5", "@type": "http://www.w3.org/2001/XMLSchema#decimal"}},
+    "metadata": {"installed": {"@value": "2026-01-02", "@type": "http://www.w3.org/2001/XMLSchema#date"}}
+  }
+]
+```
+
+Validation conflicts return HTTP 400 before graph writes. A successful
+response includes `ok` and any registration `warnings`.
 
 ### `POST /insert_timeseries`
 

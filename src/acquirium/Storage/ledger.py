@@ -23,7 +23,7 @@ def sql_timestamp(value: datetime | str) -> datetime:
     """``value`` as the naive UTC datetime both ledgers keep in TIMESTAMP
     columns. A value without a zone is taken as UTC; text is parsed as
     ``acquirium.to_timestamp`` does."""
-    from acquirium.Drivers.tabular import to_timestamp
+    from acquirium.internals.timestamps import to_timestamp
 
     return to_timestamp(value).replace(tzinfo=None)
 

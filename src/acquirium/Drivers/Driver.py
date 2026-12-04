@@ -684,7 +684,7 @@ class IngestDriver(Driver):
         day_first: bool = False,
     ) -> "pl.Series":
         """Convert source timestamp columns using the shared driver helper."""
-        from acquirium.Drivers.tabular import to_timestamp
+        from acquirium.internals.timestamps import to_timestamp
 
         return to_timestamp(
             date_or_timestamp,

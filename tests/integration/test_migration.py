@@ -11,7 +11,7 @@ from requests import HTTPError, Response
 import acquirium as aq
 import acquirium.migration as migration
 from acquirium.Client.client import AcquiriumClient
-from acquirium.core import time_ns
+from acquirium.internals.timestamps import time_ns
 from acquirium.internals.models import TimeseriesInfo, compute_stream_uri
 from acquirium.migration import migrate_readings
 

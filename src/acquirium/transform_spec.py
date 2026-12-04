@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 import re
 import sys
 
-from acquirium.core import time_ns
+from acquirium.internals.timestamps import time_ns
 
 
 def is_simple_name(value) -> bool:
@@ -42,7 +42,7 @@ def duration_ns(value: timedelta | str, name: str) -> int:
 
 
 def duration(ns: int) -> timedelta:
-    """Rebuild a stored duration; app durations have microsecond precision."""
+    """Rebuild a stored duration; transform durations have microsecond precision."""
     return timedelta(microseconds=ns // 1000)
 
 

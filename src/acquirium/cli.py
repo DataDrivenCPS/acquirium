@@ -44,7 +44,7 @@ if TYPE_CHECKING:
 
 app = typer.Typer(
     name="acquirium",
-    help="Acquirium CLI — run the server and manage drivers and apps.",
+    help="Acquirium CLI — run the server and manage drivers and transforms.",
     add_completion=False,
 )
 
@@ -274,7 +274,7 @@ def driver_stop(
 
 
 # ---------------------------------------------------------------------------
-# app subcommand
+# transform subcommand
 # ---------------------------------------------------------------------------
 
 transform_app = typer.Typer(help="Inspect the transforms installed on an Acquirium server.", add_completion=False)
@@ -514,7 +514,7 @@ def server_cmd(
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable DEBUG logs in acquirium.* (server, storage, drivers)")] = False,
     runtime_directory: Annotated[Optional[Path], typer.Option("--runtime-directory", hidden=True)] = None,
 ) -> None:
-    """Start the server, configured drivers, and configured apps.
+    """Start the server, configured drivers, and configured transforms.
 
     Set ``server.enabled = false`` in the config to skip the HTTP server and
     submit its configured drivers to the remote address in the driver section
@@ -550,7 +550,7 @@ def server_cmd(
         # aq.init() is always loopback-only and defaults to an ephemeral port.
         effective_host = str(DEFAULT_LOCAL_CONFIG["server"]["host"])
         effective_port = port if port is not None else server_cfg["port"]
-    # Driver actors connect back to this server over HTTP; the lifespan reads
+    # Driver processes connect back to this server over HTTP; the lifespan reads
     # this to know its own port when [driver] server_port is not set.
     os.environ["ACQUIRIUM_SELF_PORT"] = str(effective_port)
     effective_workers = (

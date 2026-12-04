@@ -30,6 +30,8 @@ change in any release.
 - The `examples/profiling` and `examples/model_workload` benchmarks, which
   measured the previous engine's Python worker pool. Their recorded results
   link to revision `8ae4694`, which still has them.
+- **Breaking:** `aq.console()`. Transform functions run in Escapement worker
+  processes without a terminal, so it could only log that it was skipped.
 
 ### Fixed
 - Historical reads use the stream catalog saved in Escapement at their epoch.
@@ -96,7 +98,7 @@ change in any release.
   numeric streams as text.
 
 ### Changed
-- Acquirium requires `escapement-db~=0.4.0` (layout 8 storage). Stream catalogs
+- Acquirium requires `escapement-db~=0.4.3` (layout 8 storage). Stream catalogs
   and compiled transform modules are stored durably inside Escapement (no
   sidecar `stream-catalogs/` or `app-functions/` directories), and every
   Escapement `Snapshot` pins its epoch until dropped.
@@ -111,7 +113,8 @@ change in any release.
   URI's local name (`Pump`), with or without a client. In `aq.Query()`, a
   `where(id=...)` CURIE expands when the server binds the query.
 - Stream registration runs on the server in one request (`POST /streams/register`),
-  validating before writing and recompiling transforms once under one lock.
+  validating before writing and recompiling transforms once under one lock. The
+  request is plain JSON, with JSON-LD value objects for RDF terms and dates.
 - Configuration reloads resolve query text in process via `ManagerReads`
   instead of calling the server over HTTP.
 - Drivers send booleans typed, and the server stores them by each stream's

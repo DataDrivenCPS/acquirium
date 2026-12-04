@@ -8,8 +8,8 @@ from acquirium.transforms import Output, output_reference
 from acquirium._ontologies import S223_IRI, load_bundled_graph
 from acquirium.internals.internals_namespaces import QUDT, S223
 from acquirium.Server.manager import Manager
-from tests import app_calculations
-from tests.app_helpers import captured, declaration as App, deploy, remove, stream_input
+from tests import transform_calculations
+from tests.transform_helpers import captured, declare, deploy, remove, stream_input
 
 UNIT = "http://qudt.org/vocab/unit/DEG_C"
 KIND = "http://qudt.org/vocab/quantitykind/Temperature"
@@ -33,11 +33,11 @@ def manager(tmp_path_factory):
 ])
 def test_output_property_types_and_discovery(manager, fields, quantitative):
     # Attach the calculated property to the plant scope so clients can discover it there.
-    declaration = App(
+    declaration = declare(
         "property-types",
         {"input": stream_input("urn:input")},
         {"mean": Output(**fields)},
-        captured(app_calculations.__file__, "Mean"),
+        captured(transform_calculations.__file__, "Mean"),
         scope="urn:plant",
     )
     deploy(manager, declaration)

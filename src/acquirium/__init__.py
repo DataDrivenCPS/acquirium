@@ -2,7 +2,7 @@
 
 `Acquirium` connects to the HTTP API. `init` manages a local server or
 attaches to an existing one. On the server, Acquirium resolves streams and
-their metadata, and Escapement publishes readings and app outputs in
+their metadata, and Escapement publishes readings and transform outputs in
 epochs. Drivers feed the same write API that the Python client exposes.
 """
 
@@ -13,7 +13,6 @@ from acquirium.runtime import init, shutdown
 from acquirium.transforms import Output
 from acquirium.declarations import CanonicalTransform, Transform
 from acquirium.transform_spec import FixedBucket, Pointwise, Rolling
-from acquirium.debug import console
 from acquirium.Client.streams import Stream, StreamInterval
 from acquirium.ExperimentValues import register_value_handler
 from acquirium.ModelAdapters import AdapterDefinition, Component, ModelAdapter
@@ -33,4 +32,5 @@ from acquirium.Drivers.Driver import (
     UndeclaredStreamError,
 )
 from acquirium.Drivers.BuiltInDrivers.csv_ingest import CSVIngestDriver
-from acquirium.Drivers.tabular import to_observations, to_timestamp
+from acquirium.Drivers.tabular import to_observations
+from acquirium.internals.timestamps import to_timestamp

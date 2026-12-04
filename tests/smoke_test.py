@@ -19,7 +19,6 @@ from acquirium import (
     PollingIngestDriver,
     Query,
     Transform,
-    console,
 )
 
 
@@ -38,7 +37,6 @@ def main() -> None:
         PollingIngestDriver,
         Query,
         Transform,
-        console,
     )
     for obj in exports:
         assert obj is not None, f"{obj!r} import failed"

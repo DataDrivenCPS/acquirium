@@ -48,17 +48,17 @@ def _client(address: str, timeout: float | None) -> Acquirium:
 
 
 def _wait_for_configuration(client: Acquirium, deadline: float) -> None:
-    """Wait until the server has installed its configured drivers, actors and apps.
+    """Wait until the server has installed its configured drivers and transforms.
 
     A configuration that fails to install does not stop the server; its
     error is reported here, since the script that started it expected those
-    apps to run.
+    transforms to run.
     """
     while True:
         status = client.client.startup_status()
         if status["installed"]:
             if status["error"]:
-                _progress(f"the configured apps and actors were not installed: {status['error']}")
+                _progress(f"the configured transforms were not installed: {status['error']}")
             return
         if time.monotonic() >= deadline:
             raise TimeoutError("the local server did not finish installing its configuration")

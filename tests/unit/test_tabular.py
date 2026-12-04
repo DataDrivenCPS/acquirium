@@ -77,6 +77,20 @@ def test_scalar_date_and_datetime_inputs():
     assert to_timestamp(aware) == datetime(2026, 1, 1, 10, 0, 40, tzinfo=timezone.utc)
 
 
+@pytest.mark.parametrize("value", [
+    datetime(2026, 1, 1, 10, 0, 40, 123456),
+    datetime(2026, 1, 1, 3, 0, 40, tzinfo=timezone(timedelta(hours=-7))),
+    "2026-01-01T03:00:40-07:00",
+])
+def test_scalars_match_the_column_conversion(value):
+    # Scalars skip Polars when the answer is plain Python; they must still
+    # return what the column path returns, tzinfo included.
+    expected = to_timestamp(pl.Series([value])).item()
+    result = to_timestamp(value)
+    assert result == expected and type(result) is datetime
+    assert result.tzinfo == expected.tzinfo
+
+
 def test_scalar_date_format_and_day_first():
     assert to_timestamp("01/02/2026 10:00", date_format="%d/%m/%Y %H:%M") == datetime(
         2026, 2, 1, 10, tzinfo=timezone.utc

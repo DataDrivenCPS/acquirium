@@ -153,7 +153,7 @@ def _imported(tree, package, file):
 
 
 def _local(module, directory):
-    """A module file beside the app file, as ``a.py`` or ``a/__init__.py``."""
+    """A module file beside the transform file, as ``a.py`` or ``a/__init__.py``."""
     base = directory.joinpath(*module.split("."))
     for candidate in (base.with_suffix(".py"), base / "__init__.py"):
         if candidate.is_file():
