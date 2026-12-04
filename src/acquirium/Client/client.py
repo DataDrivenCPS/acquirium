@@ -110,7 +110,7 @@ RDF_FORMATS = {
 }
 
 from acquirium.StreamMetadata import POINT_FIELD_KINDS
-from acquirium.registration import GraphReads, _builtin_removal
+from acquirium.graph_reads import GraphReads, builtin_removal
 
 
 
@@ -923,7 +923,7 @@ class AcquiriumClient(GraphReads):
         self._check_study_variable_terms(subjects)
         writes = self._plan_metadata(subjects, roles)
         for owner, nodes in self._settle_builtins(subjects, roles, writes).items():
-            self.sparql_update(_builtin_removal(nodes), source_id=owner)
+            self.sparql_update(builtin_removal(nodes), source_id=owner)
         return {**self._write_metadata(writes), "nodes": len(writes)}
 
     def _check_study_variable_terms(self, records: Mapping[str, Mapping[str, Any]]) -> None:
