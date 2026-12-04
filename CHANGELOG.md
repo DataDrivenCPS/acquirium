@@ -10,6 +10,10 @@ change in any release.
 
 ## [Unreleased]
 
+- Stream registration now sends one request to `POST /streams/register`,
+  whose body is plain JSON with JSON-LD value objects for RDF terms and dates.
+  When a client and server are upgraded independently, upgrade the server
+  first so the endpoint is available to the client.
 - Use `acquirium.to_timestamp()` for scalar timestamps and timestamp columns.
   It replaces `acquirium.timestamp()`.
 

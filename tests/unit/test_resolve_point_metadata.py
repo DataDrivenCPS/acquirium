@@ -13,7 +13,7 @@ from acquirium.Client.client import AcquiriumClient
 
 def _aq(resolve_record_uris):
     client = AcquiriumClient()
-    client.resolve = MagicMock(side_effect=resolve_record_uris)
+    client.resolve_fields = MagicMock(side_effect=resolve_record_uris)
     return client
 
 
