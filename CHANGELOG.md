@@ -30,6 +30,8 @@ change in any release.
 - The `examples/profiling` and `examples/model_workload` benchmarks, which
   measured the previous engine's Python worker pool. Their recorded results
   link to revision `8ae4694`, which still has them.
+- **Breaking:** `aq.console()`. Transform functions run in Escapement worker
+  processes without a terminal, so it could only log that it was skipped.
 
 ### Fixed
 - Historical reads use the stream catalog saved in Escapement at their epoch.

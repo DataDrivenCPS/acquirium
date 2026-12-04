@@ -13,7 +13,6 @@ from acquirium.runtime import init, shutdown
 from acquirium.transforms import Output
 from acquirium.declarations import CanonicalTransform, Transform
 from acquirium.transform_spec import FixedBucket, Pointwise, Rolling
-from acquirium.debug import console
 from acquirium.Client.streams import Stream, StreamInterval
 from acquirium.ExperimentValues import register_value_handler
 from acquirium.ModelAdapters import AdapterDefinition, Component, ModelAdapter
