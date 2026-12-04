@@ -316,11 +316,25 @@ def _batches(
                 yield batch
 
 
+def _blank(value: pl.Expr) -> pl.Expr:
+    """Text that live ingest treats as no reading: empty or only whitespace."""
+    return value.str.strip_chars().str.len_chars() == 0
+
+
 def _typed_batches(
     client: AcquiriumClient, uri: str, mode: str, window: _Window | None = None,
 ) -> Iterator[pl.DataFrame]:
+    """The ``mode`` readings as ``ts``, ``number`` and ``text`` columns.
+
+    Blank legacy text is left out: live ingest stores no reading for it, so
+    it is counted with the rows that have no value instead of being copied.
+    """
     with closing(_batches(client, uri, mode, window)) as batches:
         for batch in batches:
+            if mode == "text":
+                batch = batch.filter(~_blank(pl.col("value").cast(pl.String)))
+                if batch.is_empty():
+                    continue
             yield batch.select(
                 "ts",
                 (pl.col("value") if mode == "numeric" else pl.lit(None)).cast(pl.Float64).alias("number"),
@@ -432,14 +446,24 @@ def _count_matches(
 
 
 def _write_batch(target: AcquiriumClient, registration: _Registration, batch: pl.DataFrame) -> None:
-    table = batch.with_columns(
-        pl.col("ts").cast(pl.Datetime("ns", "UTC")),
-        pl.lit(registration.stream_name).alias("stream_name"),
-    ).to_arrow()
-    result = target.insert_timeseries_arrow(registration.source_id, table, stored=True)
-    last = result["receipts"][-1]
-    if not last["published"]:
-        target.wait(last)
+    """Write ``ts``/``number``/``text`` rows through live ingest and wait for them.
+
+    An Arrow ``value`` column has one type, so numbers and text go in separate
+    requests. A Float64 value is stored bit for bit; text keeps its spelling.
+    """
+    for column in ("number", "text"):
+        rows = batch.filter(pl.col(column).is_not_null())
+        if rows.is_empty():
+            continue
+        table = rows.select(
+            pl.col("ts").cast(pl.Datetime("ns", "UTC")),
+            pl.lit(registration.stream_name).alias("stream_name"),
+            pl.col(column).alias("value"),
+        ).to_arrow()
+        result = target.insert_timeseries_arrow(registration.source_id, table)
+        last = result["receipts"][-1]
+        if not last["published"]:
+            target.wait(last)
 
 
 def _copy_missing(
@@ -471,7 +495,10 @@ def _check_valueless_rows(
     source: AcquiriumClient, uri: str, legacy_count: int, copyable: int,
     update: Callable[[int], None],
 ) -> int:
-    """Confirm that any rows missing from the typed reads really have no value."""
+    """Confirm that any rows missing from the typed reads really have no value.
+
+    A row has no value when it is null or holds blank text.
+    """
     rows = valueless = 0
     # Unlike numeric and text reads, the legacy coalesced read returns null
     # rows. Only scan it when the typed reads do not explain the legacy count.
@@ -480,7 +507,9 @@ def _check_valueless_rows(
     ) as batches:
         for batch in batches:
             rows += len(batch)
-            valueless += batch["value"].null_count()
+            valueless += batch.select(
+                (pl.col("value").is_null() | _blank(pl.col("value").cast(pl.String))).sum()
+            ).item()
             update(rows)
 
     if rows != legacy_count or copyable + valueless != legacy_count:
@@ -653,8 +682,8 @@ def migrate_readings(
         return stream, actual, valueless
 
     with _stream_pool(source, target, min(workers, len(legacy_streams) or 1)) as run:
-        # Read only missing kinds. Typed replay preserves values verbatim, so
-        # it cannot infer the kind registration must already publish.
+        # Read only missing kinds. Ingest stores each value by its stream's
+        # registered kind, so registration must publish it before copying.
         untyped = (uri for uri, registration in legacy_streams.items()
                    if registration.value_kind is None and source_info[uri].row_count)
 

@@ -17,9 +17,9 @@ from acquirium.migration import migrate_readings
 
 
 @pytest.mark.usefixtures("separate_server")
-@pytest.mark.parametrize("stored_text", [pytest.param("", id="empty-text"), pytest.param(" \t", id="whitespace-text")])
-def test_migration_merges_with_live_readings_and_refuses_conflicts(tmp_path, monkeypatch, stored_text):
-    # The first two raw streams include legacy rows with no numeric or text value.
+def test_migration_merges_with_live_readings_and_refuses_conflicts(tmp_path, monkeypatch):
+    # The first two raw streams include legacy rows with no numeric or text
+    # value; blank text counts as no value, as it does in live ingest.
     legacy = create_autospec(AcquiriumClient, instance=True)
     legacy.address = "http://legacy:8000"
     missing = Response()
@@ -43,7 +43,7 @@ def test_migration_merges_with_live_readings_and_refuses_conflicts(tmp_path, mon
         ],
     }
     legacy.timeseries_info_batch.return_value = {
-        uri: TimeseriesInfo(row_count=5),
+        uri: TimeseriesInfo(row_count=6),
         unused: TimeseriesInfo(row_count=1),
         later_uri: TimeseriesInfo(row_count=1),
     }
@@ -52,7 +52,8 @@ def test_migration_merges_with_live_readings_and_refuses_conflicts(tmp_path, mon
     # The legacy SQL store inferred the numeric kind without changing RDF.
     legacy.timeseries_df.return_value = pl.DataFrame({"ts": [at], "value": [30.0]})
     numeric = [(at, 21.5), (at + timedelta(microseconds=1), 22.0), (at + timedelta(microseconds=2), 23.0)]
-    faults = [(at + timedelta(seconds=3), stored_text)]
+    faults = [(at + timedelta(seconds=3), "Fault")]
+    blanks = [(at + timedelta(seconds=6), " \t")]
     null_at = at + timedelta(seconds=4)
     live_numeric = [
         (at - timedelta(seconds=1), 20.0),
@@ -67,9 +68,9 @@ def test_migration_merges_with_live_readings_and_refuses_conflicts(tmp_path, mon
         if value_mode == "coalesce":
             rows = [(null_at, None)]
             if stream_uri == uri:
-                rows = [(stamp, str(value)) for stamp, value in numeric + faults] + rows
+                rows = [(stamp, str(value)) for stamp, value in numeric + faults + blanks] + rows
         elif stream_uri == uri:
-            rows = numeric if value_mode == "numeric" else faults
+            rows = numeric if value_mode == "numeric" else faults + blanks
         elif stream_uri == later_uri and value_mode == "numeric":
             rows = [(at, 30.0)]
         else:
@@ -90,14 +91,13 @@ def test_migration_merges_with_live_readings_and_refuses_conflicts(tmp_path, mon
     client = aq.init(data_dir=tmp_path, exact_only=True, timeout=60)
     try:
         def replay_later(value):
-            """Seed a destination row with a stored number."""
-            frame = pl.DataFrame({"stream_name": ["zz-later"], "ts": [at],
-                                  "number": [value], "text": [None]}, schema_overrides={"text": pl.String})
-            client.client.insert_timeseries_arrow("gateway", frame.to_arrow(), stored=True)
+            """Seed a destination row with a number."""
+            frame = pl.DataFrame({"stream_name": ["zz-later"], "ts": [at], "value": [value]})
+            client.client.insert_timeseries_arrow("gateway", frame.to_arrow())
 
         report = []
         migrate_readings(legacy, client.client, dry_run=True, report=report.append)
-        assert report == ["Found 3 raw streams and 7 legacy rows."]
+        assert report == ["Found 3 raw streams and 8 legacy rows."]
         legacy.timeseries_info_batch.assert_called_once_with([uri, unused, later_uri], view="stored")
         legacy.timeseries_df.assert_called_once_with(later_uri, limit=1, view="stored")
         assert client.client.sparql_query(
@@ -151,11 +151,11 @@ def test_migration_merges_with_live_readings_and_refuses_conflicts(tmp_path, mon
         # Interrupt the run after its first missing batch has published.
         insert = client.client.insert_timeseries_arrow
 
-        def interrupted(source_id, table, *, stored):
+        def interrupted(source_id, table):
             """Let the numeric gap publish and interrupt the text write."""
-            if table["text"].to_pylist() == [stored_text]:
+            if table["value"].to_pylist() == ["Fault"]:
                 raise ConnectionError("interrupted copy")
-            return insert(source_id, table, stored=stored)
+            return insert(source_id, table)
 
         applied = client.engine_status()["applied"]
         legacy.timeseries_batches.reset_mock()
@@ -182,11 +182,11 @@ def test_migration_merges_with_live_readings_and_refuses_conflicts(tmp_path, mon
             (fault_time.isoformat(), (fault_time + timedelta(microseconds=1)).isoformat())
         ] * 4
         assert "Verified 4 already copied readings." in report
-        assert "Skipped 1 legacy rows with no value for gateway/temperature." in report
+        assert "Skipped 2 legacy rows with no value for gateway/temperature." in report
         assert "Skipped 1 legacy rows with no value for gateway/unused." in report
         assert report[-2:] == [
             "Verified 5 readings in 3 destination streams.",
-            "Skipped 2 legacy rows with no value in total.",
+            "Skipped 3 legacy rows with no value in total.",
         ]
         assert str(wave) == uri
         assert wave.dataframe().rows() == sorted(numeric + live_numeric)
@@ -224,11 +224,11 @@ def test_migration_merges_with_live_readings_and_refuses_conflicts(tmp_path, mon
         assert client.engine_status()["accepted"] == applied
 
         # An unexplained count difference remains a failure.
-        legacy.timeseries_info_batch.return_value[uri] = TimeseriesInfo(row_count=6)
+        legacy.timeseries_info_batch.return_value[uri] = TimeseriesInfo(row_count=7)
         with pytest.raises(RuntimeError, match="Legacy counts disagree"):
             migrate_readings(legacy, client.client, dry_run=False, report=report.append)
         assert client.engine_status()["applied"] == applied
-        legacy.timeseries_info_batch.return_value[uri] = TimeseriesInfo(row_count=5)
+        legacy.timeseries_info_batch.return_value[uri] = TimeseriesInfo(row_count=6)
 
         # A legacy text reading conflicts with a numeric reading of the same digits.
         first = numeric.pop(0)
@@ -260,7 +260,9 @@ def test_migration_retries_transient_failures_and_rechecks_partial_copies(tmp_pa
     }
     legacy.timeseries_info_batch.return_value = {uri: TimeseriesInfo(row_count=3)}
     at = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    rows = [(at + timedelta(seconds=index), float(index)) for index in range(3)]
+    # The last value is one pandas' default CSV parser reads 1 ULP low; the copy keeps its bits.
+    rows = [(at + timedelta(seconds=index), value)
+            for index, value in enumerate([0.0, 1.0, float.fromhex("0x1.2ced31fffffffp+127")])]
 
     def legacy_batches(stream_uri, *, value_mode, view, start=None, end=None, timeout=None):
         frame = pl.DataFrame(rows if value_mode == "numeric" else [], schema=["ts", "value"], orient="row")
@@ -275,12 +277,12 @@ def test_migration_retries_transient_failures_and_rechecks_partial_copies(tmp_pa
         insert = client.client.insert_timeseries_arrow
         calls = []
 
-        def dropped_once(source_id, table, *, stored):
+        def dropped_once(source_id, table):
             """Publish the first reading, then lose the connection once."""
             calls.append(table["ts"].to_pylist())
             if len(calls) == 2:
                 raise ConnectionError("connection reset")
-            return insert(source_id, table, stored=stored)
+            return insert(source_id, table)
 
         monkeypatch.setattr(client.client, "insert_timeseries_arrow", dropped_once)
         report, progress = [], []
