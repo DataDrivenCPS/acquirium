@@ -15,11 +15,11 @@ title: Acquirium at a glance
                                         │                                              │
                                         │         ▲ write          read │ ▲ write      │
                                         │         │                     ▼ │            │
-                                        │   ┌─────┴─────┐            ┌───────┐         │
-                                        │   │  drivers  │            │ apps  │         │
-                                        │   └─────▲─────┘            └───────┘         │
+                                        │   ┌─────┴─────┐            ┌────────────┐    │
+                                        │   │  drivers  │            │ transforms │    │
+                                        │   └─────▲─────┘            └────────────┘    │
                                         └─────────┼────────────────────────────────────┘
-                                                  │ 
+                                                  │
                      ┌────────────────────────────┴────────────────────────────┐
                      │ SCADA · historians · CSV · MQTT · lab sheets · WaterTAP │
                      └─────────────────────────────────────────────────────────┘
@@ -31,5 +31,5 @@ title: Acquirium at a glance
 - **Timeseries store:** holds the readings (i.e. timeseries) of the streams.
 - **Text matcher:** turns words like `pump` or `pressure` into terms of the ontology, so you can query without knowing the model's internals.
 - **Drivers:** A driver reads a source such as SCADA, a historian, a CSV file or a WaterTAP simulation on a schedule and writes the readings to the server.
-- **Apps:** calculate new values from the stored readings, such as a soft sensor or an average, and keep them up to date as data arrives.
+- **Transforms:** calculate new values from the stored readings, such as a soft sensor or an average, and keep them up to date as data arrives.
 - **Experiments:** define and record the inputs and results of experiments.

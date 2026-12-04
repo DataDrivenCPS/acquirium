@@ -7,13 +7,13 @@ With uv, run it as `uv run acquirium ...`.
 
 | command | what it does |
 |---|---|
-| [`acquirium server`](#acquirium-server) | start the server, with the drivers and apps of the config file |
+| [`acquirium server`](#acquirium-server) | start the server, with the drivers and transforms of the config file |
 | [`acquirium driver start`](#acquirium-driver-start) | start the drivers of a config file on a running server |
 | [`acquirium driver list`](#acquirium-driver-list) | list the drivers running on a server |
 | [`acquirium driver stop`](#acquirium-driver-stop) | stop one driver |
-| [`acquirium app list`](#acquirium-app-list) | list the deployed apps |
-| [`acquirium app inspect`](#acquirium-app-inspect) | show the details of one deployed app |
-| [`acquirium app check`](#acquirium-app-check) | run an app on stored data without saving anything |
+| [`acquirium transform list`](#acquirium-transform-list) | list the installed transforms |
+| [`acquirium transform inspect`](#acquirium-transform-inspect) | show the details of one installed transform |
+| [`acquirium reload`](#acquirium-reload) | install the configured transforms, or preview the change |
 | [`acquirium config init`](#acquirium-config-init) | write a starter `acquirium.toml` |
 | [`acquirium example init`](#acquirium-example-init) | create the files of the example plant |
 | [`acquirium clear`](#acquirium-clear) | erase the stored data of a data folder |
@@ -22,7 +22,7 @@ Every command accepts `--help`.
 
 ## Choosing the server
 
-The `driver` and `app` commands talk to a server that is already running.
+The `driver` and `transform` commands talk to a server that is already running.
 They take the same three options to find it:
 
 | option | meaning |
@@ -37,7 +37,7 @@ They take the same three options to find it:
 acquirium server [--config PATH] [--host HOST] [--port PORT] [--reload] [--workers N] [--verbose]
 ```
 
-Starts the server, then the drivers and the apps listed in the config file.
+Starts the server, then the drivers and the transforms listed in the config file.
 The command keeps running until it is stopped with Ctrl+C.
 
 | option | meaning |
@@ -95,57 +95,46 @@ Stops one driver.
 |---|---|
 | `--name` `<str>` | the driver name, as shown by `acquirium driver list`. Required |
 
-## `acquirium app list`
+## `acquirium transform list`
 
 ```bash
-acquirium app list [--json] [--config PATH] [--server-url HOST] [--server-port PORT]
+acquirium transform list [--json] [--config PATH] [--server-url HOST] [--server-port PORT]
 ```
 
-Lists the deployed apps with their status, grouping and number of bindings.
-Apps that matched nothing or failed to plan are listed too, with their error.
+Lists the installed transforms with their status and how many instances are in each
+status. Transforms whose instances are waiting or ambiguous, or that failed, are
+listed too, with their error and warnings.
 
 | option | meaning |
 |---|---|
 | `--json` | print the raw result instead of the summary |
 
-## `acquirium app inspect`
+## `acquirium transform inspect`
 
 ```bash
-acquirium app inspect NAME [--json] [--config PATH] [--server-url HOST] [--server-port PORT]
+acquirium transform inspect NAME [--json] [--config PATH] [--server-url HOST] [--server-port PORT]
 ```
 
-Shows one deployed app: its entrypoint, settings, declared outputs, and for each binding the input and output streams and its progress.
+Shows the transform's declaration and each instance's scope, bindings, the stage
+each input reads, output streams, and any warnings or failures.
 
 | argument or option | meaning |
 |---|---|
-| `NAME` | the app name, as shown by `acquirium app list`. Required |
+| `NAME` | the transform name, as shown by `acquirium transform list`. Required |
 | `--json` | print the raw result instead of the summary |
 
-## `acquirium app check`
+## `acquirium reload`
 
 ```bash
-acquirium app check SPEC [--params JSON] [--limit N] [--local] [--json]
-                         [--config PATH] [--server-url HOST] [--server-port PORT]
+acquirium reload [--dry-run] [--config PATH] [--server-url HOST] [--server-port PORT]
 ```
 
-Runs an app on the stored data and prints what it computed.
-Nothing is saved: the app is not deployed, its streams are not created, and no progress is recorded.
-
-| argument or option | meaning |
-|---|---|
-| `SPEC` | the app class, as `module:ClassName` or `./file.py:ClassName`. Required |
-| `--params` `<str>` | constructor parameters as JSON, for example `'{"threshold": 3}'` |
-| `--limit`, `-n` `<int>` | number of rows printed per output. Default `5`; `0` prints every row |
-| `--local` | run the app in this terminal instead of on the server |
-| `--json` | print the raw result instead of the summary |
-
-Without `--local` the server runs the app, so the server must be able to import the class.
-With `--local` the app runs in your terminal and reads its inputs from the server.
-This is useful for debugging: `breakpoint()` opens in your terminal, and an error shows its traceback.
-
-```bash
-acquirium app check plant_apps:Celsius --local
-```
+Asks the server to read its configuration file again and install exactly the
+`[[transforms]]` it lists. Entries no longer listed are removed.
+Nothing changes if any entry fails, and the command exits with the error.
+With `--dry-run` the server reports the transforms added and removed and
+each instance's change, without installing anything. See
+[Installing transforms](../transforms/deploying.md).
 
 ## `acquirium config init`
 
@@ -219,5 +208,4 @@ Erase the stored data in /home/you/my-plant/.acquirium? [y/N]: y
 Cleared /home/you/my-plant/.acquirium
 ```
 
-Note that with the `timescale` backend the readings are stored in Postgres, and this command keeps them.
-To erase them, start the server once with `recreate = true` (see [server configuration](configuration.md)).
+The command leaves PostgreSQL databases and files outside the selected folder available. It reports when the configuration points to one of those locations.
