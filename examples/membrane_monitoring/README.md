@@ -7,7 +7,7 @@ uv run --locked python -m examples.membrane_monitoring.run
 ```
 
 It starts a local Acquirium server, registers flux, transmembrane pressure and
-permeate conductivity for two membrane skids, and installs three apps whose
+permeate conductivity for two membrane skids, and installs three transforms whose
 results build on the results before them, and a fourth that applies the
 hourly fit to every reading:
 
@@ -19,7 +19,7 @@ flux, TMP ─────> flux residual             flux − permeability × TM
   + permeability, the latest in two hours
 ```
 
-Each of the first three apps' `calculate` takes a fourth parameter,
+Each of the first three transforms' `calculate` takes a fourth parameter,
 `previous`. Escapement evaluates its windows in event-time order and passes
 each call the latest earlier window that wrote outputs. Those outputs are the
 calculation's state, so each one returns what it carries forward: the smoothed value,
@@ -30,7 +30,7 @@ readings arrive, and they survive restarts like any derived stream.
 Read these files in order:
 
 - [metadata.ttl](metadata.ttl): the skids and the class of each point.
-- [declarations.py](declarations.py): the three sequential app classes and
+- [declarations.py](declarations.py): the three sequential transform classes and
   the residual, registration, and the instances: one query per measurement
   class, one instance per skid, and the parameters: the smoothing time
   constant, each skid's drift target, allowance and limit, and the fit's
@@ -45,7 +45,7 @@ The simulated skid 1 fouls: its permeability falls from 3.0 by
 forgetting factor of 0.8 per hourly window implies. The drift alarm raises
 about half an hour after the rise. Skid 2 holds steady.
 
-The residual app reads the permeability instance of the same skid
+The residual transform reads the permeability instance of the same skid
 (`permeability.output("permeability")`) through a rolling window that looks back two hours and steps every
 five minutes. Each five-minute reading takes the latest estimate at or before
 it, and none once the estimate is more than two hours old, so a stalled fit
@@ -68,11 +68,11 @@ changing:
   until the next estimate, so every residual from 05:00 changes. The late
   reading has no TMP at its time, so it has no residual of its own.
 
-Escapement sends a sequential app's windows to the worker in runs, so a
+Escapement sends a sequential transform's windows to the worker in runs, so a
 repair costs little more than the calculation's own work per window it reaches,
 a fraction of a millisecond here. A filter that forgets
 slowly repairs to the end of its history: give it a coarser window, as the
 permeability fit's hourly buckets do, or restart it each period by comparing
 `previous.output_time` with the output time. See
-[the apps reference](../../docs/reference/apps/app-class.md) for the
+[the transforms reference](../../docs/reference/apps/app-class.md) for the
 classes, their instances, and the context `calculate` receives.

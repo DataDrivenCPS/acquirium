@@ -38,7 +38,7 @@ class WorkloadDriver(Driver):
 
     def setup(self):
         # Registration is idempotent. On server restart do not reset metadata:
-        # the engine recovers its own state, and the soft-sensor apps come
+        # the engine recovers its own state, and the soft-sensor transforms come
         # from the server configuration's [[transforms]], not from this driver.
         register(self.aq)
 

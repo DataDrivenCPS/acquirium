@@ -24,7 +24,7 @@ def show(client, label):
 
 
 def run(client):
-    # The server installed the three apps from acquirium.toml at startup;
+    # The server installed the three transforms from acquirium.toml at startup;
     # registering the probes and the plant model gives them their instances.
     register(client)
     session = uuid4().hex

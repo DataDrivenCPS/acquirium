@@ -8,9 +8,9 @@
                 -> bulk-turbidity-sustained     alarm on for N minutes straight
                      -> bulk-plant-turbidity-alarms  locations in sustained alarm
 
-The classes are the calculations; each app's identity is this whole file.
-The instances at the end bind them to the plant: the per-location apps have
-one instance per location and read the previous app's instance at the same
+The classes are the calculations; each transform's identity is this whole file.
+The instances at the end bind them to the plant: the per-location transforms have
+one instance per location and read the previous transform's instance at the same
 location. The run script's configuration installs ``soft_sensors``.
 """
 
@@ -23,7 +23,7 @@ import acquirium as aq
 SOURCE = "bulk-ingest"
 
 MINUTE = 60 * 1_000_000_000
-# Gaps shorter than this are filled by linear interpolation; the fill app
+# Gaps shorter than this are filled by linear interpolation; the fill transform
 # reads it back as its window's lookback.
 MAX_GAP = timedelta(hours=2)
 
@@ -38,7 +38,7 @@ THRESHOLDS_NTU = {
     "urn:bulk/loc-3": 0.3,
 }
 # Minutes a location must stay high before its sustained alarm fires. The
-# sustained app's window covers the longest of these.
+# sustained transform's window covers the longest of these.
 SUSTAINED_MINUTES = {
     "urn:bulk/loc-0": 15,
     "urn:bulk/loc-1": 15,
@@ -160,7 +160,7 @@ raw_turbidity = (aq.Query().measurement(alias="turbidity", quantity_kind=TURBIDI
 
 snap = SnapToMinute(name="bulk-turbidity-snap", for_each=raw_turbidity, inputs={"turbidity": raw_turbidity})
 fill = FillGaps(name="bulk-turbidity-fill", for_each=raw_turbidity, inputs={"snapped": snap.output("turbidity")})
-# The plant-wide apps read every location's output.
+# The plant-wide transforms read every location's output.
 plant = PlantTurbidity(
     name="bulk-plant-turbidity",
     inputs={"filled": aq.Query().measurement(alias="filled", transform=fill.name, port="turbidity")},

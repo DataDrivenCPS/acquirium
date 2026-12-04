@@ -1,4 +1,4 @@
-"""Sequential and rolling apps against an independent whole-history recomputation."""
+"""Sequential and rolling transforms against an independent whole-history recomputation."""
 
 import math
 
@@ -18,7 +18,7 @@ from examples.membrane_monitoring.declarations import (
     SMOOTHED,
     SMOOTHING,
     SOURCE,
-    apps,
+    transforms,
     register,
 )
 from examples.membrane_monitoring.run import readings
@@ -78,7 +78,7 @@ def recompute(observations):
             if fitted:
                 expected_flux[time] = permeability[max(fitted)] * tmp[time]
                 residual[time] = flux[time] - expected_flux[time]
-        for app, port, values in (
+        for transform, port, values in (
             (SMOOTHED, "smoothed", smoothed),
             (DRIFT, "cusum", cusum),
             (DRIFT, "alarm", alarm),
@@ -87,7 +87,7 @@ def recompute(observations):
             (RESIDUAL, "expected", expected_flux),
             (RESIDUAL, "residual", residual),
         ):
-            expected[output_reference(app, skid, port)] = values
+            expected[output_reference(transform, skid, port)] = values
     return expected
 
 
@@ -95,7 +95,7 @@ def test_sequential_apps_match_a_full_recomputation_after_late_data(system):
     manager, _, client = system
     engine = manager.core.engine
     register(client)
-    assert all(state["status"] == "active" for state in deploy(manager, *apps))
+    assert all(state["status"] == "active" for state in deploy(manager, *transforms))
     observations = readings(hours=12)
 
     def submit(label, streams):

@@ -1,4 +1,4 @@
-"""Bulk-insert synthetic plant data through a CSV driver into a six-app soft-sensor chain.
+"""Bulk-insert synthetic plant data through a CSV driver into a six-transform soft-sensor chain.
 
 uv run --locked python -m examples.bulk_ingest.run --output /tmp/acquirium-bulk
 
@@ -96,7 +96,7 @@ spec = "{DIRECTORY / 'chain.py'}:soft_sensors"
 
 
 def expected_outputs(raw):
-    """Brute-force results of every app, keyed like the server's output streams."""
+    """Brute-force results of every transform, keyed like the server's output streams."""
 
     def snap(readings):
         buckets = {}
@@ -144,14 +144,14 @@ def expected_outputs(raw):
 
 def verify(client, expected):
     mismatches = {}
-    for (app, scope, port), values in expected.items():
-        frame = client.client.timeseries_df(output_reference(app, scope, port))
+    for (transform, scope, port), values in expected.items():
+        frame = client.client.timeseries_df(output_reference(transform, scope, port))
         actual = dict(zip(frame["ts"].cast(int).to_list(), frame["value"].to_list()))
         wrong = len(values.keys() ^ actual.keys()) + sum(
             abs(values[t] - actual[t]) > 1e-9 for t in values.keys() & actual.keys()
         )
         if wrong:
-            mismatches[f"{app} {scope} {port}"] = wrong
+            mismatches[f"{transform} {scope} {port}"] = wrong
     return mismatches
 
 
@@ -179,14 +179,14 @@ def run(args):
                  60, "driver did not register the turbidity points")
 
         def installed():
-            """Whether every app has its instances, now that the points exist."""
-            apps = client.list_transforms()["transforms"]
-            return len(apps) == 6 and all(
-                app["status"] == "active" and not app["error"] and not app["warnings"] and app["instances"]
-                for app in apps
+            """Whether every transform has its instances, now that the points exist."""
+            transforms = client.list_transforms()["transforms"]
+            return len(transforms) == 6 and all(
+                transform["status"] == "active" and not transform["error"] and not transform["warnings"] and transform["instances"]
+                for transform in transforms
             )
 
-        wait_for(installed, 60, "the configured apps did not start on the registered points")
+        wait_for(installed, 60, "the configured transforms did not start on the registered points")
         install_s = time.monotonic() - started
 
         before = client.engine_status()

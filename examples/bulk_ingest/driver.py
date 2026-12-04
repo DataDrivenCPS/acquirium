@@ -12,7 +12,7 @@ class BulkIngestDriver(CSVIngestDriver):
     def setup(self) -> None:
         super().setup()
         self.insert_graph_file(MODEL)
-        # Declare the modelled streams before any file arrives, so apps can
+        # Declare the modelled streams before any file arrives, so transforms can
         # be deployed against them first.
         for location in range(LOCATIONS):
             self.declare_stream(f"turbidity-{location}")

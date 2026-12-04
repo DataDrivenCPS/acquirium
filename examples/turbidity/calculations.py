@@ -2,7 +2,7 @@
 
 The two classes are the calculations, and the instances below bind them to
 the plant model's turbidity measurements. ``acquirium.toml`` in this folder
-installs ``apps``.
+installs ``transforms``.
 """
 
 from datetime import timedelta
@@ -88,4 +88,4 @@ alarm = TurbidityAlarm(
 )
 # End alarm
 
-apps = [cleaner, alarm]
+transforms = [cleaner, alarm]

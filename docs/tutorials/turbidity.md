@@ -27,7 +27,7 @@ period, a fault code, a missing minute, and a spike. [Plot of the sample reading
 
 `examples/turbidity/calculations.py` holds two classes, which say what to
 calculate, and an instance of each, which binds it to the plant model. The
-folder's `acquirium.toml` lists the file's `apps`, the two instances, so the
+folder's `acquirium.toml` lists the file's `transforms`, the two instances, so the
 server installs both when the script starts it:
 
 ```{literalinclude} ../../examples/turbidity/acquirium.toml
@@ -92,7 +92,7 @@ means the alarm is on and a `0` means it is off.
 
 ## Read the results
 
-Once the plant is registered and both apps have their instances, the script
+Once the plant is registered and both transforms have their instances, the script
 inserts the sample readings.
 Filter 3 stays above the limit from 00:02 through 00:20. The cleaner fills the
 gap at 00:10, so the alarm is on for five minutes, from 00:16 through 00:20.

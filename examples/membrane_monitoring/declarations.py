@@ -1,9 +1,9 @@
-"""Membrane-skid apps whose results build on the results before them.
+"""Membrane-skid transforms whose results build on the results before them.
 
 The first three take ``previous``, so their windows run in event-time order
 and each call sees the latest earlier window's results. Those results are
 the calculation's state: whatever it carries forward, it returns.
-``acquirium.toml`` installs the four instances in ``apps``.
+``acquirium.toml`` installs the four instances in ``transforms``.
 """
 
 import math
@@ -148,7 +148,7 @@ class Residual(aq.Transform):
         return {"expected": expected, "residual": flux.mean() - expected}
 
 
-# One instance of each app per membrane skid, reading the skid's points by class.
+# One instance of each transform per membrane skid, reading the skid's points by class.
 skids = aq.Query().entity("urn:membrane:MembraneSkid", alias="skid")
 conductivity = skids.measurement(alias="conductivity", type="urn:membrane:PermeateConductivity")
 flux = skids.measurement(alias="flux", type="urn:membrane:PermeateFlux")
@@ -163,4 +163,4 @@ residual = Residual(
     inputs={"flux": flux, "tmp": tmp, "permeability": permeability.output("permeability")},
 )
 
-apps = [smoothed, drift, permeability, residual]
+transforms = [smoothed, drift, permeability, residual]

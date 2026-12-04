@@ -2,9 +2,9 @@
 
 The classes define the calculations, and the instances at the end bind them
 to the plant model. Each tank mean collects that tank's probes, and its
-output attaches to the tank. The plant's hottest-tank app collects those
+output attaches to the tank. The plant's hottest-tank transform collects those
 means through the tank-to-plant relationship, and the alarm reads the
-hottest value of the same plant. ``acquirium.toml`` installs ``apps``.
+hottest value of the same plant. ``acquirium.toml`` installs ``transforms``.
 """
 
 from pathlib import Path
@@ -99,4 +99,4 @@ alarm = HighTemperature(
     parameters={"threshold": THRESHOLD},
 )
 
-apps = [mean, hottest, alarm]
+transforms = [mean, hottest, alarm]

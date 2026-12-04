@@ -18,7 +18,7 @@ The run:
    3 hours, which it leaves empty.
 2. Starts a local server whose `BulkIngestDriver` watches an empty directory and
    declares the four turbidity streams up front. The server's `[[transforms]]` entry
-   installs the six apps in `chain.py`, and the script waits until each has
+   installs the six transforms in `chain.py`, and the script waits until each has
    its instances:
 
    ```
@@ -31,23 +31,21 @@ The run:
 5. Checks every output against an independent recomputation from the generated
    values.
 
-It prints insert time, throughput, epochs, requests per epoch, and per-app work
-from `client.engine_status()["apps"]`: windows evaluated, input rows handed to
-the calculations, changed output rows, and compute seconds (summed over operators that
-may run in parallel). `summary.json` in the output directory holds the same
-numbers.
+It prints insert time, throughput, epochs, requests per epoch, install time,
+and whether every output matched the recomputation. `summary.json` in the
+output directory holds the same numbers.
 
 `--days`, `--interval`, and `--filler-columns` scale the workload. The filler
 columns stand in for the many unmodelled SCADA tags in a real export: they cost
 ingest but no soft-sensor work.
 
 Baseline (2026-10-19, defaults: 2 days, 60 filler columns): 1,006,848 readings in
-45.6 s, 102 epochs at 1.00 requests per epoch. The fill app read 2.8M input rows
+45.6 s, 102 epochs at 1.00 requests per epoch. The fill transform read 2.8M input rows
 to change 10,808 output rows.
 
 After drivers stopped waiting on each request (same machine, same day): 4 epochs
 at 25.5 requests per epoch, 38.3–43.5 s across two runs, 57,024 groups evaluated
-against 64,426. Engine compute is about 95% of the insert time. The fill app's
+against 64,426. Engine compute is about 95% of the insert time. The fill transform's
 input rows barely change (2.7M), because each rolling window rereads its own
 4-hour span whatever the epoch count; the CSV driver's column-major reshape already
 kept each turbidity column's file in roughly one request.

@@ -3,4 +3,4 @@ data_dir = ".acquirium"
 exact_only = true
 
 [[transforms]]
-spec = "declarations.py:apps"
+spec = "declarations.py:transforms"

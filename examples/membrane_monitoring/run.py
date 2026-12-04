@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import acquirium as aq
+from acquirium.transforms import output_reference
 
 from .declarations import (
     DIRECTORY,
@@ -50,22 +51,22 @@ def readings(*, hours=12):
 def show(client, label):
     epoch = client.engine_snapshot()["epoch"]
     print(f"\n{label} (published epoch {epoch})")
-    for app, port in (
+    for transform, port in (
         (SMOOTHED, "smoothed"),
         (DRIFT, "alarm"),
         (PERMEABILITY, "permeability"),
         (RESIDUAL, "residual"),
     ):
         for skid in SKIDS:
-            reference = aq.apps.output_reference(app, skid, port)
+            reference = output_reference(transform, skid, port)
             data = client.client.timeseries_df(reference, epoch=epoch)
             hourly = [round(v, 2) for t, v in zip(data["ts"], data["value"]) if t.minute == 0]
             short = skid.rsplit(":", 1)[1]
-            print(f"  {app}/{port} {short}: {len(data)} rows; on the hour {hourly}")
+            print(f"  {transform}/{port} {short}: {len(data)} rows; on the hour {hourly}")
 
 
 def run(client):
-    # The server installed the configured apps at startup; they wait for
+    # The server installed the configured transforms at startup; they wait for
     # these measurements and start as soon as the skids are registered.
     register(client)
     session = uuid4().hex
