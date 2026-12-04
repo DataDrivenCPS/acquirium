@@ -218,19 +218,6 @@ For pointwise and rolling canonical transforms, return the cleaned series
 as a Polars frame with `time` and `value` or `text`. The row at
 `output_time` supplies the canonical reading for that window.
 
-To run one canonical instance per physical stream, construct the instance
-with `scope_by_stream=True`. Streams that share a measurement point then
-get separate calculations.
-
-For high-volume non-sequential fixed-bucket transforms, a class may also
-define `calculate_batch(self, readings, context)` (on `CanonicalTransform`)
-or `calculate_batch(self, inputs, context)` (on `Transform`). The worker
-passes every window's rows in one Polars DataFrame with a `window` column so
-expressions such as `.over("window")` can compute many buckets in a single
-call; return frames with `window`, `time`, `value`, and optional `text`.
-Any exception, validation error, unit conversion, or collection alias falls
-back automatically to per-window `calculate()`.
-
 Calculations use only their inputs and context. Do not query the live graph,
 fetch other history, or depend on wall-clock time. Results must not depend on
 process lifetime or call order; mutable globals are not calculation state.
