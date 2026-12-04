@@ -12,10 +12,31 @@ import logging
 import re
 from datetime import datetime
 from typing import overload
+from zoneinfo import ZoneInfo
 
 import polars as pl
 
 logger = logging.getLogger("acquirium.tabular")
+
+# The zone the Polars path stamps on its results, so both paths return the same tzinfo.
+_UTC = ZoneInfo("UTC")
+
+
+def _utc_datetime(value: datetime, timezone: str) -> datetime | None:
+    """``value`` in UTC without Polars, or None when the Polars path must decide.
+
+    An aware datetime converts directly, and a naive one is stamped UTC when
+    ``timezone`` is UTC. A naive value in any other zone goes through Polars,
+    which decides ambiguous and nonexistent local times. Subclasses such as
+    ``pandas.Timestamp`` do too, so the result is always a plain datetime.
+    """
+    if type(value) is not datetime:
+        return None
+    if value.utcoffset() is not None:
+        return value.astimezone(_UTC)
+    if value.tzinfo is None and timezone == "UTC":
+        return value.replace(tzinfo=_UTC)
+    return None
 
 
 @overload
@@ -96,6 +117,10 @@ def to_timestamp(
                 value = isoparse(text)
             except ValueError:
                 value = text
+        # A one-element Series costs tens of microseconds, which adds up for
+        # callers converting row by row, such as experiment listings.
+        if isinstance(value, datetime) and (fast := _utc_datetime(value, timezone)) is not None:
+            return fast
         col = pl.Series("timestamp", [value])
     elif isinstance(date_or_timestamp, pl.Series):
         col = date_or_timestamp

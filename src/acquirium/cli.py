@@ -520,7 +520,7 @@ def server_cmd(
         # aq.init() is always loopback-only and defaults to an ephemeral port.
         effective_host = str(DEFAULT_LOCAL_CONFIG["server"]["host"])
         effective_port = port if port is not None else server_cfg["port"]
-    # Driver actors connect back to this server over HTTP; the lifespan reads
+    # Driver processes connect back to this server over HTTP; the lifespan reads
     # this to know its own port when [driver] server_port is not set.
     os.environ["ACQUIRIUM_SELF_PORT"] = str(effective_port)
     effective_workers = (

@@ -46,7 +46,7 @@ _logger = logging.getLogger("acquirium.config")
 def load_target(spec: str, *, base_dir: Path | None = None, reload_modules: bool = True) -> object:
     """Load a configured target from a ``module_or_file:target`` spec.
 
-    Transforms, actors, drivers and WaterTAP model functions are all loaded here.
+    Transforms, drivers and WaterTAP model functions are all loaded here.
     A relative file resolves against ``base_dir``, or the working directory.
 
     A file spec imports by its stem, without shadowing an installed module

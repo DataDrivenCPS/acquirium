@@ -113,7 +113,8 @@ change in any release.
   URI's local name (`Pump`), with or without a client. In `aq.Query()`, a
   `where(id=...)` CURIE expands when the server binds the query.
 - Stream registration runs on the server in one request (`POST /streams/register`),
-  validating before writing and recompiling transforms once under one lock.
+  validating before writing and recompiling transforms once under one lock. The
+  request is plain JSON, with JSON-LD value objects for RDF terms and dates.
 - Configuration reloads resolve query text in process via `ManagerReads`
   instead of calling the server over HTTP.
 - Drivers send booleans typed, and the server stores them by each stream's

@@ -219,7 +219,19 @@ The server compares the graph's `owl:imports` and `owl:Ontology` triples before 
 
 ### `POST /streams/register`
 
-Register streams, as the client's `register_streams()` does; it is the only way a stream reference enters the graph. The body is the list of registrations, each encoded so rdflib terms and dates survive JSON: build it with `acquirium.registration.encode_streams`.
+Register streams, as the client's `register_streams()` does; it is the only way a stream reference enters the graph. The body is a JSON list of registrations with the fields `register_streams()` takes. Values are plain JSON. A value that needs an RDF type is a JSON-LD value object: `{"@id": iri}` for a URI, `{"@value": text, "@type": datatype}` for a typed literal or a date, and `{"@value": text}` or `{"@value": text, "@language": tag}` for text that must stay a literal. The keys of `properties` are predicate IRIs.
+
+```json
+[
+  {
+    "source_id": "lab",
+    "stream_name": "t1",
+    "unit": "http://qudt.org/vocab/unit/DEG_C",
+    "properties": {"urn:ex:gain": {"@value": "1.5", "@type": "http://www.w3.org/2001/XMLSchema#decimal"}},
+    "metadata": {"installed": {"@value": "2026-01-02", "@type": "http://www.w3.org/2001/XMLSchema#date"}}
+  }
+]
+```
 
 The server reads the graph and checks the whole call before it writes anything, so a conflict, such as a unit that cannot be converted to the property's, returns 400 and writes nothing. It then writes the stream triples and their metadata, makes the new streams visible to inserts, and recompiles installed transforms once.
 
