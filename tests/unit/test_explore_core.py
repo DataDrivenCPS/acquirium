@@ -12,7 +12,7 @@ import pytest
 from rdflib import URIRef
 from rdflib.plugins.sparql import prepareQuery
 
-from acquirium.Client.explore.core import Query
+from acquirium.Client.explore.core import Query, Unresolved
 from acquirium.Client.streams import Stream
 from acquirium.internals.models import compute_stream_uri
 
@@ -610,6 +610,17 @@ class TestUnresolvedText:
 
     def test_a_class_uri_names_its_node_by_local_name_with_or_without_a_client(self):
         assert list(q().entity("urn:test#Pump").query_graph.aliases) == ["Pump"]
+
+    def test_unresolved_text_is_a_typed_value_until_bound(self):
+        query = q().entity(CLS_B, alias="b").related(CLS_A, alias="a", via=["^part of"])
+        terms = [p for edge in query.query_graph.edges for p in edge.predicates or ()
+                 if isinstance(p, Unresolved)]
+        assert [(term.text, term.inverted) for term in terms] == [("part of", True)]
+        # Equal queries are equal before binding, as they are after.
+        assert query.query_graph == q().entity(CLS_B, alias="b").related(
+            CLS_A, alias="a", via=["^part of"]).query_graph
+        with pytest.raises(ValueError, match="names 'part of', which only a client can resolve"):
+            query.to_sparql()
 
     def test_uris_need_no_binding(self):
         query = q().entity(CLS_A, alias="a").measurement(alias="m")
