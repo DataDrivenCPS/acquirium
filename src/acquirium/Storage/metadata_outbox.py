@@ -22,7 +22,7 @@ def migrate_documents(conn):
     """Move legacy snapshots to resolved, replayable graph writes atomically."""
     from acquirium.ExperimentMetadata import ExperimentMetadataGraph
     from acquirium.ExperimentMetadata import study_record, variable_record, run_record, annotation_record
-    from acquirium.Drivers.tabular import to_timestamp
+    from acquirium.internals.timestamps import to_timestamp
 
     execute(conn, "CREATE TABLE experiment_metadata_state (generation VARCHAR NOT NULL, version BIGINT NOT NULL, published_version BIGINT NOT NULL)")
     execute(conn, "INSERT INTO experiment_metadata_state VALUES (?, 0, 0)", [str(uuid4())])
