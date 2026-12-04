@@ -1,30 +1,41 @@
-"""Plan stream registration against the server's graph before writing.
+"""Stream registration, planned and applied on the server.
 
-The request codec is plain JSON, with JSON-LD value objects for RDF terms
-and dates. GraphReads supplies metadata lookups shared with the HTTP
-client. Registrar reads through the manager and collects writes and
-warnings for it to apply after validation.
+Registering a stream links its ``source_id``/``stream_name`` reference to a
+property in the graph, records its kind, unit and label, and, when a stream
+first registered on its own is later given a plant property, moves what its
+generated property held onto that property. This module owns that logic.
+
+Reads. ``ManagerReads`` supplies ``graph_reads.GraphReads`` in process from a
+``Manager``: the server binds the queries of configured transforms with it,
+so a reload never calls the server's own HTTP API. ``Registrar`` extends it
+with the writes registration plans.
+
+Flow. A client sends its streams with ``encode_streams`` as plain JSON, with
+JSON-LD value objects for rdflib terms and dates, and the server decodes
+them with ``decode_streams``.
+``Manager.register_streams`` builds a ``Registrar``, which reads what the
+graph holds and returns every write the call needs, in order, without
+changing anything; a conflict raises before any write. The manager then
+applies the writes under the transforms lock, resyncs its stream references and
+recompiles transforms once. Registration therefore happens in one place, and the
+reference map only changes through writes that resync it.
 """
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from datetime import date, datetime
-import re
 from typing import Any, Optional
 
 from rdflib import Graph, Literal, URIRef
 from rdflib.namespace import RDFS, XSD
 
-from acquirium.Client.explore.attributes import REGISTRY, RESOLVE_MIN_SCORE, raw_predicate
-from acquirium.Client.metadata import is_uri, plan_write, update_text
-from acquirium.internals.internals_namespaces import DATA_SOURCE, HAS_EXTERNAL_REFERENCE
+from acquirium.Client.metadata import is_uri
+from acquirium.graph_reads import GraphReads, builtin_removal
 from acquirium.internals.models import compute_stream_uri, looks_like_uri
 from acquirium.Storage.graph_registry import METADATA_SOURCE_ID
 from acquirium.StreamMetadata import (
     POINT_FIELD_KINDS, POINT_FIELD_PREDICATES, _build_stream_triples, _coerce_resolved,
 )
-
-_CURIE = re.compile(r"[A-Za-z_][\w.-]*:[^\s:]+")
 
 # Fields a stream registration already takes at top level; a ``metadata``
 # key naming one of them is merged into the stream.
@@ -117,21 +128,6 @@ def _value_object(item: dict):
     raise ValueError(f"unknown value object {item!r}")
 
 
-def _builtin_removal(nodes: Mapping[str, Iterable[str]]) -> str:
-    """A SPARQL update removing built-in keys from nodes, ``{node: [key]}``:
-    every predicate the key is read from, and the text it was resolved from."""
-    ops = []
-    for node, keys in nodes.items():
-        predicates = [
-            pred for key in dict.fromkeys(keys)
-            for pred in (*REGISTRY[key].predicates, raw_predicate(key))
-        ]
-        if predicates:
-            terms = " || ".join(f"?p = <{pred}>" for pred in predicates)
-            ops.append(f"DELETE {{ <{node}> ?p ?o }}\nWHERE {{\n  <{node}> ?p ?o .\n  FILTER({terms})\n}}")
-    return " ;\n".join(ops)
-
-
 def _split_stream_metadata(stream: dict) -> tuple[dict, dict]:
     """Return ``(stream with metadata fields merged in, remaining metadata)``.
 
@@ -155,188 +151,6 @@ def _split_stream_metadata(stream: dict) -> tuple[dict, dict]:
     return merged, rest
 
 
-class GraphReads:
-    """Graph reads shared by stream registration, metadata writes and queries.
-
-    The host supplies the query, resolution, namespace and metadata primitives.
-    """
-
-    def resolve_fields(self, record: Mapping[str, tuple[Any, Optional[str]]], *,
-                       min_score: float = 0.5) -> dict[str, Optional[str]]:
-        """``{label: URI or None}`` for ``{label: (text, kind)}``, resolved jointly.
-
-        ``None`` stays ``None``; URIs and CURIEs with a bound prefix pass
-        through without text matching, so only the rest reach the resolver.
-        """
-        out: dict[str, Optional[str]] = {}
-        texts: dict[str, tuple[str, Optional[str]]] = {}
-        for name, (text, kind) in record.items():
-            if text is None:
-                out[name] = None
-            elif looks_like_uri(text):
-                out[name] = str(text)
-            elif (expanded := self._expand_curie(str(text))) is not None:
-                out[name] = expanded
-            else:
-                texts[name] = (str(text), kind)
-        if texts:
-            out.update(self._resolve_texts(texts, min_score))
-        return out
-
-    def _expand_curie(self, text: str) -> Optional[str]:
-        """Expand ``prefix:local`` when the server binds the prefix, else None."""
-        if not _CURIE.fullmatch(text):
-            return None
-        prefix = text.split(":", 1)[0]
-        nm = self.namespace_manager()
-        if nm.store.namespace(prefix) is None:
-            return None
-        return str(nm.expand_curie(text))
-
-    def _namespace_uris(self) -> tuple[str, ...]:
-        """The namespace URIs the server binds:
-        a URI-looking metadata value under one of them is written as a URI
-        (see :func:`acquirium.Client.metadata.to_term`)."""
-        return tuple(str(ns) for _, ns in self.namespace_manager().namespaces())
-
-    def resolve_property_metadata(
-        self, fields: dict[str, Any], min_score: float = 0.6
-    ) -> dict[str, str | None]:
-        """Resolve the semantic metadata of a single point/property.
-
-        ``fields`` maps known semantic field names to a raw value::
-
-            client.resolve_property_metadata({
-                "unit": "gal/min",
-                "quantity_kind": "flow rate",
-                "medium": "water",
-            })
-            # -> {"unit": "http://qudt.org/vocab/unit/GAL_US-PER-MIN",
-            #     "quantity_kind": ".../quantitykind/VolumeFlowRate",
-            #     "medium": "https://watermetadata.org/ontology/watr#Water"}
-
-        The field name *is* the role — no ``kind`` to supply, no label, no
-        tuple. Recognised fields (``unit``, ``quantity_kind``, ``medium``,
-        ``substance``) resolve against their vocabulary; any other field is
-        resolved across all kinds. Related fields reinforce each other (a
-        quantity kind disambiguates an ambiguous unit and vice versa).
-        Values that already look like URIs / ``URIRef`` / ``None`` pass
-        through. Returns ``{field: uri-or-None}``.
-
-        This is the preferred entry point for drivers and stream
-        registration. For arbitrary labels and explicit kinds use
-        ``AcquiriumClient.resolve`` directly.
-        """
-        record = {
-            name: (value, POINT_FIELD_KINDS.get(name))
-            for name, value in fields.items()
-        }
-        try:
-            return self.resolve_fields(record, min_score=min_score)
-        except Exception:
-            return {name: None for name in record}
-
-    def _resolve_one(self, text: str, kind: str) -> Optional[str]:
-        """Resolve one text value of the given kind to a URI, or None."""
-        return self.resolve_fields({"v": (text, kind)}, min_score=RESOLVE_MIN_SCORE).get("v")
-
-    def _units_compatible(self, from_unit: Any, to_unit: Any) -> bool:
-        """True when the server can convert between the two unit URIs."""
-        try:
-            factors = self.get_conversion_factors(str(from_unit), str(to_unit))
-            return bool(factors.get("compatible"))
-        except Exception:
-            return False
-
-    def _property_metadata(self, property_uri: str) -> dict[str, "str | None"]:
-        """Return the semantic metadata a point already has in the graph.
-
-        Keys match the stream-registration field names (``unit``,
-        ``quantity_kind``, ``medium``, ``substance``, ``data_source``);
-        a field the point lacks maps to ``None``. Returns ``{}`` for a
-        point the graph does not know at all.
-        """
-        fields = {**POINT_FIELD_PREDICATES, "data_source": DATA_SOURCE}
-        select = " ".join(f"?{name}" for name in fields)
-        optionals = "\n".join(
-            f"            OPTIONAL {{ <{property_uri}> <{pred}> ?{name} . }}"
-            for name, pred in fields.items()
-        )
-        sparql = f"SELECT {select} WHERE {{\n{optionals}\n        }}"
-        result = self.sparql_query(sparql)
-        rows = result.get("rows") or []
-        if not rows:
-            return {}
-        return dict(zip(result["columns"], rows[0]))
-
-    def _builtin_values(self, property_uri: str) -> dict[str, set[str]]:
-        """``{key: {value, ...}}`` for the unit, quantity kind, medium and
-        substance of a property, read from every predicate the key has
-        (``insert_metadata`` writes the medium of a property with another
-        predicate than a registration does)."""
-        keys = {
-            pred: key for key in POINT_FIELD_PREDICATES for pred in REGISTRY[key].predicates
-        }
-        terms = " ".join(f"<{pred}>" for pred in keys)
-        result = self.sparql_query(
-            f"SELECT ?p ?o WHERE {{ VALUES ?p {{ {terms} }} <{property_uri}> ?p ?o . }}",
-            include_dependencies=False,
-        )
-        found: dict[str, set[str]] = {}
-        for pred, value in result.get("rows") or []:
-            found.setdefault(keys[str(pred)], set()).add(str(value))
-        return found
-
-    def _stream_properties(self, stream_uris: Iterable[str]) -> dict[str, list[str]]:
-        """``{stream_uri: [property_uri, ...]}`` for the streams the graph
-        links to a property; a stream without one is left out."""
-        uris = list(dict.fromkeys(str(u) for u in stream_uris))
-        found: dict[str, list[str]] = {}
-        for i in range(0, len(uris), 500):
-            chunk = " ".join(f"<{u}>" for u in uris[i:i + 500])
-            result = self.sparql_query(
-                f"SELECT DISTINCT ?s ?p WHERE {{ VALUES ?s {{ {chunk} }} "
-                f"?p <{HAS_EXTERNAL_REFERENCE}> ?s . }}",
-                include_dependencies=False,
-            )
-            for stream_uri, property_uri in result.get("rows") or []:
-                found.setdefault(str(stream_uri), []).append(str(property_uri))
-        return {uri: sorted(properties) for uri, properties in found.items()}
-
-    def _node_labels(self, node_uris: Iterable[str]) -> dict[str, list[str]]:
-        """``{node_uri: [label, ...]}``, sorted; a node without a label is
-        left out."""
-        uris = list(dict.fromkeys(str(u) for u in node_uris))
-        found: dict[str, list[str]] = {}
-        for i in range(0, len(uris), 500):
-            chunk = " ".join(f"<{u}>" for u in uris[i:i + 500])
-            result = self.sparql_query(
-                f"SELECT DISTINCT ?n ?label WHERE {{ VALUES ?n {{ {chunk} }} "
-                f"?n <{RDFS.label}> ?label . }}",
-                include_dependencies=False,
-            )
-            for node, label in result.get("rows") or []:
-                found.setdefault(str(node), []).append(str(label))
-        return {uri: sorted(labels) for uri, labels in found.items()}
-
-    def _plan_metadata(self, records: Mapping[str, Mapping[str, Any]],
-                       roles: Mapping[str, str]) -> list:
-        """One :class:`~acquirium.Client.metadata.Write` per node, planned
-        before anything is written so a bad key or a value that does not
-        resolve fails the whole call."""
-        namespaces = self._namespace_uris() if records else ()
-        return [plan_write(uri, values, role=roles[uri], resolve=self._resolve_one,
-                           namespaces=namespaces)
-                for uri, values in records.items()]
-
-    def _write_metadata(self, writes: list) -> dict[str, Any]:
-        """Apply planned writes as one update to the metadata source graph."""
-        update = update_text(writes)
-        if not update:
-            return {"ok": True}
-        return self.sparql_update(update, source_id=METADATA_SOURCE_ID)
-
-
 class ManagerReads(GraphReads):
     """``GraphReads`` over a ``Manager``, in process: what a query needs to
     resolve its text and run, without the server's HTTP API."""
@@ -344,11 +158,18 @@ class ManagerReads(GraphReads):
     def __init__(self, manager):
         self._manager = manager
 
+    def graph_version(self) -> int:
+        return self._manager.graph_version()
+
+    def _resolve_text(self, text, kind, top_k, min_score, context):
+        return self._manager.resolve_text(text, kind=kind, top_k=top_k, min_score=min_score, context=context)
+
     def sparql_query(self, sparql: str, include_dependencies: bool = True, *, wait_for_fresh: bool = False) -> dict:
-        # Registration plans against the latest graph, including the previous
-        # request's writes even when inference is still pending.
-        return self._manager.sparql_dict(
-            sparql, include_dependencies=include_dependencies, wait_for_fresh=True)
+        from acquirium.Storage.graph_store import sparql_results_to_rows
+
+        serialized = self._manager.sparql_json(
+            sparql, include_dependencies=include_dependencies, wait_for_fresh=wait_for_fresh)
+        return sparql_results_to_rows(serialized)
 
     def _resolve_texts(self, texts, min_score):
         matches = self._manager.resolve_record(texts, top_k=1, min_score=min_score)
@@ -376,6 +197,12 @@ class Registrar(ManagerReads):
         super().__init__(manager)
         self.writes: list[tuple[str, str, str]] = []
         self.warnings: list[str] = []
+
+    def sparql_query(self, sparql: str, include_dependencies: bool = True, *, wait_for_fresh: bool = True) -> dict:
+        # Plan against the last completed registration even if inference is
+        # still catching up with its writes.
+        return super().sparql_query(sparql, include_dependencies=include_dependencies,
+                                    wait_for_fresh=wait_for_fresh)
 
     def sparql_update(self, update: str, *, source_id: str) -> dict:
         self.writes.append(("update", source_id, update))
@@ -526,7 +353,7 @@ class Registrar(ManagerReads):
                     ),
                     source_id=source_id,
                 )
-            removal = _builtin_removal(rewritten.get(source_id, {}))
+            removal = builtin_removal(rewritten.get(source_id, {}))
             if removal:
                 self.sparql_update(removal, source_id=source_id)
         # A value insert_metadata wrote on a generated property is replaced
@@ -539,7 +366,7 @@ class Registrar(ManagerReads):
                 if node.endswith("__point"):
                     own.setdefault(node, [])
                     own[node] = [*own[node], "label"]
-        removal = _builtin_removal(own)
+        removal = builtin_removal(own)
         if removal:
             self.sparql_update(removal, source_id=METADATA_SOURCE_ID)
         for source_id, graph in graphs.items():

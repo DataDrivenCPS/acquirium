@@ -2,12 +2,10 @@
 host = "0.0.0.0"
 port = 8000
 
-# Data directory: Oxigraph graph store, embedding cache, and app storage
+# Data directory: Oxigraph graph store, embedding cache, and Escapement storage
 # all live under this path.
 data_dir = ".acquirium"
 
-timeseries_backend = "timescale"
-pg_dsn = "postgresql://acquirium:acquirium@localhost:5432/acquirium"
 workers = 1
 
 # RDF graph store path (Oxigraph).  Defaults to {data_dir}/.oxigraph.

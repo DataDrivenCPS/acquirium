@@ -1,0 +1,1386 @@
+"""Compile transform declarations into complete Escapement plans and keep them current.
+
+Acquirium owns declarations and RDF discovery. Escapement owns validation,
+execution, history, publication, and recovery of accepted computation.
+
+A declaration names a calculation class, its input selections, and, for a
+transform with ``for_each``, a scope selection. Compilation runs every
+selection against the graph:
+
+1. The scope selection enumerates the transform's instances, one per distinct
+   scope URI, whether or not their inputs match anything yet. A transform
+   without ``for_each`` has one instance, keyed by its name, unless its port
+   replaces its input, as a canonical transform's does: then it has one per
+   measurement that input matches.
+2. Each input row binds a stream to the instance whose scope the row names.
+   A row without a scope (a named stream, or any input of an unscoped
+   transform) binds to every instance.
+3. Canonical chains are resolved, so an input that follows canonical reads
+   the last stage of each logical measurement (``replacements``).
+4. Each instance is checked for readiness: an ordinary input must bind
+   exactly one stream and a collection at least one. A waiting or ambiguous
+   instance is left out of the plan, and so are instances that read its
+   outputs, until the graph resolves the match.
+
+``Transforms`` holds the adopted declarations and plan. ``apply`` installs the
+whole configured set, as ``acquirium reload`` does; ``refresh`` recompiles
+the same set when the graph changes. Both install through one engine
+activation, and the adopted state changes only once that plan publishes.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import asdict, dataclass, field
+import functools
+from graphlib import CycleError, TopologicalSorter
+from hashlib import sha256
+import json
+import logging
+from uuid import uuid4
+from pathlib import Path
+from threading import RLock
+from typing import Any, Mapping
+from typing import Literal as TypeLiteral
+
+from acquirium.transform_spec import (
+    FixedBucket, Pointwise, PythonFunction, Rolling, duration, is_simple_name,
+)
+from escapement import Receipt
+from rdflib import Graph, Literal, RDF, RDFS, URIRef
+
+from acquirium import replacements
+from acquirium.function_runtime import runtime_manifest
+from acquirium.functions import RESERVED_COLUMNS
+from acquirium.internals.atomic_file import canonical_json, is_sha256
+from acquirium.internals.models import compute_stream_uri, looks_like_uri
+from acquirium.Storage.graph_registry import DERIVED_SOURCE_PREFIX
+from acquirium.Storage.values import normalize_value_kind
+from acquirium.internals.internals_namespaces import (
+    ACQUIRIUM_SOURCE_ID,
+    ACQUIRIUM_REF_NAME,
+    ACQUIRIUM_VALUE_KIND,
+    HAS_EXTERNAL_REFERENCE,
+    HAS_UNIT,
+    HAS_QUANTITY_KIND,
+    VIRTUAL_POINT,
+    PRODUCED_BY,
+    OUTPUT_PORT,
+    OUTPUT_SCOPE,
+    S223,
+)
+
+
+
+
+def _digest(value):
+    return sha256(canonical_json(value).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class Selection:
+    """One compiled input or scope query: the SPARQL and the columns that matter.
+
+    ``aq.Transform`` and ``aq.CanonicalTransform`` build these from query-DSL
+    inputs, named streams, and upstream outputs. Each result row binds the
+    stream in ``stream`` to the instance whose scope URI is in ``scope``; with
+    no scope column, the row binds to every instance. ``aliases`` pairs each
+    query alias with the column naming the entity or point it matched, and
+    ``point`` names the measurement point's column.
+    """
+
+    query: str
+    stream: str = "stream"
+    scope: str | None = None
+    unit: str | None = None
+    point_unit: str | None = None
+    point: str | None = None
+    aliases: tuple[tuple[str, str], ...] = ()
+    # A canonical transform's unit: the worker converts each stream's values to it.
+    target_unit: str | None = None
+    # Never bind this transform's own outputs; set to the declaring transform.
+    exclude_transform: str | None = None
+    # A direct output reference reads exactly this transform's port.
+    upstream: str | None = None
+    upstream_port: str | None = None
+    # Which stage each selected measurement binds: "canonical" (the chain's
+    # final stage), "raw" (its original stream) or "exact" (the stage the
+    # query matched). Unset means canonical, except for a direct output
+    # reference, which pins its stage; see replacements.input_view.
+    view: str | None = None
+    # The transforms whose candidate output metadata the query sees beside the
+    # plant graph: those its measurements name with transform=.
+    depends_on: tuple[str, ...] = ()
+
+
+def output_query(transform, port):
+    """The query a direct output reference records: one transform port, by scope."""
+    return f"""
+            SELECT * WHERE {{
+                ?point <{PRODUCED_BY}> {Literal(transform).n3()} ;
+                       <{OUTPUT_PORT}> {Literal(port).n3()} ;
+                       <{OUTPUT_SCOPE}> ?scope ;
+                       <{HAS_EXTERNAL_REFERENCE}> ?stream .
+            }}"""
+
+
+def stream_query(ref):
+    """The query a named stream input records: exactly that stream."""
+    return f"SELECT ?stream WHERE {{ BIND({URIRef(ref).n3()} AS ?stream) }}"
+
+
+def _direct_output(selection):
+    """Whether a selection is a direct output reference rather than a query."""
+    return selection.upstream is not None and selection.query == output_query(
+        selection.upstream, selection.upstream_port,
+    )
+
+
+def _selection_dict(selection):
+    data = asdict(selection)
+    data["aliases"] = [list(pair) for pair in selection.aliases]
+    data["depends_on"] = sorted(set(data["depends_on"]))
+    return data
+
+
+def _selection_from_dict(item):
+    item = dict(item)
+    item["aliases"] = tuple(tuple(pair) for pair in item.get("aliases", ()))
+    item["depends_on"] = tuple(item.get("depends_on", ()))
+    return Selection(**item)
+
+
+@dataclass(frozen=True)
+class Output:
+    """A measurement a transform derives: one value per window and instance.
+
+    The port name is its key in ``outputs`` and in ``calculate``'s result.
+    ``value_kind="text"`` declares a port whose calculation returns strings.
+    """
+
+    unit: str | None = None
+    quantity_kind: str | None = None
+    label: str | None = None
+    value_kind: str = "numeric"
+
+    def __post_init__(self):
+        if self.value_kind != normalize_value_kind(self.value_kind):
+            raise ValueError("output value_kind must be 'numeric' or 'text'")
+
+
+@dataclass(frozen=True)
+class Replacement:
+    """A port that continues the measurement one of its transform's inputs reads,
+    as an ``aq.CanonicalTransform``'s single port does.
+
+    The quantity kind and value kind come from the replaced stream, and so
+    does the unit unless ``unit`` names a compatible one.
+    """
+
+    of: str
+    unit: str | None = None
+    label: str | None = None
+
+
+# The single input and port of every canonical.
+CANONICAL_INPUT = "measurement"
+CANONICAL_PORT = "canonical"
+
+
+def _json_parameters(values, what):
+    if not isinstance(values, Mapping) or any(not isinstance(key, str) or not key for key in values):
+        raise ValueError(f"{what} map names to values")
+    try:
+        canonical_json(dict(values))
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{what} values must be JSON") from error
+    return dict(values)
+
+
+def _check_selection(selection, what):
+    if not isinstance(selection, Selection):
+        raise ValueError(f"{what} must be a Selection")
+    if selection.view is not None and selection.view not in replacements.QUERY_VIEWS:
+        raise ValueError("selection view must be 'canonical', 'raw' or 'exact'")
+    for alias, _ in selection.aliases:
+        if alias in RESERVED_COLUMNS:
+            raise ValueError(f"query alias {alias!r} is a reserved frame column")
+
+
+def _window_from_dict(window):
+    if window["kind"] == "pointwise":
+        return Pointwise()
+    if window["kind"] == "fixed":
+        return FixedBucket(duration(window["width_ns"]), window.get("origin_ns", 0))
+    if window["kind"] == "rolling":
+        return Rolling(
+            duration(window["lookback_ns"]),
+            duration(window["step_ns"]),
+            duration(window.get("lookahead_ns", 0)),
+            window.get("origin_ns", 0),
+        )
+    raise ValueError("only pointwise, fixed-bucket and rolling windows are supported")
+
+
+@dataclass(frozen=True, kw_only=True)
+class Declaration:
+    """A transform as the server compiles, stores and recompiles it.
+
+    This is the only form the compiler works with: ``aq.Transform`` and
+    ``aq.CanonicalTransform`` build one with ``declaration()``, a client sends its
+    ``to_dict`` form, and the plan annotation stores that form, which
+    ``from_dict`` reads back. Building one validates it. A canonical transform
+    is a transform whose one port is a ``Replacement`` of its one input.
+
+    ``inputs`` maps each input label to its selection, and ``collections``
+    lists the labels that accept more than one stream. A transform with ``scope``
+    (its ``for_each``) has one instance per scope URI; ``attach`` hangs its
+    outputs on that scope entity with ``s223:hasProperty``. A scope that is
+    a measurement point is not attached to: every output names its scope
+    with ``acq:outputScope`` either way.
+    """
+
+    name: str
+    inputs: Mapping[str, Selection]
+    outputs: Mapping[str, Output | Replacement]
+    function: PythonFunction
+    window: Pointwise | FixedBucket | Rolling
+    # The for_each query of a scoped transform; None for one instance.
+    scope: Selection | None = None
+    collections: tuple[str, ...] = ()
+    freshness: TypeLiteral["synchronous", "asynchronous"] = "synchronous"
+    # Constants for every instance, and per-scope overrides keyed by scope URI.
+    parameters: Mapping[str, Any] = field(default_factory=dict)
+    scope_parameters: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    attach: bool = False
+
+    def __post_init__(self):
+        if not is_simple_name(self.name) or not self.outputs:
+            raise ValueError(
+                "transforms require a simple name (letters, digits, _, ., -) and declared outputs"
+            )
+        if not isinstance(self.window, (Pointwise, FixedBucket, Rolling)):
+            raise ValueError("window must be aq.Pointwise(), aq.FixedBucket(...) or aq.Rolling(...)")
+        if self.freshness not in ("synchronous", "asynchronous"):
+            raise ValueError("transform freshness must be 'synchronous' or 'asynchronous'")
+        if not isinstance(self.function, PythonFunction):
+            raise ValueError(f"transform {self.name!r} requires a PythonFunction")
+        self.function.to_dict()
+        if not isinstance(self.inputs, Mapping) or not self.inputs:
+            raise ValueError("a transform declares at least one input")
+        for label, selection in self.inputs.items():
+            if not isinstance(label, str) or not label:
+                raise ValueError("input labels must be nonempty strings")
+            _check_selection(selection, f"input {label!r}")
+        if set(self.collections) - set(self.inputs) or len(set(self.collections)) != len(self.collections):
+            raise ValueError("collections must name distinct declared inputs")
+        if any(not isinstance(key, str) or not key for key in self.outputs):
+            raise ValueError("output port names must be nonempty")
+        if any(not isinstance(spec, (Output, Replacement)) for spec in self.outputs.values()):
+            raise ValueError("each transform output is an aq.Output or a Replacement")
+        replaced = [spec.of for spec in self.outputs.values() if isinstance(spec, Replacement)]
+        if replaced:
+            # A replacement continues one stream per instance, in step with it.
+            if (len(self.inputs) != 1 or len(self.outputs) != 1 or replaced != list(self.inputs)
+                    or self.collections):
+                raise ValueError("a replacement port replaces its transform's one input, which is not a collection")
+            if self.function.sequential or self.scope is not None or self.freshness != "synchronous":
+                raise ValueError("a transform with a replacement port is synchronous, not sequential, and has no for_each")
+        if not isinstance(self.attach, bool):
+            raise ValueError("attach is True or False")
+        if self.attach and self.scope is None:
+            raise ValueError("a transform attaches its outputs only to a for_each scope")
+        if self.scope is not None:
+            _check_selection(self.scope, "for_each")
+            if self.scope.scope is None:
+                raise ValueError("a for_each selection names its scope column")
+        _json_parameters(self.parameters, "parameters")
+        if not isinstance(self.scope_parameters, Mapping):
+            raise ValueError("scope_parameters map scope URIs to parameters")
+        for scope, values in self.scope_parameters.items():
+            _json_parameters(values, f"scope_parameters[{scope!r}]")
+        window = self.window.to_dict()
+        if any(value % 1000 for key, value in window.items() if key.endswith("_ns")):
+            raise ValueError("transform windows must have microsecond precision")
+
+    def claimed(self):
+        """Each replacement port, mapped to the input it replaces."""
+        return {port: spec.of for port, spec in self.outputs.items() if isinstance(spec, Replacement)}
+
+    def to_dict(self):
+        """The JSON form a client sends and the plan annotation stores."""
+        return dict(
+            name=self.name,
+            scope=None if self.scope is None else _selection_dict(self.scope),
+            inputs=[{"input": label, "collection": label in self.collections, **_selection_dict(selection)}
+                    for label, selection in self.inputs.items()],
+            outputs={port: {"replaces": spec.of, "unit": spec.unit, "label": spec.label}
+                     if isinstance(spec, Replacement) else asdict(spec)
+                     for port, spec in self.outputs.items()},
+            function=self.function.to_dict(),
+            window=self.window.to_dict(),
+            freshness=self.freshness,
+            parameters=dict(self.parameters),
+            scope_parameters={str(scope): dict(values) for scope, values in self.scope_parameters.items()},
+            attach=self.attach,
+        )
+
+    @classmethod
+    def from_dict(cls, data):
+        """Read the ``to_dict`` form back, validating it."""
+        required = {"name", "scope", "inputs", "outputs", "function", "window", "freshness",
+                    "parameters", "scope_parameters", "attach"}
+        if not isinstance(data, Mapping) or set(data) != required:
+            raise ValueError(f"transform fields must be {sorted(required)}")
+        inputs, collections = {}, []
+        for item in data["inputs"]:
+            item = dict(item)
+            label = item.pop("input")
+            if item.pop("collection"):
+                collections.append(label)
+            if label in inputs:
+                raise ValueError(f"input {label!r} is declared twice")
+            inputs[label] = _selection_from_dict(item)
+        return cls(
+            name=data["name"],
+            inputs=inputs,
+            outputs={key: _output_from_dict(item) for key, item in data["outputs"].items()},
+            function=PythonFunction.from_dict(data["function"]),
+            window=_window_from_dict(data["window"]),
+            scope=None if data["scope"] is None else _selection_from_dict(data["scope"]),
+            collections=tuple(collections),
+            freshness=data["freshness"],
+            parameters=data["parameters"],
+            scope_parameters=data["scope_parameters"],
+            attach=data["attach"],
+        )
+
+
+def _output_from_dict(item):
+    if "replaces" in item:
+        return Replacement(of=item["replaces"], unit=item.get("unit"), label=item.get("label"))
+    return Output(**item)
+
+
+def _scoped(declarations, name):
+    """Whether a transform has one instance per scope URI.
+
+    A transform with ``for_each`` is scoped by it. A transform whose port replaces its
+    input, as a canonical's does, continues each stream it reads, so it
+    takes that input's scopes: one per measurement its query matches, or one
+    per upstream instance. Any other transform has one instance.
+    """
+    declaration = declarations[name]
+    if declaration.scope is not None:
+        return True
+    if not declaration.claimed():
+        return False
+    (selection,) = declaration.inputs.values()
+    return _scoped(declarations, selection.upstream) if selection.upstream else True
+
+
+def _roles(declaration):
+    """What the worker needs to build each input frame: collection or not, and its aliases."""
+    return {label: {"collection": label in declaration.collections,
+                    "aliases": [alias for alias, _ in selection.aliases]}
+            for label, selection in declaration.inputs.items()}
+
+
+def _output_records(declaration, instances, resolved):
+    """One record per output stream of a transform's instances, as the plan
+    annotation stores them and ``output_graph`` and the stream catalog read
+    them.
+
+    A record holds the stream, its scope and port, its unit, quantity kind,
+    value kind and label, and whether it attaches to the scope entity. A
+    replacement takes its unit, quantity kind and value kind from
+    ``resolved``, the metadata it inherited, and is not attached to
+    anything: reads and queries of the measurement it replaces reach it.
+    """
+    records = []
+    for instance in instances:
+        scope = instance["key"]
+        for port, spec in sorted(declaration.outputs.items()):
+            stream = instance["outputs"][port]
+            if isinstance(spec, Replacement):
+                inherited = resolved.get(stream) or {}
+                unit, quantity_kind = inherited.get("unit"), inherited.get("quantity_kind")
+                value_kind, attach = inherited.get("value_kind", "numeric"), False
+            else:
+                unit, quantity_kind = spec.unit, spec.quantity_kind
+                value_kind, attach = spec.value_kind, declaration.attach
+            if attach and not looks_like_uri(scope):
+                raise ValueError(
+                    f"transform {declaration.name!r} attaches outputs to its scope, so scope {scope!r} must be a URI"
+                )
+            records.append({
+                "stream": stream, "scope": scope, "port": port,
+                "unit": unit and str(unit), "quantity_kind": quantity_kind and str(quantity_kind),
+                "value_kind": value_kind, "label": spec.label or f"{declaration.name} {port}",
+                "attach": attach,
+            })
+    return records
+
+
+def output_point(stream):
+    """The virtual point of a transform output stream."""
+    return f"{stream}__point"
+
+
+def output_graph(name, records):
+    """The graph metadata of transform ``name``'s output records.
+
+    Each stream names its source and value kind, and its point names the
+    transform, port and scope (``acq:outputScope``), with the unit and quantity
+    kind it has. A record that attaches also hangs the point on its scope
+    entity with ``s223:hasProperty``.
+    """
+    rdf = Graph()
+    for record in records:
+        ref, point = URIRef(record["stream"]), URIRef(output_point(record["stream"]))
+        scope, unit, quantity_kind = record["scope"], record["unit"], record["quantity_kind"]
+        rdf.add((ref, ACQUIRIUM_SOURCE_ID, Literal(_source_id(name))))
+        rdf.add((ref, ACQUIRIUM_REF_NAME, Literal(canonical_json([scope, record["port"]]))))
+        rdf.add((ref, ACQUIRIUM_VALUE_KIND, Literal(record["value_kind"])))
+        rdf.add((point, RDF.type, VIRTUAL_POINT))
+        rdf.add((point, RDF.type, S223.Property))
+        if record["value_kind"] == "numeric" and unit and quantity_kind:
+            rdf.add((point, RDF.type, S223.QuantifiableProperty))
+        rdf.add((point, HAS_EXTERNAL_REFERENCE, ref))
+        rdf.add((point, PRODUCED_BY, Literal(name)))
+        rdf.add((point, OUTPUT_PORT, Literal(record["port"])))
+        rdf.add((point, OUTPUT_SCOPE, URIRef(scope) if looks_like_uri(scope) else Literal(scope)))
+        if record["attach"]:
+            rdf.add((URIRef(scope), S223.hasProperty, point))
+        rdf.add((point, RDFS.label, Literal(record["label"])))
+        if unit:
+            rdf.add((point, HAS_UNIT, URIRef(unit)))
+        if quantity_kind:
+            rdf.add((point, HAS_QUANTITY_KIND, URIRef(quantity_kind)))
+    return rdf
+
+
+def output_reference(transform: str, scope: str, port: str) -> str:
+    """The stream a transform instance publishes ``port`` to."""
+    return str(compute_stream_uri(_source_id(transform), canonical_json([scope, port])))
+
+
+# A transform's operators are "<transform>:<scope digest>", one per installed instance.
+def _operator_id(transform: str, scope: str) -> str:
+    return f"{transform}:{_digest(scope)}"
+
+
+def _definition(transform) -> Declaration:
+    """A transform's declaration, from an ``aq.Transform`` or
+    ``aq.CanonicalTransform``, a ``Declaration``, or the dict form a client sends."""
+    if isinstance(transform, Declaration):
+        return transform
+    if hasattr(transform, "declaration"):
+        return transform.declaration()
+    return Declaration.from_dict(transform)
+
+
+def _window_and_roles(declaration):
+    spec = declaration.window.to_dict()
+    if spec["kind"] == "pointwise":
+        window = {"anchors": {"instant": {}}, "body": "point"}
+    elif spec["kind"] == "fixed":
+        window = {
+            "anchors": {"grid": {"origin": spec.get("origin_ns", 0), "step": spec["width_ns"]}},
+            "body": "bucket",
+        }
+    else:
+        window = {
+            "anchors": {"grid": {"origin": spec.get("origin_ns", 0), "step": spec["step_ns"]}},
+            "body": "point",
+        }
+    reach = {"span": {"before": spec.get("lookback_ns", 0), "after": spec.get("lookahead_ns", 0)}}
+    roles = {label: {"reach": reach, "driving": True, "reads": "bound"} for label in declaration.inputs}
+    return window, roles
+
+
+def _plan_id(plan):
+    return f"acquirium:{_digest(plan)}"
+
+
+def _source_id(name):
+    return f"{DERIVED_SOURCE_PREFIX}{name}"
+
+
+@dataclass(frozen=True)
+class _BindingInfo:
+    """Compiler-side metadata for one bound ``(transform, instance, role, stream)``."""
+
+    unit: str | None
+    conversion: Any
+    matched: dict[str, Any]
+
+
+def _describe(match):
+    """How a change report names one bound match: its point, else its stream."""
+    return match.get("point") or match["selected"]
+
+
+def binding_changes(before, after):
+    """Instance and binding changes between two compile reports of one transform.
+
+    Each change names the instance's scope and, for a binding, the input
+    label, what it matched before and after, and a message. Bindings have
+    unbounded validity, so a changed match applies to all stored readings.
+    A change of stage alone (the same measurement, now read through another
+    canonical stage) is reported too.
+    """
+    old = {item["scope"]: item for item in (before or {}).get("instances", [])}
+    new = {item["scope"]: item for item in (after or {}).get("instances", [])}
+    changes = []
+    for scope in sorted(old.keys() | new.keys()):
+        if scope not in old:
+            changes.append({"scope": scope, "change": "added", "message": f"{scope}: new instance"})
+            continue
+        if scope not in new:
+            changes.append({"scope": scope, "change": "removed", "message": f"{scope}: instance removed"})
+            continue
+        for label in sorted(old[scope]["inputs"].keys() | new[scope]["inputs"].keys()):
+            was = old[scope]["inputs"].get(label, {}).get("matches", [])
+            now = new[scope]["inputs"].get(label, {}).get("matches", [])
+            matched = sorted(map(_describe, was)), sorted(map(_describe, now))
+            if matched[0] != matched[1]:
+                described = [", ".join(items) or "nothing" for items in matched]
+                changes.append({
+                    "scope": scope, "input": label, "change": "binding",
+                    "before": matched[0], "after": matched[1],
+                    "message": f"{scope} / {label}: {described[0]} → {described[1]}. "
+                               "This change applies to all stored readings and may revise past results.",
+                })
+                continue
+            stages = sorted(item["stream"] for item in was), sorted(item["stream"] for item in now)
+            if stages[0] != stages[1]:
+                changes.append({
+                    "scope": scope, "input": label, "change": "stage",
+                    "before": stages[0], "after": stages[1],
+                    "message": f"{scope} / {label}: now reads {', '.join(stages[1]) or 'nothing'} "
+                               f"instead of {', '.join(stages[0]) or 'nothing'}.",
+                })
+    return changes
+
+
+def _warnings(report):
+    """One line per instance that is not running, naming the inputs that hold it back."""
+    lines = []
+    for item in report.get("instances", []):
+        if item["status"] == "ready":
+            continue
+        for label, entry in sorted(item["inputs"].items()):
+            if entry["status"] == "waiting":
+                lines.append(f"{item['scope']}: input {label!r} matches no streams")
+            elif entry["status"] == "ambiguous":
+                candidates = ", ".join(sorted(map(_describe, entry["matches"])))
+                lines.append(f"{item['scope']}: input {label!r} matches several measurements: {candidates}")
+    return lines
+
+
+class AmbiguousInputs(ValueError):
+    """Installing would leave instances whose ordinary inputs match several streams."""
+
+
+class Transforms:
+    """The installed transform declarations, their compiled plan, and its reports.
+
+    ``state`` holds the adopted declarations and plan; ``report`` holds the
+    compiler's per-instance readiness for each transform. Every change goes
+    through ``_install`` under ``lock``, and is adopted only once the engine
+    publishes the plan, so readers never see declarations the engine has not
+    accepted.
+
+    ``catalog(plan)`` builds ``(revision, payload_bytes)`` for a candidate
+    plan; every install publishes the plan and catalog payload together in
+    Escapement, so readers resolve streams and the plan at the same cut.
+    """
+
+    def __init__(self, core, graph, catalog, *, converter=None, lock=None):
+        self.core, self.graph, self.converter = core, graph, converter
+        self.lock = lock if lock is not None else RLock()
+        self.catalog = catalog
+        self._catalog_revision = None
+        self._revision = -1
+        self.error = None
+        # The installed compilation's instances and bindings, per transform.
+        self.report = {}
+        self.state = {"transforms": {}, "plan": None}
+        self._pending = None
+
+    @staticmethod
+    def _source(function):
+        """Read the declared source file and verify its recorded SHA-256 digest."""
+        digest = function["sha256"]
+        if not is_sha256(digest):
+            raise ValueError("Python calculations require a SHA-256 content hash")
+        try:
+            code = Path(function["path"]).read_bytes()
+        except OSError as error:
+            raise ValueError(f"cannot read Python calculation {function['path']!r}: {error}") from error
+        if sha256(code).hexdigest() != digest:
+            raise ValueError(
+                f"{function['path']} changed since its transform was declared; "
+                "build the transform again before installing it"
+            )
+        return code
+
+    def _rows(self, name, role, selection, declarations, outputs, bindings, binding_info, candidate_sources, graph):
+        """The ``(scope, stream, aliases, unit, point)`` rows one selection matches.
+
+        A scope of None binds the row to every instance of the transform.
+        """
+        if _direct_output(selection):
+            upstream, port = selection.upstream, selection.upstream_port
+            scoped = _scoped(declarations, upstream)
+            if scoped and not _scoped(declarations, name):
+                raise ValueError(
+                    f"transform {name!r} input {role!r} reads {upstream!r}.output({port!r}), which has one "
+                    "instance per scope, but this transform has no for_each; select those outputs with a "
+                    "query and bind it to a collection input"
+                )
+            declared = declarations[upstream].outputs[port]
+            rows = []
+            for scope, ports in outputs[upstream].items():
+                stream = ports[port]
+                # A canonical stage has one binding per instance; it passes
+                # on that binding's aliases and unit.
+                upstream_rows = bindings.get((upstream, scope), [])
+                aliases, unit = {}, declared.unit
+                if len(upstream_rows) == 1:
+                    first = upstream_rows[0]
+                    aliases = json.loads(first["context"])["aliases"]
+                    info = binding_info.get((upstream, scope, first["role"], first["stream"]))
+                    unit = unit or (info.unit if info is not None else None)
+                rows.append((scope if scoped else None, stream, aliases, unit, output_point(stream)))
+            return rows
+        result = graph.query_with_sources(selection.query, candidate_sources(selection.depends_on))
+        columns = result.get("columns", [])
+        if selection.stream not in columns or (selection.scope and selection.scope not in columns):
+            raise ValueError("selection must return its declared stream and scope columns")
+        excluded = {
+            ref for ports in outputs.get(selection.exclude_transform, {}).values() for ref in ports.values()
+        }
+        rows = []
+        for values in result.get("rows", []):
+            row = dict(zip(columns, values))
+            stream = row[selection.stream]
+            # Rows of another measurement's UNION branch, such as the point
+            # a chained measurement starts from.
+            if stream is None or str(stream) in excluded:
+                continue
+            scope = row.get(selection.scope) if selection.scope else None
+            if selection.scope and scope is None:
+                continue
+            aliases = {alias: str(row[column]) for alias, column in selection.aliases
+                       if row.get(column) is not None}
+            unit = row.get(selection.unit) if selection.unit else None
+            unit = unit or (row.get(selection.point_unit) if selection.point_unit else None)
+            point = row.get(selection.point) if selection.point else None
+            rows.append((None if scope is None else str(scope), str(stream), aliases,
+                         unit and str(unit), point and str(point)))
+        return rows
+
+    def _scopes(self, name, declaration, candidate_sources, graph):
+        """The distinct scope URIs a transform's ``for_each`` selection enumerates."""
+        selection = declaration.scope
+        result = graph.query_with_sources(selection.query, candidate_sources(selection.depends_on))
+        columns = result.get("columns", [])
+        if selection.scope not in columns:
+            raise ValueError(f"transform {name!r} for_each selection must return its scope column")
+        index = columns.index(selection.scope)
+        return sorted({str(row[index]) for row in result.get("rows", []) if row[index] is not None})
+
+    def _compile(self, declarations, graph):
+        """Resolve declared scopes and inputs against the graph into a plan.
+
+        Transforms compile in dependency order, so a query that names another
+        transform with ``transform=`` sees that transform's candidate outputs,
+        and a direct output reference can link to the instances before it.
+        Each binding's context holds the aliases its query row matched, which
+        a collection frame shows as columns, and a canonical transform's unit
+        conversion. Returns the plan of ready instances, each transform's
+        output records (see ``_output_records``), and a report of every
+        instance, ready or not.
+        """
+        dependencies = {name: set() for name in sorted(declarations)}
+        for name, declaration in declarations.items():
+            selections = dict(declaration.inputs)
+            if declaration.scope is not None:
+                selections["for_each"] = declaration.scope
+            for label, selection in selections.items():
+                upstream, port = selection.upstream, selection.upstream_port
+                for dependency in selection.depends_on:
+                    if dependency not in declarations:
+                        raise ValueError(
+                            f"transform {name!r} input {label!r} reads transform {dependency!r}, "
+                            "which is not configured; list both in [[transforms]]"
+                        )
+                    dependencies[name].add(dependency)
+                if upstream is None:
+                    continue
+                if upstream not in declarations or port not in declarations[upstream].outputs:
+                    raise ValueError(
+                        f"transform {name!r} input {label!r} needs output {port!r} "
+                        f"of transform {upstream!r}, which is not configured"
+                    )
+                dependencies[name].add(upstream)
+        try:
+            order = tuple(TopologicalSorter(dependencies).static_order())
+        except CycleError as error:
+            raise ValueError(f"transform dependency cycle: {' -> '.join(error.args[1])}") from error
+
+        plan = {"templates": [], "instances": [], "bindings": []}
+        bindings = {}
+        outputs = {name: {} for name in declarations}
+        metadata = {}
+        instances_by_transform = {name: [] for name in declarations}
+        cached_streams = {}
+
+        def candidate_sources(names):
+            """Build output RDF after the named predecessor instances exist."""
+            missing = set(names) - metadata.keys()
+            if missing:
+                ancestors = set(missing)
+                pending = list(missing)
+                while pending:
+                    earlier = dependencies[pending.pop()] - ancestors
+                    pending.extend(earlier)
+                    ancestors.update(earlier)
+                instances = [row for row in plan["instances"] if row["template"] in ancestors]
+                resolved = {}
+                if any(declarations[name].claimed() for name in missing):
+                    cached_streams.update(
+                        self._replacement_metadata(instances, bindings, declarations, graph, cached_streams)
+                    )
+                    resolved, _ = replacements.resolve_claims(
+                        instances, bindings, declarations, cached_streams, self._compatible_units,
+                    )
+                for name in missing:
+                    metadata[name] = output_graph(
+                        name, _output_records(declarations[name], instances_by_transform[name], resolved))
+            return {_source_id(name): metadata[name] for name in names}
+
+        # Metadata per bound ``(transform, instance, role, stream)`` so rebinding
+        # updates conversion, unit checks, and compile reports together.
+        binding_info: dict[tuple[str, str, str, str], _BindingInfo] = {}
+        for name in order:
+            declaration = declarations[name]
+            scoped_rows, shared_rows = {}, []
+            for role, selection in declaration.inputs.items():
+                conversion = (
+                    self._conversions(selection.target_unit) if selection.target_unit else None
+                )
+                rows = self._rows(name, role, selection, declarations, outputs, bindings, binding_info,
+                                  candidate_sources, graph)
+                for scope, stream, aliases, unit, point in rows:
+                    context = {"aliases": aliases}
+                    if conversion is not None:
+                        if not unit or self.converter is None:
+                            raise ValueError(
+                                f"transform {name!r} converts to {selection.target_unit}, "
+                                f"but stream {stream} has no unit"
+                            )
+                        context["conversion"] = conversion(unit)
+                    row = {"template": name, "role": role, "stream": stream,
+                           "valid_from": None, "valid_to": None, "context": canonical_json(context)}
+                    info = _BindingInfo(unit, conversion, {"selected": stream, "point": point, "aliases": aliases})
+                    (shared_rows if scope is None else scoped_rows.setdefault(scope, [])).append((row, info))
+            if declaration.scope is not None:
+                keys = self._scopes(name, declaration, candidate_sources, graph)
+            elif _scoped(declarations, name):
+                # A replacement: one instance per measurement its input
+                # matches, or per upstream instance.
+                keys = sorted(scoped_rows)
+            else:
+                keys = [name]
+            for key in keys:
+                rows, seen = [], set()
+                for row, info in scoped_rows.get(key, []) + shared_rows:
+                    # A query can return one stream on several rows, such as
+                    # two paths to the same point; it is still one binding.
+                    if (row["role"], row["stream"]) in seen:
+                        continue
+                    seen.add((row["role"], row["stream"]))
+                    rows.append(dict(row, instance=key))
+                    binding_info[(name, key, row["role"], row["stream"])] = info
+                bindings[name, key] = rows
+                parameters = {**declaration.parameters, **declaration.scope_parameters.get(key, {})}
+                ports = {port: output_reference(name, key, port) for port in sorted(declaration.outputs)}
+                outputs[name][key] = ports
+                instance = {
+                    "template": name, "key": key, "outputs": ports,
+                    "parameters": parameters, "annotations": None,
+                }
+                instances_by_transform[name].append(instance)
+                plan["instances"].append(instance)
+
+        plan["instances"].sort(key=lambda row: (row["template"], row["key"]))
+        if any(declaration.claimed() for declaration in declarations.values()):
+            cached_streams.update(
+                self._replacement_metadata(plan["instances"], bindings, declarations, graph, cached_streams)
+            )
+        views = replacements.input_views(declarations)
+
+        def rebind(binding, target, metadata):
+            # The input now reads the stage's unit, and a canonical's
+            # conversion starts from it.
+            name, role, key = binding["template"], binding["role"], binding["instance"]
+            info = binding_info[(name, key, role, binding["stream"])]
+            unit = metadata.get("unit") or info.unit
+            binding_info[(name, key, role, target)] = _BindingInfo(unit, info.conversion, info.matched)
+            if info.conversion is None or not unit:
+                return dict(binding, stream=target)
+            context = json.loads(binding["context"])
+            context["conversion"] = info.conversion(unit)
+            return dict(binding, stream=target, context=canonical_json(context))
+
+        resolved = replacements.compile(
+            plan, bindings, declarations, views, streams=cached_streams, previous_plan=self.state["plan"],
+            compatible=self._compatible_units, rebind=rebind,
+        )
+        statuses = self._readiness(plan, bindings, declarations)
+        plan["instances"] = [row for row in plan["instances"]
+                             if (row["template"], row["key"]) not in statuses]
+        installed = {(row["template"], row["key"]) for row in plan["instances"]}
+        plan["bindings"] = sorted(
+            (row for key, rows in bindings.items() if key in installed for row in rows),
+            key=lambda row: (row["template"], row["instance"], row["role"], row["stream"], row["context"]),
+        )
+        self._check_units(declarations, plan["bindings"], binding_info)
+        for name in instances_by_transform:
+            instances_by_transform[name] = [row for row in instances_by_transform[name]
+                                      if (row["template"], row["key"]) in installed]
+        records = {name: _output_records(declaration, instances_by_transform[name], resolved)
+                   for name, declaration in declarations.items()}
+        report = {}
+        for name in declarations:
+            items = []
+            for key in sorted(outputs[name]):
+                status, problems = statuses.get((name, key), ("ready", {}))
+                inputs = {}
+                for role in declarations[name].inputs:
+                    rows = [row for row in bindings[name, key] if row["role"] == role]
+                    inputs[role] = {
+                        "status": problems.get(role, "bound"),
+                        "matches": [
+                            {"stream": row["stream"], **binding_info[(name, key, role, row["stream"])].matched}
+                            for row in rows
+                        ],
+                    }
+                items.append({"scope": key, "status": status, "inputs": inputs})
+            report[name] = {"instances": items}
+        return plan, records, report
+
+    @staticmethod
+    def _readiness(plan, bindings, declarations):
+        """Find the instances that cannot run, and drop bindings to their outputs.
+
+        An ordinary input needs exactly one stream: none leaves the instance
+        waiting, several make it ambiguous. A collection waits for its first
+        stream. An instance that cannot run publishes nothing, so a binding
+        to its outputs is removed, which can hold back the instances reading
+        them in turn. Returns ``{(transform, scope): (status, {input: problem})}``.
+        """
+        owner = {ref: (row["template"], row["key"]) for row in plan["instances"]
+                 for ref in row["outputs"].values()}
+        statuses, changed = {}, True
+        while changed:
+            changed = False
+            for row in plan["instances"]:
+                key = (row["template"], row["key"])
+                rows = [item for item in bindings[key] if owner.get(item["stream"]) not in statuses]
+                bindings[key] = rows
+                if key in statuses:
+                    continue
+                counts = Counter(item["role"] for item in rows)
+                problems = {}
+                declaration = declarations[row["template"]]
+                for role in declaration.inputs:
+                    if counts[role] == 0:
+                        problems[role] = "waiting"
+                    elif counts[role] > 1 and role not in declaration.collections:
+                        problems[role] = "ambiguous"
+                if problems:
+                    status = "ambiguous" if "ambiguous" in problems.values() else "waiting"
+                    statuses[key] = (status, problems)
+                    changed = True
+        return statuses
+
+    @staticmethod
+    def _check_units(declarations, bindings, binding_info):
+        """Refuse a collection that reads streams in different units.
+
+        A calculation sees bare values, so one input must have one unit. A
+        canonical reads each stream on its own and may convert it, so its
+        input is exempt; a canonical with ``unit=`` is how streams in
+        different units are normalized for a transform.
+        """
+        found = {}
+        for row in bindings:
+            name, role = row["template"], row["role"]
+            if declarations[name].claimed():
+                continue
+            info = binding_info.get((name, row["instance"], role, row["stream"]))
+            unit = info.unit if info is not None else None
+            if unit:
+                found.setdefault((name, row["instance"], role), {}).setdefault(unit, []).append(row["stream"])
+        for (name, scope, role), by_unit in sorted(found.items()):
+            if len(by_unit) > 1:
+                listed = "; ".join(f"{unit}: {', '.join(sorted(set(streams)))}"
+                                   for unit, streams in sorted(by_unit.items()))
+                raise ValueError(
+                    f"transform {name!r} input {role!r} reads streams in different units for {scope} ({listed}); "
+                    "normalize them with an aq.CanonicalTransform that sets unit="
+                )
+
+    def _compatible_units(self, before, after):
+        """Whether a replacement may express its input's values in another unit."""
+        if self.converter is None:
+            raise ValueError("changing a replacement's unit needs unit conversion support")
+        converter = self.converter()
+        return converter.check_compatible(converter.resolve_unit(before), converter.resolve_unit(after))
+
+    def _replacement_metadata(self, instances, bindings, declarations, graph, known=()):
+        # Candidate ordinary outputs need no graph lookup; replacement outputs
+        # inherit theirs in replacements.compile. Read missing source metadata
+        # in one batch, without inspecting unrelated registrations.
+        streams, sources = {}, set()
+        for instance in instances:
+            name, scope = instance["template"], instance["key"]
+            declaration = declarations[name]
+            claimed = declaration.claimed()
+            for port, spec in declaration.outputs.items():
+                if port not in claimed:
+                    streams[instance["outputs"][port]] = {
+                        "unit": spec.unit, "quantity_kind": spec.quantity_kind, "value_kind": spec.value_kind,
+                    }
+            roles = set(claimed.values())
+            sources.update(row["stream"] for row in bindings[name, scope] if row["role"] in roles)
+        missing = sources - streams.keys() - set(known)
+        if not missing:
+            return streams
+        refs = " ".join(URIRef(ref).n3() for ref in sorted(missing))
+        result = graph.sparql_query(f"""
+            SELECT ?stream ?value_kind ?unit ?quantity_kind WHERE {{
+                VALUES ?stream {{ {refs} }}
+                ?stream <{ACQUIRIUM_SOURCE_ID}> ?source .
+                OPTIONAL {{ ?stream <{ACQUIRIUM_VALUE_KIND}> ?value_kind . }}
+                OPTIONAL {{ ?point <{HAS_EXTERNAL_REFERENCE}> ?stream .
+                    OPTIONAL {{ ?point <{HAS_UNIT}> ?point_unit . }}
+                    OPTIONAL {{ ?point <{HAS_QUANTITY_KIND}> ?quantity_kind . }}
+                }}
+                OPTIONAL {{ ?stream <{HAS_UNIT}> ?ref_unit . }}
+                BIND(COALESCE(?ref_unit, ?point_unit) AS ?unit)
+            }}
+        """, wait_for_fresh=True)
+        for row in result.get("rows", []):
+            values = dict(zip(result["columns"], row))
+            ref = str(values.pop("stream"))
+            spec = {key: str(value) if value is not None else None for key, value in values.items()}
+            spec["value_kind"] = normalize_value_kind(spec.get("value_kind"))
+            if ref in streams and streams[ref] != spec:
+                raise ValueError(f"replacement input {ref!r} has conflicting metadata")
+            streams[ref] = spec
+        return streams
+
+    def _conversions(self, target_unit):
+        """The conversion context an input in each unit carries to
+        ``target_unit``. Each unit resolves once, on first use, however many
+        streams a selection matches."""
+
+        @functools.cache
+        def target():
+            return self.converter().resolve_unit(target_unit)
+
+        @functools.cache
+        def context(unit):
+            converter = self.converter()
+            source = converter.resolve_unit(unit)
+            if not converter.check_compatible(source, target()):
+                raise ValueError("incompatible input/output units")
+            return dict(
+                from_multiplier=str(source.multiplier),
+                from_offset=str(source.offset),
+                to_multiplier=str(target().multiplier),
+                to_offset=str(target().offset),
+            )
+
+        return context
+
+    def _function(self, declaration, old_declaration, previous, *, redeploy=False):
+        """Return ``(function, wrappers, runtime)`` for one transform.
+
+        ``wrappers`` are the generated modules to hand Escapement, as
+        ``publish_catalog`` takes them. An unchanged transform keeps its published
+        function and needs none.
+        """
+        function = declaration.function.to_dict()
+        # The worker checks each port's results against its value kind (None
+        # for a replacement, which keeps numbers and text) and builds each
+        # input's frame from its role.
+        ports = {port: None if isinstance(spec, Replacement) else spec.value_kind
+                 for port, spec in sorted(declaration.outputs.items())}
+        roles = _roles(declaration)
+        sequential = declaration.function.sequential
+        window = declaration.window.to_dict()
+        runtime = None
+        if previous is not None and old_declaration is not None:
+            old_runtime = previous["annotations"]["runtime"]
+            if (old_declaration.function.identity() == declaration.function.identity()
+                    and _roles(old_declaration) == roles
+                    and old_declaration.outputs == declaration.outputs
+                    and old_declaration.window.to_dict() == window):
+                if not redeploy:
+                    return previous["definition"]["function"], [], old_runtime
+                runtime = runtime_manifest(function.get("dependencies", ()))
+                if old_runtime == runtime:
+                    return previous["definition"]["function"], [], old_runtime
+
+        runtime = runtime if runtime is not None else runtime_manifest(function.get("dependencies", ()))
+        source = self._source(function)
+        helpers = {helper["name"]: (helper["path"], self._source(helper))
+                   for helper in sorted(function.get("helpers", ()), key=lambda helper: helper["name"])}
+        code = (
+            "from acquirium.function_runtime import load_calculation as __acquirium_load\n"
+            f"__acquirium_calculate = __acquirium_load(globals(), {source!r}, {function['path']!r}, "
+            f"{function['entrypoint']!r}, {window!r}, {ports!r}, {roles!r}, "
+            f"{sequential!r}, {runtime!r}, {helpers!r})\n"
+        ).encode()
+        digest = sha256(code).hexdigest()
+        module = f"aq_transform_{digest}"
+        return {
+            "module": module, "name": "__acquirium_calculate",
+            "digest": digest,
+        }, [(module, digest, f"<acquirium:{declaration.name}>", False, code)], runtime
+
+    def _candidate(self, declarations, *, redeploy=()):
+        """Return ``(plan, wrappers, revision, report)``: a candidate plan,
+        the module bytes it needs (see ``_function``), the graph revision it
+        was compiled at, and its compile report."""
+        if not declarations:
+            empty = {"templates": [], "instances": [], "bindings": []}
+            return empty, [], self.graph.graph_status()["source_version"], {}
+        desired = {_source_id(name) for name in declarations}
+        sources = self.graph.transform_sources() | desired
+        with self.graph.selection_snapshot(sources) as view:
+            view.stage({source: Graph() for source in sources - desired})
+            plan, records, report = self._compile(declarations, view)
+
+        old_templates = {row["id"]: row for row in (self.state["plan"] or {}).get("templates", [])}
+        old_declarations = self.state["transforms"]
+        wrappers = []
+        for name, declaration in sorted(declarations.items()):
+            function, transform_wrappers, runtime = self._function(
+                declaration, old_declarations.get(name), old_templates.get(name), redeploy=name in redeploy,
+            )
+            wrappers += transform_wrappers
+            window, roles = _window_and_roles(declaration)
+            ports = sorted(declaration.outputs)
+            if declaration.function.sequential:
+                previous_role = "__acquirium_previous"
+                while previous_role in roles:
+                    previous_role += "_"
+                roles[previous_role] = {
+                    "reach": {"latest": {"max_age": None}}, "driving": False,
+                    "reads": {"own_ports": ports},
+                }
+            plan["templates"].append({
+                "id": name,
+                "definition": {
+                    "function": function, "window": window, "roles": roles,
+                    "ports": ports, "freshness": declaration.freshness,
+                },
+                "annotations": {
+                    "transform": declaration.to_dict(),
+                    "outputs": records[name],
+                    "report": report[name],
+                    "runtime": runtime,
+                },
+            })
+        return plan, wrappers, view.revision, report
+
+    def _adopt(self, plan, revision=None):
+        """Project a published plan's declarations and output metadata back into Acquirium."""
+        declarations, sources, report = {}, {}, {}
+        for template in plan["templates"]:
+            name, annotation = template["id"], template["annotations"]
+            if not annotation or "transform" not in annotation:
+                raise ValueError(f"template {name!r} has no Acquirium declaration")
+            declarations[name] = Declaration.from_dict(annotation["transform"])
+            sources[_source_id(name)] = output_graph(name, annotation["outputs"])
+            report[name] = annotation["report"]
+        before, after = self.graph.project_transform_sources(sources)
+        self.state = {"transforms": declarations, "plan": plan}
+        self.report = report
+        self._revision = after if revision == before else -1
+        self.error = None
+
+    def _settle(self, *, snapshot=None):
+        """Adopt the pending plan once it publishes. A reader supplies its
+        snapshot so adoption and inspection use the same publication cut."""
+        if self._pending is None:
+            return
+        receipt, revision = self._pending
+        if snapshot is None:
+            snapshot = self.core.wait(receipt)
+        (epoch,) = self.core.engine.epochs_of([receipt])
+        if epoch is None or epoch > snapshot.epoch:
+            return
+        self._catalog_revision = snapshot.catalog_revision
+        self._adopt(snapshot.plan(), revision)
+        self._pending = None
+
+    def recover(self):
+        """Adopt the published plan at startup, without waiting for requests
+        accepted before the restart. While those are pending, the plan they
+        may publish is adopted, and the graph recompiled against it, by the
+        next change or snapshot read, which waits for them.
+        """
+        with self.lock:
+            status = self.core.engine.status()
+            snapshot = self.core.engine.snapshot()
+            self._catalog_revision = snapshot.catalog_revision
+            self._adopt(snapshot.plan())
+            if status["pending"]:
+                self._pending = Receipt(status["accepted"]), None
+            else:
+                self.reconcile()
+
+    def _install(self, declarations, *, redeploy=(), strict=False):
+        """Activate a changed plan and adopt it after the engine publishes it.
+
+        ``strict`` refuses a plan that would leave an instance ambiguous,
+        as installing a configuration does; a graph change only reports it.
+        """
+        plan, wrappers, revision, report = self._candidate(declarations, redeploy=redeploy)
+        if strict:
+            ambiguous = [line for name in sorted(report) for line in _warnings(report[name])
+                         if "several measurements" in line]
+            if ambiguous:
+                raise AmbiguousInputs("ambiguous transform inputs:\n  " + "\n  ".join(ambiguous))
+        changed = plan != self.state["plan"]
+        catalog_revision, catalog_payload = self.catalog(plan)
+        if changed or catalog_revision != self._catalog_revision:
+            receipt = self.core.engine.publish_catalog(
+                uuid4().hex, catalog_payload, plan if changed else None, modules=wrappers,
+            )
+            self._pending = receipt, revision
+            self._settle()
+        else:
+            self._adopt(plan, revision)
+
+    def refresh(self):
+        """Recompile the adopted declarations when the source graph has changed."""
+        with self.lock:
+            try:
+                self._settle()
+                if self._revision == self.graph.graph_status()["source_version"]:
+                    return
+                self._install(dict(self.state["transforms"]))
+            except Exception as error:
+                self.error = f"{type(error).__name__}: {error}"
+                raise
+
+    def reconcile(self) -> dict[str, str]:
+        """Refresh after a committed graph change or startup and report any error.
+
+        The published plan remains the recovery point when compilation fails.
+        """
+        with self.lock:
+            try:
+                self.refresh()
+            except Exception:
+                logging.getLogger(__name__).warning("Transform reconciliation failed: %s", self.error)
+                return {"transform_reconciliation_error": self.error}
+        return {}
+
+    def catch_up(self, timeout: float = 30.0) -> bool:
+        """Wait until the published plan reflects the graph as of this call,
+        and return whether it does.
+
+        A graph write lands before the plan compiled from it publishes, so a
+        reader that resolves streams in the graph and then reads the latest
+        epoch can find outputs the plan does not hold yet. An install under
+        way finishes first; a write that nothing has installed yet is
+        installed here. Gives up after waiting ``timeout`` seconds for an
+        install, or when installing fails, whose error ``inspect`` reports.
+        """
+        revision = self.graph.graph_status()["source_version"]
+        if self._revision >= revision:
+            return True
+        if not self.lock.acquire(timeout=timeout):
+            return False
+        try:
+            if self._revision < revision:
+                self.refresh()
+        except Exception:
+            return False
+        finally:
+            self.lock.release()
+        return self._revision >= revision
+
+    def reflects_revision(self, revision):
+        """Whether the adopted plan was compiled for the requested graph view."""
+        return self._revision == revision
+
+    def _definitions(self, transforms):
+        definitions = [_definition(transform) for transform in transforms]
+        names = [definition.name for definition in definitions]
+        duplicates = sorted(name for name, count in Counter(names).items() if count > 1)
+        if duplicates:
+            raise ValueError(f"two declarations are named {', '.join(map(repr, duplicates))}")
+        return dict(zip(names, definitions))
+
+    def apply(self, transforms, *, dry_run=False):
+        """Install exactly ``transforms``, as the configuration lists them.
+
+        Transforms not listed are removed; listed transforms whose declaration
+        is unchanged keep their outputs, and each is rechecked against its
+        runtime, so a pinned distribution's upgrade takes effect. Nothing
+        changes if any declaration fails to compile or leaves an instance
+        ambiguous. ``dry_run`` reports the differences instead: the transforms
+        added, removed and kept, and each transform's instance and binding
+        changes. If the plan does not publish within the engine wait, the
+        accepted plan remains in the engine and is adopted once it publishes.
+        """
+        with self.lock:
+            self._settle()
+            declarations = self._definitions(transforms)
+            installed = set(self.state["transforms"])
+            summary = {
+                "dry_run": dry_run,
+                "added": sorted(declarations.keys() - installed),
+                "removed": sorted(installed - declarations.keys()),
+                "kept": sorted(declarations.keys() & installed),
+            }
+            if dry_run:
+                plan, *_, report = self._candidate(declarations, redeploy=set(declarations))
+                return summary | {"transforms": self._previews(plan, report, declarations)}
+            self._install(declarations, redeploy=set(declarations), strict=True)
+            # One snapshot for every transform's report.
+            return summary | {"transforms": self._inspect(sorted(declarations))}
+
+    def preview(self, transforms):
+        """Report what installing ``transforms`` beside the installed set would do, changing nothing.
+
+        Each report lists every instance, ready or not, with what each input
+        matched and the stage it reads, the binding changes from the
+        installed version, and the engine's estimate of the work.
+        """
+        with self.lock:
+            self._settle()
+            definitions = self._definitions(transforms)
+            declarations = {**self.state["transforms"], **definitions}
+            plan, *_, report = self._candidate(declarations, redeploy=set(definitions))
+            return self._previews(plan, report, definitions)
+
+    def _previews(self, plan, report, names):
+        preview = self.core.engine.preview(plan)
+        templates = {t["id"]: t for t in plan["templates"]}
+        work = {}
+        for (template_id, key), counts in preview["instances"].items():
+            work.setdefault(template_id, {})[key] = counts
+        result = []
+        for name in sorted(names):
+            template = templates[name]
+            instances = [
+                {**item, **({"work": work[name][item["scope"]]} if item["scope"] in work.get(name, {}) else {})}
+                for item in report[name]["instances"]
+            ]
+            result.append({
+                "name": name, "dry_run": True, "plan": _plan_id(plan),
+                "active_plan": _plan_id(self.state["plan"]), "epoch": preview["base"],
+                "freshness": template["definition"]["freshness"],
+                "warnings": _warnings(report[name]),
+                "changes": binding_changes(self.report.get(name), report[name]),
+                "within_limits": all(counts["within_limits"] for counts in work.get(name, {}).values()),
+                "instances": instances,
+            })
+        return result
+
+    def inspect(self, name):
+        return self._inspect([name])[0]
+
+    def list(self):
+        return self._inspect()
+
+    def _inspect(self, names=None):
+        with self.lock:
+            snapshot = self.core.engine.snapshot()
+            self._settle(snapshot=snapshot)
+            declarations, plan = self.state["transforms"], self.state["plan"]
+            report, pending, error = self.report, self._pending is not None, self.error
+        names = sorted(declarations) if names is None else names
+        if not names:
+            return []
+        for name in names:
+            if name not in declarations:
+                raise KeyError(name)
+
+        selected = set(names)
+        specs = {row["id"]: row["definition"] for row in plan["templates"] if row["id"] in selected}
+        instances = {}
+        streams = []
+        for row in plan["instances"]:
+            if row["template"] in selected:
+                instances[row["template"], row["key"]] = row
+                streams.extend(row["outputs"].values())
+        failures_by_transform = {}
+        failed_streams = self.core.failures(snapshot, streams) if streams else []
+        for stream in failed_streams:
+            name, scope = stream["instance"]
+            failures_by_transform.setdefault(name, {})[scope] = stream["behind"]
+
+        active_plan = _plan_id(plan)
+        result = []
+        for name in names:
+            definition, spec = declarations[name], specs[name]
+            failures = failures_by_transform.get(name, {})
+            items = []
+            for item in report[name]["instances"]:
+                scope = item["scope"]
+                instance = instances.get((name, scope))
+                entry = {"scope": scope, "status": item["status"], "inputs": item["inputs"]}
+                if instance is not None:
+                    failure = failures.get(scope)
+                    entry["status"] = (
+                        "pending" if pending
+                        else "active" if failure is None
+                        else "failed" if "message" in failure
+                        else "backfilling" if failure["reason"] == "backfilling"
+                        else "refreshing" if failure["reason"] == "refreshing"
+                        else "stale"
+                    )
+                    entry.update(
+                        id=_operator_id(name, scope), outputs=instance["outputs"],
+                        parameters=instance["parameters"],
+                        version=_digest([spec, instance["parameters"], instance["outputs"],
+                                         instance["annotations"]]),
+                    )
+                    if failure is not None:
+                        entry["failure"] = failure
+                items.append(entry)
+            errors = [item["message"] for item in failures.values() if "message" in item]
+            if errors:
+                status = "failed"
+            elif pending:
+                status = "pending"
+            elif failures:
+                status = (
+                    "backfilling" if all(item["reason"] == "backfilling" for item in failures.values())
+                    else "refreshing" if all(item["reason"] == "refreshing" for item in failures.values())
+                    else "stale"
+                )
+            else:
+                status = "active"
+            result.append({
+                "name": name, "definition": definition.to_dict(), "status": status,
+                "active_plan": active_plan, "freshness": spec["freshness"],
+                "error": error or "\n".join(dict.fromkeys(errors)) or None,
+                "stale": bool(failures), "failures": failures,
+                "warnings": _warnings(report[name]),
+                "instances": items,
+            })
+        return result

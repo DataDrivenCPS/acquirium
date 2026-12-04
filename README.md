@@ -1,145 +1,56 @@
 # Acquirium
 
-A Data-Metadata Framework for Water Treatment Plants
+Acquirium connects water treatment plant models with sensor data. Use Python
+to find measurements by the equipment they belong to, pull readings into a
+Polars DataFrame, and keep calculated measurements up to date as new data
+arrives.
 
-Acquirium is a framework for storing, managing, querying, and integrating data and metadata for water treatment systems. It combines knowledge graphs and time series data to support analysis, monitoring, and experimentation.
+- **Find the signals you need.** Query a plant model for measurements such as the feed and permeate flows of a reverse-osmosis stage.
+- **Build soft sensors.** Turn those flows into a recovery percentage, or use turbidity readings to detect a sustained alarm.
+- **Record experiments.** Capture the streams and settings for a run so you can compare results later.
 
-## Installation
+## Try it locally
 
-From PyPI:
-
-```bash
-pip install acquirium
-```
-
-Optional extras for specific drivers:
-
-```bash
-pip install "acquirium[mqtt]"       # MQTT ingestion driver
-pip install "acquirium[xlsx]"       # Excel ingestion driver
-pip install "acquirium[watertap]"   # WaterTAP simulation driver
-```
-
-Or with [uv](https://docs.astral.sh/uv/):
-
-```bash
-uv pip install acquirium
-```
-
-For development from a clone:
-
-```bash
-git clone https://github.com/DataDrivenCPS/acquirium.git
-cd acquirium
-uv sync
-```
-
-## Quickstart
-
-**The easiest way to experiment with acquirium is through an example. We strongly recommend following the steps in the [WaterTAP readme](./deployments/WATERTAP/readme.md).** WaterTAP is a simulation tool with an acquirium integration; following the steps there runs acquirium as if it were connected to a live plant, generating physically realistic data you can query and build applications on.
-
-The server and its configured drivers start from one command:
-
-```bash
-acquirium server --config acquirium.toml
-```
-
-A sample `acquirium.toml` is included at the repository root. By default everything is stored on local disk (an embedded Oxigraph RDF store and a DuckDB file under `data_dir`); no external services are required. The first start builds the text-resolution indexes and can take 5-10 minutes; later starts reuse the cache. The server is intentionally one process because it owns the embedded graph store. `materialization_workers` bounds concurrent transformation execution through the server's in-process worker pool; incremental materialization supports both DuckDB and TimescaleDB backends.
-
-Querying is a Python client:
+From this checkout, run `uv sync --locked` with Python 3.11 or newer.
+Save the following as `quickstart.py` and run it with
+`uv run python quickstart.py`. It starts a local server, writes a tank
+temperature reading, and prints the reading as a DataFrame.
 
 ```python
-from acquirium import Acquirium
+import acquirium as aq
 
-acq = Acquirium(server_url="127.0.0.1", server_port=8000)
-acq.query().entity("pump").measurement(quantity_kind="pressure").dataframe(shape="wide")
+plant = aq.init(data_dir=".acquirium", exact_only=True)
+try:
+    plant.register_streams([{
+        "source_id": "demo",
+        "stream_name": "tank-temperature",
+        "point_uri": "urn:plant:tank-temperature",
+        "unit": "http://qudt.org/vocab/unit/DEG_C",
+        "value_kind": "numeric",
+    }])
+    plant.insert_timeseries(
+        "demo", "tank-temperature",
+        [("2026-10-31T12:00:00Z", 21.5)],
+    )
+    print(plant.query().measurement(uri="urn:plant:tank-temperature").dataframe())
+finally:
+    aq.shutdown()
 ```
 
-## Documentation
+## Work with your plant
 
-The guides live in [docs/](./docs/_index.md), organized as tutorials, how-to
-guides, reference and explanation.
+- [Load a plant model](docs/tutorials/inserting-plant-model.md) and [query its measurements](docs/tutorials/querying-data.md).
+- [Run the sine-wave threshold example](examples/transformation/README.md) to install a transform and query its output.
+- [Record and compare experiment runs](docs/tutorials/advanced/experiments.md).
+- [Run a shared server](docs/reference/server/configuration.md) and connect through the [HTTP API](docs/reference/server/http-api.md).
 
-**Start here** — learning by doing:
+Acquirium uses [Escapement](https://github.com/gtfierro/escapement) to
+store readings and run calculations, with DuckDB for local use or PostgreSQL
+for a server deployment. See the [documentation index](docs/_index.md) for
+more guides and reference material.
 
-| tutorial | covers |
-|---|---|
-| [Getting started](./docs/tutorials/getting-started.md) | install, start a server, run a first query |
-| [Querying](./docs/tutorials/querying.md) | the `Query` verbs: entities, topology, measurements, filters, columns |
-| [Query cookbook](./docs/tutorials/query-cookbook.md) | domain questions, how to phrase them, the query |
-| [Working with data](./docs/tutorials/data.md) | lazy fetching, shapes, units, taking a result apart |
-| [Your first driver](./docs/tutorials/first-driver.md) | authoring a CSV driver step by step |
-| [Your first experiment](./docs/tutorials/first-experiment.py) | optimize a pump schedule with SciPy, record each scenario, and compare runs |
+## Run the tests
 
-**How-to guides** — one task each:
-[start from a script](./docs/how-to/local-runtime.md),
-[load a plant model](./docs/how-to/load-a-plant-model.md),
-[explore a model](./docs/how-to/explore-a-model.md),
-[debug a query](./docs/how-to/debug-an-empty-query.md),
-[insert data](./docs/how-to/write-data.md),
-[write an app](./docs/tutorials/first-app.md),
-[record an experiment](./docs/how-to/record-experiments.md),
-[record a whole model](./docs/how-to/record-a-whole-model.md),
-[run the server](./docs/how-to/run-the-server.md),
-[resolve text to URIs](./docs/how-to/resolve-text.md).
-
-**Reference** — facts, no narrative:
-[client API](./docs/reference/client-api.md),
-[drivers](./docs/reference/drivers.md),
-[apps](./docs/reference/apps.md),
-[experiments](./docs/reference/experiments.md),
-[server configuration](./docs/reference/server-config.md),
-[storage migrations](./docs/reference/storage-migrations.md),
-[HTTP API](./docs/reference/http-api.md),
-[glossary](./docs/reference/glossary.md).
-
-**Explanation** — why things are the way they are:
-[the query model](./docs/explanation/query-model.md),
-[values](./docs/explanation/values.md) and [units](./docs/explanation/units.md),
-[why drivers](./docs/explanation/drivers.md),
-[why apps use recomputed windows](./docs/explanation/apps.md),
-[how experiments preserve context](./docs/explanation/experiments.md),
-[the data stream lifecycle](./docs/explanation/stream-lifecycle.md),
-[text resolution](./docs/explanation/text-resolution.md),
-[server internals](./docs/explanation/server-internals.md),
-[graph backend](./docs/explanation/graph-backend.md).
-
-## Docker stack (optional)
-
-A `compose.yaml` is provided for an all-in-one local stack (Acquirium + TimescaleDB + Grafana):
-
-```bash
-make up                              # start
-make up ACQUIRIUM_RECREATE=true      # wipe data + start
-make down                            # stop
-```
-
-> By default each Docker run resets the system. To preserve data across runs, set `ACQUIRIUM_RECREATE=false` in `compose.yaml`.
-
-## WaterTAP integration
-
-The `watertap` extra installs the Python packages for the built-in WaterTAP driver, plus a one-time install of native solver extensions:
-
-```bash
-pip install "acquirium[watertap]"
-idaes get-extensions                        # native IDAES/IPOPT solver binaries
-# with uv: uv sync --extra watertap && uv run idaes get-extensions
-acquirium server --config deployments/WATERTAP/scripts/acquirium.toml
-```
-
-The [WaterTAP deployment readme](./deployments/WATERTAP/readme.md) covers the models, the data generator, and the example notebooks under [notebooks/watertap/](./notebooks/watertap/).
-
-## Text resolution
-
-Free text anywhere in the API (class names, units, quantity kinds) is matched to ontology URIs by embedding similarity, using two indexes built from the bundled ontologies at server start. See the [resolution guide](./docs/how-to/resolve-text.md).
-
-## Tests
-
-```bash
-uv run pytest tests/unit     # unit tests only (or: make unit-test)
-make test                    # full suite (Docker required)
-```
-
-## Status
-
-Acquirium is under active development. Bug reports and feature requests are welcome — please open an issue.
+From the checkout, run `uv run pytest`. To include the optional PostgreSQL
+and MQTT tests, set `ACQUIRIUM_TEST_PG_DSN` to a test database and start a
+broker at `localhost:1883` or the address in `ACQUIRIUM_TEST_MQTT`.
