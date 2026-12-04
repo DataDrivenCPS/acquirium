@@ -59,13 +59,12 @@ Everything the server stores is in one folder, `.acquirium` by default:
   .ontoenv/            the catalog of the loaded ontologies
   escapement-epoch.duckdb  the time-series engine store (readings, plans, modules, catalogs)
   experiments.duckdb     the experiment and logbook ledger
-  actor-state/         encoded state for actors using a state_codec
   drivers/             the state files of the drivers
   embedding_cache/     the embeddings of the text matcher
   .runtime/            the log and lock files of a server started by aq.init()
 ```
 
-`actor-state`, `drivers`, `embedding_cache` and `.runtime` only exist when they are used.
+`drivers`, `embedding_cache` and `.runtime` only exist when they are used.
 
 `acquirium clear` erases the data of the folder and keeps the embeddings, because they take long to build and do not depend on your data.
 It refuses to run while a server is using the folder.
@@ -138,7 +137,7 @@ The server does these in order:
 - It builds the indexes of the text matcher.
 - It rebuilds the stream lookup from the graph and adopts the engine's published transform plan.
 - It starts answering requests.
-- It starts the drivers of `acquirium.toml`, then installs its `[[transforms]]` and starts its `[[actors]]`. `aq.init` returns once they are installed; `GET /startup` reports whether that succeeded.
+- It starts the drivers of `acquirium.toml`, then installs its `[[transforms]]`. `aq.init` returns once they are installed; `GET /startup` reports whether that succeeded.
 
 In our runs a server with `exact_only = true` answered requests about 45 seconds after the command on a new data folder, and about 15 seconds on later starts.
 
