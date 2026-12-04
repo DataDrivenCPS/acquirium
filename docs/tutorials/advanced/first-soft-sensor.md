@@ -145,4 +145,5 @@ finished, stop the server with Ctrl-C in the first terminal, and remove the
 
 ## Next steps
 
+- [Build a turbidity alarm pipeline](../turbidity.md) to clean readings and detect when they stay above a threshold.
 - [Write a soft sensor](../../how-to/write-soft-sensors.md) to use this server to calculate a windowed mean and chain another detector.
