@@ -1056,7 +1056,7 @@ class AcquiriumClient(GraphReads):
             raise ValueError(f"replace names streams not in the insert: {sorted(replace - streams.keys())}")
         if not 0 < batch_rows <= MAX_REQUEST_ROWS:
             raise ValueError(f"batch_rows must be between 1 and {MAX_REQUEST_ROWS}")
-        from acquirium.core import times_ns
+        from acquirium.internals.timestamps import times_ns
         # Convert every timestamp to UTC nanoseconds before splitting, so an
         # invalid one fails the call before any request is sent, and naive
         # and aware datetimes never reach the server as differing text.
@@ -1122,7 +1122,7 @@ class AcquiriumClient(GraphReads):
     def delete_timeseries(self, source_id, stream_name, timestamps, *, request_id=None, wait=30, timeout=60,
                           retry_for=CAPACITY_RETRY_S):
         """Delete the specified timestamp keys from a stream and return the write receipt."""
-        from acquirium.core import time_ns
+        from acquirium.internals.timestamps import time_ns
         return self._post_admitted("/delete_timeseries", retry_for=retry_for, json={
             "source_id": source_id, "stream_name": stream_name,
             "timestamps": [time_ns(value) for value in timestamps],

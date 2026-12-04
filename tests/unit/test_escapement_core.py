@@ -11,7 +11,8 @@ import pyarrow as pa
 import pytest
 from escapement import Closed, NotFound, Refused
 
-from acquirium.core import Core, SCHEMA, time_ns, times_ns
+from acquirium.core import Core, SCHEMA
+from acquirium.internals.timestamps import time_ns, times_ns
 from tests.epoch_helpers import plan, readings, value
 
 
