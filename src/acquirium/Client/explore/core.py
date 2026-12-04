@@ -22,7 +22,6 @@ from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import datetime, timezone
 import json
 from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING
-from urllib.parse import quote, unquote
 
 import polars as pl
 from rdflib import URIRef
@@ -63,34 +62,54 @@ def _is_uri(text: Any) -> bool:
 # Text such as ``entity("pump")`` resolves through a client, which a query
 # declared in a transform file (``aq.Query()``) does not have: the server
 # imports that file to install it, and every calculation worker imports it
-# again. Without a client, each such text becomes a placeholder IRI that
-# carries the request to resolve it. The query graph keeps its shape, so a
-# declaration can check its nodes and aliases, and ``Query.bind`` swaps the
-# placeholders for a client's answers before the query is compiled for use.
-_UNRESOLVED = "urn:acquirium:unresolved:"
+# again. Without a client, each such text becomes an ``Unresolved`` value
+# that carries the request to resolve it. The query graph keeps its shape, so
+# a declaration can check its nodes and aliases, and ``Query.bind`` swaps the
+# values for a client's answers before the query is compiled for use.
+@dataclass(frozen=True)
+class Unresolved:
+    """Text a query built without a client names, kept until ``Query.bind``.
+
+    ``request`` is what resolving it takes (see ``Query._answer``), held as
+    canonical JSON so the value stays hashable. ``inverted`` marks a
+    predicate walked backwards, which reads ``"^"`` once resolved.
+    """
+
+    request: str
+    inverted: bool = False
+
+    @property
+    def text(self) -> str:
+        """The text as the query named it."""
+        request = json.loads(self.request)
+        return request.get("text") or request.get("curie") or request["record"][request["key"]][0]
 
 
-def _placeholder(**request: Any) -> str:
-    """A placeholder IRI holding ``request``; see ``Query._answer``."""
-    return _UNRESOLVED + quote(canonical_json(request), safe="")
+def _unresolved(**request: Any) -> Unresolved:
+    return Unresolved(canonical_json(request))
 
 
-def _map_strings(value: Any, swap: Callable[[str], str]) -> Any:
-    """``value`` with ``swap`` applied to every string in it.
+def _invert(term: "str | Unresolved") -> "str | Unresolved":
+    """``term`` walked backwards: a ``"^"`` predicate, or one once it resolves."""
+    return replace(term, inverted=True) if isinstance(term, Unresolved) else f"^{term}"
+
+
+def _map_unresolved(value: Any, swap: Callable[[Unresolved], Any]) -> Any:
+    """``value`` with ``swap`` applied to every ``Unresolved`` in it.
 
     Walks the query graph's frozen dataclasses, dicts, lists and tuples, where
-    a placeholder may sit in a node constraint, an attribute filter, an
-    expression, or an edge's predicates.
+    one may sit in a node constraint, an attribute filter, an expression, or
+    an edge's predicates.
     """
-    if isinstance(value, str):
+    if isinstance(value, Unresolved):
         return swap(value)
     if is_dataclass(value) and not isinstance(value, type):
-        return replace(value, **{f.name: _map_strings(getattr(value, f.name), swap)
+        return replace(value, **{f.name: _map_unresolved(getattr(value, f.name), swap)
                                  for f in fields(value) if f.init})
     if isinstance(value, dict):
-        return {key: _map_strings(item, swap) for key, item in value.items()}
+        return {key: _map_unresolved(item, swap) for key, item in value.items()}
     if isinstance(value, (list, tuple, set, frozenset)):
-        return type(value)(_map_strings(item, swap) for item in value)
+        return type(value)(_map_unresolved(item, swap) for item in value)
     return value
 
 
@@ -159,11 +178,11 @@ class Query:
     def _resolve_one(self, text: str, kind: str, error: str) -> str:
         """Resolve one text of ``kind``, raising ``error`` when nothing matches.
 
-        Without a client the text is kept as a placeholder, and ``error`` is
+        Without a client the text is kept ``Unresolved``, and ``error`` is
         raised by ``bind`` instead.
         """
         if self.client is None:
-            return _placeholder(text=text, kind=kind, error=error)
+            return _unresolved(text=text, kind=kind, error=error)
         uri = self.client.resolve(text, kind, min_score=RESOLVE_MIN_SCORE)
         if uri is None:
             raise ValueError(error)
@@ -178,7 +197,7 @@ class Query:
         if isinstance(uri, str):
             error = f"Invalid URI or CURIE '{uri}' for parameter '{param}'"
             if self.client is None:
-                return _placeholder(curie=uri, error=error)
+                return _unresolved(curie=uri, error=error)
             try:
                 return self.client.expand_uri(uri)
             except Exception as e:
@@ -254,7 +273,7 @@ class Query:
                 f"related: could not resolve via predicate {core!r} "
                 f"(pass 'any', a predicate URI/text, or a list of predicates)"
             ))
-        pred_uri = f"^{core}" if inverted else core
+        pred_uri = _invert(core) if inverted else core
         program = ((((pred_uri, None),),), True),
         return program, 3
 
@@ -309,9 +328,9 @@ class Query:
             if k not in record:
                 out[k] = v if attr.literal else str(v)
             elif offline:
-                # Each placeholder carries the whole record, so ``bind``
-                # resolves the siblings jointly, as a client would here.
-                out[k] = _placeholder(record=record, key=k, error=error)
+                # Each value carries the whole record, so ``bind`` resolves
+                # the siblings jointly, as a client would here.
+                out[k] = _unresolved(record=record, key=k, error=error)
             elif found.get(k) is None:
                 raise ValueError(error)
             else:
@@ -325,7 +344,7 @@ class Query:
         if isinstance(value, str) and not _is_uri(value) and ":" in value:
             if self.client is None:
                 # Expanded when the query is bound, as a client would here.
-                return [value, _placeholder(curie=value, optional=True)]
+                return [value, _unresolved(curie=value, optional=True)]
             try:
                 return [value, self.client.expand_uri(value)]
             except Exception:
@@ -555,7 +574,7 @@ class Query:
             patterns = ((tuple(via), True),)
         elif isinstance(via, (list, tuple)):
             preds = [
-                f"^{self._as_uri(str(p)[1:], 'predicate')}" if str(p).startswith("^")
+                _invert(self._as_uri(str(p)[1:], 'predicate')) if str(p).startswith("^")
                 else self._as_uri(p, "predicate")
                 for p in via
             ]
@@ -844,12 +863,12 @@ class Query:
                     f"context: {via!r} is neither a registered relation "
                     f"({', '.join(RELATIONS)}) nor a resolvable predicate"
                 ))
-            return ((((f"^{core}" if inverted else core), None),),), "context"
+            return ((((_invert(core) if inverted else core), None),),), "context"
         if isinstance(via, (list, tuple)) and via and all(isinstance(c, tuple) for c in via):
             return tuple(via), "context"
         if isinstance(via, (list, tuple)) and via:
             preds = [
-                f"^{self._as_uri(str(p)[1:], 'predicate')}" if str(p).startswith("^")
+                _invert(self._as_uri(str(p)[1:], 'predicate')) if str(p).startswith("^")
                 else self._as_uri(p, "predicate")
                 for p in via
             ]
@@ -1517,6 +1536,10 @@ class Query:
         return pl.Schema(out)
 
     def to_sparql(self) -> str:
+        """The query as SPARQL. A query built without a client must be bound first."""
+        if self.unresolved:
+            names = ", ".join(repr(text) for text in self.unresolved)
+            raise ValueError(f"the query names {names}, which only a client can resolve; bind it first")
         return compile_sparql(self.query_graph, self.registry)
 
     @property
@@ -1524,14 +1547,11 @@ class Query:
         """The texts this query still names, built without a client; see ``bind``."""
         texts: list = []
 
-        def note(text: str) -> str:
-            core = text[1:] if text.startswith("^") else text
-            if core.startswith(_UNRESOLVED):
-                request = json.loads(unquote(core[len(_UNRESOLVED):]))
-                texts.append(request.get("text") or request.get("curie") or request["record"][request["key"]][0])
-            return text
+        def note(term: Unresolved) -> Unresolved:
+            texts.append(term.text)
+            return term
 
-        _map_strings(self.query_graph, note)
+        _map_unresolved(self.query_graph, note)
         return tuple(dict.fromkeys(texts))
 
     def bind(self, client: "AcquiriumClient") -> "Query":
@@ -1545,24 +1565,22 @@ class Query:
         Raises the same ``ValueError`` the builder would have raised with a
         client, when a text matches nothing.
         """
+        # One answer per request: the same text in several places, or both
+        # directions of a predicate, is resolved once.
         answers: Dict[str, str] = {}
         records: Dict[str, dict] = {}
 
-        def swap(text: str) -> str:
-            inverted = text.startswith("^")
-            core = text[1:] if inverted else text
-            if not core.startswith(_UNRESOLVED):
-                return text
-            if core not in answers:
-                answers[core] = self._answer(json.loads(unquote(core[len(_UNRESOLVED):])), client, records)
-            return f"^{answers[core]}" if inverted else answers[core]
+        def swap(term: Unresolved) -> str:
+            if term.request not in answers:
+                answers[term.request] = self._answer(json.loads(term.request), client, records)
+            return f"^{answers[term.request]}" if term.inverted else answers[term.request]
 
-        return Query(client=client, query_graph=_map_strings(self.query_graph, swap),
+        return Query(client=client, query_graph=_map_unresolved(self.query_graph, swap),
                      selected_view=self.selected_view)
 
     @staticmethod
     def _answer(request: dict, client: "AcquiriumClient", records: Dict[str, dict]) -> str:
-        """Resolve one placeholder's request, as the builder would have."""
+        """Resolve one ``Unresolved`` request, as the builder would have."""
         if "curie" in request:
             try:
                 return client.expand_uri(request["curie"])

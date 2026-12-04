@@ -29,7 +29,7 @@ from typing import Any
 from uuid import uuid4
 import polars as pl
 from escapement import Capacity, Refused
-from acquirium.Drivers.tabular import to_timestamp
+from acquirium.internals.timestamps import to_timestamp
 from acquirium.internals.atomic_file import is_sha256
 from acquirium.internals.models import compute_stream_uri
 from acquirium.Storage.graph_registry import EXPERIMENT_SOURCE_PREFIX
