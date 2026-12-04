@@ -469,9 +469,9 @@ async def _start_config_drivers(supervisor: DriverSupervisor, cfg: dict) -> None
             log.exception("Config driver %s failed to start", spec)
 
 
-def _reload_config(cfg: dict, *, dry_run: bool = False, wait: float = 30) -> dict:
+def _reload_config(cfg: dict, *, dry_run: bool = False) -> dict:
     """Install the configured transforms; see ``acquirium.Server.deployment``."""
-    return deployment.reload(app.state.manager, cfg, dry_run=dry_run, wait=wait)
+    return deployment.reload(app.state.manager, cfg, dry_run=dry_run)
 
 
 class Health(BaseModel):
@@ -786,7 +786,6 @@ class TransformPreview(BaseModel):
 
 class Reload(BaseModel):
     dry_run: bool = False
-    wait: float = Field(default=30, gt=0, allow_inf_nan=False)
 
 
 @app.post("/transforms/preview")
@@ -805,7 +804,7 @@ def reload_config(request: Reload) -> dict[str, Any]:
     timeout leaves accepted engine work pending.
     """
     cfg = load_active_config().data
-    return {"ok": True, **_reload_config(cfg, dry_run=request.dry_run, wait=request.wait)}
+    return {"ok": True, **_reload_config(cfg, dry_run=request.dry_run)}
 
 
 @app.get("/engine/status")

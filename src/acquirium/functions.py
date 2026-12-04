@@ -305,30 +305,6 @@ def _bucket_rows(port, kind, output, output_time):
     ).filter(pl.col("value").is_not_null() | pl.col("text").is_not_null())
 
 
-def _batch_bucket_rows(port, kind, output):
-    """Validate and normalize one port's batch result frame (`window, time, value[, text]`)."""
-    if not isinstance(output, pl.DataFrame):
-        raise TypeError(f"a batch frame result must be a Polars DataFrame, not {type(output).__name__}")
-    if "window" not in output.columns or "time" not in output.columns or not {"value", "text"} & set(output.columns):
-        raise ValueError("a batch result frame needs 'window', 'time' and 'value' or 'text' columns")
-    unexpected = set(output.columns) - {"window", "time", "value", "text"}
-    if unexpected:
-        raise ValueError(f"unexpected result columns: {sorted(unexpected)}")
-    _check_time_column(output["time"], allow_nanoseconds=True)
-    if kind == "numeric" and "text" in output.columns and output["text"].is_not_null().any():
-        raise TypeError(f"port {port!r} must return numeric rows")
-    if kind == "text" and "value" in output.columns and output["value"].is_not_null().any():
-        raise TypeError(f"port {port!r} must return text rows")
-    text = pl.col("text").cast(pl.String) if "text" in output.columns else pl.lit(None, pl.String)
-    value = pl.col("value").cast(pl.Float64) if "value" in output.columns else pl.lit(None, pl.Float64)
-    return output.select(
-        pl.col("window").cast(pl.UInt32),
-        pl.col("time").cast(pl.Datetime("ns", "UTC")),
-        pl.when(text.is_null()).then(value).alias("value"),
-        text.alias("text"),
-    ).filter(pl.col("value").is_not_null() | pl.col("text").is_not_null())
-
-
 def calculation(cls, window, ports, roles, *, sequential=False):
     """Adapt a calculation class to the worker's per-window call.
 
@@ -338,11 +314,6 @@ def calculation(cls, window, ports, roles, *, sequential=False):
     without running ``__init__``, the way the declaration describes it:
     ``self`` carries the class's attributes and methods only, so no state
     leaks from one window to the next.
-
-    Non-sequential fixed-bucket classes that also define ``calculate_batch``
-    opt into Escapement's vectorized batch path (``__escapement_batch__``);
-    any binding aliases, unit conversions, exceptions, or validation failures
-    fall back transparently to the per-window call.
     """
     fixed_bucket = window["kind"] == "fixed"
 
@@ -353,37 +324,6 @@ def calculation(cls, window, ports, roles, *, sequential=False):
         return _transform_outputs(
             outputs, ports, public_context["output_time"], fixed_bucket=fixed_bucket,
         )
-
-    if fixed_bucket and not sequential and callable(getattr(cls, "calculate_batch", None)):
-        has_aliases = any(spec["collection"] and spec["aliases"] for spec in roles.values())
-
-        def batch_call(rows_df, windows_df, inputs_df, batch_context):
-            if has_aliases:
-                return NotImplemented
-            # Bindings carrying unit conversion factors use the per-window path.
-            if inputs_df.height > 0 and inputs_df["context"].str.contains('"conversion"', literal=True).any():
-                return NotImplemented
-            if len(roles) == 1:
-                (only_role,) = roles
-                batch_inputs = {only_role: rows_df.select("window", "time", "value", "text", "stream")}
-            else:
-                batch_inputs = {
-                    role: rows_df.filter(pl.col("role") == role).select("window", "time", "value", "text", "stream")
-                    for role in roles
-                }
-            public_context = {
-                "windows": windows_df,
-                "parameters": batch_context["parameters"],
-            }
-            instance = object.__new__(cls)
-            outputs = instance._results_batch(batch_inputs, public_context)
-            if outputs is NotImplemented:
-                return NotImplemented
-            if not isinstance(outputs, dict) or outputs.keys() != ports.keys():
-                raise ValueError("a batch transform function must return a dict of every declared port")
-            return {port: _batch_bucket_rows(port, kind, outputs[port]) for port, kind in ports.items()}
-
-        call.__escapement_batch__ = batch_call
 
     return call
 
