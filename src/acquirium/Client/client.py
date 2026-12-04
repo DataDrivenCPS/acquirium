@@ -742,9 +742,9 @@ class AcquiriumClient(GraphReads):
         _raise_for_status(response)
         return response.json()
 
-    def reload(self, *, dry_run: bool = False, wait: float = 30) -> dict:
-        """Install the configuration, allowing ``wait`` seconds per engine publication."""
-        response = self._http.post(f"{self.base_url}/reload", json={"dry_run": dry_run, "wait": wait}, timeout=None)
+    def reload(self, *, dry_run: bool = False) -> dict:
+        """Install the server configuration's transforms, or report what that would change."""
+        response = self._http.post(f"{self.base_url}/reload", json={"dry_run": dry_run}, timeout=None)
         _raise_for_status(response)
         return response.json()
 
