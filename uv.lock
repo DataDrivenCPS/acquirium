@@ -797,22 +797,22 @@ wheels = [
 
 [[package]]
 name = "escapement-db"
-version = "0.4.0"
+version = "0.4.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "polars" },
     { name = "pyarrow" },
     { name = "tzdata" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a2/a0/07c2ef4f50c81743d583bbc6b3ee758e6b62532346ebc1c3cbcbbd4dce7a/escapement_db-0.4.0.tar.gz", hash = "sha256:323845ca71bed6643adba66772a90303a19f46c38c75a746bbbb01b14298b3c5", size = 416631, upload-time = "2026-12-01T19:51:57.135Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/51/d7/d2372cc2d98e0f744004af829ca16ccb1cd60a1776c70e1f71bf74d04195/escapement_db-0.4.3.tar.gz", hash = "sha256:5be3d5ab1308f89efaa03a643e554130d2a2614526c2f73357ab322d9106919c", size = 439534, upload-time = "2026-12-04T16:46:55.951Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/17/4d/c518c83629498ffadd917eddad0a23d4e4976fa10dabe08c2c5da7d8b857/escapement_db-0.4.0-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:da0d8e3c82656889e21f9a547442f16be955c560c9be5eb44cf6c8acfa204af0", size = 17336833, upload-time = "2026-12-01T19:51:38.394Z" },
-    { url = "https://files.pythonhosted.org/packages/45/be/7451c1a1e61537842718b68aac993dc8dda4c39b208a3ae5e946a305a867/escapement_db-0.4.0-cp311-abi3-macosx_11_0_x86_64.whl", hash = "sha256:4210dcac71f315fdad6ce8ddea8356bd5a50637d009f9a9de2ef1d294fbdbbfe", size = 19150336, upload-time = "2026-12-01T19:51:40.971Z" },
-    { url = "https://files.pythonhosted.org/packages/c0/e8/14bebb26085e89d2e2575cb53b82527883f040579a3ba765096fb3820314/escapement_db-0.4.0-cp311-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:3daacedde5ea58223c0b30a72d34e55afefa232a47db1d189136b3d96415335b", size = 19887017, upload-time = "2026-12-01T19:51:43.592Z" },
-    { url = "https://files.pythonhosted.org/packages/0f/1d/7fe7bf1bbec229202c0f23acc3d8ff48ff3d7a70014cf5f91787f5360588/escapement_db-0.4.0-cp311-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:ec8abddead3d5fdf073c9d52677c3e92123b0bd1891161d39c4a1a9a05314375", size = 22437583, upload-time = "2026-12-01T19:51:46.429Z" },
-    { url = "https://files.pythonhosted.org/packages/bd/35/e0ffa60aa95db2b1a324f3e0bc4bf63288e308e438d053f8e85347fd1f75/escapement_db-0.4.0-cp311-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:2da1c09d43d0bf9fae671bda45d3b696bdee128d3774cfacfccc749082da6d60", size = 22326297, upload-time = "2026-12-01T19:51:49.083Z" },
-    { url = "https://files.pythonhosted.org/packages/af/7b/3628d830622c1eb789c0d6c04b0238edcbe81156cc0360daf82fa3fd4789/escapement_db-0.4.0-cp311-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:efe0a64b730bbff41ef19456d19c5aba3054ad75eb664295bb175095d981b374", size = 24144969, upload-time = "2026-12-01T19:51:51.822Z" },
-    { url = "https://files.pythonhosted.org/packages/2c/07/e5841dfa19c9aea34fb6e8957bccff85baac033dc16c934ac5c518edb7f5/escapement_db-0.4.0-cp311-abi3-win_amd64.whl", hash = "sha256:03854e44c067df3241a02d5ce9949d2930d8a52f456687aefc03eddf5fa1b77d", size = 15922703, upload-time = "2026-12-01T19:51:55.119Z" },
+    { url = "https://files.pythonhosted.org/packages/97/03/0044faba6850055b5d0f1f970516ea8ea008ad07ce026fb0ac1e999cc712/escapement_db-0.4.3-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:40430b7be4019b908a7db1d8b94fcd4ac430ec6bb3f244425147a70d2df0da65", size = 17392794, upload-time = "2026-12-04T16:46:37.347Z" },
+    { url = "https://files.pythonhosted.org/packages/d8/a6/796d8adaca2f95959cf22a409bdf2c97b45f77e4277b46199492ff386ab0/escapement_db-0.4.3-cp311-abi3-macosx_11_0_x86_64.whl", hash = "sha256:0e72047812ceac76ece65fe1cfb9002324fad99b9440adc5f0f1a140b7e23bde", size = 19218334, upload-time = "2026-12-04T16:46:40.32Z" },
+    { url = "https://files.pythonhosted.org/packages/6a/ca/a8d7e829ce37219648c0c9b952b1a4c78d0a389d280a10b09dad148bd085/escapement_db-0.4.3-cp311-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:208e159617ae7a8e302b8b34509615aeadb8da5b44b5e8c81a95d1b5260d75af", size = 19945148, upload-time = "2026-12-04T16:46:42.78Z" },
+    { url = "https://files.pythonhosted.org/packages/10/b5/541ff572af6fa27f9ab09d18b568aeff3ed70a09aeea384ea7ba9a10b8df/escapement_db-0.4.3-cp311-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:e6f1012bdc25346a88261233832d6929b52345b1035e4e2fc51bfcb20bf41bb3", size = 22504481, upload-time = "2026-12-04T16:46:45.259Z" },
+    { url = "https://files.pythonhosted.org/packages/18/9a/a5a85340672119604a9c9a7d347d9eea2126aba4096f09701e77a3175188/escapement_db-0.4.3-cp311-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:f107fc30a7fad337b6daa4c52ad23834833fa1aa345ca86d625673c3771f3290", size = 22385224, upload-time = "2026-12-04T16:46:48.109Z" },
+    { url = "https://files.pythonhosted.org/packages/1e/9e/98bebaf398405ea8235eb3abec6a16f888e646027c999264f0d187769d03/escapement_db-0.4.3-cp311-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:8901f5531d951767e804b57f9d3e0814b50e6de92e89c39c298a3f3a94198154", size = 24213579, upload-time = "2026-12-04T16:46:50.998Z" },
+    { url = "https://files.pythonhosted.org/packages/de/64/90cb6b637fe54b770d6f2415d834af92f49c21d73373b0f1204877dc55dd/escapement_db-0.4.3-cp311-abi3-win_amd64.whl", hash = "sha256:23a7f625108e40833d433d6679f0c80a120025bd5c6f80bc99d17d86cc77409b", size = 15986064, upload-time = "2026-12-04T16:46:53.581Z" },
 ]
 
 [[package]]
