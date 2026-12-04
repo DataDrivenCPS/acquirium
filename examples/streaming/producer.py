@@ -7,11 +7,27 @@ from uuid import uuid4
 from filelock import FileLock
 
 from acquirium import Driver
-from examples.soft_sensors.declarations import BUCKET_NS, SOURCE, register
 
 from .state import load, save
 
+# The probes of the soft-sensor example (examples/soft_sensors), whose
+# transforms the server installs from its own configuration.
+SOURCE = "soft-sensor-probes"
+PROBES = ("a1", "a2", "b1")
 SECOND = 1_000_000_000
+# The soft sensors' ten-second bucket. The session starts on a bucket boundary.
+BUCKET_NS = 10 * SECOND
+# Two tanks in one plant, holding the probes.
+LAYOUT = """
+@prefix ex: <urn:soft-sensors:> .
+@prefix s223: <http://data.ashrae.org/standard223#> .
+
+ex:plant a ex:Plant .
+ex:tank-a a ex:Tank ; ex:partOf ex:plant ;
+    s223:hasProperty ex:probe-a1, ex:probe-a2 .
+ex:tank-b a ex:Tank ; ex:partOf ex:plant ;
+    s223:hasProperty ex:probe-b1 .
+"""
 
 
 class WorkloadDriver(Driver):
@@ -40,7 +56,19 @@ class WorkloadDriver(Driver):
         # Registration is idempotent. On server restart do not reset metadata:
         # the engine recovers its own state, and the soft-sensor transforms come
         # from the server configuration's [[transforms]], not from this driver.
-        register(self.aq)
+        self.aq.register_streams([
+            {
+                "source_id": SOURCE,
+                "stream_name": probe,
+                "property_uri": f"urn:soft-sensors:probe-{probe}",
+                "unit": "http://qudt.org/vocab/unit/DEG_C",
+                "quantity_kind": "http://qudt.org/vocab/quantitykind/Temperature",
+                "value_kind": "numeric",
+                "data_source": SOURCE,
+            }
+            for probe in PROBES
+        ])
+        self.aq.insert_graph(LAYOUT, source_id="soft-sensor-layout")
 
     def records(self):
         return [

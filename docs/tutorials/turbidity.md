@@ -13,10 +13,11 @@ Analyser readings → Clean turbidity → Sustained alarm
 For a single calculation with a few sample readings, start with
 [Build your first soft sensor](advanced/first-soft-sensor.md).
 
-From the repository root, run the example on a temporary server.
+From `examples/turbidity`, run the example on a temporary server.
 
 ```sh
-uv run --locked python -m examples.turbidity.run
+cd examples/turbidity
+uv run --locked python run.py
 ```
 
 The script loads a small plant model with three filters and a combined outlet.
@@ -107,7 +108,6 @@ The script inserts two late readings for the gap at 00:10.
 :language: python
 :start-after: Start late insert
 :end-before: End late insert
-:dedent: 4
 ```
 
 The clean value changes from 0.80 to 0.20 NTU, splitting the high period into

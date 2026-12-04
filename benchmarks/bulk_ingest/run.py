@@ -1,6 +1,6 @@
 """Bulk-insert synthetic plant data through a CSV driver into a six-transform soft-sensor chain.
 
-uv run --locked python -m examples.bulk_ingest.run --output /tmp/acquirium-bulk
+uv run --locked python -m benchmarks.bulk_ingest.run --output /tmp/acquirium-bulk
 
 Pass --engine-path postgres://... to keep the engine's store in PostgreSQL.
 

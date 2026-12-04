@@ -1,6 +1,7 @@
 """Sequential and rolling transforms against an independent whole-history recomputation."""
 
 import math
+from pathlib import Path
 
 import pyarrow as pa
 import pytest
@@ -10,20 +11,58 @@ from examples.membrane_monitoring.declarations import (
     DRIFT,
     DRIFT_LIMITS,
     FIT,
-    HOUR,
-    MINUTE,
     PERMEABILITY,
     RESIDUAL,
-    SKIDS,
     SMOOTHED,
     SMOOTHING,
-    SOURCE,
     transforms,
-    register,
 )
-from examples.membrane_monitoring.run import readings
 from tests.transform_helpers import deploy
 from tests.epoch_helpers import epoch_server
+
+EXAMPLE = Path(__file__).resolve().parents[2] / "examples" / "membrane_monitoring"
+SOURCE = "membrane-skids"
+SKIDS = ("urn:membrane:skid-1", "urn:membrane:skid-2")
+MINUTE = 60_000_000_000
+HOUR = 60 * MINUTE
+
+
+def register(client):
+    """The skids' streams and layout, as the example's run.py registers them."""
+    client.register_streams([
+        {
+            "source_id": SOURCE,
+            "stream_name": f"{skid}-{measurement}",
+            "property_uri": f"urn:membrane:{skid}-{measurement}",
+            "unit": unit,
+            "value_kind": "numeric",
+        }
+        for skid in ("skid-1", "skid-2")
+        for measurement, unit in (
+            ("flux", None),
+            ("tmp", "http://qudt.org/vocab/unit/BAR"),
+            ("conductivity", "http://qudt.org/vocab/unit/MicroS-PER-CentiM"),
+        )
+    ])
+    client.insert_graph_file(EXAMPLE / "metadata.ttl", source_id="membrane-layout")
+
+
+def readings(*, hours):
+    """The example's simulated readings every five minutes, by stream and time."""
+    streams = {}
+    for step in range(hours * 12):
+        time = step * 5 * MINUTE
+        hour = time / HOUR
+        tmp = 2.0 + 0.2 * math.sin(step / 5)
+        noise = 0.5 * math.sin(step * 1.7)
+        for skid, permeability, conductivity in (
+            ("skid-1", 3.0 - 0.05 * hour, 50.0 + (8.0 if hour >= 8 else 0.0)),
+            ("skid-2", 2.5, 60.0),
+        ):
+            streams.setdefault(f"{skid}-tmp", {})[time] = tmp
+            streams.setdefault(f"{skid}-flux", {})[time] = permeability * tmp
+            streams.setdefault(f"{skid}-conductivity", {})[time] = conductivity + noise
+    return streams
 
 
 @pytest.fixture

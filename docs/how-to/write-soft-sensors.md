@@ -174,7 +174,7 @@ class Summary(aq.Transform):
 
 Read one port in another transform with `summary.output("peak")`, or with a query
 naming `transform=` and `port=`. The
-[bulk-ingest example](https://github.com/DataDrivenCPS/acquirium/tree/main/examples/bulk_ingest)
+[bulk-ingest benchmark](https://github.com/DataDrivenCPS/acquirium/tree/main/benchmarks/bulk_ingest)
 chains a gap filler and publishes mean, maximum, and reporting count together.
 
 ## Set parameters by scope

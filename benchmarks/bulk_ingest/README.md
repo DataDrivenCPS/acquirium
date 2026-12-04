@@ -7,7 +7,7 @@ smaller walkthrough of turbidity cleaning and alarms, start with the
 Run from the repository root, using a **new** output directory:
 
 ```sh
-uv run --locked python -m examples.bulk_ingest.run --output /tmp/acquirium-bulk
+uv run --locked python -m benchmarks.bulk_ingest.run --output /tmp/acquirium-bulk
 ```
 
 The run:
@@ -26,9 +26,9 @@ The run:
                                                       -> high -> sustained -> plant alarm count
    ```
 
-4. Moves the CSVs into the watched directory and waits until every reading is
+3. Moves the CSVs into the watched directory and waits until every reading is
    published.
-5. Checks every output against an independent recomputation from the generated
+4. Checks every output against an independent recomputation from the generated
    values.
 
 It prints insert time, throughput, epochs, requests per epoch, install time,

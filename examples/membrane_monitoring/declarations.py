@@ -7,23 +7,16 @@ the calculation's state: whatever it carries forward, it returns.
 """
 
 import math
-from pathlib import Path
 
 import polars as pl
 
 import acquirium as aq
 
-DIRECTORY = Path(__file__).resolve().parent
-SOURCE = "membrane-skids"
 SMOOTHED = "permeate-conductivity-smoothed"
 DRIFT = "permeate-conductivity-drift"
 PERMEABILITY = "membrane-permeability"
 RESIDUAL = "permeate-flux-residual"
-SKIDS = ("urn:membrane:skid-1", "urn:membrane:skid-2")
-MINUTE = 60_000_000_000
-HOUR = 60 * MINUTE
 CONDUCTIVITY_UNIT = "http://qudt.org/vocab/unit/MicroS-PER-CentiM"
-PRESSURE_UNIT = "http://qudt.org/vocab/unit/BAR"
 # The smoothing time constant; the drift detector's normal level, allowance
 # and alarm limit (uS/cm) for each skid; and the permeability fit's
 # forgetting factor per hourly window and starting estimate (L/m2/h/bar).
@@ -35,27 +28,6 @@ DRIFT_LIMITS = {
     "urn:membrane:skid-2": {"target": 60.0, "slack": 2.0, "limit": 40.0},
 }
 FIT = {"forgetting": 0.8, "initial": 3.0, "initial_variance": 100.0}
-
-
-def register(client):
-    streams = []
-    for skid in ("skid-1", "skid-2"):
-        for measurement, unit in (
-            ("flux", None),
-            ("tmp", PRESSURE_UNIT),
-            ("conductivity", CONDUCTIVITY_UNIT),
-        ):
-            streams.append(
-                {
-                    "source_id": SOURCE,
-                    "stream_name": f"{skid}-{measurement}",
-                    "property_uri": f"urn:membrane:{skid}-{measurement}",
-                    "unit": unit,
-                    "value_kind": "numeric",
-                }
-            )
-    client.register_streams(streams)
-    client.insert_graph_file(DIRECTORY / "metadata.ttl", source_id="membrane-layout")
 
 
 class Smoothed(aq.Transform):

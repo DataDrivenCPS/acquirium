@@ -1,9 +1,9 @@
 # Turbidity alarm pipeline
 
-Run from the repository root.
+Run from this directory:
 
 ```sh
-uv run --locked python -m examples.turbidity.run
+uv run --locked python run.py
 ```
 
 The [tutorial](../../docs/tutorials/turbidity.md) explains the two transforms and

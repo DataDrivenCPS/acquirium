@@ -7,25 +7,18 @@ means through the tank-to-plant relationship, and the alarm reads the
 hottest value of the same plant. ``acquirium.toml`` installs ``transforms``.
 """
 
-from pathlib import Path
-
 import acquirium as aq
 
-DIRECTORY = Path(__file__).resolve().parent
 SOURCE = "soft-sensor-probes"
 MEAN = "tank-temperature-mean"
 HOTTEST = "hottest-tank"
 ALARM = "high-tank-temperature"
-PLANT = "urn:soft-sensors:plant"
-TANK_A = "urn:soft-sensors:tank-a"
-TANK_B = "urn:soft-sensors:tank-b"
 TANK = "urn:soft-sensors:Tank"
 PLANT_CLASS = "urn:soft-sensors:Plant"
 PART_OF = "urn:soft-sensors:partOf"
 UNIT = "http://qudt.org/vocab/unit/DEG_C"
 QUANTITY = "http://qudt.org/vocab/quantitykind/Temperature"
 BUCKET = "10s"
-BUCKET_NS = 10_000_000_000  # The streaming producer aligns integer timestamps to it.
 THRESHOLD = 27.0  # The alarm limit in Celsius.
 
 
@@ -61,24 +54,6 @@ class HighTemperature(aq.Transform):
     def calculate(self, inputs, context):
         value = inputs["hottest"]["value"].drop_nulls().first()
         return {"alarm": value if value is not None and value > context["parameters"]["threshold"] else None}
-
-
-def register(client):
-    client.register_streams(
-        [
-            {
-                "source_id": SOURCE,
-                "stream_name": probe,
-                "property_uri": f"urn:soft-sensors:probe-{probe}",
-                "unit": UNIT,
-                "quantity_kind": QUANTITY,
-                "value_kind": "numeric",
-                "data_source": SOURCE,
-            }
-            for probe in ("a1", "a2", "b1")
-        ]
-    )
-    client.insert_graph_file(DIRECTORY / "metadata.ttl", source_id="soft-sensor-layout")
 
 
 tanks = aq.Query().entity(TANK, alias="tank")

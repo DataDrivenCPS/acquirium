@@ -1,12 +1,12 @@
 # Stateful membrane monitoring
 
-Run the complete example from the repository root:
+Run the complete example from this directory:
 
 ```sh
-uv run --locked python -m examples.membrane_monitoring.run
+uv run --locked python run.py
 ```
 
-It starts a local Acquirium server, registers flux, transmembrane pressure and
+It starts a temporary local Acquirium server, registers flux, transmembrane pressure and
 permeate conductivity for two membrane skids, and installs three transforms whose
 results build on the results before them, and a fourth that applies the
 hourly fit to every reading:
@@ -31,13 +31,13 @@ Read these files in order:
 
 - [metadata.ttl](metadata.ttl): the skids and the class of each point.
 - [declarations.py](declarations.py): the three sequential transform classes and
-  the residual, registration, and the instances: one query per measurement
+  the residual, and the instances: one query per measurement
   class, one instance per skid, and the parameters: the smoothing time
   constant, each skid's drift target, allowance and limit, and the fit's
   forgetting factor.
 - [acquirium.toml](acquirium.toml): the `[[transforms]]` entry that installs them.
-- [run.py](run.py): simulated readings, a late spike, its deletion, and a late
-  flux reading.
+- [run.py](run.py): registration, simulated readings, a late spike, its
+  deletion, and a late flux reading.
 
 The simulated skid 1 fouls: its permeability falls from 3.0 by
 0.05 L/m²/h/bar per hour, and its permeate conductivity rises by
