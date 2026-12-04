@@ -2,7 +2,7 @@
 
 `Acquirium` connects to the HTTP API. `init` manages a local server or
 attaches to an existing one. On the server, Acquirium resolves streams and
-their metadata, and Escapement publishes readings and app outputs in
+their metadata, and Escapement publishes readings and transform outputs in
 epochs. Drivers feed the same write API that the Python client exposes.
 """
 

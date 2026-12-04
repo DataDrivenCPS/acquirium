@@ -1,6 +1,6 @@
 """Post to a webhook whenever the high-mean alarm is raised or cleared.
 
-Deploy the apps from docs/how-to/write-soft-sensors.md, then:
+Install the transforms from docs/how-to/write-soft-sensors.md, then:
 
     WEBHOOK=https://example.com/hook uv run --locked python examples/streaming/alarm_webhook.py
 

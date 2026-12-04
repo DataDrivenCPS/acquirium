@@ -182,7 +182,7 @@ class AcquiriumClient(GraphReads):
     # turns them into Study/Experiment/Variable objects in Experiments.py.
     def define_experiment(self, name: str) -> dict: return self._experiment_post("/experiments/templates", {"name": name})
     def sync_experiment_metadata(self) -> dict:
-        """Ask the server to publish pending experiment metadata and reconcile apps."""
+        """Ask the server to publish pending experiment metadata and reconcile transforms."""
         try:
             return self._experiment_post("/experiments/metadata/sync", {})
         except HTTPError as error:

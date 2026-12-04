@@ -22,8 +22,8 @@ The arguments are:
 
 ``context``
     ``output_time``, ``window_start`` and ``window_end`` as timezone-aware
-    datetimes, ``scope`` (the instance's scope URI, or the app name when the
-    app has no ``for_each``) and ``parameters`` (the instance's constants
+    datetimes, ``scope`` (the instance's scope URI, or the transform name when the
+    transform has no ``for_each``) and ``parameters`` (the instance's constants
     merged with the scope's own).
 
 ``previous``
@@ -37,7 +37,7 @@ input's stream; any other port takes what its value kind says. A fixed bucket
 can also publish result frames at their row timestamps.
 
 This module is part of the worker's runtime identity (see
-``function_runtime.runtime_manifest``): changing it requires reinstalling apps with ``acquirium reload``.
+``function_runtime.runtime_manifest``): changing it requires reinstalling transforms with ``acquirium reload``.
 """
 
 from datetime import datetime, timedelta

@@ -227,7 +227,7 @@ class ExperimentMetadata:
     Mutations are resolved before enqueueing in the caller's SQL transaction.
     SQL writer locks are never held during graph I/O.
     ``on_publish`` runs under the delivery lock after synchronization; a
-    callback that reconciles apps must share that lock with app deployment.
+    callback that reconciles transforms must share that lock with transform deployment.
     """
     _ID_FIELDS = {
         EXPERIMENT.Study: "study_id", EXPERIMENT.Run: "run_id",
@@ -247,7 +247,7 @@ class ExperimentMetadata:
         )
         self._on_publish = on_publish
         self._generation_checked = False
-        # Whether apps must be reconciled for a delivered update: set by a
+        # Whether transforms must be reconciled for a delivered update: set by a
         # delivery, cleared once on_publish succeeds. Starts set, so the first
         # read after startup reconciles whatever an earlier process delivered.
         self._reconcile_due = True
@@ -319,12 +319,12 @@ class ExperimentMetadata:
         return True
 
     def sync(self, *, reconcile=True):
-        """Drain committed metadata updates and reconcile apps under the same lock."""
+        """Drain committed metadata updates and reconcile transforms under the same lock."""
         with self.lock:
             if self._publish_pending():
                 self._reconcile_due = True
             # Retry reconciliation even when an earlier delivery was acknowledged
-            # before app compilation failed. No SQL transaction is open here.
+            # before transform compilation failed. No SQL transaction is open here.
             if reconcile and self._on_publish is not None:
                 self._on_publish()
                 self._reconcile_due = False
@@ -347,7 +347,7 @@ class ExperimentMetadata:
         """Drain the queue before a general graph read, as experiment reads do.
 
         With nothing queued and no reconciliation left to retry, the read
-        skips the delivery lock, which an app install can hold for seconds.
+        skips the delivery lock, which a transform install can hold for seconds.
         The check reads the outbox without the lock: an update enqueued
         after it belongs to a write that had not committed when the read began.
         """

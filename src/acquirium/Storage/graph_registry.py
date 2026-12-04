@@ -26,7 +26,7 @@ SOURCE_GRAPH_PREFIX = "urn:acquirium:graph:data:source:"
 # ordinary source graph by shape, so it needs no registration; pruned by the
 # store when the nodes it describes disappear from the other graphs.
 METADATA_SOURCE_ID = "metadata"
-# Each app owns the source "derived:<app>", which holds its output metadata.
+# Each transform owns the source "derived:<transform>", which holds its output metadata.
 DERIVED_SOURCE_PREFIX = "derived:"
 # Each experiment run writes its samples as the source "experiment/<run id>".
 EXPERIMENT_SOURCE_PREFIX = "experiment/"

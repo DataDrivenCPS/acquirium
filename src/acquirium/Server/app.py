@@ -562,9 +562,9 @@ async def lifespan(app: FastAPI):
     app.state.drivers = supervisor
 
     # Once the server answers /health, start configured drivers, then install
-    # the configured apps. Drivers load their plant models during
+    # the configured transforms. Drivers load their plant models during
     # setup, so application queries resolve against the intended graph. A
-    # configuration that fails to install leaves the recovered apps running.
+    # configuration that fails to install leaves the recovered transforms running.
     app.state.startup = {"installed": False, "error": None}
 
     async def _startup_drivers() -> None:
@@ -667,7 +667,7 @@ def health():
 
 @app.get("/startup")
 def startup_status() -> dict[str, Any]:
-    """Whether the configured drivers, actors and apps have been started and installed.
+    """Whether the configured drivers, actors and transforms have been started and installed.
 
     ``installed`` turns true once the startup install has finished, whether
     or not it succeeded; ``error`` then says why it did not.

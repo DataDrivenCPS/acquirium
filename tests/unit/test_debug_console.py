@@ -94,7 +94,7 @@ def test_depth_selects_an_outer_frame_for_wrappers(interactive):
 
 
 def test_console_is_skipped_without_a_terminal(monkeypatch, caplog):
-    # A console left in a deployed app must not block the server on input
+    # A console left in a deployed transform must not block the server on input
     # that will never arrive.
     monkeypatch.setattr(debug.code, "InteractiveConsole", _FakeConsole)
     monkeypatch.setattr(debug.sys.stdin, "isatty", lambda: False, raising=False)

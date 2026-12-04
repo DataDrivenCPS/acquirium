@@ -811,7 +811,7 @@ def compile_parts(graph: QueryGraph, registry: Mapping = REGISTRY) -> tuple:
 def _anchor_clauses(graph: QueryGraph, nid: int, var_map: Mapping, registry: Mapping) -> List[str]:
     """The patterns of the measurements ``nid`` is chained from.
 
-    ``measurement(frm=<measurement alias>)`` reaches app outputs grouped by
+    ``measurement(frm=<measurement alias>)`` reaches transform outputs grouped by
     that point, so its UNION branch must also match the point it starts
     from. The parent's own stream columns get branch-local names, so each
     row still binds one measurement's columns.
