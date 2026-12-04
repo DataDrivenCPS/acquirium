@@ -5,8 +5,8 @@ title: Storage upgrades and backups
 (move-to-escapement)=
 ## Start with fresh storage
 
-Escapement 0.2.0 uses layout 6. Use fresh storage when moving from
-Escapement 0.1.3 (layout 5), 0.1.2 (layout 4), or a pre-Escapement backend.
+Escapement 0.4 uses layout 8. Use fresh storage when moving from an earlier
+Escapement release (layouts 4 through 7) or a pre-Escapement backend.
 Keep the old installation and stores for access to historical epochs and
 experiment runs.
 
