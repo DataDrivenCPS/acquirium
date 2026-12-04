@@ -62,7 +62,7 @@ The query builder returned by `acq.query()` is described in the [query reference
 | [`Acquirium.insert_log`](logs.md#acquiriuminsert_log) | method | Add a plant log entry |
 | [`Acquirium.read_logs`](logs.md#acquiriumread_logs) | method | Read plant log entries |
 | [`Acquirium.delete_logs`](logs.md#acquiriumdelete_logs) | method | Delete all plant log entries |
-| [`Acquirium.reload`](transforms.md) | method | Install the configured transforms and actors |
+| [`Acquirium.reload`](transforms.md) | method | Install the configured transforms |
 | [`Acquirium.preview`](transforms.md) | method | Report what installing transform instances would do |
 | [`Acquirium.list_transforms`](transforms.md) | method | List installed transforms |
 | [`Acquirium.inspect_transform`](transforms.md) | method | Details of one installed transform |

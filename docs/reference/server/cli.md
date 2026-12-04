@@ -15,25 +15,10 @@ With uv, run it as `uv run acquirium ...`.
 | [`acquirium transform inspect`](#acquirium-transform-inspect) | show the details of one installed transform |
 | [`acquirium reload`](#acquirium-reload) | install the configured transforms, or preview the change |
 | [`acquirium config init`](#acquirium-config-init) | write a starter `acquirium.toml` |
-| [`acquirium migrate`](#acquirium-migrate) | copy registered raw readings from a legacy server |
 | [`acquirium example init`](#acquirium-example-init) | create the files of the example plant |
 | [`acquirium clear`](#acquirium-clear) | erase the stored data of a data folder |
 
 Every command accepts `--help`.
-
-## `acquirium migrate`
-
-```sh
-acquirium migrate --from legacy.toml --to escapement.toml [--dry-run] [--workers N] [--retries N]
-```
-
-Connects to the two running servers identified by the configuration files.
-Use `--dry-run` to check the endpoints and count the source streams and
-readings without writing. `--workers N` processes up to N streams at once
-and defaults to one. `--retries N` repeats a server check or one stream's
-step up to N times after a lost connection, a timeout, or a 502, 503, or 504
-answer, and defaults to three. See [copy legacy readings](storage-migrations.md#copy-legacy-readings)
-for setup, verification, and retry steps.
 
 ## Choosing the server
 
@@ -145,9 +130,9 @@ acquirium reload [--dry-run] [--config PATH] [--server-url HOST] [--server-port 
 ```
 
 Asks the server to read its configuration file again and install exactly the
-`[[transforms]]` and `[[actors]]` it lists. Entries no longer listed are removed.
+`[[transforms]]` it lists. Entries no longer listed are removed.
 Nothing changes if any entry fails, and the command exits with the error.
-With `--dry-run` the server reports the transforms and actors added and removed and
+With `--dry-run` the server reports the transforms added and removed and
 each instance's change, without installing anything. See
 [Installing transforms](../transforms/deploying.md).
 

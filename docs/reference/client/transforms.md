@@ -4,7 +4,7 @@ title: Transforms and engine status
 
 | Method | Result |
 | --- | --- |
-| `reload(dry_run=False)` | Install the server configuration's `[[transforms]]` and `[[actors]]`, all or nothing; `dry_run` reports the changes instead |
+| `reload(dry_run=False)` | Install the server configuration's `[[transforms]]`, all or nothing; `dry_run` reports the changes instead |
 | `preview(*instances)` | Report each instance, its bindings and the work installing it would involve, changing nothing |
 | `list_transforms()` | List installed transforms and their instances |
 | `inspect_transform(name)` | Report one transform's instances, bindings, warnings and failures |

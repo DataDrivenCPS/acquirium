@@ -111,7 +111,7 @@ A query reads the last stage however it names the measurement: by
 discovery, by stream, by point, or by an earlier stage's transform. That way a
 stage added later reaches every reader. Normal discovery collapses the
 stages into one logical measurement per query node and entity context. Transform
-and actor inputs read the same way: the last stage by default, the original
+inputs read the same way: the last stage by default, the original
 readings with `.view("raw")`, and the stage the query names with
 `.view("exact")`. A transform input bound to `upstream.output()` always reads
 that transform's stage.

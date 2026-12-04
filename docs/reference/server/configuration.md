@@ -60,14 +60,14 @@ Environment overrides include `ACQUIRIUM_DATA_DIR`, `ACQUIRIUM_ENGINE_PATH`, `AC
 These declare the drivers the server starts; they are documented in the
 [driver reference](../drivers/configuration.md).
 One key concerns the server itself: `[driver] server_url` and `server_port`
-are the address driver actors use to reach the server. The server also uses
+are the address driver processes use to reach the server. The server also uses
 that address for the client which builds the configured `[[transforms]]` at startup and on reload.
 The default (`127.0.0.1` and the `[server]` port) is right for a single-host
 setup; set them when the bind address is not reachable under that name.
 Note that `127.0.0.1` is preferred over `localhost`: the server listens on IPv4
 only, `localhost` resolves to `::1` first, and on Windows every new connection
 waits about 2 s for the IPv6 attempt to fail. The server closes idle
-connections after 5 s, so an actor ticking every 10 s reconnects on each tick
+connections after 5 s, so a driver ticking every 10 s reconnects on each tick
 and, with `localhost`, pays that delay every time.
 
 ## The [[transforms]] section

@@ -23,8 +23,8 @@ An input query reads each measurement's
 stream (`stream=`), a point (`uri=`) or a transform (`transform=`), so a canonical
 added later reaches it. `.view("raw")` reads the original readings, and
 `.view("exact")` exactly the stage the query names, as
-`upstream.output("port")` does. Client reads and actor inputs follow the
-same rule. A transform never reads its own outputs, even when its query would
+`upstream.output("port")` does. Client reads follow the same
+rule. A transform never reads its own outputs, even when its query would
 match them.
 
 ## Scopes

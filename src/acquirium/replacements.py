@@ -11,8 +11,8 @@ whole chain.
 
 from acquirium.Storage.values import normalize_value_kind
 
-# The views a reader can ask for. The server and acquirium migrate also
-# resolve "stored", which is internal (see the module doc).
+# The views a reader can ask for. The server also resolves "stored", which
+# is internal (see the module doc).
 VIEWS = ("canonical", "raw")
 STORAGE_VIEWS = (*VIEWS, "stored")
 # The views a query selects with Query.view: "exact" reads the stage the
@@ -30,8 +30,8 @@ def _instances(plan):
 
 
 def input_view(view, *, exact=False):
-    """The stage a measurement is read at: one rule for client query reads,
-    transform inputs and actor inputs. Returns a storage view.
+    """The stage a measurement is read at: one rule for client query reads
+    and transform inputs. Returns a storage view.
 
     By default a measurement reads ``"canonical"``, the chain's final stage,
     however the query found it, even by naming a transform, a stream or a point,

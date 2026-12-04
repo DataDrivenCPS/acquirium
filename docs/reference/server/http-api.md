@@ -219,7 +219,19 @@ The server compares the graph's `owl:imports` and `owl:Ontology` triples before 
 
 ### `POST /streams/register`
 
-Register streams, as the client's `register_streams()` does; it is the only way a stream reference enters the graph. The body is the list of registrations, each encoded so rdflib terms and dates survive JSON: build it with `acquirium.registration.encode_streams`.
+Register streams, as the client's `register_streams()` does; it is the only way a stream reference enters the graph. The body is a JSON list of registrations with the fields `register_streams()` takes. Values are plain JSON. A value that needs an RDF type is a JSON-LD value object: `{"@id": iri}` for a URI, `{"@value": text, "@type": datatype}` for a typed literal or a date, and `{"@value": text}` or `{"@value": text, "@language": tag}` for text that must stay a literal. The keys of `properties` are predicate IRIs.
+
+```json
+[
+  {
+    "source_id": "lab",
+    "stream_name": "t1",
+    "unit": "http://qudt.org/vocab/unit/DEG_C",
+    "properties": {"urn:ex:gain": {"@value": "1.5", "@type": "http://www.w3.org/2001/XMLSchema#decimal"}},
+    "metadata": {"installed": {"@value": "2026-01-02", "@type": "http://www.w3.org/2001/XMLSchema#date"}}
+  }
+]
+```
 
 The server reads the graph and checks the whole call before it writes anything, so a conflict, such as a unit that cannot be converted to the property's, returns 400 and writes nothing. It then writes the stream triples and their metadata, makes the new streams visible to inserts, and recompiles installed transforms once.
 
@@ -245,14 +257,9 @@ The server reads the graph and checks the whole call before it writes anything, 
 | `GET /engine/changes` | Bounded signed change-feed pages with `(after, skip)` cursor and complete-epoch frontier |
 | `POST /engine/retry` | Request another attempt for failed operators |
 
-For migration, `POST /insert_timeseries_arrow?stored=true` accepts `number`
-(Float64) and `text` (string) columns in place of `value`. Each row must set
-exactly one of them. These writes preserve stored values, including empty
-text, and use the same registered-stream and receipt rules as live ingest.
-
 Timeseries reads accept `view="canonical"` (the last canonical stage) or `"raw"`
-(the chain's original input). `acquirium migrate` also uses the internal
-`"stored"` view, which reads the requested physical stream as is.
+(the chain's original input). The internal `"stored"` view reads the
+requested physical stream as is.
 `GET /timeseries` uses query parameters. `/resolve_storage_keys`,
 `/timeseries_info`, and `/timeseries_exists` accept `view` and `epoch` in their
 JSON bodies. Resolution, counts, and readings use the selected epoch. Without
@@ -494,7 +501,7 @@ The `acquirium driver` CLI group is a thin wrapper over these three. See the [dr
 
 ### `POST /drivers/start`
 
-Start a driver as a Ray actor on this server.
+Start a driver as a child process of this server.
 
 **Request body**
 
@@ -520,13 +527,13 @@ The driver's `setup()` runs before this returns, so a slow setup means a slow re
 
 ### `POST /drivers/stop`
 
-Signal a driver to stop, wait up to 10 seconds for the current tick, run its `stop()`, flush what is buffered, then kill the actor.
+Signal a driver to stop, wait up to 10 seconds for the current tick, run its `stop()`, flush what is buffered, then end its process.
 
 **Request body** `{"name": "ro-skid"}`
 
 **Response** `{"ok": true, "name": "ro-skid", "stopped": true}`
 
-`stopped: false` with an `error` means the driver did not exit within the window and the actor was killed anyway. An unknown name returns 404.
+`stopped: false` with an `error` means the driver did not exit within the window and its process was killed anyway. An unknown name returns 404.
 
 ### `GET /drivers/list`
 
@@ -613,8 +620,8 @@ automatically. See [storage upgrades and backups](storage-migrations.md).
 - `GET /transforms` lists the installed transforms, their status and their instances.
 - `GET /transforms/{name}` inspects one installed transform: its declaration and each instance's bindings and outputs.
 - `POST /transforms/preview` reports what installing `{"transforms": [...]}`, a list of compiled declarations, beside the installed transforms would do. It installs nothing, and answers 400 with the error when a declaration fails. `client.preview` compiles `aq.Transform` and `aq.CanonicalTransform` instances into this form.
-- `POST /reload` reads the server's configuration file again and installs exactly its `[[transforms]]` and `[[actors]]`, all or nothing. With `{"dry_run": true}` it reports the changes instead.
-- `GET /startup` reports `{"installed": bool, "error": str | null}`: whether the configured transforms and actors were installed at startup. `aq.init` waits for it.
+- `POST /reload` reads the server's configuration file again and installs exactly its `[[transforms]]`, all or nothing. With `{"dry_run": true}` it reports the changes instead.
+- `GET /startup` reports `{"installed": bool, "error": str | null}`: whether the configured transforms were installed at startup. `aq.init` waits for it.
 
 See the [transform reference](../transforms/_index.md) for declaration fields.
 The server reports `pending` while a transform activation is publishing.

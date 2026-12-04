@@ -110,7 +110,7 @@ RDF_FORMATS = {
 }
 
 from acquirium.StreamMetadata import POINT_FIELD_KINDS
-from acquirium.registration import GraphReads, _builtin_removal
+from acquirium.graph_reads import GraphReads, builtin_removal
 
 
 
@@ -354,8 +354,8 @@ class AcquiriumClient(GraphReads):
         gives the end in UTC nanoseconds instead of ``end``. ``after`` is a
         request sequence the read waits for and includes.
         ``view`` selects the final replacement ("canonical") or original
-        input ("raw") at the read's epoch. ``acquirium migrate`` also reads
-        one exact physical stream with the internal "stored" view.
+        input ("raw") at the read's epoch. The internal "stored" view reads one
+        physical stream exactly, the stage a ``view("exact")`` query selects.
         """
         value_mode = normalize_value_mode(value_mode)
         url = f"{self.base_url}/timeseries"
@@ -923,7 +923,7 @@ class AcquiriumClient(GraphReads):
         self._check_study_variable_terms(subjects)
         writes = self._plan_metadata(subjects, roles)
         for owner, nodes in self._settle_builtins(subjects, roles, writes).items():
-            self.sparql_update(_builtin_removal(nodes), source_id=owner)
+            self.sparql_update(builtin_removal(nodes), source_id=owner)
         return {**self._write_metadata(writes), "nodes": len(writes)}
 
     def _check_study_variable_terms(self, records: Mapping[str, Mapping[str, Any]]) -> None:
