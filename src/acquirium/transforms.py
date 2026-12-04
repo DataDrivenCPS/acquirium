@@ -1117,14 +1117,14 @@ class Transforms:
         self._revision = after if revision == before else -1
         self.error = None
 
-    def _settle(self, *, snapshot=None):
+    def _settle(self, *, snapshot=None, timeout=30):
         """Adopt the pending plan once it publishes. A reader supplies its
         snapshot so adoption and inspection use the same publication cut."""
         if self._pending is None:
             return
         receipt, revision = self._pending
         if snapshot is None:
-            snapshot = self.core.wait(receipt)
+            snapshot = self.core.wait(receipt, timeout=timeout)
         (epoch,) = self.core.engine.epochs_of([receipt])
         if epoch is None or epoch > snapshot.epoch:
             return
@@ -1148,7 +1148,7 @@ class Transforms:
             else:
                 self.reconcile()
 
-    def _install(self, declarations, *, redeploy=(), strict=False):
+    def _install(self, declarations, *, redeploy=(), strict=False, wait=30):
         """Activate a changed plan and adopt it after the engine publishes it.
 
         ``strict`` refuses a plan that would leave an instance ambiguous,
@@ -1167,7 +1167,7 @@ class Transforms:
                 uuid4().hex, catalog_payload, plan if changed else None, modules=wrappers,
             )
             self._pending = receipt, revision
-            self._settle()
+            self._settle(timeout=wait)
         else:
             self._adopt(plan, revision)
 
@@ -1233,7 +1233,7 @@ class Transforms:
             raise ValueError(f"two declarations are named {', '.join(map(repr, duplicates))}")
         return dict(zip(names, definitions))
 
-    def apply(self, transforms, *, dry_run=False):
+    def apply(self, transforms, *, dry_run=False, wait=30):
         """Install exactly ``transforms``, as the configuration lists them.
 
         Transforms not listed are removed; listed transforms whose declaration
@@ -1242,10 +1242,11 @@ class Transforms:
         changes if any declaration fails to compile or leaves an instance
         ambiguous. ``dry_run`` reports the differences instead: the transforms
         added, removed and kept, and each transform's instance and binding
-        changes.
+        changes. ``wait`` allows this many seconds for each pending plan to
+        publish. If the wait expires, the accepted plan remains in the engine.
         """
         with self.lock:
-            self._settle()
+            self._settle(timeout=wait)
             declarations = self._definitions(transforms)
             installed = set(self.state["transforms"])
             summary = {
@@ -1257,7 +1258,7 @@ class Transforms:
             if dry_run:
                 plan, *_, report = self._candidate(declarations, redeploy=set(declarations))
                 return summary | {"transforms": self._previews(plan, report, declarations)}
-            self._install(declarations, redeploy=set(declarations), strict=True)
+            self._install(declarations, redeploy=set(declarations), strict=True, wait=wait)
             # One snapshot for every transform's report.
             return summary | {"transforms": self._inspect(sorted(declarations))}
 
@@ -1348,6 +1349,7 @@ class Transforms:
                         "pending" if pending
                         else "active" if failure is None
                         else "failed" if "message" in failure
+                        else "backfilling" if failure["reason"] == "backfilling"
                         else "refreshing" if failure["reason"] == "refreshing"
                         else "stale"
                     )
@@ -1367,7 +1369,8 @@ class Transforms:
                 status = "pending"
             elif failures:
                 status = (
-                    "refreshing" if all(item["reason"] == "refreshing" for item in failures.values())
+                    "backfilling" if all(item["reason"] == "backfilling" for item in failures.values())
+                    else "refreshing" if all(item["reason"] == "refreshing" for item in failures.values())
                     else "stale"
                 )
             else:

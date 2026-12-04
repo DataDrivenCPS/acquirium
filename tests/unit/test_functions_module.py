@@ -164,7 +164,7 @@ def test_canonical_results_keep_the_row_at_the_output_time():
     assert empty.is_empty() and empty.schema == f.SCHEMA
     with pytest.raises(TypeError, match="Polars DataFrame"):
         run(lambda readings, context: {"canonical": 1.0}, CANONICAL, base=CanonicalTransform)
-    with pytest.raises(ValueError, match="unexpected canonical columns"):
+    with pytest.raises(ValueError, match="unexpected result columns"):
         run(lambda readings, context: readings.select("time", "value", "stream"), CANONICAL, base=CanonicalTransform)
 
 
@@ -238,3 +238,74 @@ def test_app_declaration_rejects_sub_microsecond_windows():
                     outputs={"mean": Output()}, function=PythonFunction("calculation.py", "0" * 64, "Mean"),
                     window=window)
     assert FixedBucket(delta(seconds=1)).to_dict()["width_ns"] == 10**9
+
+
+def test_fixed_bucket_returns_timed_rows_and_defaults_untimed_outputs_to_the_anchor():
+    window = {"kind": "fixed", "origin_ns": NS, "width_ns": 10_000}
+    context = {**native_context(), "body_ns": (NS, NS + 10_000)}
+    second = AT + timedelta(microseconds=1)
+    frame = pl.DataFrame({"time": [AT, second], "value": [1.0, 2.0]})
+
+    outputs = run(
+        lambda inputs, context: {"timed": frame, "untimed": pl.DataFrame({"value": [3.0]}), "scalar": 4.0},
+        {"timed": "numeric", "untimed": "numeric", "scalar": "numeric"},
+        window=window, context=context,
+    )
+    assert outputs["timed"].select("time", "value").rows() == [(AT, 1.0), (second, 2.0)]
+    assert outputs["untimed"].row(0) == (AT, 3.0, None)
+    assert outputs["scalar"].row(0) == (AT, 4.0, None)
+    with pytest.raises(ValueError, match="must supply timestamps"):
+        run(lambda inputs, context: {"out": frame.drop("time")}, window=window, context=context)
+
+
+def test_fixed_bucket_calculate_batch_attaches_escapement_batch_and_falls_back_on_conversion():
+    from acquirium.transform_spec import FixedBucket
+
+    class BatchCanonical(CanonicalTransform):
+        window = FixedBucket("1h")
+
+        def calculate(self, readings, context):
+            return readings.select("time", "value", "text")
+
+        def calculate_batch(self, readings, context):
+            mean = pl.col("value").mean().over("window")
+            sigma = pl.col("value").std(ddof=0).over("window")
+            keep = pl.col("value").is_null() | ((pl.col("value") - mean).abs() <= 2 * sigma)
+            return readings.filter(keep).select("window", "time", "value", "text")
+
+    fn = f.calculation(
+        BatchCanonical,
+        {"kind": "fixed", "origin_ns": 0, "width_ns": 3_600_000_000_000},
+        {"canonical": None},
+        {"measurement": {"collection": False, "aliases": []}},
+    )
+    assert callable(getattr(fn, "__escapement_batch__", None))
+
+    rows_df = pl.DataFrame({
+        "window": pl.Series([0, 0, 0, 0, 0, 0, 0, 1], dtype=pl.UInt32),
+        "role": ["measurement"] * 8,
+        "stream": ["s0"] * 8,
+        "time": pl.Series([NS + i * 1000 for i in range(7)] + [NS + 3_600_000_000_000], dtype=pl.Int64).cast(pl.Datetime("ns", "UTC")),
+        "value": pl.Series([1.0, 1.0, 1.0, 1.0, 1.0, 100.0, None, None], dtype=pl.Float64),
+        "text": pl.Series([None, None, None, None, None, None, "FAULT", "CAL"], dtype=pl.String),
+    })
+    windows_df = pl.DataFrame({
+        "window": pl.Series([0, 1], dtype=pl.UInt32),
+        "instance": ["s0", "s0"],
+        "anchor": pl.Series([NS, NS + 3_600_000_000_000], dtype=pl.Int64).cast(pl.Datetime("ns", "UTC")),
+        "anchor_ns": [NS, NS + 3_600_000_000_000],
+        "body_start": pl.Series([NS, NS + 3_600_000_000_000], dtype=pl.Int64).cast(pl.Datetime("ns", "UTC")),
+        "body_start_ns": [NS, NS + 3_600_000_000_000],
+        "body_end": pl.Series([NS + 3_600_000_000_000, NS + 7_200_000_000_000], dtype=pl.Int64).cast(pl.Datetime("ns", "UTC")),
+        "body_end_ns": [NS + 3_600_000_000_000, NS + 7_200_000_000_000],
+    })
+    inputs_plain = pl.DataFrame({"context": ['{"aliases":{}}', '{"aliases":{}}']})
+    out = fn.__escapement_batch__(rows_df, windows_df, inputs_plain, {"template": "clean", "parameters": {}})
+    canon = out["canonical"]
+    assert canon.height == 7  # 5 ones + FAULT + CAL kept; outlier 100.0 removed
+    assert 100.0 not in [v for v in canon["value"].to_list() if v is not None]
+    assert [t for t in canon["text"].to_list() if t is not None] == ["FAULT", "CAL"]
+
+    # Unit conversion bindings decline batching so per-window handles conversion.
+    inputs_conv = pl.DataFrame({"context": ['{"aliases":{},"conversion":{"from_multiplier":"1"}}']})
+    assert fn.__escapement_batch__(rows_df, windows_df, inputs_conv, {"template": "clean", "parameters": {}}) is NotImplemented

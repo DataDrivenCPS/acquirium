@@ -671,9 +671,9 @@ class Manager:
             if self.transforms.state["transforms"]:
                 self.transforms.refresh()
 
-    def apply_transforms(self, transforms, *, dry_run=False):
+    def apply_transforms(self, transforms, *, dry_run=False, wait=30):
         """Install exactly ``transforms``, the configured set; see ``Transforms.apply``."""
-        result = self.transforms.apply(transforms, dry_run=dry_run)
+        result = self.transforms.apply(transforms, dry_run=dry_run, wait=wait)
         # Installing projects new output metadata. Publish the matching query
         # view before a client can query those outputs using the result.
         self._current_refs()
@@ -697,25 +697,28 @@ class Manager:
     def resolve_storage_keys(self, uris, *, view="canonical", epoch=None):
         """Resolve points and stream references against one published catalog."""
         snapshot = self.core.engine.snapshot(epoch)
-        return self._resolve_at(uris, view, self._catalog_at(snapshot))
+        return self._resolve_at(uris, view, self._catalog_at(snapshot), snapshot=snapshot)
 
     @staticmethod
-    def _resolve_at(uris, view, catalog):
+    def _resolve_at(uris, view, catalog, *, snapshot=None):
         """Resolve each point and replacement chain using the caller's catalog."""
-        from acquirium.replacements import STORAGE_VIEWS
+        from acquirium.replacements import STORAGE_VIEWS, ready_canonical
 
         if view not in STORAGE_VIEWS:
             raise ValueError("view must be 'canonical' or 'raw'")
         points = catalog["points"]
         replacements = {} if view == "stored" else catalog[view]
-        result = {}
+        refs_by_uri, stages = {}, {}
         for uri in uris:
             refs = points.get(uri, (uri,))
             if len(refs) != 1:
                 raise ValueError(f"point {uri!r} has multiple references; select an explicit stream_uri")
             ref = next(iter(refs))
-            result[uri] = replacements.get(ref, ref)
-        return result
+            refs_by_uri[uri] = ref
+            stages[ref] = replacements.get(ref, ref)
+        if view == "canonical" and snapshot is not None:
+            stages = ready_canonical(snapshot, stages)
+        return {uri: stages[ref] for uri, ref in refs_by_uri.items()}
 
     def timeseries_batch(self, uri, start=None, end=None, limit=None, order="asc",
                          batch_size=10_000, value_mode="default", epoch=None, after=None,
@@ -728,7 +731,7 @@ class Manager:
         def pinned_batches():
             snapshot = self.core.engine.snapshot(epoch)
             catalog = self._catalog_at(snapshot)
-            stream = self._resolve_at([uri], view, catalog)[uri]
+            stream = self._resolve_at([uri], view, catalog, snapshot=snapshot)[uri]
             mode = normalize_value_mode(value_mode)
             if mode == "default":
                 mode = normalize_value_kind(catalog["kinds"].get(stream, "numeric"))
@@ -754,9 +757,12 @@ class Manager:
     @staticmethod
     def _catalog_stream_views(uris, snapshot, catalog):
         """Look up replacement targets and raw units together."""
+        from acquirium.replacements import ready_canonical
+
+        heads = ready_canonical(snapshot, {uri: catalog["canonical"].get(uri, uri) for uri in uris})
         streams, raw_units = {}, {}
         for uri in uris:
-            head = catalog["canonical"].get(uri, uri)
+            head = heads[uri]
             raw = catalog["raw"].get(uri, uri)
             streams[uri] = {"canonical": head, "raw": raw, "unit": catalog["units"].get(head)}
             raw_units[raw] = catalog["raw_units"].get(raw, [])
@@ -798,7 +804,7 @@ class Manager:
     def timeseries_info_batch(self, uris, *, view="canonical", epoch=None):
         """Resolve and count streams at the requested epoch or the latest snapshot."""
         snapshot = self.core.engine.snapshot(epoch)
-        keys = self._resolve_at(uris, view, self._catalog_at(snapshot))
+        keys = self._resolve_at(uris, view, self._catalog_at(snapshot), snapshot=snapshot)
         info = self.core.info(set(keys.values()), snapshot=snapshot)
         return {uri: info[key] for uri, key in keys.items()}
 
