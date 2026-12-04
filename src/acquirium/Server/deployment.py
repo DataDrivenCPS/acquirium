@@ -74,15 +74,14 @@ def load(config, reads, section, kinds):
     return found
 
 
-def reload(manager, config, *, dry_run=False, wait=30):
+def reload(manager, config, *, dry_run=False):
     """Install exactly the configured transforms, or report what that would change.
 
     Returns ``{"transforms": ...}``, the report from ``Transforms.apply``.
-    ``wait`` bounds each wait for an accepted plan to publish.
     """
     from acquirium.declarations import CanonicalTransform, Transform
 
     with _reloading:
         reads = ManagerReads(manager)
         transforms = load(config, reads, "transforms", (Transform, CanonicalTransform))
-        return {"transforms": manager.apply_transforms(transforms, dry_run=dry_run, wait=wait)}
+        return {"transforms": manager.apply_transforms(transforms, dry_run=dry_run)}

@@ -96,12 +96,4 @@ def load_calculation(namespace, source, path, entrypoint, window, ports, roles, 
         with loader.installed():
             return calculate(frame, context)
 
-    batch_fn = getattr(calculate, "__escapement_batch__", None)
-    if callable(batch_fn):
-        def batch_call(rows_df, windows_df, inputs_df, batch_context):
-            with loader.installed():
-                return batch_fn(rows_df, windows_df, inputs_df, batch_context)
-
-        call.__escapement_batch__ = batch_call
-
     return call

@@ -671,9 +671,9 @@ class Manager:
             if self.transforms.state["transforms"]:
                 self.transforms.refresh()
 
-    def apply_transforms(self, transforms, *, dry_run=False, wait=30):
+    def apply_transforms(self, transforms, *, dry_run=False):
         """Install exactly ``transforms``, the configured set; see ``Transforms.apply``."""
-        result = self.transforms.apply(transforms, dry_run=dry_run, wait=wait)
+        result = self.transforms.apply(transforms, dry_run=dry_run)
         # Installing projects new output metadata. Publish the matching query
         # view before a client can query those outputs using the result.
         self._current_refs()
