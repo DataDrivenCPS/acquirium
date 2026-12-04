@@ -1,8 +1,8 @@
-"""Compiler-level app declarations for tests whose inputs are raw SPARQL.
+"""Compiler-level transform declarations for tests whose inputs are raw SPARQL.
 
 ``aq.Transform`` and ``aq.CanonicalTransform`` instances compile query-DSL inputs to these
 same ``Declaration`` objects, so tests of the compiler, the plan, and
-recovery can build them directly with hand-written selections. Apps are
+recovery can build them directly with hand-written selections. Transforms are
 installed as a configuration lists them: ``deploy`` adds to the installed
 set and ``remove`` takes from it, each by applying the whole set.
 """
@@ -31,7 +31,7 @@ def load(path):
 
 
 def captured(path, name):
-    """Capture class ``name`` from the file at ``path``, as an app instance does."""
+    """Capture class ``name`` from the file at ``path``, as a transform instance does."""
     cls = getattr(load(path), name)
     parameters = positional_parameters(cls.calculate, name)
     return capture(cls, sequential=len(parameters) == 4)
@@ -42,8 +42,8 @@ def fixed_scope(uri):
     return Selection(f"SELECT ?scope WHERE {{ BIND(<{uri}> AS ?scope) }}", scope="scope")
 
 
-def declaration(name, inputs, outputs, function, window=None, *, scope=None, **options):
-    """An app ``Declaration``; pointwise unless ``window`` says otherwise.
+def declare(name, inputs, outputs, function, window=None, *, scope=None, **options):
+    """A transform ``Declaration``; pointwise unless ``window`` says otherwise.
 
     With ``scope`` (a URI or a selection), outputs attach to that scope.
     """
@@ -59,25 +59,25 @@ def stream_input(ref):
     return Selection(stream_query(ref))
 
 
-def _declaration(app):
-    if isinstance(app, Declaration):
-        return app
-    return Declaration.from_dict(app) if isinstance(app, dict) else app.declaration()
+def _declaration(transform):
+    if isinstance(transform, Declaration):
+        return transform
+    return Declaration.from_dict(transform) if isinstance(transform, dict) else transform.declaration()
 
 
-def deploy(manager, *apps):
-    """Install ``apps`` beside the installed ones and return their inspections."""
+def deploy(manager, *transforms):
+    """Install ``transforms`` beside the installed ones and return their inspections."""
     declarations = dict(manager.transforms.state["transforms"])
     names = []
-    for app in map(_declaration, apps):
-        declarations[app.name] = app
-        names.append(app.name)
+    for transform in map(_declaration, transforms):
+        declarations[transform.name] = transform
+        names.append(transform.name)
     manager.apply_transforms(list(declarations.values()))
     return [manager.transforms.inspect(name) for name in names]
 
 
 def remove(manager, *names):
-    """Remove the named apps from the installed set."""
+    """Remove the named transforms from the installed set."""
     declarations = dict(manager.transforms.state["transforms"])
     for name in names:
         del declarations[name]
@@ -85,5 +85,5 @@ def remove(manager, *names):
 
 
 def active(inspection):
-    """The installed instances of an app's inspection."""
+    """The installed instances of a transform's inspection."""
     return [item for item in inspection["instances"] if "id" in item]

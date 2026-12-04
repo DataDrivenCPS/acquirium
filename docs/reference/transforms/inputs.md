@@ -1,5 +1,5 @@
 ---
-title: App inputs
+title: Transform inputs
 ---
 
 ## Inputs are queries
@@ -9,22 +9,22 @@ written as in [Querying Data](../../tutorials/querying-data.md). The query must
 have exactly one measurement, the one the input reads; its other nodes say how
 that measurement is found and which instance it belongs to. Acquirium stores
 the query, not its matches, and runs it again whenever the graph changes, so
-new matching equipment joins the app and moved equipment moves with it.
+new matching equipment joins the transform and moved equipment moves with it.
 
 An input can also be bound to:
 
 - a named stream, `aq.Stream.from_source("source", "name")`, which every
   instance reads;
-- another app's output, `upstream.output("port")`. See
-  [Reading another app's output](#reading-another-apps-output).
+- another transform's output, `upstream.output("port")`. See
+  [Reading another transform's output](#reading-another-transforms-output).
 
 An input query reads each measurement's
 [canonical](outputs.md#canonical-measurements) stage, even when it names a
-stream (`stream=`), a point (`uri=`) or an app (`transform=`), so a canonical
+stream (`stream=`), a point (`uri=`) or a transform (`transform=`), so a canonical
 added later reaches it. `.view("raw")` reads the original readings, and
 `.view("exact")` exactly the stage the query names, as
 `upstream.output("port")` does. Client reads and actor inputs follow the
-same rule. An app never reads its own outputs, even when its query would
+same rule. A transform never reads its own outputs, even when its query would
 match them.
 
 ## Scopes
@@ -37,7 +37,7 @@ match of that node is a scope, and gets its own instance:
   Its outputs attach to the tank.
 - A query that ends at a measurement gives one instance per point. Its
   outputs attach to the point's entity.
-- Without `for_each`, the app has one instance, whose scope is the app name.
+- Without `for_each`, the transform has one instance, whose scope is the transform name.
 
 An input query's rows belong to the scope they match through. Build the input
 from the `for_each` query, as in `tanks.measurement(alias="level")`, so each
@@ -59,7 +59,7 @@ A label in the class's `inputs` reads exactly one stream per instance:
 A label in `collection_inputs` reads every stream that matches it for the
 scope, and waits until there is at least one. Its frame carries one column per
 query alias, so the calculation can tell the streams apart. A plant-wide
-rollup is an unscoped app whose collection input matches every tank:
+rollup is an unscoped transform whose collection input matches every tank:
 
 ```python
 class PlantMean(aq.Transform):
@@ -78,13 +78,13 @@ plant_mean = PlantMean(name="plant-mean", inputs={"level": tanks.measurement(ali
 Each row of the `level` frame has a `tank` and a `level` column with the URIs
 it matched through. Name a relation with a predicate list, as in
 `.related(PLANT, alias="plant", via=[PART_OF])`, so the query is compiled
-exactly; a nearest search (`nearest=True`) cannot be an app input.
+exactly; a nearest search (`nearest=True`) cannot be a transform input.
 
-## Reading another app's output
+## Reading another transform's output
 
-`upstream.output("port")` reads an earlier app's output stage directly, and
+`upstream.output("port")` reads an earlier transform's output stage directly, and
 the configuration installs the upstream first. How the instances pair depends
-on whether each app has a `for_each`:
+on whether each transform has a `for_each`:
 
 | Upstream | Downstream | Each downstream instance reads |
 | --- | --- | --- |
@@ -95,7 +95,7 @@ on whether each app has a `for_each`:
 
 To read every scope of a scoped upstream from one instance, query its outputs
 with `transform=` and `port=` in a collection input. Such a query follows the
-output's canonical stage, while `upstream.output()` pins the app's own stage.
+output's canonical stage, while `upstream.output()` pins the transform's own stage.
 
 ## An example with two inputs
 
@@ -149,20 +149,20 @@ calibrated = Calibrate(
     name="calibrated", for_each=readings,
     inputs={"reading": readings, "gain": calibration.output("gain")},
 )
-apps = [calibration, calibrated]
+transforms = [calibration, calibrated]
 ```
 
-Both apps are scoped by probe, so each `calibrated` instance reads the gain of
-the `calibration` instance for the same probe. List `apps` in
+Both transforms are scoped by probe, so each `calibrated` instance reads the gain of
+the `calibration` instance for the same probe. List `transforms` in
 `acquirium.toml`:
 
 ```toml
 [[transforms]]
-spec = "lab.py:apps"
+spec = "lab.py:transforms"
 ```
 
 Run `acquirium reload` (or `client.reload()`) to install them. Once the
-streams and the probe are registered, each app has an instance for the probe.
+streams and the probe are registered, each transform has an instance for the probe.
 Add one gain and two readings, and read the corrected output:
 
 ```python
@@ -192,10 +192,10 @@ shape: (1, 2)
 
 ## Units
 
-The streams an input reads must share one unit. Installing an app whose input
+The streams an input reads must share one unit. Installing a transform whose input
 mixes units fails and names them. Normalize them first with an
 [`aq.CanonicalTransform`](outputs.md#canonical-measurements) that sets `unit=`; the
-app then reads the converted canonical values.
+transform then reads the converted canonical values.
 
 ## Parameters
 

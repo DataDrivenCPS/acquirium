@@ -1,4 +1,4 @@
-"""Admit writes while a metadata edit is activating a new app plan."""
+"""Admit writes while a metadata edit is activating a new transform plan."""
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -9,8 +9,8 @@ import pytest
 
 from acquirium.transforms import Output, Selection, output_query, output_reference
 from acquirium.internals.internals_namespaces import OUTPUT_SCOPE, PRODUCED_BY
-from tests import app_calculations
-from tests.app_helpers import captured, declaration as App, deploy
+from tests import transform_calculations
+from tests.transform_helpers import captured, declare, deploy
 from tests.epoch_helpers import epoch_server
 
 
@@ -37,7 +37,7 @@ def test_live_ingest_through_plan_changes_stays_coherent_across_restart(tmp_path
         encoding="utf-8",
     )
     # One instance per group, collecting every probe in it.
-    mean = App(
+    mean = declare(
         "group-mean",
         {"input": Selection("SELECT ?stream ?scope WHERE { ?stream <urn:test:group> ?scope }", scope="scope")},
         {"mean": Output()},
@@ -45,12 +45,12 @@ def test_live_ingest_through_plan_changes_stays_coherent_across_restart(tmp_path
         scope=Selection("SELECT DISTINCT ?scope WHERE { ?stream <urn:test:group> ?scope }", scope="scope"),
         collections=("input",),
     )
-    total = App(
+    total = declare(
         "total",
         # One instance over every group's mean.
         {"input": Selection(output_query(mean.name, "mean"), view="exact", depends_on=(mean.name,))},
         {"total": Output()},
-        captured(app_calculations.__file__, "Total"),
+        captured(transform_calculations.__file__, "Total"),
         collections=("input",),
     )
     old = output_reference(mean.name, "urn:test:old", "mean")
@@ -64,7 +64,7 @@ def test_live_ingest_through_plan_changes_stays_coherent_across_restart(tmp_path
         return list(zip(frame["ts"].cast(pl.Int64), frame["value"]))
 
     def assign(a_group, b_group):
-        """Change the source bindings and wait for their app plan to publish."""
+        """Change the source bindings and wait for their transform plan to publish."""
         manager.insert_graph(
             f"<{a}> <urn:test:group> <urn:test:{a_group}> .\n"
             f"<{b}> <urn:test:group> <urn:test:{b_group}> .",

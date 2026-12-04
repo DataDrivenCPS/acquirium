@@ -4,7 +4,7 @@ title: Build your first soft sensor
 
 A soft sensor uses existing readings to calculate a new stream. Here you'll
 build a threshold detector that records a sine-wave reading whenever it
-exceeds 0.5. The driver generates the input, an app class checks each
+exceeds 0.5. The driver generates the input, a transform class checks each
 reading, and the server configuration installs an instance of it.
 
 You'll need a checkout of the [Acquirium repository](https://github.com/DataDrivenCPS/acquirium)
@@ -84,7 +84,7 @@ binds it to the plant. The same file creates one:
 ```
 
 The `wave` query is the one you just ran, built with `aq.Query()` instead of
-`client.query()`: the server runs it when it installs the app. `for_each=wave` makes one instance
+`client.query()`: the server runs it when it installs the transform. `for_each=wave` makes one instance
 per stream the query matches; here there is one. `inputs` binds the class's
 `wave` label to that same query.
 
@@ -95,7 +95,7 @@ until you install it again.
 
 ## Install and read the output
 
-The server installs the apps its configuration lists. Add the `high_wave`
+The server installs the transforms its configuration lists. Add the `high_wave`
 instance to the end of `examples/transformation/acquirium.toml`; the path is
 relative to that file:
 
@@ -111,11 +111,11 @@ uv run --locked acquirium reload --config examples/transformation/acquirium.toml
 ```
 
 ```text
-added: app high-wave
+added: transform high-wave
 Installed.
 ```
 
-Back in Python, query the new stream by app name.
+Back in Python, query the new stream by transform name.
 
 ```python
 high = client.query().measurement(alias="high", transform="high-wave")
@@ -138,7 +138,7 @@ shape: (3, 2)
 Compare the timestamps with the input table. The three readings above 0.5
 appear at their original times. Installing checks the readings already stored,
 and the server keeps evaluating new readings after you exit Python, and
-installs the app again whenever it restarts. Run the
+installs the transform again whenever it restarts. Run the
 last Python line again a few seconds later to see new results. When you're
 finished, stop the server with Ctrl-C in the first terminal, and remove the
 `[[transforms]]` entry if you want to start the tutorial over.

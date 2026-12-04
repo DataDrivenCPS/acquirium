@@ -1,10 +1,10 @@
-"""Resolve replacement chains for reads and app inputs.
+"""Resolve replacement chains for reads and transform inputs.
 
 Each replacement output claims one input stream. The canonical view
 follows those claims forward to the final stage, and the raw view follows
 them backward to the base. Readers choose between those two. Internally, a
 stored view reads the physical reference itself: a replacement binds the
-exact stage it replaces, and a query naming an app or a stream reads that
+exact stage it replaces, and a query naming a transform or a stream reads that
 stage. Compile the claims before rebinding consumers so they can see the
 whole chain.
 """
@@ -31,14 +31,14 @@ def _instances(plan):
 
 def input_view(view, *, exact=False):
     """The stage a measurement is read at: one rule for client query reads,
-    app inputs and actor inputs. Returns a storage view.
+    transform inputs and actor inputs. Returns a storage view.
 
     By default a measurement reads ``"canonical"``, the chain's final stage,
-    however the query found it, even by naming an app, a stream or a point,
+    however the query found it, even by naming a transform, a stream or a point,
     so a canonical added later reaches every reader. ``.view("raw")`` reads
     the original readings, and ``.view("exact")`` the stage the query
     matched (``"stored"``). ``exact`` inputs always bind the stage they
-    name: an upstream app's ``output(port)``, and the input a replacement
+    name: an upstream transform's ``output(port)``, and the input a replacement
     continues.
     """
     if exact or view == "exact":
@@ -47,12 +47,12 @@ def input_view(view, *, exact=False):
 
 
 def input_views(declarations):
-    """The view each app input binds through, keyed by ``(app, input name)``;
+    """The view each transform input binds through, keyed by ``(transform, input name)``;
     see ``input_view``.
 
     An input an output replaces always binds the stream it selects: that is
     how stages are ordered, and following the chain would lead back to the
-    app itself.
+    transform itself.
     """
     views = {}
     for name, declaration in declarations.items():
@@ -103,7 +103,7 @@ def compile(plan, bindings, declarations, views, *, streams, rebind, previous_pl
 
 
 def resolve_claims(instances, bindings, declarations, streams, compatible):
-    """Resolve replacement metadata before selecting dependent apps or rebinding readers."""
+    """Resolve replacement metadata before selecting dependent transforms or rebinding readers."""
     claims, sources = {}, {}
     for instance in instances:
         name = instance["template"]

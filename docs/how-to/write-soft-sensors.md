@@ -2,15 +2,15 @@
 title: Write a soft sensor
 ---
 
-Use an Acquirium app to keep a derived stream up to date as source data
+Use an Acquirium transform to keep a derived stream up to date as source data
 arrives or is corrected. The example below calculates a four-second mean
 and publishes an alarm when the mean exceeds a limit. Adapt its queries,
 window, and outputs to your own streams.
 
-If you haven't installed an app before, start with [Build your first soft
-sensor](../tutorials/advanced/first-app.md).
+If you haven't installed a transform before, start with [Build your first soft
+sensor](../tutorials/advanced/first-soft-sensor.md).
 
-## App classes
+## Transform classes
 
 Save this as `examples/transformation/wave_calculations.py`, beside the
 sine-wave server's configuration. Each class declares its input labels, its
@@ -59,8 +59,8 @@ assert object.__new__(BucketMean).calculate({"wave": frame}, {}) == {"mean": 0.5
 
 Installing captures the whole file, the local modules it imports, and the
 versions of the libraries it imports. Editing any of them and reloading
-recalculates the app's history. See the
-[calculation reference](../reference/apps/app-class.md#calculations) for the
+recalculates the transform's history. See the
+[calculation reference](../reference/transforms/transform-class.md#calculations) for the
 frame columns and context fields.
 
 ## Bind the classes to streams
@@ -77,17 +77,17 @@ high = HighMean(
     inputs={"mean": mean.output("mean")},
     parameters={"limit": 0.5},
 )
-apps = [mean, high]
+transforms = [mean, high]
 ```
 
 `aq.Query()` builds a query without a client; the server resolves any text in
-it, such as `"tank"`, and runs it when it installs the apps.
+it, such as `"tank"`, and runs it when it installs the transforms.
 
 `for_each` names what each instance is for: one instance per match of the
 query's last node. A query that ends at a measurement, as here, gives one
 instance per stream. One that ends at an entity, such as
 `aq.Query().entity("tank", alias="tank")`, gives one per tank. Without
-`for_each`, the app has one instance. See [scopes](../reference/apps/inputs.md#scopes).
+`for_each`, the transform has one instance. See [scopes](../reference/transforms/inputs.md#scopes).
 
 | Use case | Window | Result timestamp |
 | --- | --- | --- |
@@ -99,15 +99,15 @@ Fixed buckets update as readings arrive. A rolling window can include
 `lookahead` when a result needs later samples, as it does for interpolation.
 A correction revisits each window that reads the affected sample.
 
-## Install the apps
+## Install the transforms
 
-[Start the sine-wave server](../tutorials/advanced/first-app.md#start-the-server)
-from the repository root. Then list `apps` in
+[Start the sine-wave server](../tutorials/advanced/first-soft-sensor.md#start-the-server)
+from the repository root. Then list `transforms` in
 `examples/transformation/acquirium.toml`:
 
 ```toml
 [[transforms]]
-spec = "wave_calculations.py:apps"
+spec = "wave_calculations.py:transforms"
 ```
 
 Install it on the running server, and read the results:
@@ -124,15 +124,15 @@ print(client.query().measurement(alias="mean", transform="wave-mean").dataframe(
 print(client.query().measurement(alias="alarm", transform="high-mean").dataframe().tail())
 ```
 
-The server installs the apps again whenever it starts. A reload installs
+The server installs the transforms again whenever it starts. A reload installs
 exactly what the configuration lists: removing the entry and reloading
-removes both apps.
+removes both transforms.
 
-## Chain apps
+## Chain transforms
 
 `mean.output("mean")` reads the `wave-mean` instance for the same scope, and
-the reload installs `wave-mean` first. An app's outputs are also measurements
-like any other, so a query can find them by app and port. Scoped by
+the reload installs `wave-mean` first. A transform's outputs are also measurements
+like any other, so a query can find them by transform and port. Scoped by
 measurement, the mean attaches to the wave's point, so a query starts there:
 
 ```python
@@ -140,10 +140,10 @@ means = (client.query().measurement(alias="wave", uri="urn:example:sine-wave")
          .measurement(frm="wave", alias="mean", transform="wave-mean", port="mean"))
 ```
 
-An app scoped by an entity attaches its outputs to that entity instead, so
+A transform scoped by an entity attaches its outputs to that entity instead, so
 `.entity(...).measurement(transform=..., port=...)` finds them; see
-[where outputs attach](../reference/apps/outputs.md#where-outputs-attach). A
-query follows the output's canonical stage, while `output()` reads the app's
+[where outputs attach](../reference/transforms/outputs.md#where-outputs-attach). A
+query follows the output's canonical stage, while `output()` reads the transform's
 own stage.
 
 The alarm stores the mean only where it exceeds the limit. When a correction
@@ -151,7 +151,7 @@ takes the mean below it, Acquirium retracts that alarm row. To act on those
 changes, use the [streaming change feed](consume-streaming-changes.md).
 
 For a cleaning stage that becomes the default value for an existing
-measurement, use [`aq.CanonicalTransform`](../reference/apps/outputs.md#canonical-measurements).
+measurement, use [`aq.CanonicalTransform`](../reference/transforms/outputs.md#canonical-measurements).
 Read with `view("raw")` to see the originals. The [turbidity pipeline
 tutorial](../tutorials/turbidity.md) walks through cleaning, interpolation,
 and a sustained alarm.
@@ -172,7 +172,7 @@ class Summary(aq.Transform):
         return {"mean": values.mean(), "peak": values.max()}
 ```
 
-Read one port in another app with `summary.output("peak")`, or with a query
+Read one port in another transform with `summary.output("peak")`, or with a query
 naming `transform=` and `port=`. The
 [bulk-ingest example](https://github.com/DataDrivenCPS/acquirium/tree/main/examples/bulk_ingest)
 chains a gap filler and publishes mean, maximum, and reporting count together.
@@ -213,8 +213,8 @@ their own, importing the classes, when you change them often.
 For a smoother or running total, give `calculate` a fourth parameter,
 `previous`. Its windows then run in time order, and
 `previous.value(port, default)` reads the prior window's output. See
-[sequential calculations](../reference/apps/app-class.md#sequential-calculations).
+[sequential calculations](../reference/transforms/transform-class.md#sequential-calculations).
 
-To preview a change, inspect installed apps, or recover a failed app, see
-[Install and inspect apps](check-deploy-apps.md). For diagrams of scopes
+To preview a change, inspect installed transforms, or recover a failed transform, see
+[Install and inspect transforms](check-deploy-transforms.md). For diagrams of scopes
 and timestamps, see [Soft sensor inputs](../explanation/soft-sensor-inputs.md).

@@ -6,7 +6,7 @@ In this article we'll describe how the server stores the graph: which graph a wr
 This is useful when you write a driver that inserts graph data, or when a query does not see what you inserted.
 
 The graph store belongs to the server.
-Scripts, drivers and apps reach it through the client, and nothing else opens its files (see [Server internals](server-internals.md)).
+Scripts, drivers and transforms reach it through the client, and nothing else opens its files (see [Server internals](server-internals.md)).
 
 ## Every write has an owner
 
@@ -20,7 +20,7 @@ It keeps one graph per owner, and the `source_id` of a write selects the graph:
 | `"metadata"` | the values attached to nodes | `insert_metadata()` |
 | `"experiments"` | studies, runs and variables | the experiment methods |
 
-The server keeps two more kinds of graph that you do not write to: one for its own records, such as the outputs of apps and the logs, and one per ontology.
+The server keeps two more kinds of graph that you do not write to: one for its own records, such as the outputs of transforms and the logs, and one per ontology.
 
 `replace=True` replaces the graph of one owner only.
 For instance, a script adds a pump under its own `source_id`:

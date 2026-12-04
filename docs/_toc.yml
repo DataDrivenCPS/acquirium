@@ -11,7 +11,7 @@ chapters:
   - file: tutorials/inserting-metadata.md
   - file: tutorials/inserting-plant-model.md
   - file: tutorials/a-full-example.md
-  - file: tutorials/advanced/first-app.md
+  - file: tutorials/advanced/first-soft-sensor.md
   - file: tutorials/turbidity.md
   - file: tutorials/acquirium-at-a-glance.md
   - file: tutorials/advanced/_index.md
@@ -26,7 +26,7 @@ chapters:
   - file: how-to/access-a-shared-server.md
   - file: how-to/write-soft-sensors.md
   - file: how-to/consume-streaming-changes.md
-  - file: how-to/check-deploy-apps.md
+  - file: how-to/check-deploy-transforms.md
   - file: how-to/record-a-whole-model.md
   - file: how-to/record-experiments.md
   - file: how-to/compare-experiment-runs.md
@@ -41,7 +41,7 @@ chapters:
     - file: reference/client/metadata.md
     - file: reference/client/querying.md
     - file: reference/client/logs.md
-    - file: reference/client/apps.md
+    - file: reference/client/transforms.md
   - file: reference/query/_index.md
     sections:
     - file: reference/query/building.md
@@ -63,13 +63,13 @@ chapters:
     - file: reference/drivers/configuration.md
     - file: reference/drivers/built-in-drivers.md
     - file: reference/drivers/tabular-helpers.md
-  - file: reference/apps/_index.md
+  - file: reference/transforms/_index.md
     sections:
-    - file: reference/apps/app-class.md
-    - file: reference/apps/inputs.md
-    - file: reference/apps/outputs.md
-    - file: reference/apps/deploying.md
-    - file: reference/apps/cli.md
+    - file: reference/transforms/transform-class.md
+    - file: reference/transforms/inputs.md
+    - file: reference/transforms/outputs.md
+    - file: reference/transforms/deploying.md
+    - file: reference/transforms/cli.md
   - file: reference/experiments/_index.md
     sections:
     - file: reference/experiments/studies-and-runs.md
@@ -93,7 +93,7 @@ chapters:
   - file: explanation/values.md
   - file: explanation/units.md
   - file: explanation/drivers.md
-  - file: explanation/apps.md
+  - file: explanation/transforms.md
   - file: explanation/stream-lifecycle.md
   - file: explanation/experiments.md
   - file: explanation/text-resolution.md

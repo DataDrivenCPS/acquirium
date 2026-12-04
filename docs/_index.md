@@ -28,7 +28,7 @@ Get started
 
 ## Soft sensors
 
-- [Build your first soft sensor](tutorials/advanced/first-app.md) by detecting high readings on a live signal.
+- [Build your first soft sensor](tutorials/advanced/first-soft-sensor.md) by detecting high readings on a live signal.
 - [Build a turbidity alarm pipeline](tutorials/turbidity.md) that cleans data and recalculates alarms when readings arrive late.
 - [Write a soft sensor](how-to/write-soft-sensors.md) using your own streams, windows, and parameters.
 

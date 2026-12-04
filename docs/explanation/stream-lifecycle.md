@@ -158,11 +158,11 @@ A query follows the same links in the other direction:
 A property without a stream gives metadata but no data.
 `acq.query().property(has_stream=False)` lists such properties.
 
-## Streams written by apps
+## Streams written by transforms
 
-The outputs of an app are streams as well.
-The server registers them when the app is installed, with `derived:<app name>` as the `source_id`, and queries find them like any other stream.
-See [Apps](apps.md).
+The outputs of a transform are streams as well.
+The server registers them when the transform is installed, with `derived:<transform name>` as the `source_id`, and queries find them like any other stream.
+See [Transforms](transforms.md).
 
 ## Next
 

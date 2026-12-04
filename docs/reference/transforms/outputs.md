@@ -1,5 +1,5 @@
 ---
-title: App outputs
+title: Transform outputs
 ---
 
 ## Outputs
@@ -10,10 +10,10 @@ describes a new measurement. The port name is the key in the class's
 `value_kind="text"`.
 
 Each instance gets its own output stream per port. Its reference depends on
-the app name, the scope, and the port, so a scope whose matches change keeps
+the transform name, the scope, and the port, so a scope whose matches change keeps
 its output; the whole stored history follows the current bindings. See
-[Derived stream updates](../../explanation/apps.md). Derived source IDs are
-reserved as `derived:<app-name>`.
+[Derived stream updates](../../explanation/transforms.md). Derived source IDs are
+reserved as `derived:<transform-name>`.
 
 ## Where outputs attach
 
@@ -27,7 +27,7 @@ finds it the way it found the inputs:
 | No `for_each` | attaches to nothing | `.measurement(transform=..., port=...)` |
 
 An entity scope must be a URI. Every output point also carries
-`acq:producedBy` (the app name), `acq:outputPort` (the port) and
+`acq:producedBy` (the transform name), `acq:outputPort` (the port) and
 `acq:outputScope` (the scope).
 
 ```python
@@ -38,19 +38,19 @@ counts = Counts(name="counts", for_each=analysers, inputs={"turbidity": analyser
 found = analysers.measurement(frm="turbidity", alias="count", transform="counts", port="count")
 ```
 
-A query like `found` can be another app's input: with `for_each=analysers`,
+A query like `found` can be another transform's input: with `for_each=analysers`,
 each instance reads that analyser's count. The measurement the chain starts
 from locates the output and is not read itself. Within one configuration,
 `counts.output("count")` reads the same streams and pins the `counts` stage;
-see [Reading another app's output](inputs.md#reading-another-apps-output).
+see [Reading another transform's output](inputs.md#reading-another-transforms-output).
 
-An app that another app reads is installed before it. A reload that removes
-an app another listed app still reads fails, and changes nothing.
+A transform that another transform reads is installed before it. A reload that removes
+a transform another listed transform still reads fails, and changes nothing.
 
 ## Canonical measurements
 
 An `aq.CanonicalTransform` makes its cleaned series the canonical version of the
-measurement its query selects. Ordinary reads of that measurement, and apps
+measurement its query selects. Ordinary reads of that measurement, and transforms
 whose queries match it, then see the canonical values, whenever they were
 installed.
 
@@ -108,15 +108,15 @@ client.query().measurement(transform="turbidity-clean").view("exact").dataframe(
 ```
 
 A query reads the last stage however it names the measurement: by
-discovery, by stream, by point, or by an earlier stage's app. That way a
+discovery, by stream, by point, or by an earlier stage's transform. That way a
 stage added later reaches every reader. Normal discovery collapses the
-stages into one logical measurement per query node and entity context. App
+stages into one logical measurement per query node and entity context. Transform
 and actor inputs read the same way: the last stage by default, the original
 readings with `.view("raw")`, and the stage the query names with
-`.view("exact")`. An app input bound to `upstream.output()` always reads
-that app's stage.
+`.view("exact")`. A transform input bound to `upstream.output()` always reads
+that transform's stage.
 
 The active plan chooses the last stage. If it fails, its last successful
-values remain visible with the app's stale status. A new stage that has never
+values remain visible with the transform's stale status. A new stage that has never
 succeeded has no values, and a successful empty result is authoritative too.
 Historical reads resolve the chain from the plan active at their epoch.

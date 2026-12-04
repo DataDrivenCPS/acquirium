@@ -16,7 +16,7 @@ The server holds three things:
 - the timeseries store, with the rows of the streams,
 - the indexes of the text matcher.
 
-It also runs the drivers and the apps.
+It also runs the drivers and the transforms.
 Each driver runs in its own process and talks to the server like a client (see [How drivers work](drivers.md)).
 The server compiles plans and Escapement runs calculations with up to `engine_workers` workers.
 
@@ -73,7 +73,7 @@ It refuses to run while a server is using the folder.
 ## The time-series store
 
 [Escapement](escapement-core.md) stores readings, the durable write queue, published
-epochs, app plans, captured Python modules, and stream catalogs. The default is
+epochs, transform plans, captured Python modules, and stream catalogs. The default is
 a DuckDB file. Set `engine_path` to a PostgreSQL URL to store the same engine
 state in PostgreSQL.
 
@@ -136,7 +136,7 @@ The server does these in order:
 
 - It opens the graph, engine, and experiment ledger. On a new data directory it loads the bundled ontologies into the graph.
 - It builds the indexes of the text matcher.
-- It rebuilds the stream lookup from the graph and adopts the engine's published app plan.
+- It rebuilds the stream lookup from the graph and adopts the engine's published transform plan.
 - It starts answering requests.
 - It starts the drivers of `acquirium.toml`, then installs its `[[transforms]]` and starts its `[[actors]]`. `aq.init` returns once they are installed; `GET /startup` reports whether that succeeded.
 

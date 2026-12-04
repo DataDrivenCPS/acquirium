@@ -152,7 +152,7 @@ def _selection_from_dict(item):
 
 @dataclass(frozen=True)
 class Output:
-    """A measurement an app derives: one value per window and instance.
+    """A measurement a transform derives: one value per window and instance.
 
     The port name is its key in ``outputs`` and in ``calculate``'s result.
     ``value_kind="text"`` declares a port whose calculation returns strings.
@@ -233,7 +233,7 @@ class Declaration:
     is a transform whose one port is a ``Replacement`` of its one input.
 
     ``inputs`` maps each input label to its selection, and ``collections``
-    lists the labels that accept more than one stream. An app with ``scope``
+    lists the labels that accept more than one stream. A transform with ``scope``
     (its ``for_each``) has one instance per scope URI; ``attach`` hangs its
     outputs on that scope entity with ``s223:hasProperty``. A scope that is
     a measurement point is not attached to: every output names its scope
@@ -245,7 +245,7 @@ class Declaration:
     outputs: Mapping[str, Output | Replacement]
     function: PythonFunction
     window: Pointwise | FixedBucket | Rolling
-    # The for_each query of a scoped app; None for one instance.
+    # The for_each query of a scoped transform; None for one instance.
     scope: Selection | None = None
     collections: tuple[str, ...] = ()
     freshness: TypeLiteral["synchronous", "asynchronous"] = "synchronous"
@@ -363,12 +363,12 @@ def _output_from_dict(item):
 
 
 def _scoped(declarations, name):
-    """Whether an app has one instance per scope URI.
+    """Whether a transform has one instance per scope URI.
 
-    An app with ``for_each`` is scoped by it. An app whose port replaces its
+    A transform with ``for_each`` is scoped by it. A transform whose port replaces its
     input, as a canonical's does, continues each stream it reads, so it
     takes that input's scopes: one per measurement its query matches, or one
-    per upstream instance. Any other app has one instance.
+    per upstream instance. Any other transform has one instance.
     """
     declaration = declarations[name]
     if declaration.scope is not None:
@@ -387,7 +387,7 @@ def _roles(declaration):
 
 
 def _output_records(declaration, instances, resolved):
-    """One record per output stream of an app's instances, as the plan
+    """One record per output stream of a transform's instances, as the plan
     annotation stores them and ``output_graph`` and the stream catalog read
     them.
 
@@ -423,15 +423,15 @@ def _output_records(declaration, instances, resolved):
 
 
 def output_point(stream):
-    """The virtual point of an app output stream."""
+    """The virtual point of a transform output stream."""
     return f"{stream}__point"
 
 
 def output_graph(name, records):
-    """The graph metadata of app ``name``'s output records.
+    """The graph metadata of transform ``name``'s output records.
 
     Each stream names its source and value kind, and its point names the
-    app, port and scope (``acq:outputScope``), with the unit and quantity
+    transform, port and scope (``acq:outputScope``), with the unit and quantity
     kind it has. A record that attaches also hangs the point on its scope
     entity with ``s223:hasProperty``.
     """
@@ -509,7 +509,7 @@ def _source_id(name):
 
 @dataclass(frozen=True)
 class _BindingInfo:
-    """Compiler-side metadata for one bound ``(app, instance, role, stream)``."""
+    """Compiler-side metadata for one bound ``(transform, instance, role, stream)``."""
 
     unit: str | None
     conversion: Any
@@ -522,7 +522,7 @@ def _describe(match):
 
 
 def binding_changes(before, after):
-    """Instance and binding changes between two compile reports of one app.
+    """Instance and binding changes between two compile reports of one transform.
 
     Each change names the instance's scope and, for a binding, the input
     label, what it matched before and after, and a message. Bindings have
@@ -735,7 +735,7 @@ class Transforms:
         bindings = {}
         outputs = {name: {} for name in declarations}
         metadata = {}
-        instances_by_app = {name: [] for name in declarations}
+        instances_by_transform = {name: [] for name in declarations}
         cached_streams = {}
 
         def candidate_sources(names):
@@ -759,10 +759,10 @@ class Transforms:
                     )
                 for name in missing:
                     metadata[name] = output_graph(
-                        name, _output_records(declarations[name], instances_by_app[name], resolved))
+                        name, _output_records(declarations[name], instances_by_transform[name], resolved))
             return {_source_id(name): metadata[name] for name in names}
 
-        # Metadata per bound ``(app, instance, role, stream)`` so rebinding
+        # Metadata per bound ``(transform, instance, role, stream)`` so rebinding
         # updates conversion, unit checks, and compile reports together.
         binding_info: dict[tuple[str, str, str, str], _BindingInfo] = {}
         for name in order:
@@ -813,7 +813,7 @@ class Transforms:
                     "template": name, "key": key, "outputs": ports,
                     "parameters": parameters, "annotations": None,
                 }
-                instances_by_app[name].append(instance)
+                instances_by_transform[name].append(instance)
                 plan["instances"].append(instance)
 
         plan["instances"].sort(key=lambda row: (row["template"], row["key"]))
@@ -849,10 +849,10 @@ class Transforms:
             key=lambda row: (row["template"], row["instance"], row["role"], row["stream"], row["context"]),
         )
         self._check_units(declarations, plan["bindings"], binding_info)
-        for name in instances_by_app:
-            instances_by_app[name] = [row for row in instances_by_app[name]
+        for name in instances_by_transform:
+            instances_by_transform[name] = [row for row in instances_by_transform[name]
                                       if (row["template"], row["key"]) in installed]
-        records = {name: _output_records(declaration, instances_by_app[name], resolved)
+        records = {name: _output_records(declaration, instances_by_transform[name], resolved)
                    for name, declaration in declarations.items()}
         report = {}
         for name in declarations:
@@ -881,7 +881,7 @@ class Transforms:
         waiting, several make it ambiguous. A collection waits for its first
         stream. An instance that cannot run publishes nothing, so a binding
         to its outputs is removed, which can hold back the instances reading
-        them in turn. Returns ``{(app, scope): (status, {input: problem})}``.
+        them in turn. Returns ``{(transform, scope): (status, {input: problem})}``.
         """
         owner = {ref: (row["template"], row["key"]) for row in plan["instances"]
                  for ref in row["outputs"].values()}
@@ -915,7 +915,7 @@ class Transforms:
         A calculation sees bare values, so one input must have one unit. A
         canonical reads each stream on its own and may convert it, so its
         input is exempt; a canonical with ``unit=`` is how streams in
-        different units are normalized for an app.
+        different units are normalized for a transform.
         """
         found = {}
         for row in bindings:
@@ -1010,10 +1010,10 @@ class Transforms:
         return context
 
     def _function(self, declaration, old_declaration, previous, *, redeploy=False):
-        """Return ``(function, wrappers, runtime)`` for one app.
+        """Return ``(function, wrappers, runtime)`` for one transform.
 
         ``wrappers`` are the generated modules to hand Escapement, as
-        ``publish_catalog`` takes them. An unchanged app keeps its published
+        ``publish_catalog`` takes them. An unchanged transform keeps its published
         function and needs none.
         """
         function = declaration.function.to_dict()
@@ -1327,17 +1327,17 @@ class Transforms:
             if row["template"] in selected:
                 instances[row["template"], row["key"]] = row
                 streams.extend(row["outputs"].values())
-        failures_by_app = {}
+        failures_by_transform = {}
         failed_streams = self.core.failures(snapshot, streams) if streams else []
         for stream in failed_streams:
             name, scope = stream["instance"]
-            failures_by_app.setdefault(name, {})[scope] = stream["behind"]
+            failures_by_transform.setdefault(name, {})[scope] = stream["behind"]
 
         active_plan = _plan_id(plan)
         result = []
         for name in names:
             definition, spec = declarations[name], specs[name]
-            failures = failures_by_app.get(name, {})
+            failures = failures_by_transform.get(name, {})
             items = []
             for item in report[name]["instances"]:
                 scope = item["scope"]

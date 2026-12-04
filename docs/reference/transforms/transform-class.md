@@ -1,10 +1,10 @@
 ---
-title: App classes, instances, windows, and calculations
+title: Transform classes, instances, windows, and calculations
 ---
 
 ## Classes and instances
 
-An app has two parts. The class defines the calculation: its input labels,
+A transform has two parts. The class defines the calculation: its input labels,
 its outputs, its window, and `calculate`. An instance binds that calculation
 to the plant: which streams each input reads, which entities it runs for, and
 its parameters.
@@ -40,11 +40,11 @@ pump_efficiency = PumpEfficiency(
 ```
 
 An `[[transforms]]` entry with `spec = "pumps.py:pump_efficiency"` installs the
-instance. See [Installing apps](deploying.md).
+instance. See [Installing transforms](deploying.md).
 
 A declaration builds its queries with `aq.Query()`, which has no client. Text
 such as `"pump"` or `quantity_kind="power"` is resolved when the server
-installs the app, and by your client in `client.preview`, so a name that
+installs the transform, and by your client in `client.preview`, so a name that
 matches nothing fails the reload or the preview rather than the import.
 
 ### Class attributes
@@ -63,18 +63,18 @@ context)`. See [Canonical measurements](outputs.md#canonical-measurements).
 ### Instance arguments
 
 ```python
-App(name, inputs, for_each=None, parameters={}, scope_parameters={})
-Canonical(name, measurement, parameters={}, scope_parameters={}, unit=None)
+Transform(name, inputs, for_each=None, parameters={}, scope_parameters={})
+CanonicalTransform(name, measurement, parameters={}, scope_parameters={}, unit=None)
 ```
 
 Both take keyword arguments only.
 
-- `name` identifies the app. It uses letters, digits, `_`, `.` and `-`.
+- `name` identifies the transform. It uses letters, digits, `_`, `.` and `-`.
 - `inputs` binds every declared label to a query, a named stream such as
-  `aq.Stream.from_source("source", "name")`, or another app's output,
-  `upstream.output("port")`. See [App inputs](inputs.md).
+  `aq.Stream.from_source("source", "name")`, or another transform's output,
+  `upstream.output("port")`. See [Transform inputs](inputs.md).
 - `for_each` is a query whose last node is the entity or measurement each
-  instance is for. Without it, the app has one instance. See
+  instance is for. Without it, the transform has one instance. See
   [Scopes](inputs.md#scopes).
 - `parameters` holds constants for every instance, and `scope_parameters`
   maps a scope's URI to values that override them for that instance. Both
@@ -110,12 +110,12 @@ one. To read the latest value of a slower input, such as a fitted coefficient,
 use a rolling window whose lookback is how old that value may be, and take
 its last row in `calculate`.
 
-Apps do not choose arbitrary output timestamps or run on a wall-clock schedule.
+Transforms do not choose arbitrary output timestamps or run on a wall-clock schedule.
 
 ## Calculations
 
 `calculate(self, inputs, context)` is a method of a class defined at the top
-level of a `.py` file. A sequential app's `calculate` takes a fourth
+level of a `.py` file. A sequential transform's `calculate` takes a fourth
 parameter, `previous`. Classes defined in a function, in another class, in a
 REPL or in a notebook cannot be installed. The
 [calculation guide](../../how-to/write-soft-sensors.md) walks through writing
@@ -132,7 +132,7 @@ Installing captures the whole file that defines the class, the local modules
 it imports, and the versions of the installed distributions it imports. That
 is the calculation's identity: editing any captured file, or upgrading a
 pinned distribution, makes a new identity, and installing it recomputes the
-app's history. The running app keeps the captured bytes, so moving or deleting
+transform's history. The running transform keeps the captured bytes, so moving or deleting
 the originals changes nothing until the next `acquirium reload`.
 
 Imports are read from the file's syntax, so every `import` statement counts,
@@ -179,7 +179,7 @@ same columns. An alias may not reuse a fixed column name.
 | --- | --- |
 | `output_time` | The window's output timestamp |
 | `window_start`, `window_end` | The window's half-open bounds |
-| `scope` | The instance's scope URI, or the app name without `for_each` |
+| `scope` | The instance's scope URI, or the transform name without `for_each` |
 | `parameters` | `parameters` merged with the scope's `scope_parameters` |
 
 Context timestamps are timezone-aware UTC `datetime` values with microsecond

@@ -9,7 +9,7 @@ against the server directly.
 
 Timestamps are ISO 8601 strings (e.g. `2026-01-01T00:00:00Z`). Errors return
 a JSON body `{"detail": "<message>"}`. A bad request returns 400. Unknown
-drivers, apps, and experiment runs return 404. On the readings, engine and
+drivers, transforms, and experiment runs return 404. On the readings, engine and
 experiment endpoints, a server that is busy or cannot reach its database
 returns 503 with `Retry-After`, which the Python client retries, and a server
 fault returns 500.
@@ -26,9 +26,9 @@ the header `Authorization: Bearer <token>`.
 
 Returns `{"ok": true}` when the server is running.
 
-Configured drivers and apps may still be starting when this endpoint answers.
+Configured drivers and transforms may still be starting when this endpoint answers.
 [`GET /drivers/list`](#get-driverslist) lists drivers, and
-[`GET /transforms`](#apps) reports app status.
+[`GET /transforms`](#transforms) reports transform status.
 
 ### `GET /graph_version`
 
@@ -88,14 +88,14 @@ Insert or replace an RDF graph.
 }
 ```
 
-`format` accepts `turtle`, `n3`, `xml`, `trig`, `nquads`. `source_id` is required: use the reserved `plant` source for the shared plant model, otherwise use the owning driver or app source ID. `replace: true` replaces only that owner's graph.
+`format` accepts `turtle`, `n3`, `xml`, `trig`, `nquads`. `source_id` is required: use the reserved `plant` source for the shared plant model, otherwise use the owning driver or transform source ID. `replace: true` replaces only that owner's graph.
 
 **Response** `{"ok": true, "embedding_ready": true}`
 
-The RDF write commits before the server reconciles installed apps. If app
+The RDF write commits before the server reconciles installed transforms. If transform
 reconciliation fails, this endpoint and `/sparql_update` return success for the
-graph write and include `app_reconciliation_error`. The server retains the
-published plan and reports the error in app status while the graph is repaired.
+graph write and include `transform_reconciliation_error`. The server retains the
+published plan and reports the error in transform status while the graph is repaired.
 
 ### `GET /export_graph`
 
@@ -211,7 +211,7 @@ Execute a SPARQL UPDATE against one owned data graph. `/sparql` is read-only; th
 | `update` | yes | SPARQL UPDATE (`INSERT`/`DELETE`) statement |
 | `source_id` | yes | Owner of the data graph to update; use the reserved `plant` for the shared plant model |
 
-The update is scoped to that owner's graph, so it cannot touch the plant model or another source's triples unless `source_id` names it. Drivers and apps use their own `sparql_update()` helper, which supplies the owner for them. The client's `insert_metadata()` is one such update, sent with the reserved `metadata` source; there is no separate endpoint for it.
+The update is scoped to that owner's graph, so it cannot touch the plant model or another source's triples unless `source_id` names it. Drivers and transforms use their own `sparql_update()` helper, which supplies the owner for them. The client's `insert_metadata()` is one such update, sent with the reserved `metadata` source; there is no separate endpoint for it.
 
 The server compares the graph's `owl:imports` and `owl:Ontology` triples before and after the update and recomputes the ontology closure only when they changed. After the update it removes, from the `metadata` source graph, every triple whose subject or URI object no longer appears in any other graph.
 
@@ -221,9 +221,9 @@ The server compares the graph's `owl:imports` and `owl:Ontology` triples before 
 
 Register streams, as the client's `register_streams()` does; it is the only way a stream reference enters the graph. The body is the list of registrations, each encoded so rdflib terms and dates survive JSON: build it with `acquirium.registration.encode_streams`.
 
-The server reads the graph and checks the whole call before it writes anything, so a conflict, such as a unit that cannot be converted to the property's, returns 400 and writes nothing. It then writes the stream triples and their metadata, makes the new streams visible to inserts, and recompiles installed apps once.
+The server reads the graph and checks the whole call before it writes anything, so a conflict, such as a unit that cannot be converted to the property's, returns 400 and writes nothing. It then writes the stream triples and their metadata, makes the new streams visible to inserts, and recompiles installed transforms once.
 
-**Response** `{"ok": true, "warnings": [...]}`. `warnings` lists what was not applied, such as text that matched no unit or a value a property kept. An app reconciliation failure adds `app_reconciliation_error`, as for `/insert_graph`.
+**Response** `{"ok": true, "warnings": [...]}`. `warnings` lists what was not applied, such as text that matched no unit or a value a property kept. A transform reconciliation failure adds `transform_reconciliation_error`, as for `/insert_graph`.
 
 ---
 
@@ -241,7 +241,7 @@ The server reads the graph and checks the whole call before it writes anything, 
 | `POST /timeseries_info` | `{uris: [...], view: "current", epoch: optional}` to counts and UTC bounds |
 | `POST /timeseries_exists` | Same read selectors; returns `{uris: [...]}` with rows present |
 | `GET /engine/status` | Accepted/applied frontiers, backlog, per-operator failures, processor error, timings, worker queue/RSS, server PID and peak RSS |
-| `GET /engine/snapshot` | Published epoch, applied sequence, complete active plan, per-operator failures. Returns once the plan reflects the metadata graph as of the request; while an app install is under way it waits up to 30 s, and `plan_current` is `false` if the plan is still behind |
+| `GET /engine/snapshot` | Published epoch, applied sequence, complete active plan, per-operator failures. Returns once the plan reflects the metadata graph as of the request; while a transform install is under way it waits up to 30 s, and `plan_current` is `false` if the plan is still behind |
 | `GET /engine/changes` | Bounded signed change-feed pages with `(after, skip)` cursor and complete-epoch frontier |
 | `POST /engine/retry` | Request another attempt for failed operators |
 
@@ -258,7 +258,7 @@ Timeseries reads accept `view="canonical"` (the last canonical stage) or `"raw"`
 JSON bodies. Resolution, counts, and readings use the selected epoch. Without
 an explicit epoch, `/timeseries` captures the current one after waiting for
 `after`, if supplied. An explicit epoch must include that receipt. See
-[canonical measurements](../apps/outputs.md#canonical-measurements) and
+[canonical measurements](../transforms/outputs.md#canonical-measurements) and
 [historical stream metadata](../../explanation/escapement-core.md#historical-stream-metadata).
 
 `POST /sparql_snapshot` accepts `query`, `include_dependencies` (default
@@ -608,16 +608,16 @@ does not rebuild acknowledged metadata from SQL. Restore missing authoritative
 graphs with their matching backup. The Python interface synchronizes
 automatically. See [storage upgrades and backups](storage-migrations.md).
 
-## Apps
+## Transforms
 
-- `GET /transforms` lists the installed apps, their status and their instances.
-- `GET /transforms/{name}` inspects one installed app: its declaration and each instance's bindings and outputs.
-- `POST /transforms/preview` reports what installing `{"apps": [...]}`, a list of compiled declarations, beside the installed apps would do. It installs nothing, and answers 400 with the error when a declaration fails. `client.preview` compiles `aq.Transform` and `aq.CanonicalTransform` instances into this form.
+- `GET /transforms` lists the installed transforms, their status and their instances.
+- `GET /transforms/{name}` inspects one installed transform: its declaration and each instance's bindings and outputs.
+- `POST /transforms/preview` reports what installing `{"transforms": [...]}`, a list of compiled declarations, beside the installed transforms would do. It installs nothing, and answers 400 with the error when a declaration fails. `client.preview` compiles `aq.Transform` and `aq.CanonicalTransform` instances into this form.
 - `POST /reload` reads the server's configuration file again and installs exactly its `[[transforms]]` and `[[actors]]`, all or nothing. With `{"dry_run": true}` it reports the changes instead.
-- `GET /startup` reports `{"installed": bool, "error": str | null}`: whether the configured apps and actors were installed at startup. `aq.init` waits for it.
+- `GET /startup` reports `{"installed": bool, "error": str | null}`: whether the configured transforms and actors were installed at startup. `aq.init` waits for it.
 
-See the [app reference](../apps/_index.md) for declaration fields.
-The server reports `pending` while an app activation is publishing.
+See the [transform reference](../transforms/_index.md) for declaration fields.
+The server reports `pending` while a transform activation is publishing.
 
 ## Complete metadata documents
 

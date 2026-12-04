@@ -32,7 +32,7 @@ max_pending_requests = 100000
 | `engine_path` | `data_dir/escapement-epoch.duckdb` | Escapement store, either a DuckDB file or a PostgreSQL URL |
 | `engine_schema` | URL `search_path` when provided, otherwise `acquirium_epoch` | PostgreSQL schema for Escapement |
 | `experiments_path` | `engine_path` if it is a `postgres://` URL, else `data_dir/experiments.duckdb` | Experiment ledger: a DuckDB file or a `postgres://` URL. Holds Studies, runs, observations, artifact bytes, and logbook entries; their samples are Escapement streams |
-| `engine_workers` | 2 | Python workers available to synchronous app calculations |
+| `engine_workers` | 2 | Python workers available to synchronous transform calculations |
 | `epoch_requests` | 128 | Maximum accepted requests processed per epoch |
 | `max_pending_requests` | 100000 | Maximum accepted requests awaiting publication. A full queue returns HTTP 503 for new requests |
 | `history_epochs` | unlimited | Optional number of recent epochs to retain. Escapement prunes as each epoch publishes, never past a live snapshot or an unfinished read. Older snapshots and feed cursors can expire, including epochs referenced by experiments |
@@ -75,7 +75,7 @@ and, with `localhost`, pays that delay every time.
 Each `[[transforms]]` entry names a module-level transform instance (or list of
 instances) for the server to install, for example
 `spec = "calculations.py:transforms"`. The server installs them at startup and
-on `acquirium reload`, all or nothing. See [installing transforms](../apps/deploying.md).
+on `acquirium reload`, all or nothing. See [installing transforms](../transforms/deploying.md).
 
 ## The [ontologies] section
 
@@ -128,13 +128,13 @@ A running server also serves the generated OpenAPI schema at `/docs` and
 | timeseries | `POST /insert_timeseries`, `POST /insert_timeseries_arrow`, `GET /timeseries`, `POST /timeseries_info` |
 | resolution | `GET /resolve_text`, `POST /resolve_record`, `POST /resolve_unit`, `POST /resolve_conversion`, `POST /conversion_factors` |
 | drivers | `POST /drivers/start`, `POST /drivers/stop`, `GET /drivers/list` |
-| apps | `GET /transforms`, `GET /transforms/{name}`, `PUT /apps/{name}`, `DELETE /apps/{name}` |
+| transforms | `GET /transforms`, `GET /transforms/{name}`, `POST /transforms/preview`, `POST /reload` |
 | logbook | `POST /insert_log`, `GET /query_logs`, `DELETE /delete_logs` |
 
 The conventions across all of them:
 
 - Almost every failure is an HTTP 400 with the reason in `detail`.
-  404 is reserved for an unknown driver or app.
+  404 is reserved for an unknown driver or transform.
 - `GET /timeseries` streams Arrow record batches, not JSON.
 - `/sparql_json` accepts POST with a JSON body because resolved traversal
   queries exceed URL length limits; the client always POSTs.
