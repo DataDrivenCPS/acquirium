@@ -6,7 +6,7 @@ import pyarrow.ipc as ipc
 import pytest
 import requests
 
-from acquirium.core import time_ns
+from acquirium.internals.timestamps import time_ns
 
 
 @pytest.fixture(scope="module")

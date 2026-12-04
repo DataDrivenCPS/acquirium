@@ -817,7 +817,7 @@ class Manager:
         """Upsert ``{stream_name: rows}`` in one request; each stream named in
         ``replace`` holds exactly its supplied rows afterwards."""
         import polars as pl
-        from acquirium.core import times_ns
+        from acquirium.internals.timestamps import times_ns
         refs, times, values = [], [], []
         for name, rows in streams.items():
             ref = str(compute_stream_uri(source_id, name))
@@ -880,7 +880,7 @@ class Manager:
 
     def delete_timeseries(self, source_id, stream_name, timestamps, *, request_id=None) -> IngestResult:
         import polars as pl
-        from acquirium.core import time_ns
+        from acquirium.internals.timestamps import time_ns
         reference = str(compute_stream_uri(source_id, stream_name))
         self._validate_refs(source_id, {reference})
         frame = pl.DataFrame({"stream_uri": [reference] * len(timestamps),

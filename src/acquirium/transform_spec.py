@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 import re
 import sys
 
-from acquirium.core import time_ns
+from acquirium.internals.timestamps import time_ns
 
 
 def is_simple_name(value) -> bool:

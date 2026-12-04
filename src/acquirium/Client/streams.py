@@ -7,8 +7,8 @@ from typing import Any
 
 import polars as pl
 
-from acquirium.core import time_ns
-from acquirium.Drivers.tabular import to_timestamp as _utc
+from acquirium.internals.timestamps import time_ns
+from acquirium.internals.timestamps import to_timestamp as _utc
 from acquirium.internals._names import accepts_old_names
 from acquirium.internals.models import compute_stream_uri
 

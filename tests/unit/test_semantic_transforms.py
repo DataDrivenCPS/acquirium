@@ -183,7 +183,7 @@ def test_reading_graph_status_delivers_experiment_metadata_and_refreshes_transfo
         "form": "samples", "variable_id": variable["variable_id"], "samples": [(when, 12.0)],
     }])
     manager.graph_status()
-    from acquirium.core import time_ns
+    from acquirium.internals.timestamps import time_ns
 
     output = output_reference(name, name, "mean")
     assert len(active(manager.transforms.inspect(name))) == 1
