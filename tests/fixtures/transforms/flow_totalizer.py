@@ -1,4 +1,4 @@
-"""A sequential app: integrate hourly flow rates into each day's volume.
+"""A sequential transform: integrate hourly flow rates into each day's volume.
 
 Each call reads the previous window's results, so the volume carries from
 hour to hour and restarts at midnight UTC. A late reading repairs every

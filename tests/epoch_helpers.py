@@ -29,7 +29,7 @@ class _TestTransport:
 
 @contextmanager
 def epoch_server(directory, *, read_batch_size=101, **options):
-    """Run HTTP requests against an in-process manager, restoring app state on exit."""
+    """Run HTTP requests against an in-process manager, restoring transform state on exit."""
     import pytest
     from fastapi.testclient import TestClient
 
@@ -69,7 +69,7 @@ def value(snapshot, stream, time):
     return results[0] if results else None
 
 
-def plan(module, *, name="app", source="urn:sensor", output="urn:derived", width=None):
+def plan(module, *, name="transform", source="urn:sensor", output="urn:derived", width=None):
     """Build one engine operator from a calculation file, source, and output."""
     return {
         "templates": [{

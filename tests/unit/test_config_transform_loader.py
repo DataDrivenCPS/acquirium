@@ -24,7 +24,7 @@ def test_config_app_files_with_one_stem_in_two_directories_are_rejected(tmp_path
             load_target("b/shared_stem_transform.py:Second", base_dir=tmp_path)
     finally:
         sys.modules.pop("shared_stem_transform", None)
-    # The app directory is searched after installed modules, never before.
+    # The transform directory is searched after installed modules, never before.
     assert sys.path.index(str(tmp_path / "a")) == len(sys.path) - 1
 
 

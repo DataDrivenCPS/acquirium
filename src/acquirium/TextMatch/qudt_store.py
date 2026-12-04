@@ -136,7 +136,7 @@ class QUDTStore:
             surfaces, exact_surfaces = _build_surfaces(uri, labels, symbol, ucum, is_unit)
             if is_unit:
                 # Currency codes are exact spellings, like unit symbols. They
-                # should resolve through the shared unit index, not app aliases.
+                # should resolve through the shared unit index, not transform aliases.
                 codes = sorted({o for o, _ in by_pred.get(str(QUDT.currencyCode), ())})  # noqa: F405
                 for code in codes:
                     if code not in surfaces and code not in exact_surfaces:

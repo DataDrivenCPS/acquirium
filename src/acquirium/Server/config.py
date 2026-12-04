@@ -46,7 +46,7 @@ _logger = logging.getLogger("acquirium.config")
 def load_target(spec: str, *, base_dir: Path | None = None, reload_modules: bool = True) -> object:
     """Load a configured target from a ``module_or_file:target`` spec.
 
-    Apps, actors, drivers and WaterTAP model functions are all loaded here.
+    Transforms, actors, drivers and WaterTAP model functions are all loaded here.
     A relative file resolves against ``base_dir``, or the working directory.
 
     A file spec imports by its stem, without shadowing an installed module
@@ -84,7 +84,7 @@ def load_target(spec: str, *, base_dir: Path | None = None, reload_modules: bool
                              f"{origin or 'another module'}; rename the file or install it as a package")
         module_dir = str(file_path.parent)
         if module_dir not in sys.path:
-            # Appended, so app directories never shadow installed modules.
+            # Appended, so transform directories never shadow installed modules.
             sys.path.append(module_dir)
         module = _run_file(module_name, file_path)
     else:

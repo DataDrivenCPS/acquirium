@@ -59,11 +59,11 @@ HAS_UNIT = QUDT.hasUnit
 # Origin tag literal on a point (e.g. "Lab", "SCADA").
 DATA_SOURCE = ACQUIRIUM_NS.dataSource
 
-# Name of the app that produced a derived point (e.g. "normalize-temperatures").
-# Recorded when an app is installed, so a query can ask for one app's output.
+# Name of the transform that produced a derived point (e.g. "normalize-temperatures").
+# Recorded when a transform is installed, so a query can ask for one transform's output.
 PRODUCED_BY = ACQUIRIUM_NS.producedBy
-# Port and instance scope of a derived point, so a downstream app can select
-# one output of an upstream app without relying on where it is attached.
+# Port and instance scope of a derived point, so a downstream transform can select
+# one output of an upstream transform without relying on where it is attached.
 OUTPUT_PORT = ACQUIRIUM_NS.outputPort
 OUTPUT_SCOPE = ACQUIRIUM_NS.outputScope
 

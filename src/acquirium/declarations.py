@@ -57,7 +57,7 @@ def _measurement(query, what):
     """The query's one measurement node, or a ValueError naming the problem."""
     graph = query.query_graph
     dropped = _dropped(graph)
-    # A measurement another one is chained from (an app output scoped by
+    # A measurement another one is chained from (a transform output scoped by
     # its point) anchors the query; the input is the measurement it leads to.
     anchors = {edge.source_id for edge in graph.edges
                if edge.source_id in graph.data_nodes and edge.target_id in graph.data_nodes}

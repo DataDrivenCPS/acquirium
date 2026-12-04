@@ -91,4 +91,4 @@ alarm = HighTemperature(
     parameters={"threshold": THRESHOLD},
 )
 
-apps = [mean, hottest, alarm]
+transforms = [mean, hottest, alarm]

@@ -1,4 +1,4 @@
-"""Calculation classes that tests can pin when their focus is the app plan."""
+"""Calculation classes that tests can pin when their focus is the transform plan."""
 import acquirium as aq
 
 

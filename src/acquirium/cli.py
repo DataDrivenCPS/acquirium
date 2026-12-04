@@ -44,7 +44,7 @@ if TYPE_CHECKING:
 
 app = typer.Typer(
     name="acquirium",
-    help="Acquirium CLI — run the server and manage drivers and apps.",
+    help="Acquirium CLI — run the server and manage drivers and transforms.",
     add_completion=False,
 )
 
@@ -274,7 +274,7 @@ def driver_stop(
 
 
 # ---------------------------------------------------------------------------
-# app subcommand
+# transform subcommand
 # ---------------------------------------------------------------------------
 
 transform_app = typer.Typer(help="Inspect the transforms installed on an Acquirium server.", add_completion=False)
@@ -484,7 +484,7 @@ def server_cmd(
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable DEBUG logs in acquirium.* (server, storage, drivers)")] = False,
     runtime_directory: Annotated[Optional[Path], typer.Option("--runtime-directory", hidden=True)] = None,
 ) -> None:
-    """Start the server, configured drivers, and configured apps.
+    """Start the server, configured drivers, and configured transforms.
 
     Set ``server.enabled = false`` in the config to skip the HTTP server and
     submit its configured drivers to the remote address in the driver section

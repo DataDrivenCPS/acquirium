@@ -12,7 +12,7 @@ property's metadata. Its host supplies the primitives: ``sparql_query``,
 ``get_conversion_factors``, ``metadata_documents``, ``namespace_manager``
 and ``sparql_update``. ``AcquiriumClient`` supplies them over HTTP.
 ``ManagerReads`` supplies the reads in process from a ``Manager``: the
-server binds the queries of configured apps and actors with it, so a reload
+server binds the queries of configured transforms and actors with it, so a reload
 never calls the server's own HTTP API. ``Registrar`` extends it with the
 writes registration plans.
 
@@ -21,8 +21,8 @@ terms and dates intact, and the server decodes them with ``decode_streams``.
 ``Manager.register_streams`` builds a ``Registrar``, which reads what the
 graph holds and returns every write the call needs, in order, without
 changing anything; a conflict raises before any write. The manager then
-applies the writes under the apps lock, resyncs its stream references and
-recompiles apps once. Registration therefore happens in one place, and the
+applies the writes under the transforms lock, resyncs its stream references and
+recompiles transforms once. Registration therefore happens in one place, and the
 reference map only changes through writes that resync it.
 """
 from __future__ import annotations

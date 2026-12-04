@@ -61,7 +61,7 @@ def _is_uri(text: Any) -> bool:
 
 
 # Text such as ``entity("pump")`` resolves through a client, which a query
-# declared in an app or actor file (``aq.Query()``) does not have: the server
+# declared in a transform or actor file (``aq.Query()``) does not have: the server
 # imports that file to install it, and every calculation worker imports it
 # again. Without a client, each such text becomes a placeholder IRI that
 # carries the request to resolve it. The query graph keeps its shape, so a
@@ -103,14 +103,14 @@ def _iso(v: "datetime | str | None") -> "str | None":
 class Query:
     """Immutable explore query, bound to an Acquirium client when it runs.
 
-    An actor or app declaration can build one with ``aq.Query()``. The server
+    An actor or transform declaration can build one with ``aq.Query()``. The server
     supplies the client when it resolves the query.
     """
 
     client: "AcquiriumClient | None" = None
     query_graph: QueryGraph = field(default_factory=QueryGraph)
     cache: Dict[str, Any] = field(default_factory=dict, compare=False)
-    # The replacement view set with ``view()``; reads and app inputs use it.
+    # The replacement view set with ``view()``; reads and transform inputs use it.
     selected_view: Optional[str] = None
 
     # ---------- internal helpers ----------
@@ -140,10 +140,10 @@ class Query:
         or ``"exact"``.
 
         ``"canonical"``, the default, reads each measurement's last
-        replacement stage, even one the query names by app, stream or
+        replacement stage, even one the query names by transform, stream or
         point; ``"raw"`` reads its original samples; ``"exact"`` reads the
-        stage the query matched, such as an intermediate app's own output.
-        An app or actor input built from this query binds the same stage.
+        stage the query matched, such as an intermediate transform's own output.
+        A transform or actor input built from this query binds the same stage.
         """
         from acquirium.replacements import QUERY_VIEWS
         if name not in QUERY_VIEWS:
@@ -224,7 +224,7 @@ class Query:
         local name; None -> numeric fallback.
 
         It never depends on the client, so a query declared with
-        ``aq.Query()`` in an app file names its columns as the same query
+        ``aq.Query()`` in a transform file names its columns as the same query
         built with a client does.
         """
         if cls is None:
@@ -776,7 +776,7 @@ class Query:
             new_id = max(g.nodes, default=-1) + 1
             g = g.with_node(QueryNode(id=new_id, alias=a, constraints={"is_data_node": True}))
             if src_id in g.data_nodes:
-                # From a measurement: the app outputs scoped by that point.
+                # From a measurement: the transform outputs scoped by that point.
                 edge = QueryEdge(source_id=src_id, target_id=new_id, hops=1,
                                  predicates=[f"^{OUTPUT_SCOPE}"], cp_union=False)
             else:
@@ -1539,7 +1539,7 @@ class Query:
 
         A query built with ``aq.Query()`` keeps texts such as
         ``entity("pump")`` unresolved, since it has no client. The server
-        binds each configured app's and actor's queries when it installs
+        binds each configured transform's and actor's queries when it installs
         them, in process (``ManagerReads``), and ``client.preview`` binds
         with the caller's client.
         Raises the same ``ValueError`` the builder would have raised with a
@@ -1916,7 +1916,7 @@ class Query:
         """Return a lazy DataObject for the matched measurements.
 
         ``view`` selects "canonical" or "raw", overriding ``view()``. By
-        default normal discovery reads the final replacement; app/ref
+        default normal discovery reads the final replacement; transform/ref
         filters read that stage.
         """
         from acquirium.Client.data_object import DataObject

@@ -30,6 +30,8 @@ change in any release.
 - The `examples/profiling` and `examples/model_workload` benchmarks, which
   measured the previous engine's Python worker pool. Their recorded results
   link to revision `8ae4694`, which still has them.
+- **Breaking:** `aq.console()`. Transform functions run in Escapement worker
+  processes without a terminal, so it could only log that it was skipped.
 
 ### Fixed
 - Historical reads use the stream catalog saved in Escapement at their epoch.
@@ -96,7 +98,7 @@ change in any release.
   numeric streams as text.
 
 ### Changed
-- Acquirium requires `escapement-db~=0.4.0` (layout 8 storage). Stream catalogs
+- Acquirium requires `escapement-db~=0.4.3` (layout 8 storage). Stream catalogs
   and compiled transform modules are stored durably inside Escapement (no
   sidecar `stream-catalogs/` or `app-functions/` directories), and every
   Escapement `Snapshot` pins its epoch until dropped.

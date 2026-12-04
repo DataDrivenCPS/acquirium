@@ -16,9 +16,9 @@ from acquirium.transforms import (
     CANONICAL_INPUT, CANONICAL_PORT, Declaration, Output, Replacement, Selection, output_query, output_reference,
 )
 from acquirium.internals.models import compute_stream_uri
-from tests import app_calculations
-from tests import app_helpers
-from tests.app_helpers import active, captured, declaration as App, remove
+from tests import transform_calculations
+from tests import transform_helpers
+from tests.transform_helpers import active, captured, declare, remove
 from tests.epoch_helpers import epoch_server
 
 NTU = "http://qudt.org/vocab/unit/NTU"
@@ -55,18 +55,18 @@ FUNCTION = PythonFunction("calculation.py", "0" * 64, "Clean")
 
 
 def test_declaration_roundtrip():
-    app = canonical("clean", "urn:raw", FUNCTION)
-    assert app.to_dict()["outputs"] == {"canonical": {"replaces": "measurement", "unit": None, "label": None}}
-    assert Declaration.from_dict(app.to_dict()).to_dict() == app.to_dict()
-    ordinary = replace(app, outputs={"out": Output()})
+    transform = canonical("clean", "urn:raw", FUNCTION)
+    assert transform.to_dict()["outputs"] == {"canonical": {"replaces": "measurement", "unit": None, "label": None}}
+    assert Declaration.from_dict(transform.to_dict()).to_dict() == transform.to_dict()
+    ordinary = replace(transform, outputs={"out": Output()})
     assert "replaces" not in ordinary.to_dict()["outputs"]["out"]
-    # A replacement port replaces its app's one input, and the app is not sequential.
+    # A replacement port replaces its transform's one input, and the transform is not sequential.
     with pytest.raises(ValueError, match="replaces its transform's one input"):
-        replace(app, inputs={"missing": selection("urn:raw")}).to_dict()
+        replace(transform, inputs={"missing": selection("urn:raw")}).to_dict()
     with pytest.raises(ValueError, match="replaces its transform's one input"):
-        replace(app, outputs={"canonical": Replacement(of=CANONICAL_INPUT), "count": Output()}).to_dict()
+        replace(transform, outputs={"canonical": Replacement(of=CANONICAL_INPUT), "count": Output()}).to_dict()
     with pytest.raises(ValueError, match="not sequential"):
-        replace(app, function=replace(FUNCTION, sequential=True)).to_dict()
+        replace(transform, function=replace(FUNCTION, sequential=True)).to_dict()
 
 
 @pytest.mark.parametrize("inputs", [
@@ -77,36 +77,36 @@ def test_declaration_roundtrip():
 ])
 def test_inputs_map_labels_to_selections(inputs):
     with pytest.raises(ValueError, match="input"):
-        App("bad", inputs, {"out": Output()}, FUNCTION).to_dict()
+        declare("bad", inputs, {"out": Output()}, FUNCTION).to_dict()
 
 
 def test_collections_and_scopes_roundtrip():
-    app = App("pair", {"raw": selection("urn:a"), "gain": selection("urn:g")}, {"out": Output()}, FUNCTION,
+    transform = declare("pair", {"raw": selection("urn:a"), "gain": selection("urn:g")}, {"out": Output()}, FUNCTION,
               scope=TANK, collections=("raw",))
-    data = app.to_dict()
+    data = transform.to_dict()
     assert [(item["input"], item["collection"]) for item in data["inputs"]] == [("raw", True), ("gain", False)]
     assert Declaration.from_dict(data).to_dict() == data
     with pytest.raises(ValueError, match="collections"):
-        replace(app, collections=("missing",)).to_dict()
+        replace(transform, collections=("missing",)).to_dict()
 
 
 def test_selection_views_roundtrip_and_default_by_selection_kind():
-    app = canonical("clean", "urn:raw", FUNCTION)
-    assert app.to_dict()["inputs"][0]["view"] is None
-    measurement = app.inputs[CANONICAL_INPUT]
-    raw = replace(app, inputs={CANONICAL_INPUT: replace(measurement, view="raw")})
+    transform = canonical("clean", "urn:raw", FUNCTION)
+    assert transform.to_dict()["inputs"][0]["view"] is None
+    measurement = transform.inputs[CANONICAL_INPUT]
+    raw = replace(transform, inputs={CANONICAL_INPUT: replace(measurement, view="raw")})
     assert Declaration.from_dict(raw.to_dict()).inputs[CANONICAL_INPUT].view == "raw"
     with pytest.raises(ValueError, match="view"):
-        replace(app, inputs={CANONICAL_INPUT: replace(measurement, view="typo")}).to_dict()
-    reader = App("reader", {"turbidity": selection("urn:raw")}, {"out": Output()}, FUNCTION, scope=TANK)
+        replace(transform, inputs={CANONICAL_INPUT: replace(measurement, view="typo")}).to_dict()
+    reader = declare("reader", {"turbidity": selection("urn:raw")}, {"out": Output()}, FUNCTION, scope=TANK)
     stage = Selection(output_query("clean", CANONICAL_PORT), scope="scope", upstream="clean",
                       upstream_port=CANONICAL_PORT)
     both = replace(reader, inputs={**reader.inputs, "stage": stage})
-    declarations = {"clean": app, "reader": both}
+    declarations = {"clean": transform, "reader": both}
     assert replacements.input_views(declarations) == {
         ("clean", CANONICAL_INPUT): "stored", ("reader", "turbidity"): "canonical", ("reader", "stage"): "stored",
     }
-    claimed = replace(app, inputs={CANONICAL_INPUT: replace(measurement, view="canonical")})
+    claimed = replace(transform, inputs={CANONICAL_INPUT: replace(measurement, view="canonical")})
     with pytest.raises(ValueError, match="binds the stream it selects"):
         replacements.input_views({"clean": claimed})
 
@@ -235,7 +235,7 @@ def test_replacement_views_and_consumers_follow_plan_changes(system):
     assert http.get("/timeseries", params={"uri": ref, "view": "typo"}).status_code == 422
 
     # A query reads the canonical stage, even of a measurement it names by
-    # stream or app; view("raw") reads the original readings, and
+    # stream or transform; view("raw") reads the original readings, and
     # view("exact") the stage it names.
     tank = "urn:replacement:test-tank"
     client.insert_graph(f"<{tank}> <{S223.hasProperty}> <{point}> .", source_id="test-tank")
@@ -299,29 +299,29 @@ def test_replacement_views_and_consumers_follow_plan_changes(system):
 
 
 def reader(*refs, view=None):
-    """An ordinary app whose one query matches several stages of one identity."""
+    """An ordinary transform whose one query matches several stages of one identity."""
     rows = " ".join(f"<{ref}>" for ref in refs)
     query = f"SELECT ?stream ?scope WHERE {{ VALUES ?stream {{ {rows} }} BIND(<{TANK}> AS ?scope) }}"
-    return App("reader", {"turbidity": Selection(query, scope="scope", view=view)},
-               {"mean": Output()}, captured(app_calculations.__file__, "Mean"), scope=TANK)
+    return declare("reader", {"turbidity": Selection(query, scope="scope", view=view)},
+               {"mean": Output()}, captured(transform_calculations.__file__, "Mean"), scope=TANK)
 
 
-def deploy(manager, app):
+def deploy(manager, transform):
     """Install one declaration beside the installed ones and return its inspection."""
-    (state,) = app_helpers.deploy(manager, app)
+    (state,) = transform_helpers.deploy(manager, transform)
     return state
 
 
 def bound(manager, name):
-    """The physical stream references the published plan binds to an app."""
+    """The physical stream references the published plan binds to a transform."""
     return [item["stream"] for item in manager.core.engine.snapshot().plan()["bindings"]
             if item["template"] == name]
 
 
 def test_competing_claims_metadata_and_instance_cardinality(system):
     manager, _, _, module, _, _, ref = system
-    app = canonical("first", ref, captured(module, "Double"))
-    deploy(manager, app)
+    transform = canonical("first", ref, captured(module, "Double"))
+    deploy(manager, transform)
     before = manager.core.engine.snapshot().plan()
 
     def streams(*refs):
@@ -331,16 +331,16 @@ def test_competing_claims_metadata_and_instance_cardinality(system):
 
     # All of these declarations are rejected without disturbing the published plan.
     with pytest.raises(ValueError, match="competing replacements"):
-        deploy(manager, replace(app, name="sibling"))
+        deploy(manager, replace(transform, name="sibling"))
     with pytest.raises(ValueError, match="not compatible with its input's unit"):
-        deploy(manager, replace(app, outputs={CANONICAL_PORT: Replacement(of=CANONICAL_INPUT, unit=DEG_C)}))
+        deploy(manager, replace(transform, outputs={CANONICAL_PORT: Replacement(of=CANONICAL_INPUT, unit=DEG_C)}))
     with pytest.raises(ValueError, match="exactly one"):
-        deploy(manager, replace(app, inputs={CANONICAL_INPUT: streams(ref, "urn:another")}))
+        deploy(manager, replace(transform, inputs={CANONICAL_INPUT: streams(ref, "urn:another")}))
     assert manager.core.engine.snapshot().plan() == before
     # Repeated identical query rows still identify one physical input.
-    deploy(manager, replace(app, inputs={CANONICAL_INPUT: streams(ref, ref)}))
+    deploy(manager, replace(transform, inputs={CANONICAL_INPUT: streams(ref, ref)}))
     from rdflib import URIRef
-    deploy(manager, replace(app, outputs={CANONICAL_PORT: Replacement(of=CANONICAL_INPUT, unit=URIRef(NTU))}))
+    deploy(manager, replace(transform, outputs={CANONICAL_PORT: Replacement(of=CANONICAL_INPUT, unit=URIRef(NTU))}))
 
 
 def test_replacements_inherit_metadata_and_may_change_to_a_compatible_unit(system, tmp_path, monkeypatch):
@@ -383,7 +383,7 @@ def test_replacements_inherit_metadata_and_may_change_to_a_compatible_unit(syste
     assert raw["t"]["value"].to_list() == [68., 212.]
     snapshot.assert_not_called()
     # A consumer that selected the Fahrenheit stream converts from the stage it binds.
-    consumer = App("fahrenheit", {"temperature": selection(ref, unit=DEG_F, target_unit=DEG_F)},
+    consumer = declare("fahrenheit", {"temperature": selection(ref, unit=DEG_F, target_unit=DEG_F)},
                    {"temperature": Output(unit=DEG_F)}, captured(module, "Reading"), scope=TANK)
     deploy(manager, consumer)
     assert bound(manager, "fahrenheit") == [clean]
@@ -429,15 +429,15 @@ def test_committed_graph_edit_reports_app_failure_and_can_recover(system, edit):
 def test_failed_new_head_stale_values_and_successful_empty_result(system):
     manager, _, client, module, _, _, ref = system
     put(system, [(0, 1.)])
-    app = canonical("clean", ref, captured(module, "Double"))
-    broken = replace(app, parameters={"fail": True})
+    transform = canonical("clean", ref, captured(module, "Double"))
+    broken = replace(transform, parameters={"fail": True})
     # A head that has never completed has no current value. Raw reads still work.
     assert deploy(manager, broken)["status"] == "failed"
     assert values(client, ref) == []
     assert values(client, ref, view="raw") == [1.]
     assert client.client.timeseries_exists_batch([ref]) == set()
     assert client.client.timeseries_exists_batch([ref], view="raw") == {ref}
-    deploy(manager, app)
+    deploy(manager, transform)
     assert values(client, ref) == [2.]
     # After a successful calculation, a later failure leaves the last completed value visible.
     assert deploy(manager, broken)["stale"] is True
@@ -445,14 +445,14 @@ def test_failed_new_head_stale_values_and_successful_empty_result(system):
     assert values(client, ref) == [2.]
     assert values(client, ref, view="raw") == [3.]
     # A successful empty calculation retracts the stale output.
-    empty = replace(app, function=captured(module, "Empty"))
+    empty = replace(transform, function=captured(module, "Empty"))
     assert deploy(manager, empty)["status"] == "active"
     assert values(client, ref) == []
     assert client.client.timeseries_info_batch([ref])[ref].row_count == 0
 
 
 @pytest.mark.parametrize("kind, function", [
-    ("canonical", "Passthrough"), ("app", "Text"),
+    ("canonical", "Passthrough"), ("transform", "Text"),
 ])
 def test_removed_text_output_keeps_its_historical_read_kind(system, kind, function):
     manager, _, client, module, source, _, _ = system
@@ -460,16 +460,16 @@ def test_removed_text_output_keeps_its_historical_read_kind(system, kind, functi
     ref = str(compute_stream_uri(source, "state"))
     manager.core.wait(manager.insert_timeseries_batch(source, {"state": [(0, "running")]}, request_id="state").receipt)
     if kind == "canonical":
-        app = canonical("state-clean", ref, captured(module, function))
+        transform = canonical("state-clean", ref, captured(module, function))
     else:
-        app = App("state-clean", {"raw": selection(ref)}, {"out": Output(value_kind="text")},
+        transform = declare("state-clean", {"raw": selection(ref)}, {"out": Output(value_kind="text")},
                   captured(module, function), scope=TANK)
-    deploy(manager, app)
+    deploy(manager, transform)
     epoch = manager.core.engine.snapshot().epoch
-    stage = output_reference(app.name, TANK, next(iter(app.outputs)))
+    stage = output_reference(transform.name, TANK, next(iter(transform.outputs)))
     assert values(client, stage, view="stored") == ["running"]
     # An old epoch still knows that the removed stage published text.
-    remove(manager, app.name)
+    remove(manager, transform.name)
     assert values(client, stage, epoch=epoch, view="stored") == ["running"]
 
 
@@ -478,9 +478,9 @@ def test_removed_text_output_keeps_its_historical_read_kind(system, kind, functi
 ], ids=["rolling", "fixed"])
 def test_replacement_windows_keep_one_value_per_output_time(system, window):
     manager, _, client, module, source, _, ref = system
-    app = canonical("window-clean", ref, captured(module, "Double"), window=window)
+    transform = canonical("window-clean", ref, captured(module, "Double"), window=window)
     put(system, [(0, 1.), (1_000, 2.), (2_000, 3.)])
-    assert deploy(manager, app)["status"] == "active"
+    assert deploy(manager, transform)["status"] == "active"
     assert values(client, ref) == [2., 4., 6.]
     # A correction recalculates only the windows that read it.
     put(system, [(1_000, 5.)], "corrected")
