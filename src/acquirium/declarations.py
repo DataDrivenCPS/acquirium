@@ -306,6 +306,10 @@ class Transform:
             return self.calculate(inputs, context)
         return self.calculate(inputs, context, previous)
 
+    def _results_batch(self, inputs, context):
+        """Optional batch evaluation across every window in one worker run."""
+        return self.calculate_batch(inputs, context)
+
     def output(self, port: str) -> OutputRef:
         """This transform's ``port``, read exactly by another transform."""
         if port not in type(self).outputs:
@@ -353,8 +357,10 @@ class CanonicalTransform:
 
     Subclasses set ``window`` and define ``calculate(self, readings,
     context)``, which returns the cleaned series as a frame with ``time``
-    and ``value`` (or ``text``). Only the rows at the window's output time
-    are kept.
+    and ``value`` (or ``text``). A fixed bucket keeps every returned row
+    within its bounds. It also accepts a scalar or an untimestamped single
+    row, which it stamps at the bucket start. Pointwise and rolling windows
+    keep the frame's row at the output time.
 
     An instance takes ``name`` and ``measurement``: a query with one
     measurement, each of whose matches gets its own instance, or an
@@ -362,14 +368,16 @@ class CanonicalTransform:
     other reader of that measurement then reads the canonical values,
     including transforms whose queries match it. ``unit`` converts each
     stream to a compatible unit before ``calculate`` sees it. ``parameters``
-    and ``scope_parameters`` (keyed by measurement point) reach it through
-    ``context``. A later stage takes this one's ``output()`` as its
-    ``measurement``.
+    and ``scope_parameters`` reach it through ``context``. Scope overrides
+    use point URIs by default. With ``scope_by_stream=True``, each stream
+    has its own instance and overrides, even when streams share a point.
+    A later stage takes this one's ``output()`` as its ``measurement``.
     """
 
     window = None
 
-    def __init__(self, *, name, measurement, parameters=None, scope_parameters=None, unit=None):
+    def __init__(self, *, name, measurement, parameters=None, scope_parameters=None, unit=None,
+                 scope_by_stream=False):
         cls = type(self)
         if cls is CanonicalTransform:
             raise TypeError("subclass aq.CanonicalTransform and define calculate()")
@@ -384,7 +392,12 @@ class CanonicalTransform:
         if not isinstance(measurement, (OutputRef, _query_type())):
             raise TypeError(f"{name}: measurement= is a query or an upstream's output()")
         self.name = name
+        if not isinstance(scope_by_stream, bool):
+            raise TypeError("scope_by_stream must be a boolean")
+        if scope_by_stream and isinstance(measurement, OutputRef):
+            raise ValueError("scope_by_stream requires a measurement query")
         self.measurement = measurement
+        self.scope_by_stream = scope_by_stream
         self.parameters = dict(parameters)
         self.scope_parameters = {str(key): dict(value) for key, value in scope_parameters.items()}
         self.unit = unit
@@ -397,12 +410,14 @@ class CanonicalTransform:
         return OutputRef(self, CANONICAL_PORT)
 
     def _results(self, inputs, context, previous):
-        """The worker's call: clean the one input's readings and keep the
-        cleaned value at the window's output time."""
-        from acquirium.functions import value_at
-
+        """Return the cleaned readings on the single replacement port."""
         (readings,) = inputs.values()
-        return {CANONICAL_PORT: value_at(self.calculate(readings, context), context["output_time"])}
+        return {CANONICAL_PORT: self.calculate(readings, context)}
+
+    def _results_batch(self, inputs, context):
+        """Optional batch evaluation across every window in one worker run."""
+        (readings,) = inputs.values()
+        return {CANONICAL_PORT: self.calculate_batch(readings, context)}
 
     def to_dict(self) -> dict:
         """The declaration's JSON form, as a client sends it."""
@@ -428,6 +443,8 @@ class CanonicalTransform:
                 self.measurement, f"{self.name}: measurement", scope_alias=None,
                 exclude_transform=self.name, target_unit=self.unit, scope_measurement=True,
             )
+            if self.scope_by_stream:
+                selection = replace(selection, scope=selection.stream)
         return Declaration(
             name=self.name, inputs={CANONICAL_INPUT: selection},
             outputs={CANONICAL_PORT: Replacement(of=CANONICAL_INPUT, unit=self.unit)},

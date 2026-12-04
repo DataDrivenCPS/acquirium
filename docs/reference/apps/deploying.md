@@ -30,10 +30,18 @@ so each app comes after the apps it reads:
 - An unchanged app keeps its outputs and recalculates nothing.
 - A changed app recalculates the history of the instances the change reaches.
 
-A reload is all or nothing. If any entry fails to load, has an ambiguous
-input, reads an app nothing lists, or forms a cycle, nothing changes and the
-error names the entry. `acquirium reload --dry-run` reports the apps added and
-removed, and each instance's change, without installing anything.
+If an entry fails to load, has an ambiguous input, reads an unlisted app, or
+forms a cycle, the server rejects the new plan. `acquirium reload --dry-run`
+reports the apps added and removed, and each instance's change.
+
+A reload waits up to 30 seconds for each engine publication by default. For
+a large backfill, use `acquirium reload --wait 300` or `client.reload(wait=300)`
+to allow five minutes. If the wait expires, the accepted plan stays in the
+engine. Large activations whose history exceeds Escapement's chunked backfill
+budget publish immediately with status `"backfilling"` and catch up across
+bounded background epochs; while a canonical stream is backfilling, reads of
+`view="canonical"` fall back to its prior ready stage. `client.engine_status()`
+reports `building` and `backfilling` progress.
 
 ## Previewing an instance
 

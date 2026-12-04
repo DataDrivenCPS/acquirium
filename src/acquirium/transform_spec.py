@@ -54,7 +54,11 @@ class Pointwise:
 
 @dataclass(frozen=True)
 class FixedBucket:
-    """Buckets of ``width``, aligned to ``origin`` (the Unix epoch by default)."""
+    """Buckets of ``width``, aligned to ``origin`` (the Unix epoch by default).
+
+    Scalars use the bucket start. Timestamped results may land anywhere
+    within the bucket's half-open bounds.
+    """
 
     width: timedelta | str
     origin: datetime | int | str = 0
