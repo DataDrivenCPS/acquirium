@@ -12,7 +12,7 @@ The pages are grouped by what you are working with.
 | [Client](client/_index.md) | `aq.init()`, `aq.shutdown()` and the methods of the client: registering streams, inserting data, the graph, metadata, logs |
 | [Query](query/_index.md) | the query builder returned by `acq.query()`, filters, columns, reading metadata and data |
 | [Drivers](drivers/_index.md) | the driver base classes, the hooks you override, the helpers, configuration keys and the built-in drivers |
-| [Transforms](apps/_index.md) | the `Transform` and `CanonicalTransform` classes, their inputs and outputs, previewing and installing |
+| [Transforms](transforms/_index.md) | the `Transform` and `CanonicalTransform` classes, their inputs and outputs, previewing and installing |
 | [Experiments](experiments/_index.md) | studies, runs, variables, recording and reading results, model adapters |
 
 ## Server

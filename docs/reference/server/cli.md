@@ -7,7 +7,7 @@ With uv, run it as `uv run acquirium ...`.
 
 | command | what it does |
 |---|---|
-| [`acquirium server`](#acquirium-server) | start the server, with the drivers and apps of the config file |
+| [`acquirium server`](#acquirium-server) | start the server, with the drivers and transforms of the config file |
 | [`acquirium driver start`](#acquirium-driver-start) | start the drivers of a config file on a running server |
 | [`acquirium driver list`](#acquirium-driver-list) | list the drivers running on a server |
 | [`acquirium driver stop`](#acquirium-driver-stop) | stop one driver |
@@ -37,7 +37,7 @@ for setup, verification, and retry steps.
 
 ## Choosing the server
 
-The `driver` and `app` commands talk to a server that is already running.
+The `driver` and `transform` commands talk to a server that is already running.
 They take the same three options to find it:
 
 | option | meaning |
@@ -52,7 +52,7 @@ They take the same three options to find it:
 acquirium server [--config PATH] [--host HOST] [--port PORT] [--reload] [--workers N] [--verbose]
 ```
 
-Starts the server, then the drivers and the apps listed in the config file.
+Starts the server, then the drivers and the transforms listed in the config file.
 The command keeps running until it is stopped with Ctrl+C.
 
 | option | meaning |
@@ -116,8 +116,8 @@ Stops one driver.
 acquirium transform list [--json] [--config PATH] [--server-url HOST] [--server-port PORT]
 ```
 
-Lists the installed apps with their status and how many instances are in each
-status. Apps whose instances are waiting or ambiguous, or that failed, are
+Lists the installed transforms with their status and how many instances are in each
+status. Transforms whose instances are waiting or ambiguous, or that failed, are
 listed too, with their error and warnings.
 
 | option | meaning |
@@ -130,12 +130,12 @@ listed too, with their error and warnings.
 acquirium transform inspect NAME [--json] [--config PATH] [--server-url HOST] [--server-port PORT]
 ```
 
-Shows the app's declaration and each instance's scope, bindings, the stage
+Shows the transform's declaration and each instance's scope, bindings, the stage
 each input reads, output streams, and any warnings or failures.
 
 | argument or option | meaning |
 |---|---|
-| `NAME` | the app name, as shown by `acquirium transform list`. Required |
+| `NAME` | the transform name, as shown by `acquirium transform list`. Required |
 | `--json` | print the raw result instead of the summary |
 
 ## `acquirium reload`
@@ -147,9 +147,9 @@ acquirium reload [--dry-run] [--config PATH] [--server-url HOST] [--server-port 
 Asks the server to read its configuration file again and install exactly the
 `[[transforms]]` and `[[actors]]` it lists. Entries no longer listed are removed.
 Nothing changes if any entry fails, and the command exits with the error.
-With `--dry-run` the server reports the apps and actors added and removed and
+With `--dry-run` the server reports the transforms and actors added and removed and
 each instance's change, without installing anything. See
-[Installing apps](../apps/deploying.md).
+[Installing transforms](../transforms/deploying.md).
 
 ## `acquirium config init`
 

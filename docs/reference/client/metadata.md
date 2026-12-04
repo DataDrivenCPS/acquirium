@@ -105,8 +105,8 @@ acq.attr.colour
 
 ```text
 (attr.product_info.year >= 2015)
-['app', 'cp_type', 'data_source', 'enumeration_kind', 'generation', 'id', 'is_disconnected', 'label', 'last_cleaned', 'medium', 'process', 'product_info', 'quantity_kind', 'substance', 'tags', 'type', 'unit']
-AttributeError: unknown attribute 'colour'; known: ['app', 'cp_type', 'data_source', ...]
+['cp_type', 'data_source', 'enumeration_kind', 'generation', 'id', 'is_disconnected', 'label', 'last_cleaned', 'medium', 'process', 'product_info', 'quantity_kind', 'substance', 'tags', 'transform', 'type', 'unit']
+AttributeError: unknown attribute 'colour'; known: ['cp_type', 'data_source', ...]
 ```
 
 ## `Acquirium.resolve_property_metadata`

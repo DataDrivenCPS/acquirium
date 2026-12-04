@@ -19,9 +19,9 @@ acq = aq.init()
 | [Metadata](metadata.md) | Attaching metadata to nodes and matching text to URIs |
 | [Querying](querying.md) | The methods that start a query |
 | [Logs](logs.md) | Plant log entries |
-| [Apps](apps.md) | Deploying and inspecting apps |
+| [Transforms](transforms.md) | Deploying and inspecting transforms |
 
-The query builder returned by `acq.query()` is described in the [query reference](../query/_index.md). Apps are described in the [app reference](../apps/_index.md) and experiments in the [experiment reference](../experiments/_index.md).
+The query builder returned by `acq.query()` is described in the [query reference](../query/_index.md). Transforms are described in the [transform reference](../transforms/_index.md) and experiments in the [experiment reference](../experiments/_index.md).
 
 ## All items
 
@@ -62,7 +62,7 @@ The query builder returned by `acq.query()` is described in the [query reference
 | [`Acquirium.insert_log`](logs.md#acquiriuminsert_log) | method | Add a plant log entry |
 | [`Acquirium.read_logs`](logs.md#acquiriumread_logs) | method | Read plant log entries |
 | [`Acquirium.delete_logs`](logs.md#acquiriumdelete_logs) | method | Delete all plant log entries |
-| [`Acquirium.reload`](apps.md) | method | Install the configured apps and actors |
-| [`Acquirium.preview`](apps.md) | method | Report what installing app instances would do |
-| [`Acquirium.list_apps`](apps.md) | method | List installed apps |
-| [`Acquirium.inspect_app`](apps.md) | method | Details of one installed app |
+| [`Acquirium.reload`](transforms.md) | method | Install the configured transforms and actors |
+| [`Acquirium.preview`](transforms.md) | method | Report what installing transform instances would do |
+| [`Acquirium.list_transforms`](transforms.md) | method | List installed transforms |
+| [`Acquirium.inspect_transform`](transforms.md) | method | Details of one installed transform |

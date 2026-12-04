@@ -9,12 +9,12 @@ to use another file or a PostgreSQL URL.
 
 The engine keeps a durable inbox of accepted writes and plan activations. Each
 epoch applies the next run of accepted requests, evaluates the affected
-synchronous app instances in dependency order, and commits source values, derived
+synchronous transform instances in dependency order, and commits source values, derived
 values, version history and progress together. While an epoch runs, readers see
 the last published one.
 
 Acquirium owns everything semantic: the graph and its ontology inference,
-stream registrations, app compilation, unit resolution, and the HTTP and Python
+stream registrations, transform compilation, unit resolution, and the HTTP and Python
 interfaces. Stream registrations live in RDF. The server rebuilds its reference lookup
 whenever the graph changes. Experiment records are kept in a separate SQL ledger; see
 [Experiments](experiments.md).
@@ -61,14 +61,14 @@ An open Arrow response keeps its epoch readable until it closes. A lazy
 `DataObject` can outlive the retention window, so materialize it while its
 epoch is available.
 
-## Apps
+## Transforms
 
-A reload compiles every configured app into one complete plan. Acquirium
+A reload compiles every configured transform into one complete plan. Acquirium
 runs each input's query against the graph, including the output metadata of
-the apps it names, in dependency order. Escapement validates the concrete plan and rejects cycles and outputs with two
+the transforms it names, in dependency order. Escapement validates the concrete plan and rejects cycles and outputs with two
 owners. A dry run estimates the work an activation would trigger.
-[App inputs](../reference/apps/inputs.md) describes the
-query rules and scopes; [installing apps](../reference/apps/deploying.md) how to preview a change.
+[Transform inputs](../reference/transforms/inputs.md) describes the
+query rules and scopes; [installing transforms](../reference/transforms/deploying.md) how to preview a change.
 
 The active plan records the declarations and the output graph. Once the plan
 publishes, Acquirium projects its output metadata into the graph. A restart
@@ -76,12 +76,12 @@ rebuilds that projection from the active plan. Each activation has its own
 retry identity, so returning to an earlier plan activates it again.
 
 A failed calculation retains its last successful outputs. Downstream instances of
-a failed synchronous app are blocked, while source data and independent
-branches continue publishing. Readers of an asynchronous app continue
+a failed synchronous transform are blocked, while source data and independent
+branches continue publishing. Readers of an asynchronous transform continue
 using its published outputs.
 Failure status is committed with the values and survives restart.
-[How derived streams stay current](apps.md#published-snapshots-and-failure-recovery)
-describes freshness and recovery; [app installation and recovery](../how-to/check-deploy-apps.md#recover-from-a-failed-calculation)
+[How derived streams stay current](transforms.md#published-snapshots-and-failure-recovery)
+describes freshness and recovery; [transform installation and recovery](../how-to/check-deploy-transforms.md#recover-from-a-failed-calculation)
 shows how to retry.
 
 Shutdown waits up to `drain_timeout` seconds for pending writes to publish.
@@ -91,7 +91,7 @@ published stay in the inbox and are processed at the next start after a crash
 or a database failure.
 
 Graph edits commit before the corresponding catalog and plan publish. If
-reconciliation fails, the graph edit still stands and app inspection reports
+reconciliation fails, the graph edit still stands and transform inspection reports
 the error. `GET /engine/snapshot` reports whether the published plan has caught
 up to the graph with `plan_current`.
 

@@ -15,10 +15,10 @@ The guides assume that you followed the [tutorial](../tutorials/_index.md), and 
 
 - [Access data on a shared server](access-a-shared-server.md): connect with an address and an access token, and read data from a server that someone else runs.
 
-## Soft sensors and apps
+## Soft sensors and transforms
 
 - [Write a soft sensor](write-soft-sensors.md) by choosing inputs, windows, outputs, and per-scope settings.
-- [Install, inspect, and repair apps](check-deploy-apps.md) to preview changes, inspect status, and recover a failed calculation.
+- [Install, inspect, and repair transforms](check-deploy-transforms.md) to preview changes, inspect status, and recover a failed calculation.
 
 ## Experiments
 

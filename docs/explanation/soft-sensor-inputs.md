@@ -62,14 +62,14 @@ display:
 | B1 | B |
 | B2 | B |
 
-A scope is what one instance of an app calculates for. A time window selects
+A scope is what one instance of a transform calculates for. A time window selects
 readings by their sample timestamps.
 
 With `for_each=tanks`, each tank is a scope, and gets its own instance. Each
 row of `temperatures` belongs to the tank it was matched through, so tank A's
 instance reads A1 and A2, and tank B's reads B1 and B2.
 
-### App class
+### Transform class
 
 The class declares the input labels, the output ports and the window, and
 `calculate` does the work. `inputs` maps each label to a Polars dataframe of
@@ -105,7 +105,7 @@ temperatures = tanks.measurement(alias="temperature", label="Raw temperature")
 by_tank = TankSummary(name="tank-temperature-summary", for_each=tanks, inputs={"temperature": temperatures})
 ```
 
-### App instance
+### Transform instance
 
 `by_tank` is the instance, and the server's configuration installs it:
 
@@ -276,7 +276,7 @@ Acquirium replaces the old results at the **same output timestamp**:
 | Tank B | 10:00:00 | 33 / 36 | 33 / 36, unchanged |
 
 The incoming reading changed tank A's 10:00 bucket. Acquirium leaves tank B
-and tank A's next bucket unchanged. If another app reads the changed mean or
+and tank A's next bucket unchanged. If another transform reads the changed mean or
 peak, Acquirium recalculates its affected results next.
 
 A correction follows the same path. If we write a different value for A2 at
@@ -444,7 +444,7 @@ class OverallMean(aq.Transform):
 overall = OverallMean(name="overall-temperature", inputs={"temperature": temperatures})
 ```
 
-Without `for_each`, the app has one instance, and its collection input reads
+Without `for_each`, the transform has one instance, and its collection input reads
 every matched stream. Its frame contains all eight readings, so the overall
 mean is 28. Every observation has equal weight; a probe reporting more often
 would contribute more rows.
@@ -483,6 +483,6 @@ output timestamps remain distinct from the current one.
 
 For runnable calculations, continue with
 [Write a soft sensor](../how-to/write-soft-sensors.md). For every frame
-column and option, see the [app reference](../reference/apps/app-class.md#calculations).
-[Derived stream updates](apps.md) explains what happens when an old
+column and option, see the [transform reference](../reference/transforms/transform-class.md#calculations).
+[Derived stream updates](transforms.md) explains what happens when an old
 reading, the plant model, or a calculation changes.

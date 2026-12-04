@@ -14,7 +14,7 @@ Then follow the pages in number order:
 
 ## Soft sensors
 
-- [Build your first soft sensor](advanced/first-app.md) by installing a threshold detector on a sine-wave stream.
+- [Build your first soft sensor](advanced/first-soft-sensor.md) by installing a threshold detector on a sine-wave stream.
 
 The [advanced topics](advanced/_index.md) cover drivers and experiments.
 

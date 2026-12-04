@@ -53,7 +53,7 @@ Escapement release or a pre-Escapement release such as Acquirium v0.4.1.
    when the release requires a new Escapement layout. To resume a copy,
    you can reuse a destination that already has live readings. Give the
    servers different ports, such as `8000` and `8001` on the same machine.
-   Pause destination ingestion and keep apps undeployed until verification
+   Pause destination ingestion and keep transforms uninstalled until verification
    finishes.
 3. In the Escapement environment, check the endpoints and row counts first.
    Then run the copy.
@@ -106,7 +106,7 @@ linked to several properties is copied and counted once, with all its links.
 For populated legacy streams with no kind in RDF, the default read's Arrow
 type tells migration whether the legacy store inferred a numeric kind.
 The copy covers raw readings from registered streams. Load the plant model and other graph
-data separately. Deploy the updated apps to rebuild derived readings.
+data separately. Install the updated transforms to rebuild derived readings.
 Keep the legacy backup for experiment runs, artifacts, logs, and older
 versions of corrected readings.
 
@@ -138,7 +138,7 @@ backup_dir=$(mktemp -d "$backup_root/acquirium-backup.XXXXXX") &&
 ```
 
 This copies the default graph and DuckDB databases along with actor state and
-driver state. App modules and stream catalogs live inside the Escapement engine
+driver state. Transform modules and stream catalogs live inside the Escapement engine
 database, so external or PostgreSQL engine backups already include them. The
 `-L` option copies the targets
 of symbolic links. For any of the following paths configured outside
@@ -174,7 +174,7 @@ filename for each dump. [PostgreSQL backup command reference](https://www.postgr
 
 Set `backup_dir` to the directory printed during backup. Copy its data to a
 new directory and create a configuration for checking the restore without
-starting drivers or configured apps. If `18000` is taken, use an available port
+starting drivers or configured transforms. If `18000` is taken, use an available port
 in the configuration and in the checks below.
 
 ```bash

@@ -182,7 +182,7 @@ A query without a measurement node returns an empty `DataObject`.
   - `"int"`: as `"float"`, and number columns are returned as integers. Fractions are cut off, with a `UserWarning`.
   - `"str"`: every value is returned as text.
 - `value_mode` (`str`, default `"default"`): which stored values of a stream are read. `"default"` follows the kind of the stream. `"numeric"` reads only numeric values, `"text"` only text values, and `"coalesce"` both, as text.
-- `view` (`str | None`, default `None`): `"canonical"` reads the last replacement, `"raw"` the base stream, and `"exact"` the stage the query matched. The default is the query's `.view(...)`, else `"canonical"`, also for a measurement named by app, stream or point.
+- `view` (`str | None`, default `None`): `"canonical"` reads the last replacement, `"raw"` the base stream, and `"exact"` the stage the query matched. The default is the query's `.view(...)`, else `"canonical"`, also for a measurement named by transform, stream or point.
 
 **Returns**
 

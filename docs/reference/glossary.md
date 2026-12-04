@@ -34,7 +34,7 @@ This is a reference for the vocabulary of the other guides.
 | label | a property's display name (`rdfs:label`), shown in place of its CURIE in results | `"P1 outlet pressure"` |
 | placeholder property | the property minted for a stream registered without a `property_uri`, labelled with its `stream_name` | `<stream_uri>__point` |
 | stream | the timeseries behind a property | the rows stored under that reference node |
-| source | the owner of a set of streams and of its own graph | a driver, an app, `plant` |
+| source | the owner of a set of streams and of its own graph | a driver, a transform, `plant` |
 | deployment graph | the inferred union of every source's data, which queries run against | — |
 | dependencies | the resolved ontology and shape triples queried alongside it | `include_dependencies=True` |
 | medium | what flows at a connection point, or what a property is measured in | `watr:Water-Brine` |
@@ -67,7 +67,7 @@ accepted as another name for `property_uri`.
 | entity node | a node holding equipment, systems or connection points | `entity("pump")` |
 | data node | a node holding measurements | `measurement()` |
 | alias | the name of a node, used as its column name and as its handle in `frm=`, `target=` and `of=` | `entity("pump", alias="p1")` |
-| attribute | a property of a node the interface exposes by name instead of by predicate | `unit`, `medium`, `substance`, `quantity_kind`, `process`, `type`, `cp_type`, `enumeration_kind`, `data_source`, `app`, `label` |
+| attribute | a property of a node the interface exposes by name instead of by predicate | `unit`, `medium`, `substance`, `quantity_kind`, `process`, `type`, `cp_type`, `enumeration_kind`, `data_source`, `transform`, `label` |
 | user attribute | an attribute written with `insert_metadata()`, named by its key or its dotted path into a nested value; a predicate under `urn:acquirium:attr#` | `last_cleaned`, `product_info.year`, `tags` |
 | attribute expression | a comparison on an `acq.attr` path, or a combination of comparisons with `&`, `\|`, `~`, passed to `where()` | `acq.attr.product_info.year >= 2015` |
 | metadata graph | the reserved `metadata` source graph that `insert_metadata()` writes to; pruned of triples about nodes that no other graph mentions | `urn:acquirium:graph:data:source:metadata` |
@@ -106,10 +106,10 @@ See the [experiment reference](experiments/_index.md) for the interface and read
 |---|---|---|
 | driver | a class the server runs on a schedule to ingest data | `PollingIngestDriver` |
 | tick | one scheduled run of a driver | `interval = 10.0` |
-| app | a calculation class and the instances that bind it to input queries; Escapement runs each instance | `aq.Transform` |
-| instance | one binding of an app to one scope, with its inputs and outputs | `inspect_transform(name)["transform"]["instances"]` |
-| scope | what an app instance is for: a match of the `for_each` query's last node, or the app itself without one | `for_each=tanks` |
-| input label | a name the app class declares in `inputs` or `collection_inputs`; each instance binds it, and `calculate` receives its frame under it | `inputs = ("raw",)` |
-| canonical | the cleaned version of a measurement that reads and other apps see by default, declared with a subclass of `aq.CanonicalTransform`; `view("raw")` reads the original, and `view("exact")` the stage a query names | `class Clean(aq.CanonicalTransform)` |
+| transform | a calculation class and the instances that bind it to input queries; Escapement runs each instance | `aq.Transform` |
+| instance | one binding of a transform to one scope, with its inputs and outputs | `inspect_transform(name)["transform"]["instances"]` |
+| scope | what a transform instance is for: a match of the `for_each` query's last node, or the transform itself without one | `for_each=tanks` |
+| input label | a name the transform class declares in `inputs` or `collection_inputs`; each instance binds it, and `calculate` receives its frame under it | `inputs = ("raw",)` |
+| canonical | the cleaned version of a measurement that reads and other transforms see by default, declared with a subclass of `aq.CanonicalTransform`; `view("raw")` reads the original, and `view("exact")` the stage a query names | `class Clean(aq.CanonicalTransform)` |
 | graph store | the embedded Oxigraph store holding the model and the ontologies | `data_dir/.oxigraph` |
 | engine store | where Escapement keeps observations, derived values and history | DuckDB file (default) or `postgres://` URL |

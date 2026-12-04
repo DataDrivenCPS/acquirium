@@ -35,12 +35,12 @@ it.
 
 Two loops run side by side. A driver reads its source, batches what it read
 and inserts it. The engine's processor takes accepted writes from its inbox,
-applies them in epochs, runs the apps they affect and publishes the result.
+applies them in epochs, runs the transforms they affect and publishes the result.
 The [Escapement inbox](escapement-core.md#writes) sits between them, and it is
 what keeps them apart.
 
 An insert returns once the server has accepted the write into its durable
-inbox. The driver can then send another batch while apps process the accepted
+inbox. The driver can then send another batch while transforms process the accepted
 readings. A slow calculation delays publication; drivers continue sending until
 the inbox reaches its limit.
 
