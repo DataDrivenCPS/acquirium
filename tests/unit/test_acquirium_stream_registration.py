@@ -525,3 +525,42 @@ def test_metadata_on_a_stream_is_written_on_its_property():
     client._stream_properties = MagicMock(return_value={stream_uri: ["urn:a", "urn:b"]})
     with pytest.raises(ValueError, match="several properties"):
         client.stream_property(stream_uri)
+
+
+def test_registration_codec_round_trips_terms_and_dates():
+    import json
+    from datetime import date
+
+    from rdflib.namespace import XSD
+
+    from acquirium.registration import decode_streams, encode_streams
+
+    stream = {
+        "source_id": "lab", "stream_name": "t1", "unit": URIRef("http://qudt.org/vocab/unit/DEG_C"),
+        "properties": {
+            URIRef("urn:ex:gain"): Literal("1.5", datatype=XSD.decimal),
+            URIRef("urn:ex:note"): Literal("http://looks.like/a/uri"),
+            URIRef("urn:ex:name"): Literal("Pumpe", lang="de"),
+            URIRef("urn:ex:link"): URIRef("urn:ex:other"),
+        },
+        "metadata": {"installed": date(2026, 1, 2), "checked": datetime(2026, 1, 2, 3, tzinfo=timezone.utc),
+                     "site": {"tags": ["a", "b"], "count": 3}},
+    }
+    (decoded,) = decode_streams(json.loads(json.dumps(encode_streams([stream]))))
+    assert decoded == stream
+    assert all(type(key) is URIRef for key in decoded["properties"])
+
+
+def test_registration_accepts_plain_json_from_other_languages():
+    from acquirium.registration import decode_streams
+
+    (decoded,) = decode_streams([{
+        "source_id": "lab", "stream_name": "t1", "unit": "http://qudt.org/vocab/unit/DEG_C",
+        "properties": {"urn:ex:gain": 1.5},
+        "metadata": {"installed": {"@value": "2026-01-02", "@type": "http://www.w3.org/2001/XMLSchema#date"}},
+    }])
+    assert decoded["unit"] == "http://qudt.org/vocab/unit/DEG_C"
+    assert decoded["properties"] == {URIRef("urn:ex:gain"): 1.5}
+    assert decoded["metadata"]["installed"].isoformat() == "2026-01-02"
+    with pytest.raises(ValueError, match="unknown value object"):
+        decode_streams([{"metadata": {"x": {"@value": "1", "@kind": "odd"}}}])

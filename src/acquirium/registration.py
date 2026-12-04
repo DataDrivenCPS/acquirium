@@ -1,8 +1,9 @@
 """Plan stream registration against the server's graph before writing.
 
-The request codec preserves RDF terms and dates. GraphReads supplies metadata
-lookups shared with the HTTP client. Registrar reads through the manager and
-collects writes and warnings for it to apply after validation.
+The request codec is plain JSON, with JSON-LD value objects for RDF terms
+and dates. GraphReads supplies metadata lookups shared with the HTTP
+client. Registrar reads through the manager and collects writes and
+warnings for it to apply after validation.
 """
 from __future__ import annotations
 
@@ -12,8 +13,7 @@ import re
 from typing import Any, Optional
 
 from rdflib import Graph, Literal, URIRef
-from rdflib.namespace import RDFS
-from rdflib.util import from_n3
+from rdflib.namespace import RDFS, XSD
 
 from acquirium.Client.explore.attributes import REGISTRY, RESOLVE_MIN_SCORE, raw_predicate
 from acquirium.Client.metadata import is_uri, plan_write, update_text
@@ -32,61 +32,89 @@ STREAM_FIELDS = frozenset({"unit", "quantity_kind", "medium", "substance", "data
 
 
 def encode_streams(streams: Iterable[Mapping[str, Any]]) -> list:
-    """Registrations as JSON that ``decode_streams`` turns back into the same values.
+    """Registrations as plain JSON that ``decode_streams`` turns back into the same values.
 
-    ``properties`` may map predicate ``URIRef``s to ``Literal``s with a
-    datatype, and ``metadata`` may hold dates, so plain JSON would lose types.
+    Most values are ordinary JSON. The few that need a type use JSON-LD value
+    objects: ``{"@id": iri}`` for a ``URIRef``, ``{"@value": text, "@type":
+    datatype}`` for a typed ``Literal`` or a date, ``{"@value": text}`` for an
+    untyped one, and ``{"@value": text, "@language": tag}`` for a
+    language-tagged one. A caller in another
+    language sends plain strings and numbers and reaches for these only when
+    it needs them.
     """
     return [_encode(dict(stream)) for stream in streams]
 
 
 def decode_streams(items: Iterable[Any]) -> list[dict[str, Any]]:
+    """The registrations ``encode_streams`` sent, with RDF terms and dates restored.
+
+    ``properties`` keys become predicate ``URIRef``s. Raises ``ValueError``
+    for anything that is not a list of mappings or holds a malformed value
+    object.
+    """
     streams = [_decode(item) for item in items]
     if any(not isinstance(stream, dict) for stream in streams):
         raise ValueError("each stream registration must be a mapping")
+    for stream in streams:
+        if isinstance(stream.get("properties"), dict):
+            stream["properties"] = {URIRef(key): value for key, value in stream["properties"].items()}
     return streams
 
 
 def _encode(value):
     if isinstance(value, URIRef):
-        return {"uri": str(value)}
+        return {"@id": str(value)}
     if isinstance(value, Literal):
-        return {"literal": value.n3()}
+        if value.language:
+            return {"@value": str(value), "@language": value.language}
+        if value.datatype is None:
+            # A bare @value keeps an untyped literal text, even when it looks like a URI.
+            return {"@value": str(value)}
+        return {"@value": str(value), "@type": str(value.datatype)}
     if isinstance(value, datetime):
-        return {"datetime": value.isoformat()}
+        return {"@value": value.isoformat(), "@type": str(XSD.dateTime)}
     if isinstance(value, date):
-        return {"date": value.isoformat()}
+        return {"@value": value.isoformat(), "@type": str(XSD.date)}
     if isinstance(value, Mapping):
-        return {"map": [[_encode(key), _encode(item)] for key, item in value.items()]}
+        return {str(key): _encode(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
-        return {"list": [_encode(item) for item in value]}
+        return [_encode(item) for item in value]
     if value is None or isinstance(value, (str, bool, int, float)):
-        return {"value": value}
+        return value
     raise TypeError(f"a stream registration cannot hold {value!r}")
 
 
 def _decode(item):
-    if not isinstance(item, dict) or len(item) != 1:
-        raise ValueError("each encoded registration value must have one type tag")
-    (kind, value), = item.items()
-    if kind == "uri" and isinstance(value, str):
-        return URIRef(value)
-    if kind == "literal" and isinstance(value, str):
-        literal = from_n3(value)
-        if not isinstance(literal, Literal):
-            raise ValueError("expected an RDF literal")
-        return literal
-    if kind == "datetime" and isinstance(value, str):
-        return datetime.fromisoformat(value)
-    if kind == "date" and isinstance(value, str):
-        return date.fromisoformat(value)
-    if kind == "map" and isinstance(value, list):
-        return {_decode(key): _decode(entry) for key, entry in value}
-    if kind == "list" and isinstance(value, list):
-        return [_decode(entry) for entry in value]
-    if kind == "value" and (value is None or isinstance(value, (str, bool, int, float))):
-        return value
-    raise ValueError(f"unknown stream registration value {kind!r}")
+    if isinstance(item, list):
+        return [_decode(entry) for entry in item]
+    if not isinstance(item, dict):
+        return item
+    # Metadata keys cannot start with "@" (see check_key), so a value object
+    # is never mistaken for a user's mapping.
+    if "@id" in item or "@value" in item:
+        return _value_object(item)
+    return {key: _decode(entry) for key, entry in item.items()}
+
+
+def _value_object(item: dict):
+    if set(item) == {"@id"} and isinstance(item["@id"], str):
+        return URIRef(item["@id"])
+    text = item.get("@value")
+    if not isinstance(text, str):
+        raise ValueError(f"a value object needs text in @value: {item!r}")
+    if set(item) == {"@value"}:
+        return Literal(text)
+    if set(item) == {"@value", "@language"}:
+        return Literal(text, lang=item["@language"])
+    if set(item) == {"@value", "@type"}:
+        datatype = item["@type"]
+        # Dates come back as Python dates, the form metadata values take.
+        if datatype == str(XSD.dateTime):
+            return datetime.fromisoformat(text)
+        if datatype == str(XSD.date):
+            return date.fromisoformat(text)
+        return Literal(text, datatype=URIRef(datatype))
+    raise ValueError(f"unknown value object {item!r}")
 
 
 def _builtin_removal(nodes: Mapping[str, Iterable[str]]) -> str:
@@ -355,8 +383,10 @@ class Registrar(ManagerReads):
 
     def insert_graph(self, rdf_graph: str, format: str = "turtle", replace: bool = False, *,
                      source_id: str) -> None:
-        # Registration only ever adds to a source graph.
-        assert format == "turtle" and not replace
+        # Registration only ever adds Turtle to a source graph. A raise, not an
+        # assert, so the check survives python -O.
+        if format != "turtle" or replace:
+            raise ValueError("registration writes add Turtle to a source graph")
         self.writes.append(("insert", source_id, rdf_graph))
 
     def warn(self, message: str) -> None:
