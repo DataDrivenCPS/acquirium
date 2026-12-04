@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 import polars as pl
-from acquirium.Drivers.tabular import to_timestamp
+from acquirium.internals.timestamps import to_timestamp
 from acquirium.internals.models import compute_stream_uri
 from acquirium.Storage.migrations import EXPERIMENT_MIGRATIONS, migrate
 from acquirium.Storage.metadata_outbox import enqueue, execute
