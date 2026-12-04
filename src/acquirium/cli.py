@@ -349,7 +349,6 @@ def transform_inspect(
 @app.command("reload")
 def reload_command(
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Report what installing would change.")] = False,
-    wait: Annotated[float, typer.Option("--wait", help="Seconds to wait for engine publication.")] = 30,
     config: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to acquirium.toml (for server address)")] = None,
     server_url: _ServerUrlOpt = None,
     server_port: _ServerPortOpt = None,
@@ -363,7 +362,7 @@ def reload_command(
 
     client = _server_client(config, server_url, server_port)
     try:
-        result = client.reload(dry_run=dry_run, wait=wait)
+        result = client.reload(dry_run=dry_run)
     except requests.HTTPError as error:
         typer.echo(f"Reload failed\n{error.detail}", err=True)
         raise typer.Exit(1)
