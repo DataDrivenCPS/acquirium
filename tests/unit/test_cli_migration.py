@@ -142,3 +142,53 @@ def test_parallel_migration_checks_all_streams_before_any_copy(tmp_path, monkeyp
     assert source._new_connection.call_count == target._new_connection.call_count == 2
     for connection in connections:
         connection._http.close.assert_called_once()
+
+
+def test_transient_walks_chained_pyarrow_timeouts():
+    from requests import HTTPError, Response
+    from urllib3.exceptions import ReadTimeoutError
+
+    raw_timeout = ReadTimeoutError(pool=None, url="/timeseries", message="Read timed out.")
+
+    # Explicit __cause__ wrapping (e.g., `raise OSError(...) from raw_timeout`)
+    try:
+        try:
+            raise raw_timeout
+        except ReadTimeoutError as exc:
+            raise OSError("Arrow stream read failed") from exc
+    except OSError as wrapped_cause:
+        assert migration._transient(wrapped_cause)
+
+    # Implicit __context__ wrapping (e.g., exception raised inside an except handler)
+    try:
+        try:
+            raise TimeoutError("timed out")
+        except TimeoutError:
+            raise RuntimeError("IPC reader failed")
+    except RuntimeError as wrapped_context:
+        assert migration._transient(wrapped_context)
+
+    # Suppressed context (`from None`) must not treat unrelated errors as transient.
+    try:
+        try:
+            raise TimeoutError("timed out")
+        except TimeoutError:
+            raise ValueError("Destination readings differ") from None
+    except ValueError as suppressed:
+        assert not migration._transient(suppressed)
+
+    bad_request = Response()
+    bad_request.status_code = 400
+    assert not migration._transient(HTTPError(response=bad_request))
+
+
+def test_batches_uses_migration_read_timeout():
+    client = create_autospec(AcquiriumClient, instance=True)
+    client.timeseries_batches.return_value = (_ for _ in ())
+    assert list(migration._batches(client, "urn:stream:1", "numeric")) == []
+    client.timeseries_batches.assert_called_once_with(
+        "urn:stream:1",
+        value_mode="numeric",
+        view="stored",
+        timeout=migration._READ_TIMEOUT_S,
+    )

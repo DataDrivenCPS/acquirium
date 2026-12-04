@@ -61,7 +61,7 @@ def test_migration_merges_with_live_readings_and_refuses_conflicts(tmp_path, mon
     ]
     live_text = [(null_at, "Live status")]
 
-    def legacy_batches(stream_uri, *, value_mode, view, start=None, end=None):
+    def legacy_batches(stream_uri, *, value_mode, view, start=None, end=None, timeout=None):
         assert stream_uri in {uri, unused, later_uri} and view == "stored"
         legacy_end = datetime.fromisoformat(end) if end is not None else None
         if value_mode == "coalesce":
@@ -262,7 +262,7 @@ def test_migration_retries_transient_failures_and_rechecks_partial_copies(tmp_pa
     at = datetime(2026, 1, 1, tzinfo=timezone.utc)
     rows = [(at + timedelta(seconds=index), float(index)) for index in range(3)]
 
-    def legacy_batches(stream_uri, *, value_mode, view, start=None, end=None):
+    def legacy_batches(stream_uri, *, value_mode, view, start=None, end=None, timeout=None):
         frame = pl.DataFrame(rows if value_mode == "numeric" else [], schema=["ts", "value"], orient="row")
         yield from frame.iter_slices(1)
 

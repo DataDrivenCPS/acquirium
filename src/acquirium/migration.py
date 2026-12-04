@@ -57,6 +57,9 @@ _TRANSIENT_STATUS = frozenset({502, 503, 504})
 # The first retry waits this long, doubling up to the cap.
 _RETRY_DELAY_S = 1.0
 _MAX_RETRY_DELAY_S = 30.0
+# Full-stream Arrow reads of multi-million-row histories can exceed the
+# client's 60s default read timeout while a loaded server prepares or streams batches.
+_READ_TIMEOUT_S = 300.0
 
 
 def _quiet(_message: str) -> None:
@@ -69,14 +72,29 @@ def _transient(error: BaseException) -> bool:
     Lost connections, timeouts, and 502/503/504 answers qualify. Conflicts,
     changed counts, and other ``ValueError`` or ``RuntimeError`` failures
     describe the data, so repeating the step would only repeat them.
-    Arrow reads consume the response body directly, so a connection that
-    drops mid-stream raises urllib3's error rather than one from requests.
+    Arrow reads consume the response body directly inside C++ code, so a
+    connection drop or read timeout can surface as a urllib3 error or as an
+    outer error wrapping it via ``__cause__`` or ``__context__``.
     """
-    if isinstance(error, HTTPError):
-        return error.response is not None and error.response.status_code in _TRANSIENT_STATUS
-    return isinstance(error, (
-        RequestConnectionError, Timeout, ChunkedEncodingError, TransportError, ConnectionError, TimeoutError,
-    ))
+    seen: set[int] = set()
+    stack: list[BaseException] = [error]
+    while stack:
+        current = stack.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, HTTPError):
+            if current.response is not None and current.response.status_code in _TRANSIENT_STATUS:
+                return True
+        elif isinstance(current, (
+            RequestConnectionError, Timeout, ChunkedEncodingError, TransportError, ConnectionError, TimeoutError,
+        )):
+            return True
+        if current.__cause__ is not None:
+            stack.append(current.__cause__)
+        if current.__context__ is not None and not current.__suppress_context__:
+            stack.append(current.__context__)
+    return False
 
 
 def _retrying(call: Callable[[], object], *, retries: int, label: str, log: Callable[[str], None]):
@@ -282,7 +300,11 @@ def _batches(
     client: AcquiriumClient, uri: str, mode: str, window: _Window | None = None,
 ) -> Iterator[pl.DataFrame]:
     bounds = window.bounds() if window is not None else {}
-    with closing(client.timeseries_batches(uri, value_mode=mode, view="stored", **bounds)) as batches:
+    with closing(
+        client.timeseries_batches(
+            uri, value_mode=mode, view="stored", timeout=_READ_TIMEOUT_S, **bounds,
+        )
+    ) as batches:
         for batch in batches:
             if batch.is_empty():
                 continue
@@ -453,7 +475,9 @@ def _check_valueless_rows(
     rows = valueless = 0
     # Unlike numeric and text reads, the legacy coalesced read returns null
     # rows. Only scan it when the typed reads do not explain the legacy count.
-    with closing(source.timeseries_batches(uri, value_mode="coalesce", view="stored")) as batches:
+    with closing(
+        source.timeseries_batches(uri, value_mode="coalesce", view="stored", timeout=_READ_TIMEOUT_S)
+    ) as batches:
         for batch in batches:
             rows += len(batch)
             valueless += batch["value"].null_count()
