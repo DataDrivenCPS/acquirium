@@ -96,7 +96,7 @@ change in any release.
   numeric streams as text.
 
 ### Changed
-- Acquirium requires `escapement-db~=0.4.0` (layout 8 storage). Stream catalogs
+- Acquirium requires `escapement-db~=0.4.3` (layout 8 storage). Stream catalogs
   and compiled transform modules are stored durably inside Escapement (no
   sidecar `stream-catalogs/` or `app-functions/` directories), and every
   Escapement `Snapshot` pins its epoch until dropped.
