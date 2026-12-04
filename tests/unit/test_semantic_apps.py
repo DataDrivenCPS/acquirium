@@ -1,6 +1,7 @@
 """Installing apps against the graph: chains, recovery, scopes, parameters and previews."""
 
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -29,6 +30,19 @@ def test_list_settles_pending_removal_before_selecting_app_names(tmp_path):
     assert apps.list() == []
     core.engine.snapshot.assert_called_once_with()
     core.wait.assert_not_called()
+
+
+def test_reload_passes_custom_publication_wait_to_engine(tmp_path, monkeypatch):
+    from tests.fixtures.transforms import temperature_conversion
+
+    config = {"transforms": [{"spec": f"{temperature_conversion.__file__}:fahrenheit_to_celsius"}]}
+    monkeypatch.setattr("acquirium.Server.app.load_active_config", lambda: SimpleNamespace(data=config))
+    with epoch_server(tmp_path) as (manager, _, client):
+        wait = Mock(wraps=manager.core.wait)
+        monkeypatch.setattr(manager.core, "wait", wait)
+
+        assert client.reload(wait=300)["transforms"]["added"] == ["fahrenheit-to-celsius"]
+        assert wait.call_args.kwargs == {"timeout": 300}
 
 
 @pytest.fixture(scope="module")
