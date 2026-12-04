@@ -10,6 +10,9 @@ change in any release.
 
 ## [Unreleased]
 
+- Use `acquirium.to_timestamp()` for scalar timestamps and timestamp columns.
+  It replaces `acquirium.timestamp()`.
+
 ## [0.4.1] - 2026-11-25
 
 ### Added

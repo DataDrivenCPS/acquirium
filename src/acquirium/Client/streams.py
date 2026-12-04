@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from acquirium.ExperimentValues import timestamp as _utc
+from acquirium.internals.timestamps import to_timestamp as _utc
 import polars as pl
 from acquirium.internals._names import accepts_old_names
 

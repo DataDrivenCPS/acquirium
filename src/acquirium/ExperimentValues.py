@@ -9,12 +9,14 @@ and the server: the client raises early, the server is authoritative.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time
 import math
 import numbers
 import io
 import base64
 import polars as pl
+
+from acquirium.internals.timestamps import to_timestamp
 from typing import Any
 
 import numpy as np
@@ -72,15 +74,10 @@ def to_json(value: Any, *, path: str = "value") -> Any:
     return to_json(handler(value), path=path)
 
 
-def _datetime(value: datetime) -> str:
-    # Match the experiment API: a naive datetime is UTC.
-    zone = value.tzinfo or timezone.utc
-    return value.replace(tzinfo=zone).astimezone(timezone.utc).isoformat()
-
-
 register_value_handler(np.generic, lambda value: value.item())
 register_value_handler(np.ndarray, lambda value: value.tolist())
-register_value_handler(datetime, _datetime)
+# Like the experiment API, a naive datetime is UTC.
+register_value_handler(datetime, lambda value: to_timestamp(value).isoformat())
 register_value_handler(date, date.isoformat)
 register_value_handler(time, time.isoformat)
 
@@ -95,13 +92,6 @@ def check_kind(kind: str, value: Any, *, label: str = "variable") -> None:
             raise TypeError(f"{label} is text and records a string, not {type(value).__name__}")
     elif kind not in VALUE_KINDS:
         raise TypeError(f"{label} is a {kind} variable; record it with record(), not a JSON value")
-
-
-def timestamp(value: datetime | str) -> datetime:
-    """Parse an ISO timestamp, treating a timezone-less value as UTC."""
-    from dateutil import parser
-    parsed = parser.isoparse(value) if isinstance(value, str) else value
-    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
 
 
 def parquet(value: Any) -> bytes:
@@ -140,7 +130,7 @@ def sample_rows(rows: Any) -> list[tuple[datetime, Any]]:
             if column in rows.columns and rows[column].n_unique() > 1:
                 raise ValueError("these rows come from several streams; record one stream at a time")
         rows = zip(rows[time].to_list(), rows[value].to_list())
-    pairs = [(timestamp(when), to_json(value)) for when, value in rows]
+    pairs = [(to_timestamp(when), to_json(value)) for when, value in rows]
     if any(not isinstance(value, numbers.Real) for _, value in pairs):
         raise ValueError("time-series rows need a numeric value in every row")
     return pairs
@@ -164,7 +154,7 @@ def sampled_values(component, value):
 
 def value_entry(variable_id, kind, label, value, *, occurred_at=None):
     return {"form": "value", "variable_id": variable_id, "value": json_value(kind, value, label=repr(label)),
-            "occurred_at": timestamp(occurred_at).isoformat() if occurred_at else None}
+            "occurred_at": to_timestamp(occurred_at).isoformat() if occurred_at else None}
 
 
 def artifact_entry(variable_id, data, *, filename, media_type=None):
