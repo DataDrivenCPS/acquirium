@@ -39,8 +39,11 @@ the wait expires, the accepted plan stays in the engine and is installed when
 it publishes. Large activations whose history exceeds Escapement's chunked backfill
 budget publish immediately with status `"backfilling"` and catch up across
 bounded background epochs; while a canonical stream is backfilling, reads of
-`view="canonical"` fall back to its prior ready stage. `client.engine_status()`
-reports `building` and `backfilling` progress.
+`view="canonical"` fall back to its prior ready stage. Transform inputs do not
+fall back: a transform that reads the stream waits until the backfill
+finishes, and inspection reports it `stale` with the reason `held`. It never
+calculates on values the canonical is about to replace.
+`client.engine_status()` reports `building` and `backfilling` progress.
 
 ## Previewing an instance
 
