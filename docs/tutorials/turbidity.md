@@ -11,7 +11,7 @@ Analyser readings → Clean turbidity → Sustained alarm
 ```
 
 For a single calculation with a few sample readings, start with
-[Build your first soft sensor](advanced/first-app.md).
+[Build your first soft sensor](advanced/first-soft-sensor.md).
 
 From the repository root, run the example on a temporary server.
 
@@ -97,7 +97,7 @@ inserts the sample readings.
 Filter 3 stays above the limit from 00:02 through 00:20. The cleaner fills the
 gap at 00:10, so the alarm is on for five minutes, from 00:16 through 00:20.
 To inspect the original analyser samples alongside the cleaned values, see
-[reading stages](../reference/apps/outputs.md#reading-stages).
+[reading stages](../reference/transforms/outputs.md#reading-stages).
 
 ## Late readings and alarm recalculation
 

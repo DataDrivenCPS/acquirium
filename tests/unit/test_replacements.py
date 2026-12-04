@@ -455,10 +455,10 @@ def test_whole_series_cleaner_corrections_and_deletions(system):
     from examples.turbidity import calculations
 
     manager, _, client, _, source, _, ref = system
-    app = canonical("minute-clean", ref, captured(calculations.__file__, "TurbidityClean"),
+    transform = canonical("minute-clean", ref, captured(calculations.__file__, "TurbidityClean"),
                     window=Rolling(lookback="2m", step="1m", lookahead="2m"), parameters={"threshold": 1.0})
     put(system, [(0, .2), (30_000_000_000, .4), (2 * MINUTE, .6)])
-    deploy(manager, app)
+    deploy(manager, transform)
     assert values(client, ref) == pytest.approx([.3, .45, .6])
     # A late correction changes the nearby smoothed values. Deleting their
     # source readings retracts those outputs while leaving the last minute.

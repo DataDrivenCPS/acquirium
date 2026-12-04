@@ -22,7 +22,7 @@ from examples.membrane_monitoring.declarations import (
     register,
 )
 from examples.membrane_monitoring.run import readings
-from tests.app_helpers import deploy
+from tests.transform_helpers import deploy
 from tests.epoch_helpers import epoch_server
 
 

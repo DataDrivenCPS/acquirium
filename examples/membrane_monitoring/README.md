@@ -74,5 +74,5 @@ a fraction of a millisecond here. A filter that forgets
 slowly repairs to the end of its history: give it a coarser window, as the
 permeability fit's hourly buckets do, or restart it each period by comparing
 `previous.output_time` with the output time. See
-[the transforms reference](../../docs/reference/apps/app-class.md) for the
+[the transforms reference](../../docs/reference/transforms/transform-class.md) for the
 classes, their instances, and the context `calculate` receives.
