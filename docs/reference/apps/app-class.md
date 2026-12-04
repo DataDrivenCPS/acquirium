@@ -96,8 +96,8 @@ ISO string, or UTC nanoseconds, with the Unix epoch as the default.
 Readings of different streams are not forward-filled to each other's times.
 
 `aq.FixedBucket(width, origin=0)` supplies a half-open bucket and emits at its
-start. Results can change before or after the bucket ends; there is no wait for
-wall-clock completion.
+start for scalar results. Timestamped rows keep their own timestamps within
+the bucket. Results can change as new readings or corrections arrive.
 
 `aq.Rolling(lookback, step, lookahead="0s", origin=0)` emits at grid points
 `origin + k * step`. At time `t` it reads `[t - lookback, t + lookahead]`,
@@ -182,8 +182,8 @@ same columns. An alias may not reuse a fixed column name.
 | `scope` | The instance's scope URI, or the app name without `for_each` |
 | `parameters` | `parameters` merged with the scope's `scope_parameters` |
 
-Timestamps are timezone-aware UTC `datetime` values with microsecond
-precision. For `Pointwise()`, `output_time` is the readings' timestamp and the
+Context timestamps are timezone-aware UTC `datetime` values with microsecond
+precision. Fixed-bucket frames preserve nanosecond timestamps. For `Pointwise()`, `output_time` is the readings' timestamp and the
 window ends one microsecond after it. For `Rolling()`, `output_time` is the
 grid point, and the frames can hold readings before or after it.
 
@@ -206,10 +206,30 @@ class Mean(aq.Transform):
 A missing or unexpected port fails the calculation, as does a value of the
 wrong kind.
 
-An `aq.CanonicalTransform` returns a Polars frame with `time` and `value` (or `text`):
-the cleaned series over its window. Only the row at the window's
-`output_time` is kept, so the calculation can return its whole working series.
-A window with no row at its output time has no canonical reading.
+For fixed buckets, an ordinary transform can return a Polars DataFrame
+on each port, and a canonical transform can return either a frame or a
+scalar. A frame with `time` and `value` or `text` keeps its timestamps.
+Each timestamp must fall inside the bucket, with at most one row per port
+at each time. A single row without a `time` column uses the bucket start.
+An empty frame or `None` clears the bucket. Recalculation replaces the
+bucket's entire prior output.
+
+For pointwise and rolling canonical transforms, return the cleaned series
+as a Polars frame with `time` and `value` or `text`. The row at
+`output_time` supplies the canonical reading for that window.
+
+To run one canonical instance per physical stream, construct the instance
+with `scope_by_stream=True`. Streams that share a measurement point then
+get separate calculations.
+
+For high-volume non-sequential fixed-bucket transforms, a class may also
+define `calculate_batch(self, readings, context)` (on `CanonicalTransform`)
+or `calculate_batch(self, inputs, context)` (on `Transform`). The worker
+passes every window's rows in one Polars DataFrame with a `window` column so
+expressions such as `.over("window")` can compute many buckets in a single
+call; return frames with `window`, `time`, `value`, and optional `text`.
+Any exception, validation error, unit conversion, or collection alias falls
+back automatically to per-window `calculate()`.
 
 Calculations use only their inputs and context. Do not query the live graph,
 fetch other history, or depend on wall-clock time. Results must not depend on
