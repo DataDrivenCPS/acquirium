@@ -62,7 +62,10 @@ def encode_streams(streams: Iterable[Mapping[str, Any]]) -> list:
 
 
 def decode_streams(items: Iterable[Any]) -> list[dict[str, Any]]:
-    return [_decode(item) for item in items]
+    streams = [_decode(item) for item in items]
+    if any(not isinstance(stream, dict) for stream in streams):
+        raise ValueError("each stream registration must be a mapping")
+    return streams
 
 
 def _encode(value):
@@ -84,20 +87,25 @@ def _encode(value):
 
 
 def _decode(item):
-    ((kind, value),) = item.items()
-    if kind == "uri":
+    if not isinstance(item, dict) or len(item) != 1:
+        raise ValueError("each encoded registration value must have one type tag")
+    (kind, value), = item.items()
+    if kind == "uri" and isinstance(value, str):
         return URIRef(value)
-    if kind == "literal":
-        return from_n3(value)
-    if kind == "datetime":
+    if kind == "literal" and isinstance(value, str):
+        literal = from_n3(value)
+        if not isinstance(literal, Literal):
+            raise ValueError("expected an RDF literal")
+        return literal
+    if kind == "datetime" and isinstance(value, str):
         return datetime.fromisoformat(value)
-    if kind == "date":
+    if kind == "date" and isinstance(value, str):
         return date.fromisoformat(value)
-    if kind == "map":
+    if kind == "map" and isinstance(value, list):
         return {_decode(key): _decode(entry) for key, entry in value}
-    if kind == "list":
+    if kind == "list" and isinstance(value, list):
         return [_decode(entry) for entry in value]
-    if kind == "value":
+    if kind == "value" and (value is None or isinstance(value, (str, bool, int, float))):
         return value
     raise ValueError(f"unknown stream registration value {kind!r}")
 
@@ -464,6 +472,12 @@ class Registrar(ManagerReads):
         super().__init__(manager)
         self.writes: list[tuple[str, str, str]] = []
         self.warnings: list[str] = []
+
+    def sparql_query(self, sparql: str, include_dependencies: bool = True, *, wait_for_fresh: bool = True) -> dict:
+        # Plan against the last completed registration even if inference is
+        # still catching up with its writes.
+        return super().sparql_query(sparql, include_dependencies=include_dependencies,
+                                    wait_for_fresh=wait_for_fresh)
 
     def sparql_update(self, update: str, *, source_id: str) -> dict:
         self.writes.append(("update", source_id, update))

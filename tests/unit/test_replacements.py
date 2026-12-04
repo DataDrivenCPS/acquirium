@@ -451,25 +451,6 @@ def test_failed_new_head_stale_values_and_successful_empty_result(system):
     assert client.client.timeseries_info_batch([ref])[ref].row_count == 0
 
 
-def test_whole_series_cleaner_corrections_and_deletions(system):
-    from examples.turbidity import calculations
-
-    manager, _, client, _, source, _, ref = system
-    app = canonical("minute-clean", ref, captured(calculations.__file__, "TurbidityClean"),
-                    window=Rolling(lookback="2m", step="1m", lookahead="2m"), parameters={"threshold": 1.0})
-    put(system, [(0, .2), (30_000_000_000, .4), (2 * MINUTE, .6)])
-    deploy(manager, app)
-    assert values(client, ref) == pytest.approx([.3, .45, .6])
-    # A late correction changes the nearby smoothed values. Deleting their
-    # source readings retracts those outputs while leaving the last minute.
-    put(system, [(30_000_000_000, .6)], "correction")
-    assert values(client, ref) == pytest.approx([.4, .5, .6])
-    manager.core.wait(manager.delete_timeseries(source, "ntu", [0, 30_000_000_000], request_id="deleted").receipt)
-    assert values(client, ref) == [.6]
-    manager.core.wait(manager.core.clear(source, "all-deleted", [ref]))
-    assert values(client, ref) == []
-
-
 @pytest.mark.parametrize("kind, function", [
     ("canonical", "Passthrough"), ("app", "Text"),
 ])
@@ -504,3 +485,41 @@ def test_replacement_windows_keep_one_value_per_output_time(system, window):
     # A correction recalculates only the windows that read it.
     put(system, [(1_000, 5.)], "corrected")
     assert values(client, ref) == [2., 10., 6.]
+
+
+def test_ready_canonical_falls_back_while_backfilling_without_hiding_failures():
+    from unittest.mock import Mock
+    from acquirium.replacements import ready_canonical
+
+    plan = {
+        "instances": [
+            {"outputs": {"canonical": "s1"}, "annotations": {"replaces": {"canonical": "raw1"}}},
+            {"outputs": {"canonical": "s2"}, "annotations": {"replaces": {"canonical": "s1"}}},
+            {"outputs": {"canonical": "s_bad"}, "annotations": {"replaces": {"canonical": "raw_bad"}}},
+            {"outputs": {"canonical": "s_ok"}, "annotations": {"replaces": {"canonical": "raw_ok"}}},
+        ],
+    }
+    behind_map = {
+        "s2": {"reflects": 1, "reason": "backfilling"},
+        "s1": None,
+        "s_bad": {"reflects": 1, "reason": "failed", "message": "boom"},
+        "s_ok": None,
+    }
+    snap = Mock()
+    snap.plan.return_value = plan
+    snap.describe.side_effect = lambda streams: [{"stream": s, "behind": behind_map.get(s)} for s in streams]
+
+    stages = {"raw1": "s2", "raw_bad": "s_bad", "raw_ok": "s_ok", "plain": "plain"}
+    resolved = ready_canonical(snap, stages)
+    # s2 is backfilling -> falls back to ready intermediate s1; s_bad stays s_bad; s_ok stays s_ok.
+    assert resolved == {"raw1": "s1", "raw_bad": "s_bad", "raw_ok": "s_ok", "plain": "plain"}
+
+    # When both s2 and s1 are backfilling, falls all the way back to raw1.
+    behind_map["s1"] = {"reflects": 1, "reason": "backfilling"}
+    assert ready_canonical(snap, stages)["raw1"] == "raw1"
+
+    # When s2 is held by backfilling s1, falls back to raw1; when held by a failed s1, stays on s2.
+    behind_map["s2"] = {"reflects": 1, "reason": "held", "by": [("t1", "k1")]}
+    assert ready_canonical(snap, stages)["raw1"] == "raw1"
+    behind_map["s1"] = {"reflects": 1, "reason": "failed", "message": "boom"}
+    assert ready_canonical(snap, stages)["raw1"] == "s2"

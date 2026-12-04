@@ -1,6 +1,7 @@
 """Installing apps against the graph: chains, recovery, scopes, parameters and previews."""
 
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -29,6 +30,21 @@ def test_list_settles_pending_removal_before_selecting_app_names(tmp_path):
     assert apps.list() == []
     core.engine.snapshot.assert_called_once_with()
     core.wait.assert_not_called()
+
+
+def test_reload_passes_custom_publication_wait_to_engine(tmp_path, monkeypatch):
+    from acquirium.Server.app import app
+    from tests.fixtures.transforms import temperature_conversion
+
+    config = {"transforms": [{"spec": f"{temperature_conversion.__file__}:fahrenheit_to_celsius"}]}
+    monkeypatch.setattr("acquirium.Server.app.load_active_config", lambda: SimpleNamespace(data=config))
+    monkeypatch.setattr(app.state, "actors", Mock(reconcile=Mock(return_value={})), raising=False)
+    with epoch_server(tmp_path) as (manager, _, client):
+        wait = Mock(wraps=manager.core.wait)
+        monkeypatch.setattr(manager.core, "wait", wait)
+
+        assert client.reload(wait=300)["transforms"]["added"] == ["fahrenheit-to-celsius"]
+        assert wait.call_args.kwargs == {"timeout": 300}
 
 
 @pytest.fixture(scope="module")
@@ -69,7 +85,7 @@ def outputs_of(app, port):
 def test_python_chain_repairs_history_and_recovers_without_source_files(tmp_path):
     from pathlib import Path
 
-    from examples.transformation import temperature_conversion
+    from tests.fixtures.transforms import temperature_conversion
 
     data = tmp_path / "server"
     module = tmp_path / "temperature_conversion.py"
@@ -100,7 +116,7 @@ def test_python_chain_repairs_history_and_recovers_without_source_files(tmp_path
         manager, _, client = system
         register(system, "conversion")
         point = "urn:conversion:point"
-        # The example has one instance per Fahrenheit measurement, keyed by its point.
+        # The conversion has one instance per Fahrenheit measurement, keyed by its point.
         example = temperature_conversion.fahrenheit_to_celsius
         # Run the copy, so the test can remove its file before restarting.
         declaration = Declaration.from_dict({
@@ -842,7 +858,7 @@ def test_a_chain_repairs_corrections_and_deletions(system, tmp_path):
 
 
 def test_a_flow_totalizer_repairs_every_later_volume(system):
-    from examples.soft_sensors import flow_totalizer
+    from tests.fixtures.transforms import flow_totalizer
 
     manager, _, _ = system
     ref = register(system, "flow-totalizer")

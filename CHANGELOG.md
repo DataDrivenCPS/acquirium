@@ -10,6 +10,9 @@ change in any release.
 
 ## [Unreleased]
 
+- Use `acquirium.to_timestamp()` for scalar timestamps and timestamp columns.
+  It replaces `acquirium.timestamp()`.
+
 ### Removed
 - **Breaking:** the legacy DuckDB/TimescaleDB time-series stores and the legacy
   materializer (`check_app()`, `reprocess_app()`, `app_dag()`, `deploy_app()`,
@@ -73,8 +76,6 @@ change in any release.
   an earlier stage's `output()` as its `measurement`.
 - Sequential transforms: a `calculate(self, inputs, context, previous)` method
   runs in time order with `previous.value(port)` from the previous window.
-  `examples/membrane_monitoring` demonstrates conductivity smoothing, CUSUM
-  drift detection, and recursive least-squares permeability estimation.
 - `aq.Rolling(lookback, step, lookahead="0s", origin=0)` and
   `aq.FixedBucket(width, origin=0)` windows accepting duration strings such as
   `"5m"` or `datetime.timedelta`.

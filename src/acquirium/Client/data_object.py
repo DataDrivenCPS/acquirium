@@ -14,7 +14,7 @@ import polars as pl
 import warnings
 
 from acquirium.Client.streams import Stream, inclusive_bounds
-from acquirium.ExperimentValues import timestamp as _utc
+from acquirium.Drivers.tabular import to_timestamp as _utc
 from acquirium.replacements import QUERY_VIEWS, input_view
 from acquirium.internals._names import accepts_old_names
 

@@ -2,7 +2,7 @@
 title: Codecs and values
 ---
 
-This page covers how Python values become stored data. Codecs save whole Python objects as bytes for `object` variables. Value handlers teach recording to convert your own types to JSON. `timestamp` normalizes times to UTC. All of these names are exported from `acquirium`.
+This page covers how Python values become stored data. Codecs save whole Python objects as bytes for `object` variables. Value handlers teach recording to convert your own types to JSON. `to_timestamp` normalizes times to UTC. All of these names are exported from `acquirium`.
 
 | Item | Description |
 |---|---|
@@ -13,7 +13,7 @@ This page covers how Python values become stored data. Codecs save whole Python 
 | [`BytesCodec`](#bytescodec) | Save bytes unchanged |
 | [Value conversion](#value-conversion) | How recorded values and metadata become JSON |
 | [`register_value_handler`](#register_value_handler) | Convert your own type to JSON when it is recorded |
-| [`timestamp`](#timestamp) | Parse a time and convert it to UTC |
+| [`to_timestamp`](#to_timestamp) | Parse a time and convert it to UTC |
 
 A codec is used in two places. Declare an object variable with [`builder.object(codec=...)`](declaring-variables.md#builderobject), and read the object back with [`Observation.load`](reading.md#observationload). The server stores the bytes and never decodes them. A codec runs only in the Python process that records or loads.
 
@@ -267,10 +267,10 @@ Without the handler, the same `record()` call raises:
 TypeError: value is a Money, which cannot be recorded as JSON; convert it first or register a handler with acquirium.register_value_handler()
 ```
 
-## `timestamp`
+## `to_timestamp`
 
 ```python
-aq.timestamp(value)
+aq.to_timestamp(value)
 ```
 
 Parses a time and returns it in UTC. The experiment methods use it for every time argument, such as `occurred_at`, `start`, `end` and `at`.
@@ -290,8 +290,8 @@ A timezone-aware `datetime` in UTC.
 **Example**
 
 ```python
-print(aq.timestamp("2026-01-01T12:00:00"))
-print(aq.timestamp("2026-01-01T12:00:00+02:00"))
+print(aq.to_timestamp("2026-01-01T12:00:00"))
+print(aq.to_timestamp("2026-01-01T12:00:00+02:00"))
 ```
 
 ```text

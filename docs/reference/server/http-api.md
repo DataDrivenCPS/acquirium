@@ -207,6 +207,13 @@ The server compares the graph's `owl:imports` and `owl:Ontology` triples before 
 
 ## Timeseries ingestion
 
+### `POST /streams/register`
+
+Registers a batch of source streams and their graph metadata. Use
+`Acquirium.register_streams()` to encode RDF terms and typed metadata for
+this endpoint. Validation conflicts return HTTP 400 before graph writes.
+A successful response includes `ok` and any registration `warnings`.
+
 ### `POST /insert_timeseries`
 
 Insert observations for one or more streams. Request body is a JSON array; a single-stream insert is a one-element list.

@@ -78,12 +78,14 @@ class InputSnapshot:
         # Read all resolved stages in one storage call, then relabel each row
         # with the bound stream URI in binding order. Unwritten streams return
         # no rows.
-        from acquirium.replacements import resolve
+        from acquirium.replacements import ready_canonical, resolve
 
         streams = binding.streams
         if not streams:
             return pl.DataFrame(schema=_STREAM_SCHEMA)
         stages = resolve(self._plan, streams, view=binding.view)
+        if binding.view == "canonical":
+            stages = ready_canonical(self._snapshot, stages, plan=self._plan)
         unique_stages = list(dict.fromkeys(stages.values()))
         raw = pl.DataFrame(self._snapshot.read(unique_stages, start=start, end=end))
         if raw.is_empty():

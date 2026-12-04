@@ -222,3 +222,61 @@ def resolve(plan, refs, *, view="canonical"):
             current = links[current]
         result[ref] = current
     return result
+
+
+def ready_canonical(snapshot, stages, *, plan=None):
+    """Fall back from any canonical stage still backfilling to its previous ready stage.
+
+    Walks back through stages whose maintenance reason is ``"backfilling"`` or
+    ``"held"`` on a backfilling upstream stage. Current and failed stages (and
+    stages held by a failed upstream) are returned unchanged so errors remain
+    visible and streams that have finished backfilling serve their cleaned
+    values right away.
+    """
+    replaced = [stage for uri, stage in stages.items() if stage != uri]
+    if not replaced:
+        return stages
+    described = {
+        row["stream"]: row["behind"]
+        for row in snapshot.describe(list(dict.fromkeys(replaced)))
+        if row["behind"] is not None
+    }
+    if not described:
+        return stages
+    replaces = {}
+    if plan is None:
+        plan = snapshot.plan()
+    for instance in _instances(plan):
+        for port, source in annotation(instance, "replaces").items():
+            replaces[instance["outputs"][port]] = source
+
+    def _behind(stream):
+        if stream not in described:
+            info = snapshot.describe([stream])
+            described[stream] = info[0]["behind"] if info else None
+        return described[stream]
+
+    def _backfilling(stream):
+        seen = set()
+        cur = stream
+        while cur not in seen:
+            seen.add(cur)
+            behind = _behind(cur)
+            if behind is None:
+                return False
+            reason = behind.get("reason")
+            if reason == "backfilling":
+                return True
+            if reason == "held" and cur in replaces:
+                cur = replaces[cur]
+                continue
+            return False
+        return False
+
+    adjusted = {}
+    for uri, stage in stages.items():
+        cur = stage
+        while cur in replaces and _backfilling(cur):
+            cur = replaces[cur]
+        adjusted[uri] = cur
+    return adjusted

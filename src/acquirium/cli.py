@@ -349,23 +349,23 @@ def transform_inspect(
 @app.command("reload")
 def reload_command(
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Report what installing would change.")] = False,
+    wait: Annotated[float, typer.Option("--wait", help="Seconds to wait for engine publication.")] = 30,
     config: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to acquirium.toml (for server address)")] = None,
     server_url: _ServerUrlOpt = None,
     server_port: _ServerPortOpt = None,
 ) -> None:
-    """Install the [[transforms]] the server's configuration lists now.
+    """Install the transforms and actors in the server configuration.
 
-    Entries no longer listed are removed. Nothing changes if any entry
-    fails; --dry-run lists the transforms and actors added and removed, and every
-    instance and binding change.
+    Entries removed from the configuration are uninstalled. Use --dry-run
+    to see the transform, actor, instance, and binding changes before installing.
     """
     import requests
 
     client = _server_client(config, server_url, server_port)
     try:
-        result = client.reload(dry_run=dry_run)
+        result = client.reload(dry_run=dry_run, wait=wait)
     except requests.HTTPError as error:
-        typer.echo(f"Reload failed; nothing changed:\n{error.detail}", err=True)
+        typer.echo(f"Reload failed\n{error.detail}", err=True)
         raise typer.Exit(1)
     except requests.RequestException as error:
         typer.echo(f"Could not reach {client.base_url}: {error}", err=True)

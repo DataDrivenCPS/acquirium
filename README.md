@@ -1,79 +1,56 @@
 # Acquirium
 
-A semantic data framework for water treatment systems, built on
-[Escapement](https://github.com/gtfierro/escapement).
+Acquirium connects water treatment plant models with sensor data. Use Python
+to find measurements by the equipment they belong to, pull readings into a
+Polars DataFrame, and keep calculated measurements up to date as new data
+arrives.
 
-Acquirium connects plant models and semantic queries to sensor streams.
-Escapement stores the readings and runs the calculations that keep derived
-streams current. Data lives in a local DuckDB file or PostgreSQL.
+- **Find the signals you need.** Query a plant model for measurements such as the feed and permeate flows of a reverse-osmosis stage.
+- **Build soft sensors.** Turn those flows into a recovery percentage, or use turbidity readings to detect a sustained alarm.
+- **Record experiments.** Capture the streams and settings for a run so you can compare results later.
 
-## Development setup
+## Try it locally
 
-```sh
-uv sync --locked --extra mqtt
-uv run acquirium server --config acquirium.toml
-```
-
-A script can own a shared local server instead:
+From this checkout, run `uv sync --locked` with Python 3.11 or newer.
+Save the following as `quickstart.py` and run it with
+`uv run python quickstart.py`. It starts a local server, writes a tank
+temperature reading, and prints the reading as a DataFrame.
 
 ```python
 import acquirium as aq
 
-client = aq.init(data_dir=".acquirium", exact_only=True)
+plant = aq.init(data_dir=".acquirium", exact_only=True)
 try:
-    client.register_streams([{
-        "source_id": "gateway", "ref_name": "temperature",
+    plant.register_streams([{
+        "source_id": "demo",
+        "stream_name": "tank-temperature",
         "point_uri": "urn:plant:tank-temperature",
-        "unit": "http://qudt.org/vocab/unit/DEG_F",
+        "unit": "http://qudt.org/vocab/unit/DEG_C",
         "value_kind": "numeric",
     }])
-    result = client.insert_timeseries(
-        "gateway", "temperature", [(1_800_000_000_000_000_000, 68.0)],
-        request_id="gateway-batch-1",
+    plant.insert_timeseries(
+        "demo", "tank-temperature",
+        [("2026-10-31T12:00:00Z", 21.5)],
     )
-    snapshot = client.wait(result["receipts"][0])
-    frame = client.query().measurement(alias="temperature").dataframe()
+    print(plant.query().measurement(uri="urn:plant:tank-temperature").dataframe())
 finally:
     aq.shutdown()
 ```
 
-Integer timestamps are UTC nanoseconds. Observation values must be finite,
-non-null numbers. Ranges are half-open. Reuse a source/request ID with the same
-normalized payload to retry within the engine's bounded retry window. A response
-reports durable acceptance separately from publication; accepted work remains
-pending if a computation fails.
+## Work with your plant
 
-## Soft sensors and derived streams
+- [Load a plant model](docs/tutorials/inserting-plant-model.md) and [query its measurements](docs/tutorials/querying-data.md).
+- [Run the sine-wave threshold example](examples/transformation/README.md) to install a transform and query its output.
+- [Record and compare experiment runs](docs/tutorials/advanced/experiments.md).
+- [Run a shared server](docs/reference/server/configuration.md) and connect through the [HTTP API](docs/reference/server/http-api.md).
 
-A transform turns selected source streams into derived streams. Write the
-calculation as a subclass of `aq.Transform` (or `aq.CanonicalTransform` to
-clean a measurement in place), bind it to the plant model's streams, and list
-it in the server configuration's `[[transforms]]`. New readings and
-corrections update the results, including those of downstream transforms.
+Acquirium uses [Escapement](https://github.com/gtfierro/escapement) to
+store readings and run calculations, with DuckDB for local use or PostgreSQL
+for a server deployment. See the [documentation index](docs/_index.md) for
+more guides and reference material.
 
-Start with [Build your first soft sensor](docs/tutorials/advanced/first-app.md)
-to install a simple calculation. The [turbidity pipeline](docs/tutorials/turbidity.md)
-cleans analyser readings and feeds a sustained alarm.
+## Run the tests
 
-For windows, outputs, and per-scope settings, see [Write a soft sensor](docs/how-to/write-soft-sensors.md).
-The [transforms reference](docs/reference/apps/_index.md) covers the interface options.
-
-## Documentation and tests
-
-Start with [the documentation index](docs/_index.md),
-[semantic queries](docs/tutorials/querying-data.md), and
-[the HTTP API](docs/reference/server/http-api.md).
-To record experiments, see [Running experiments](docs/tutorials/advanced/experiments.md),
-[Experiment recording](docs/how-to/record-experiments.md), and the
-[experiment reference](docs/reference/experiments/_index.md).
-
-```sh
-uv run pytest
-```
-
-Every test starts its server in-process with `aq.init()` on temporary
-storage, so no Docker services are needed. PostgreSQL tests run when
-`ACQUIRIUM_TEST_PG_DSN` is set, and MQTT tests when a broker answers at
-`ACQUIRIUM_TEST_MQTT` (default `localhost:1883`); otherwise they skip.
-The optional Docker configuration runs Acquirium and Mosquitto; native builds
-forward your SSH agent with BuildKit.
+From the checkout, run `uv run pytest`. To include the optional PostgreSQL
+and MQTT tests, set `ACQUIRIUM_TEST_PG_DSN` to a test database and start a
+broker at `localhost:1883` or the address in `ACQUIRIUM_TEST_MQTT`.

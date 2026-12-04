@@ -8,8 +8,9 @@ import polars as pl
 import pytest
 from requests import HTTPError
 
+from acquirium.Drivers.tabular import to_timestamp
 from acquirium.Client.streams import Stream, _after_ns
-from acquirium.Experiments import Study, StudyService, timestamp
+from acquirium.Experiments import Study, StudyService
 from acquirium.internals.models import compute_stream_uri
 
 
@@ -644,7 +645,7 @@ def test_legacy_batch_observation_ranges_require_both_bounds(ac):
     rows = client.list_experiment_observations(study)
     assert [item["sequence"] for item in rows] == [1, 2, 3]
     ranges = [(item["range_start"], item["range_end"]) for item in rows]
-    assert [tuple(timestamp(value) if value else None for value in pair) for pair in ranges] == [
+    assert [tuple(to_timestamp(value) if value else None for value in pair) for pair in ranges] == [
         (None, None), (None, None), (T0, T0.replace(hour=1)),
     ]
 

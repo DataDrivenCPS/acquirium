@@ -38,7 +38,7 @@ import pyarrow.ipc as ipc
 import pyarrow as pa
 import polars as pl
 
-from acquirium.ExperimentValues import timestamp
+from acquirium.Drivers.tabular import to_timestamp
 from acquirium.internals.internals_namespaces import PLANT_URI
 from acquirium.Storage.values import normalize_value_mode
 from acquirium.Server.insert_stats import insert_stats, start_insert_summary_thread
@@ -470,9 +470,9 @@ async def _start_config_drivers(supervisor: DriverSupervisor, cfg: dict) -> None
             log.exception("Config driver %s failed to start", spec)
 
 
-def _reload_config(cfg: dict, actors: ActorSupervisor, *, dry_run: bool = False) -> dict:
+def _reload_config(cfg: dict, actors: ActorSupervisor, *, dry_run: bool = False, wait: float = 30) -> dict:
     """Install the configured transforms and actors; see ``acquirium.Server.deployment``."""
-    return deployment.reload(app.state.manager, actors, cfg, dry_run=dry_run)
+    return deployment.reload(app.state.manager, actors, cfg, dry_run=dry_run, wait=wait)
 
 
 class Health(BaseModel):
@@ -795,6 +795,7 @@ class TransformPreview(BaseModel):
 
 class Reload(BaseModel):
     dry_run: bool = False
+    wait: float = Field(default=30, gt=0, allow_inf_nan=False)
 
 
 @app.post("/transforms/preview")
@@ -809,11 +810,11 @@ def preview_transforms(request: TransformPreview) -> dict[str, Any]:
 def reload_config(request: Reload) -> dict[str, Any]:
     """Install the configuration's transforms and actors as the file now lists them.
 
-    Nothing changes when any entry fails to load or the transforms cannot be
-    installed; the error is the response.
+    Invalid declarations fail before submitting the plan. A publication
+    timeout leaves accepted engine work pending.
     """
     cfg = load_active_config().data
-    return {"ok": True, **_reload_config(cfg, app.state.actors, dry_run=request.dry_run)}
+    return {"ok": True, **_reload_config(cfg, app.state.actors, dry_run=request.dry_run, wait=request.wait)}
 
 
 @app.get("/engine/status")
@@ -1284,7 +1285,7 @@ def resolve_record(req: ResolveRecordRequest) -> dict[str, Any]:
 
 
 def _parse_dt(value: str | None) -> datetime | None:
-    return timestamp(value) if value is not None else None
+    return to_timestamp(value) if value is not None else None
 
 
 @app.post("/insert_log")
@@ -1297,7 +1298,7 @@ def insert_log(
     ) -> dict[str, Any]:
     try:
         uri = property_uri if property_uri else PLANT_URI
-        log_time = timestamp(log_timestamp)
+        log_time = to_timestamp(log_timestamp)
         obs_start = _parse_dt(observation_start)
         obs_end = _parse_dt(observation_end)
         log_entry = LogEntry(

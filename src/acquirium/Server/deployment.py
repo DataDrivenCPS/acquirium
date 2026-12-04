@@ -74,7 +74,7 @@ def load(config, reads, section, kinds):
     return found
 
 
-def reload(manager, actors, config, *, dry_run=False):
+def reload(manager, actors, config, *, dry_run=False, wait=30):
     """Install exactly the configured transforms and actors, or report what that would change.
 
     Returns ``{"transforms": ..., "actors": ...}``: the transforms' report from
@@ -83,6 +83,7 @@ def reload(manager, actors, config, *, dry_run=False):
     install first, since an actor may read their outputs, after the actors'
     output streams are registered, since a transform may read those; an actor
     whose callbacks cannot start fails in its own thread and is logged.
+    ``wait`` bounds each wait for an accepted plan to publish.
     """
     from acquirium.actors import Actor
     from acquirium.declarations import CanonicalTransform, Transform
@@ -94,7 +95,7 @@ def reload(manager, actors, config, *, dry_run=False):
         # Check the actors (names, captured files) before changing any transform.
         planned = actors.reconcile(configured, dry_run=True)
         if dry_run:
-            return {"transforms": manager.apply_transforms(transforms, dry_run=True), "actors": planned}
+            return {"transforms": manager.apply_transforms(transforms, dry_run=True, wait=wait), "actors": planned}
         if configured:
             # Registering is idempotent; it gives each output its unit and kind.
             manager.register_streams([
@@ -103,5 +104,5 @@ def reload(manager, actors, config, *, dry_run=False):
                  **({"quantity_kind": spec.quantity_kind} if spec.quantity_kind else {})}
                 for actor in configured for port, spec in type(actor).outputs.items()
             ])
-        result = manager.apply_transforms(transforms)
+        result = manager.apply_transforms(transforms, wait=wait)
         return {"transforms": result, "actors": actors.reconcile(configured)}

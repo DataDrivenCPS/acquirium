@@ -430,14 +430,15 @@ class Acquirium:
         by_name = {report["name"]: report for report in result["transforms"]}
         return [by_name[declaration.name] for declaration in declarations]
 
-    def reload(self, *, dry_run: bool = False) -> dict[str, Any]:
-        """Install the server configuration's ``[[transforms]]``.
+    def reload(self, *, dry_run: bool = False, wait: float = 30) -> dict[str, Any]:
+        """Install the server configuration's transforms and actors.
 
         The server reads its configuration file again and installs exactly
         what it lists, all or nothing; ``dry_run`` reports the differences
-        instead. ``acquirium reload`` calls this.
+        instead. ``wait`` gives the server seconds to wait for publication.
+        Accepted engine work continues after that wait expires.
         """
-        return self.client.reload(dry_run=dry_run)
+        return self.client.reload(dry_run=dry_run, wait=wait)
 
     def wait(self, receipt, *, timeout=30):
         return self.client.wait(receipt, timeout=timeout)
