@@ -230,6 +230,6 @@ def test_reload_installs_listed_instances_and_registers_outputs(tmp_path):
     manager.register_streams.assert_called_once_with([
         {"source_id": f"actor:{name}", "stream_name": "count", "value_kind": "numeric"} for name in ("a", "b")
     ])
-    manager.apply_transforms.assert_called_once_with([], wait=30)
+    manager.apply_transforms.assert_called_once_with([])
     # The dry run first checks the actors; the real reconcile follows the transforms.
     assert [call.kwargs.get("dry_run", False) for call in actors.reconcile.call_args_list] == [True, False]
