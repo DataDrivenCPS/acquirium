@@ -8,7 +8,7 @@ import polars as pl
 import pytest
 from requests import HTTPError
 
-from acquirium.Drivers.tabular import to_timestamp
+from acquirium.internals.timestamps import to_timestamp
 from acquirium.Client.streams import Stream, _after_ns
 from acquirium.Experiments import Study, StudyService
 from acquirium.internals.models import compute_stream_uri

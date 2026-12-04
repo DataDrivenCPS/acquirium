@@ -32,4 +32,5 @@ from acquirium.Drivers.Driver import (
     UndeclaredStreamError,
 )
 from acquirium.Drivers.BuiltInDrivers.csv_ingest import CSVIngestDriver
-from acquirium.Drivers.tabular import to_observations, to_timestamp
+from acquirium.Drivers.tabular import to_observations
+from acquirium.internals.timestamps import to_timestamp

@@ -9,14 +9,14 @@ and the server: the client raises early, the server is authoritative.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time
 import math
 import numbers
 import io
 import base64
 import polars as pl
 
-from acquirium.Drivers.tabular import to_timestamp
+from acquirium.internals.timestamps import to_timestamp
 from typing import Any
 
 import numpy as np
@@ -76,15 +76,10 @@ def to_json(value: Any, *, path: str = "value") -> Any:
     return to_json(handler(value), path=path)
 
 
-def _datetime(value: datetime) -> str:
-    # Match the experiment API: a naive datetime is UTC.
-    zone = value.tzinfo or timezone.utc
-    return value.replace(tzinfo=zone).astimezone(timezone.utc).isoformat()
-
-
 register_value_handler(np.generic, lambda value: value.item())
 register_value_handler(np.ndarray, lambda value: value.tolist())
-register_value_handler(datetime, _datetime)
+# Like the experiment API, a naive datetime is UTC.
+register_value_handler(datetime, lambda value: to_timestamp(value).isoformat())
 register_value_handler(date, date.isoformat)
 register_value_handler(time, time.isoformat)
 
