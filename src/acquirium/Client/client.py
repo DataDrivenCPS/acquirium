@@ -354,8 +354,8 @@ class AcquiriumClient(GraphReads):
         gives the end in UTC nanoseconds instead of ``end``. ``after`` is a
         request sequence the read waits for and includes.
         ``view`` selects the final replacement ("canonical") or original
-        input ("raw") at the read's epoch. ``acquirium migrate`` also reads
-        one exact physical stream with the internal "stored" view.
+        input ("raw") at the read's epoch. The internal "stored" view reads one
+        physical stream exactly, the stage a ``view("exact")`` query selects.
         """
         value_mode = normalize_value_mode(value_mode)
         url = f"{self.base_url}/timeseries"

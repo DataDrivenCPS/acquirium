@@ -12,7 +12,7 @@ property's metadata. Its host supplies the primitives: ``sparql_query``,
 ``get_conversion_factors``, ``metadata_documents``, ``namespace_manager``
 and ``sparql_update``. ``AcquiriumClient`` supplies them over HTTP.
 ``ManagerReads`` supplies the reads in process from a ``Manager``: the
-server binds the queries of configured transforms and actors with it, so a reload
+server binds the queries of configured transforms with it, so a reload
 never calls the server's own HTTP API. ``Registrar`` extends it with the
 writes registration plans.
 

@@ -61,7 +61,7 @@ def _is_uri(text: Any) -> bool:
 
 
 # Text such as ``entity("pump")`` resolves through a client, which a query
-# declared in a transform or actor file (``aq.Query()``) does not have: the server
+# declared in a transform file (``aq.Query()``) does not have: the server
 # imports that file to install it, and every calculation worker imports it
 # again. Without a client, each such text becomes a placeholder IRI that
 # carries the request to resolve it. The query graph keeps its shape, so a
@@ -103,7 +103,7 @@ def _iso(v: "datetime | str | None") -> "str | None":
 class Query:
     """Immutable explore query, bound to an Acquirium client when it runs.
 
-    An actor or transform declaration can build one with ``aq.Query()``. The server
+    A transform declaration can build one with ``aq.Query()``. The server
     supplies the client when it resolves the query.
     """
 
@@ -143,7 +143,7 @@ class Query:
         replacement stage, even one the query names by transform, stream or
         point; ``"raw"`` reads its original samples; ``"exact"`` reads the
         stage the query matched, such as an intermediate transform's own output.
-        A transform or actor input built from this query binds the same stage.
+        A transform input built from this query binds the same stage.
         """
         from acquirium.replacements import QUERY_VIEWS
         if name not in QUERY_VIEWS:
@@ -1539,7 +1539,7 @@ class Query:
 
         A query built with ``aq.Query()`` keeps texts such as
         ``entity("pump")`` unresolved, since it has no client. The server
-        binds each configured transform's and actor's queries when it installs
+        binds each configured transform's queries when it installs
         them, in process (``ManagerReads``), and ``client.preview`` binds
         with the caller's client.
         Raises the same ``ValueError`` the builder would have raised with a
