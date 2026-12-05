@@ -58,7 +58,7 @@ class _HelperModules(MetaPathFinder, Loader):
 
     @contextmanager
     def installed(self):
-        """Make imports local to this app while the worker runs its function."""
+        """Make imports local to this transform while the worker runs its function."""
         previous = {name: sys.modules.pop(name) for name in self.sources if name in sys.modules}
         sys.modules.update(self.loaded)
         sys.meta_path.insert(0, self)

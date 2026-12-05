@@ -384,7 +384,7 @@ class Manager:
                 raw_units[ref] = [[record["unit"], None]] if record["unit"] else []
         raw = resolve(plan, kinds, view="raw")
         # A replacement inherits its source's kind at the same inference cut.
-        # The ordinary app refresh can project that change back into RDF later.
+        # The ordinary transform refresh can project that change back into RDF later.
         for ref, source in raw.items():
             if ref != source and source in kinds:
                 kinds[ref] = kinds[source]
@@ -605,7 +605,7 @@ class Manager:
         The embedding indexes cover the bundled ontologies only, so an insert
         does not rebuild them.
 
-        The RDF commits before app reconciliation. Return any reconciliation
+        The RDF commits before transform reconciliation. Return any reconciliation
         error separately so callers can repair the graph against the published plan.
 
         Args:
@@ -682,7 +682,7 @@ class Manager:
     def _current_refs(self) -> None:
         """Resync the reference maps if the graph changed since the last sync.
 
-        No apps lock: an install can hold it for seconds, and ingest and reads
+        No transforms lock: an install can hold it for seconds, and ingest and reads
         must not wait on that. The maps are replaced whole, never mutated, so
         a reader sees either the old or the new registrations.
         """
@@ -817,7 +817,7 @@ class Manager:
         """Upsert ``{stream_name: rows}`` in one request; each stream named in
         ``replace`` holds exactly its supplied rows afterwards."""
         import polars as pl
-        from acquirium.core import times_ns
+        from acquirium.internals.timestamps import times_ns
         refs, times, values = [], [], []
         for name, rows in streams.items():
             ref = str(compute_stream_uri(source_id, name))
@@ -880,7 +880,7 @@ class Manager:
 
     def delete_timeseries(self, source_id, stream_name, timestamps, *, request_id=None) -> IngestResult:
         import polars as pl
-        from acquirium.core import time_ns
+        from acquirium.internals.timestamps import time_ns
         reference = str(compute_stream_uri(source_id, stream_name))
         self._validate_refs(source_id, {reference})
         frame = pl.DataFrame({"stream_uri": [reference] * len(timestamps),

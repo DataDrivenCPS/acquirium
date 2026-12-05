@@ -38,7 +38,7 @@ import pyarrow.ipc as ipc
 import pyarrow as pa
 import polars as pl
 
-from acquirium.Drivers.tabular import to_timestamp
+from acquirium.internals.timestamps import to_timestamp
 from acquirium.internals.internals_namespaces import PLANT_URI
 from acquirium.Storage.values import normalize_value_mode
 from acquirium.Server.insert_stats import insert_stats, start_insert_summary_thread
@@ -48,7 +48,7 @@ from acquirium.Drivers.supervisor import DriverSupervisor
 
 log = logging.getLogger("acquirium.api")
 # A read view: the replacement chain head, its base, or the selected stage.
-# "stored" reads one physical stage; acquirium migrate copies streams with it.
+# "stored" reads one physical stage, the one an exact query selects.
 View = Literal["canonical", "raw", "stored"]
 
 
@@ -570,9 +570,9 @@ async def lifespan(app: FastAPI):
     app.state.actors = actors
 
     # Once the server answers /health, start configured drivers, then install
-    # the configured actors and apps. Drivers load their plant models during
+    # the configured actors and transforms. Drivers load their plant models during
     # setup, so application queries resolve against the intended graph. A
-    # configuration that fails to install leaves the recovered apps running.
+    # configuration that fails to install leaves the recovered transforms running.
     app.state.startup = {"installed": False, "error": None}
 
     async def _startup_drivers() -> None:
@@ -676,7 +676,7 @@ def health():
 
 @app.get("/startup")
 def startup_status() -> dict[str, Any]:
-    """Whether the configured drivers, actors and apps have been started and installed.
+    """Whether the configured drivers and transforms have been started and installed.
 
     ``installed`` turns true once the startup install has finished, whether
     or not it succeeded; ``error`` then says why it did not.

@@ -14,7 +14,7 @@ import polars as pl
 from acquirium.Client.explore.core import Query
 from acquirium.Client.streams import Stream
 from acquirium.transform_spec import duration_ns, is_simple_name
-from acquirium.core import time_ns
+from acquirium.internals.timestamps import time_ns
 
 State = TypeVar("State")
 Timestamp = datetime | int | str

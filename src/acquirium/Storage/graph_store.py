@@ -2,8 +2,8 @@
 
 Source writes advance the generation. A background worker builds a query
 view from one source and ontology snapshot, then publishes it if both
-generations are still current. App selection can infer a temporary view
-with proposed app output graphs before publishing those graphs to the
+generations are still current. Transform selection can infer a temporary view
+with proposed transform output graphs before publishing those graphs to the
 source dataset.
 """
 
@@ -140,7 +140,7 @@ _INFERRED_DATA_GRAPH = URIRef(str(ACQUIRIUM_NS.InferredDataGraph))
 _QUERY_DEFAULT_GRAPHS = (
     NamedNode(str(_INFERRED_DATA_GRAPH)), NamedNode(str(_DEPENDENCY_QUERY_GRAPH)),
 )
-# Deployment data inferred with an app compilation's staged output graphs.
+# Deployment data inferred with a transform compilation's staged output graphs.
 _SELECTION_GRAPH = URIRef(str(ACQUIRIUM_NS.SelectionDataGraph))
 _SELECTION_DEFAULT_GRAPHS = (NamedNode(str(_SELECTION_GRAPH)), NamedNode(str(_DEPENDENCY_QUERY_GRAPH)))
 
@@ -221,7 +221,7 @@ def _same_triples(a, b):
 
 
 class _SelectionSnapshot:
-    """The store's query view, with app-owned source graphs replaced.
+    """The store's query view, with transform-owned source graphs replaced.
 
     Until a staged graph differs from the one the store holds, queries read
     the store's own view. Once one differs, the snapshot infers deployment
@@ -274,7 +274,7 @@ class _SelectionSnapshot:
         return self._store._query_selection(query)
 
     def query_with_sources(self, query, sources):
-        """Query the base graph inferred with only the caller's candidate app sources."""
+        """Query the base graph inferred with only the caller's candidate transform sources."""
         if not sources and not self._has_published_apps:
             return self._store.sparql_query(query, wait_for_fresh=True)
         if self._query_sources != sources:
@@ -528,7 +528,7 @@ class OxigraphGraphStore:
             }
 
     def selection_snapshot(self, sources):
-        """A query view in which the app-owned ``sources`` can be replaced,
+        """A query view in which the transform-owned ``sources`` can be replaced,
         to use as a context manager; ``sources`` start as stored."""
         self._selection_lock.acquire()
         try:

@@ -39,7 +39,8 @@ from acquirium.Client.explore.core import Query
 from acquirium.Client.explore.typed import result_datatypes
 from acquirium.Client.streams import Stream
 from acquirium.transform_spec import duration
-from acquirium.core import Core, arrow_readings, time_ns
+from acquirium.core import Core, arrow_readings
+from acquirium.internals.timestamps import time_ns
 from acquirium.internals.models import compute_stream_uri
 from acquirium.internals.timestamps import datetime_from_ns
 from acquirium.registration import GraphStoreReads

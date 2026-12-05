@@ -1,16 +1,16 @@
 """Run 5_a_full_example first, in the same folder.
 
-Then add the pump power app to that folder's acquirium.toml, creating the
+Then add the pump power transform to that folder's acquirium.toml, creating the
 file if it does not exist:
 
     [[transforms]]
-    spec = "plant_apps.py:pump_power_kw"
+    spec = "plant_transforms.py:pump_power_kw"
 """
 
 import acquirium as aq
-from plant_apps import pump_power_kw
+from plant_transforms import pump_power_kw
 
-# The server installs the apps acquirium.toml lists as it starts.
+# The server installs the transforms acquirium.toml lists as it starts.
 acq = aq.init()
 try:
     # One instance per pump, each with the stream its input matched.
@@ -28,7 +28,7 @@ try:
     print(readings.dataframe(shape="narrow", start="2026-01-01"))
 
     # Preview shows what installing a changed declaration would do, without
-    # installing it: here, the same app, so nothing is recalculated.
+    # installing it: here, the same transform, so nothing is recalculated.
     print(acq.preview(pump_power_kw))
 finally:
     aq.shutdown()

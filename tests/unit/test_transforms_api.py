@@ -16,7 +16,7 @@ TEMPERATURE = "http://qudt.org/vocab/quantitykind/Temperature"
 DEG_C = "http://qudt.org/vocab/unit/DEG_C"
 DEG_F = "http://qudt.org/vocab/unit/DEG_F"
 S223 = "http://data.ashrae.org/standard223#"
-T = "urn:apps-api#"
+T = "urn:transforms-api#"
 MINUTE = 60_000_000_000
 
 CLASSES = '''import polars as pl
@@ -129,12 +129,12 @@ if __name__ == "__main__":
 
 @pytest.fixture(scope="module")
 def server(tmp_path_factory):
-    root = tmp_path_factory.mktemp("apps-api")
-    path = root / "apps_api_classes.py"
+    root = tmp_path_factory.mktemp("transforms-api")
+    path = root / "transforms_api_classes.py"
     path.write_text(CLASSES)
-    spec = importlib.util.spec_from_file_location("apps_api_classes", path)
+    spec = importlib.util.spec_from_file_location("transforms_api_classes", path)
     module = importlib.util.module_from_spec(spec)
-    sys.modules["apps_api_classes"] = module
+    sys.modules["transforms_api_classes"] = module
     spec.loader.exec_module(module)
     with epoch_server(root / "data", read_batch_size=1) as (manager, http, client):
         client.insert_graph(f"""
@@ -142,17 +142,17 @@ def server(tmp_path_factory):
             <{T}tank1> a <{T}Tank> ; <{S223}hasProperty> <{T}p1> .
             <{T}tank2> a <{T}Tank> ; <{S223}hasProperty> <{T}p2> .
             <{T}tank3> a <{T}Tank> .
-        """, source_id="apps-api")
+        """, source_id="transforms-api")
         client.register_streams([
-            dict(source_id="apps-api", stream_name="t1", property_uri=f"{T}p1", unit=NTU, quantity_kind=TURBIDITY),
-            dict(source_id="apps-api", stream_name="t2", property_uri=f"{T}p2", unit=NTU, quantity_kind=TURBIDITY),
+            dict(source_id="transforms-api", stream_name="t1", property_uri=f"{T}p1", unit=NTU, quantity_kind=TURBIDITY),
+            dict(source_id="transforms-api", stream_name="t2", property_uri=f"{T}p2", unit=NTU, quantity_kind=TURBIDITY),
         ])
         for name, rows in (("t1", [(0, 1.0), (MINUTE, 3.0)]), ("t2", [(0, 5.0), (MINUTE, 7.0)])):
-            manager.core.wait(manager.insert_timeseries_batch("apps-api", {name: rows}).receipt)
+            manager.core.wait(manager.insert_timeseries_batch("transforms-api", {name: rows}).receipt)
         try:
             yield manager, client, module
         finally:
-            sys.modules.pop("apps_api_classes", None)
+            sys.modules.pop("transforms_api_classes", None)
 
 
 @pytest.fixture
@@ -164,12 +164,12 @@ def system(server):
         manager.apply_transforms([])
 
 
-def install(manager, *apps):
-    """Install exactly ``apps``, as a reload of a configuration listing them does."""
-    return manager.apply_transforms(list(apps))["transforms"]
+def install(manager, *transforms):
+    """Install exactly ``transforms``, as a reload of a configuration listing them does."""
+    return manager.apply_transforms(list(transforms))["transforms"]
 
 
-REF1, REF2 = str(compute_stream_uri("apps-api", "t1")), str(compute_stream_uri("apps-api", "t2"))
+REF1, REF2 = str(compute_stream_uri("transforms-api", "t1")), str(compute_stream_uri("transforms-api", "t2"))
 
 
 def tanks(client):
@@ -199,8 +199,8 @@ def instances(report):
 
 def test_for_each_entity_scopes_one_instance_per_entity_and_attaches_outputs(system):
     manager, client, module = system
-    app = module.Mean(name="tank-mean", for_each=tanks(client), inputs={"turbidity": turbidity(tanks(client))})
-    (result,) = install(manager, app)
+    transform = module.Mean(name="tank-mean", for_each=tanks(client), inputs={"turbidity": turbidity(tanks(client))})
+    (result,) = install(manager, transform)
     # Tank 3 has no turbidity sensor: it is enumerated, and waits.
     assert instances(result) == {f"{T}tank1": "active", f"{T}tank2": "active", f"{T}tank3": "waiting"}
     assert result["warnings"] == [f"{T}tank3: input 'turbidity' matches no streams"]
@@ -212,9 +212,9 @@ def test_for_each_entity_scopes_one_instance_per_entity_and_attaches_outputs(sys
 
 def test_a_collection_frame_has_a_column_per_query_alias(system):
     manager, client, module = system
-    app = module.Worst(name="plant-worst", for_each=plant(client).refocus("plant"),
+    transform = module.Worst(name="plant-worst", for_each=plant(client).refocus("plant"),
                        inputs={"turbidity": turbidity(plant(client))})
-    install(manager, app)
+    install(manager, transform)
     assert values(client, output_reference("plant-worst", f"{T}plant", "value")) == [5.0, 7.0]
     assert text(client, output_reference("plant-worst", f"{T}plant", "tank")) == [f"{T}tank2"] * 2
 
@@ -229,20 +229,20 @@ def test_an_unscoped_app_has_one_instance_and_a_collection_rolls_up_everything(s
 
 def test_an_ordinary_input_matching_several_streams_is_refused(system):
     manager, client, module = system
-    app = module.Mean(name="ambiguous", inputs={"turbidity": turbidity(tanks(client))})
+    transform = module.Mean(name="ambiguous", inputs={"turbidity": turbidity(tanks(client))})
     with pytest.raises(AmbiguousInputs, match=f"input 'turbidity' matches several measurements: {T}p1, {T}p2"):
-        install(manager, app)
+        install(manager, transform)
     assert manager.transforms.list() == []
-    (report,) = client.preview(app)
+    (report,) = client.preview(transform)
     assert instances(report) == {"ambiguous": "ambiguous"}
 
 
 def test_ordinary_frames_have_exactly_four_columns_and_named_streams_are_shared(system):
     manager, client, module = system
-    app = module.Columns(name="columns", for_each=tanks(client), inputs={
+    transform = module.Columns(name="columns", for_each=tanks(client), inputs={
         "turbidity": turbidity(tanks(client)), "shared": client.stream(uri=REF2),
     })
-    (result,) = install(manager, app)
+    (result,) = install(manager, transform)
     for tank in ("tank1", "tank2"):
         assert text(client, output_reference("columns", f"{T}{tank}", "columns")) == [
             "time,value,text,stream;time,value,text,stream"]
@@ -261,27 +261,27 @@ def test_measurement_scopes_are_found_from_their_point(system):
     found = (client.query().entity(uri=f"{T}tank1", alias="tank").measurement(alias="turbidity")
              .measurement(frm="turbidity", alias="count", transform="counts", port="count"))
     assert found.drop("turbidity").dataframe(shape="narrow")["value_numeric"].to_list() == [2.0]
-    # Another app pairs with each count instance through its output.
+    # Another transform pairs with each count instance through its output.
     total = module.Count(name="count-total", for_each=measurements, inputs={"turbidity": counts.output("count")})
     install(manager, counts, total)
     assert values(client, output_reference("count-total", f"{T}p1", "count")) == [1.0]
 
 
-def test_scoped_outputs_cannot_feed_an_unscoped_app(system):
+def test_scoped_outputs_cannot_feed_an_unscoped_transform(system):
     manager, client, module = system
     measurements = turbidity(tanks(client))
     counts = module.Count(name="counts", for_each=measurements, inputs={"turbidity": measurements})
     total = module.Count(name="total", inputs={"turbidity": counts.output("count")})
-    # The server checks how scopes pair, since only it sees both apps.
+    # The server checks how scopes pair, since only it sees both transforms.
     with pytest.raises(ValueError, match="no for_each.*collection input"):
         install(manager, counts, total)
 
 
 def test_parameters_and_scope_parameters(system):
     manager, client, module = system
-    app = module.Describe(name="describe", for_each=tanks(client), inputs={"turbidity": turbidity(tanks(client))},
+    transform = module.Describe(name="describe", for_each=tanks(client), inputs={"turbidity": turbidity(tanks(client))},
                           parameters={"label": "default"}, scope_parameters={f"{T}tank2": {"label": "second"}})
-    install(manager, app)
+    install(manager, transform)
     assert text(client, output_reference("describe", f"{T}tank1", "scope")) == [f"{T}tank1 default"]
     assert text(client, output_reference("describe", f"{T}tank2", "scope")) == [f"{T}tank2 second"]
 
@@ -314,7 +314,7 @@ def test_queries_naming_an_app_follow_its_canonical_unless_exact(system):
     reader = module.Mean(name="reader", for_each=tanks(client), inputs={"turbidity": means})
     exact = module.Mean(name="exact", for_each=tanks(client), inputs={"turbidity": means.view("exact")})
     install(manager, mean, cleaned, followed, pinned, reader, exact)
-    # A canonical on top of tank-mean reaches a reader that names the app;
+    # A canonical on top of tank-mean reaches a reader that names the transform;
     # output() and view("exact") keep reading tank-mean's own stage.
     assert values(client, output_reference("reader", f"{T}tank1", "mean")) == [4.0]
     assert values(client, output_reference("pinned", f"{T}tank1", "mean")) == [2.0]
@@ -331,13 +331,13 @@ def test_queries_naming_an_app_follow_its_canonical_unless_exact(system):
 
 def test_canonical_units_convert_before_the_calculation(system):
     manager, client, module = system
-    client.register_streams([dict(source_id="apps-api", stream_name="temp", property_uri=f"{T}temp",
+    client.register_streams([dict(source_id="transforms-api", stream_name="temp", property_uri=f"{T}temp",
                                   unit=DEG_C, quantity_kind=TEMPERATURE)])
-    client.insert_graph(f"<{T}heater> a <{T}Heater> ; <{S223}hasProperty> <{T}temp> .", source_id="apps-api-heater")
-    manager.core.wait(manager.insert_timeseries_batch("apps-api", {"temp": [(0, 100.0)]}).receipt)
+    client.insert_graph(f"<{T}heater> a <{T}Heater> ; <{S223}hasProperty> <{T}temp> .", source_id="transforms-api-heater")
+    manager.core.wait(manager.insert_timeseries_batch("transforms-api", {"temp": [(0, 100.0)]}).receipt)
     temperature = client.query().entity(f"{T}Heater", alias="heater").measurement(alias="temperature")
     install(manager, module.PlusOne(name="fahrenheit", measurement=temperature, unit=DEG_F))
-    ref = str(compute_stream_uri("apps-api", "temp"))
+    ref = str(compute_stream_uri("transforms-api", "temp"))
     assert values(client, ref) == [pytest.approx(213.0)]
     assert values(client, ref, view="raw") == [100.0]
     assert client.client.stream_views([ref])["streams"][ref]["unit"] == DEG_F
@@ -345,16 +345,16 @@ def test_canonical_units_convert_before_the_calculation(system):
 
 def test_sequential_calculations_take_previous(system):
     manager, client, module = system
-    app = module.Running(name="running", for_each=tanks(client), inputs={"turbidity": turbidity(tanks(client))})
-    assert app.to_dict()["function"]["sequential"] is True
-    install(manager, app)
+    transform = module.Running(name="running", for_each=tanks(client), inputs={"turbidity": turbidity(tanks(client))})
+    assert transform.to_dict()["function"]["sequential"] is True
+    install(manager, transform)
     assert values(client, output_reference("running", f"{T}tank1", "total")) == [1.0, 4.0]
 
 
 def test_preview_reports_instances_matches_and_changes_nothing(system):
     manager, client, module = system
-    app = module.Mean(name="preview", for_each=tanks(client), inputs={"turbidity": turbidity(tanks(client))})
-    (report,) = client.preview(app)
+    transform = module.Mean(name="preview", for_each=tanks(client), inputs={"turbidity": turbidity(tanks(client))})
+    (report,) = client.preview(transform)
     assert instances(report) == {f"{T}tank1": "ready", f"{T}tank2": "ready", f"{T}tank3": "waiting"}
     tank1 = next(item for item in report["instances"] if item["scope"] == f"{T}tank1")
     (match,) = tank1["inputs"]["turbidity"]["matches"]
@@ -378,14 +378,14 @@ def test_preview_reports_binding_changes_from_the_installed_version(system):
 def test_mixed_units_in_one_collection_fail_at_install(system):
     manager, client, module = system
     client.register_streams([
-        dict(source_id="apps-api", stream_name="b1", property_uri=f"{T}b1", unit=NTU, quantity_kind=TURBIDITY),
-        dict(source_id="apps-api", stream_name="b2", property_uri=f"{T}b2", unit=MILLI_NTU, quantity_kind=TURBIDITY),
+        dict(source_id="transforms-api", stream_name="b1", property_uri=f"{T}b1", unit=NTU, quantity_kind=TURBIDITY),
+        dict(source_id="transforms-api", stream_name="b2", property_uri=f"{T}b2", unit=MILLI_NTU, quantity_kind=TURBIDITY),
     ])
-    client.insert_graph(f"<{T}basin> a <{T}Basin> ; <{S223}hasProperty> <{T}b1>, <{T}b2> .", source_id="apps-api-basin")
+    client.insert_graph(f"<{T}basin> a <{T}Basin> ; <{S223}hasProperty> <{T}b1>, <{T}b2> .", source_id="transforms-api-basin")
     basin = client.query().entity(f"{T}Basin", alias="basin")
-    app = module.CollectionMean(name="mixed", for_each=basin, inputs={"turbidity": basin.measurement(alias="turbidity")})
+    transform = module.CollectionMean(name="mixed", for_each=basin, inputs={"turbidity": basin.measurement(alias="turbidity")})
     with pytest.raises(Exception, match="different units.*MilliNTU.*aq.CanonicalTransform"):
-        install(manager, app)
+        install(manager, transform)
 
 
 def test_declarations_check_their_class_and_bindings(system):
@@ -402,6 +402,6 @@ def test_declarations_check_their_class_and_bindings(system):
         module.Mean(name="bad", for_each=tanks(client), inputs={"turbidity": tanks(client)}).to_dict()
     with pytest.raises(ValueError, match=r"\(self, inputs, context, previous\)"):
         module.Bad(name="bad", inputs={"turbidity": query}).to_dict()
-    app = module.NoPorts(name="bad", for_each=tanks(client), inputs={"turbidity": query})
-    install(manager, app)
+    transform = module.NoPorts(name="bad", for_each=tanks(client), inputs={"turbidity": query})
+    install(manager, transform)
     assert "every declared output" in (client.inspect_transform("bad")["transform"]["error"] or "")

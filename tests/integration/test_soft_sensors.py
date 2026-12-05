@@ -1,7 +1,7 @@
 """Semantic discovery and derived reads through a real local server.
 
 Each test writes a configuration whose [[transforms]] install the soft-sensor
-apps, as a deployment would, and changes them with ``client.reload()``.
+transforms, as a deployment would, and changes them with ``client.reload()``.
 """
 
 import json
@@ -59,7 +59,7 @@ def assert_outputs(client, expected, *, epoch=None):
 
 
 def test_semantic_python_chain_repairs_the_discovered_outputs(tmp_path):
-    config = configure(tmp_path, DIRECTORY / "tank_calculations.py:apps")
+    config = configure(tmp_path, DIRECTORY / "tank_calculations.py:transforms")
     client = aq.init(config, timeout=180)
     try:
         # The configured tank means, plant maximum and alarm have no instances
@@ -120,7 +120,7 @@ def test_semantic_python_chain_repairs_the_discovered_outputs(tmp_path):
         # previously published windows.
         lowered = tmp_path / "lowered_tank_calculations.py"
         lowered.write_text((DIRECTORY / "tank_calculations.py").read_text().replace("THRESHOLD = 27.0", "THRESHOLD = 22.0"))
-        configure(tmp_path, f"{lowered}:apps")
+        configure(tmp_path, f"{lowered}:transforms")
         assert client.reload()["transforms"]["kept"] == sorted([ALARM, HOTTEST, MEAN])
         assert_outputs(client, {ALARM_STREAM: [(0, 23), (10, 22.5)]})
     finally:
@@ -182,7 +182,7 @@ def test_rolling_app_repairs_overlapping_windows_through_restart(tmp_path):
 
 
 def test_native_warm_worker_failure_is_isolated_and_retryable(tmp_path, monkeypatch):
-    # The worker imports this dependency once and can fail later without changing the app source.
+    # The worker imports this dependency once and can fail later without changing the transform source.
     environment = tmp_path / "environment"
     environment.mkdir()
     pid_log = tmp_path / "workers.jsonl"
@@ -196,7 +196,7 @@ def test_native_warm_worker_failure_is_isolated_and_retryable(tmp_path, monkeypa
         "        raise RuntimeError('test dependency unavailable')\n"
     )
     # No distribution owns the dependency, which the server finds through
-    # PYTHONPATH, so the app captures its source; the worker imports that
+    # PYTHONPATH, so the transform captures its source; the worker imports that
     # copy, not one on its own path.
     monkeypatch.setenv("PYTHONPATH", str(environment))
     module = tmp_path / "soft_sensor_calculations.py"
@@ -207,7 +207,7 @@ def test_native_warm_worker_failure_is_isolated_and_retryable(tmp_path, monkeypa
             "        soft_sensor_test_dependency.check()\n        return {\"mean\": inputs",
         )
     )
-    config = configure(tmp_path, "soft_sensor_calculations.py:apps", server="engine_workers = 1\n")
+    config = configure(tmp_path, "soft_sensor_calculations.py:transforms", server="engine_workers = 1\n")
     client = aq.init(config, timeout=180)
     try:
         register(client)

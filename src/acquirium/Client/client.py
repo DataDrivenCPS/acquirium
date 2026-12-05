@@ -110,7 +110,7 @@ RDF_FORMATS = {
 }
 
 from acquirium.StreamMetadata import POINT_FIELD_KINDS
-from acquirium.registration import GraphReads, _builtin_removal
+from acquirium.graph_reads import GraphReads, builtin_removal
 
 
 
@@ -182,7 +182,7 @@ class AcquiriumClient(GraphReads):
     # turns them into Study/Experiment/Variable objects in Experiments.py.
     def define_experiment(self, name: str) -> dict: return self._experiment_post("/experiments/templates", {"name": name})
     def sync_experiment_metadata(self) -> dict:
-        """Ask the server to publish pending experiment metadata and reconcile apps."""
+        """Ask the server to publish pending experiment metadata and reconcile transforms."""
         try:
             return self._experiment_post("/experiments/metadata/sync", {})
         except HTTPError as error:
@@ -354,8 +354,8 @@ class AcquiriumClient(GraphReads):
         gives the end in UTC nanoseconds instead of ``end``. ``after`` is a
         request sequence the read waits for and includes.
         ``view`` selects the final replacement ("canonical") or original
-        input ("raw") at the read's epoch. ``acquirium migrate`` also reads
-        one exact physical stream with the internal "stored" view.
+        input ("raw") at the read's epoch. The internal "stored" view reads one
+        physical stream exactly, the stage a ``view("exact")`` query selects.
         """
         value_mode = normalize_value_mode(value_mode)
         url = f"{self.base_url}/timeseries"
@@ -923,7 +923,7 @@ class AcquiriumClient(GraphReads):
         self._check_study_variable_terms(subjects)
         writes = self._plan_metadata(subjects, roles)
         for owner, nodes in self._settle_builtins(subjects, roles, writes).items():
-            self.sparql_update(_builtin_removal(nodes), source_id=owner)
+            self.sparql_update(builtin_removal(nodes), source_id=owner)
         return {**self._write_metadata(writes), "nodes": len(writes)}
 
     def _check_study_variable_terms(self, records: Mapping[str, Mapping[str, Any]]) -> None:
@@ -1056,7 +1056,7 @@ class AcquiriumClient(GraphReads):
             raise ValueError(f"replace names streams not in the insert: {sorted(replace - streams.keys())}")
         if not 0 < batch_rows <= MAX_REQUEST_ROWS:
             raise ValueError(f"batch_rows must be between 1 and {MAX_REQUEST_ROWS}")
-        from acquirium.core import times_ns
+        from acquirium.internals.timestamps import times_ns
         # Convert every timestamp to UTC nanoseconds before splitting, so an
         # invalid one fails the call before any request is sent, and naive
         # and aware datetimes never reach the server as differing text.
@@ -1122,7 +1122,7 @@ class AcquiriumClient(GraphReads):
     def delete_timeseries(self, source_id, stream_name, timestamps, *, request_id=None, wait=30, timeout=60,
                           retry_for=CAPACITY_RETRY_S):
         """Delete the specified timestamp keys from a stream and return the write receipt."""
-        from acquirium.core import time_ns
+        from acquirium.internals.timestamps import time_ns
         return self._post_admitted("/delete_timeseries", retry_for=retry_for, json={
             "source_id": source_id, "stream_name": stream_name,
             "timestamps": [time_ns(value) for value in timestamps],
