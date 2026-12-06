@@ -423,6 +423,8 @@ def test_a_query_input_reads_the_stage_its_view_selects():
                            "annotations": {"replaces": {"canonical": "urn:raw"}}}]}
     snapshot = Mock(epoch=1)
     snapshot.plan.return_value = plan
+    # No stage is behind, so a canonical read does not fall back.
+    snapshot.describe.return_value = []
     snapshot.read.side_effect = lambda streams, **_: pa.table({
         "stream": streams, "time": pa.array([0] * len(streams), pa.timestamp("ns", "UTC")),
         "number": [None] * len(streams), "text": streams,
