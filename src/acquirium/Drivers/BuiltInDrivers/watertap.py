@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from importlib import import_module, util as importlib_util
 from pathlib import Path
 from typing import Any, Callable
 import json
@@ -105,6 +104,7 @@ class WaterTAPDriver(PollingIngestDriver):
             )
 
     def collect(self) -> pl.DataFrame:
+        """Build and solve the model, then sample mapped values at one UTC timestamp."""
         logger.debug("watertap collect: building model via %s", self._build_spec)
         result = self._build_fn(**self._build_kwargs)
         model = self._extract_model(result)
@@ -138,6 +138,7 @@ class WaterTAPDriver(PollingIngestDriver):
         )
 
     def _extract_model(self, result: Any) -> Any:
+        """Select the configured attribute, first sequence element, or build result."""
         if self._result_attr:
             try:
                 return getattr(result, str(self._result_attr))
@@ -164,7 +165,11 @@ def get_value_from_model(model: Any, component_name: str) -> float | None:
 
 
 def get_observation_from_model(model: Any, component_name: str) -> tuple[bool, Any]:
-    """Best-effort extraction of an observed value from a Pyomo-like model."""
+    """Return a success flag and value from a Pyomo-like component.
+
+    Try Pyomo evaluation before reading the component's value attribute.
+    An unresolved component or missing value returns ``(False, None)``.
+    """
     comp = None
     try:
         comp = model.find_component(component_name)
@@ -237,36 +242,10 @@ def _load_point_specs_from_mapping(
 
 
 def _load_callable(spec: str) -> Callable[..., Any]:
-    # rpartition, not partition: a Windows file spec like C:\x\build.py:fn
-    # has a colon in the drive letter.
-    module_name, sep, attr_name = spec.rpartition(":")
-    if not sep or not attr_name:
-        raise ValueError(
-            "watertap_build_spec must be in the form 'module.path:callable' or "
-            "'path/to/file.py:callable'"
-        )
+    """Load a ``module.path:callable`` or ``path/to/file.py:callable`` spec."""
+    from acquirium.Server.config import load_target
 
-    if module_name.endswith(".py") or Path(module_name).exists():
-        # Support deployment-local scripts without requiring them to be
-        # importable packages.
-        module_path = Path(module_name).expanduser().resolve()
-        if not module_path.exists():
-            raise FileNotFoundError(f"WaterTAP build file not found: {module_path}")
-        spec_obj = importlib_util.spec_from_file_location(
-            f"acquirium_watertap_{module_path.stem}",
-            module_path,
-        )
-        if spec_obj is None or spec_obj.loader is None:
-            raise ImportError(f"Could not load WaterTAP build module from {module_path}")
-        module = importlib_util.module_from_spec(spec_obj)
-        spec_obj.loader.exec_module(module)
-    else:
-        module = import_module(module_name)
-
-    try:
-        candidate = getattr(module, attr_name)
-    except AttributeError as exc:
-        raise AttributeError(f"Callable {attr_name!r} not found in {module_name!r}") from exc
+    candidate = load_target(spec, reload_modules=False)
     if not callable(candidate):
         raise TypeError(f"{spec!r} resolved to a non-callable object")
     return candidate

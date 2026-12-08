@@ -1,0 +1,248 @@
+"""One embedded Escapement owner and Arrow transport helpers.
+
+Durable readings, catalog publication, and execution live in Escapement.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import polars as pl
+import pyarrow as pa
+from escapement import Engine, Receipt
+
+from acquirium.internals.models import MAX_REQUEST_ROWS
+from acquirium.internals.timestamps import iso_from_ns, time_ns, times_ns
+from acquirium.Storage.values import split_values
+
+SCHEMA = pa.schema(
+    [
+        ("ts", pa.timestamp("ns", tz="UTC")),
+        ("value", pa.float64()),
+        ("uri", pa.string()),
+    ]
+)
+# Text and coalesced reads return the value column as strings.
+TEXT_SCHEMA = SCHEMA.set(1, pa.field("value", pa.string()))
+
+
+@dataclass(frozen=True)
+class IngestResult:
+    receipt: Receipt
+    rows_inserted: int
+
+
+def schema(mode: str) -> pa.Schema:
+    return SCHEMA if mode == "numeric" else TEXT_SCHEMA
+
+
+def _selected(times, values, texts, mode: str, stream: str) -> pa.RecordBatch:
+    """Reshape an Escapement batch into a read in ``mode``. The engine has
+    already kept only numbers or only text (see ``_VALUES``); "coalesce"
+    returns every reading as text."""
+    if mode == "coalesce":
+        # Python's str() keeps numbers as they read elsewhere ("20.0", not "20").
+        values = pa.array(
+            [str(n) if s is None else s for n, s in zip(values.to_pylist(), texts.to_pylist())],
+            type=pa.string(),
+        )
+    elif mode == "text":
+        values = texts
+    return pa.RecordBatch.from_arrays(
+        [
+            times.cast(SCHEMA.field("ts").type),
+            values,
+            pa.repeat(pa.scalar(stream, pa.string()), len(times)),
+        ],
+        schema=schema(mode),
+    )
+
+
+def latest_per_key(rows: pl.DataFrame) -> pl.DataFrame:
+    """Keep the last row at each ``stream_uri`` and ``ts``, sorted by that key.
+
+    A request that names a key twice stores its final row, as Escapement
+    requires each key at most once per write.
+    """
+    return rows.unique(subset=["stream_uri", "ts"], keep="last").sort(["stream_uri", "ts"])
+
+
+def arrow_readings(rows: pl.DataFrame):
+    """Deduplicate by key and project to Escapement's ``(stream, time, number, text)`` Arrow table."""
+    return (
+        latest_per_key(rows)
+        .select(pl.col("stream_uri").alias("stream"), pl.col("ts").alias("time"), "number", "text")
+        .to_arrow()
+    )
+
+
+# The Escapement value filter behind each read mode. A coalesced read keeps
+# both kinds and stringifies the numbers in ``_selected``.
+_VALUES = {"numeric": "number", "text": "text", "coalesce": None}
+
+
+def _read_range(start, end, limit, order, batch_size, mode):
+    if mode not in {"numeric", "text", "coalesce"}:
+        raise ValueError("mode must be numeric, text or coalesce")
+    if order not in {"asc", "desc"}:
+        raise ValueError("order must be asc or desc")
+    if limit is not None and (isinstance(limit, bool) or limit < 0):
+        raise ValueError("limit must be nonnegative")
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
+    lo, hi = time_ns(start), time_ns(end)
+    if lo is not None and hi is not None and lo > hi:
+        raise ValueError("start must not exceed end")
+    return lo, hi
+
+
+class Core:
+    """Acquirium's Arrow transport for Escapement."""
+
+    def __init__(self, path: str | Path, *, history_epochs: int | None = None, **settings):
+        # Escapement prunes to the last ``history_epochs`` published epochs
+        # after each publication, never past a pinned snapshot or open read.
+        self.engine = Engine.open(path, history_epochs=history_epochs, **settings)
+
+    def ingest(self, source: str, request_id: str, frame: pl.DataFrame, *, replace=()) -> IngestResult:
+        """Submit ``stream_uri``, timezone-aware ``ts`` and ``value`` rows, or rows
+        with ``operation`` ``"delete"``. Each value is stored as its row's
+        ``value_kind`` (numeric when absent; see ``split_values``).
+
+        Each stream in ``replace`` first loses all its readings, in the same
+        request, so it holds exactly the rows supplied for it. The result
+        includes the receipt and the normalized upsert count."""
+        replace = sorted(set(replace))
+        if frame.height + len(replace) > MAX_REQUEST_ROWS:
+            raise ValueError(f"a request may contain at most {MAX_REQUEST_ROWS:,} rows")
+        dtype = frame.schema["ts"]
+        if not isinstance(dtype, pl.Datetime) or dtype.time_zone is None:
+            raise ValueError("ts must be a timezone-aware datetime column")
+        if "operation" not in frame.columns:
+            frame = frame.with_columns(pl.lit("upsert").alias("operation"))
+        if "value_kind" not in frame.columns:
+            frame = frame.with_columns(pl.lit("numeric").alias("value_kind"))
+        # Splitting deletes from values must not change which mutation wins
+        # when the request addresses the same key more than once.
+        frame = frame.select("stream_uri", "ts", "operation", "value", "value_kind")
+        deleted = frame["operation"].eq("delete")
+        if not deleted.any():
+            # split_values keeps row order, so the usual all-upsert request
+            # needs no row index to restore it.
+            return self._write_readings(source, request_id, split_values(frame), replace)
+        frame = frame.with_row_index("_row")
+        rows = pl.concat([
+            frame.filter(deleted).select(
+                "_row", "stream_uri", "ts", "operation",
+                pl.lit(None, pl.Float64).alias("number"), pl.lit(None, pl.String).alias("text"),
+            ),
+            split_values(frame.filter(~deleted).select(
+                "_row", "stream_uri", "ts", "operation", "value", "value_kind"
+            )),
+        ]).sort("_row").drop("_row")
+        return self._write_readings(source, request_id, rows, replace)
+
+    def _write_readings(self, source, request_id, rows, replace):
+        # A row with neither a number nor text deletes the key.
+        rows = latest_per_key(rows)
+        count = rows.height - rows["operation"].eq("delete").sum()
+        payload = rows.select(
+            pl.col("stream_uri").alias("stream"), pl.col("ts").alias("time"), "number", "text"
+        ).to_arrow()
+        deletes = [(stream, None, None) for stream in replace]
+        receipt = self.engine.write(source, request_id, payload, deletes=deletes)
+        return IngestResult(receipt, count)
+
+    def clear(self, source: str, request_id: str, streams):
+        """Delete every reading of ``streams`` in one request."""
+        deletes = [(stream, None, None) for stream in sorted(set(streams))]
+        if not deletes:
+            raise ValueError("clear needs at least one stream")
+        return self.engine.write(source, request_id, deletes=deletes)
+
+    def wait(self, receipt, timeout: float = 30):
+        """Return the snapshot that publishes the accepted request."""
+        return self.engine.snapshot(after=receipt, timeout=timeout)
+
+    def wait_for(self, sequence: int, timeout: float = 30):
+        """Wait until request ``sequence`` is published. Sequence 0 names the
+        empty store, which epoch 0 already holds."""
+        if sequence == 0:
+            return self.engine.snapshot()
+        return self.wait(Receipt(sequence), timeout=timeout)
+
+    def epochs_of(self, sequences):
+        """The epoch that published each sequence; 0 for sequence 0."""
+        sequences = list(sequences)
+        requests = [sequence for sequence in sequences if sequence]
+        epochs = iter(self.engine.epochs_of([Receipt(sequence) for sequence in requests]))
+        return [next(epochs) if sequence else 0 for sequence in sequences]
+
+    def failures(self, snapshot, streams=None):
+        """The described streams whose maintenance is behind at ``snapshot``."""
+        return [item for item in snapshot.describe(streams) if item["behind"] is not None]
+
+    def batches(
+        self,
+        stream: str,
+        *,
+        start=None,
+        end=None,
+        limit=None,
+        order="asc",
+        batch_size=10_000,
+        mode="numeric",
+        snapshot=None,
+    ):
+        """Stream a half-open time range from ``snapshot``, or the latest one.
+
+        The row limit applies after value-mode filtering. Even an empty
+        result yields a batch so Arrow readers receive the requested schema.
+        """
+        lo, hi = _read_range(start, end, limit, order, batch_size, mode)
+        if snapshot is None:
+            snapshot = self.engine.snapshot()
+
+        def pages():
+            # Escapement filters by value kind before the limit, so one read
+            # returns exactly the rows this mode selects.
+            data = snapshot.read([stream], start=lo, end=hi, limit=limit,
+                                 newest_first=order == "desc", values=_VALUES[mode])
+            found = False
+            with pa.RecordBatchReader.from_stream(data) as reader:
+                for rows in reader:
+                    batch = _selected(rows["time"], rows["number"], rows["text"], mode, stream)
+                    for offset in range(0, batch.num_rows, batch_size):
+                        found = True
+                        yield batch.slice(offset, batch_size)
+            if not found:
+                yield pa.RecordBatch.from_pylist([], schema=schema(mode))
+
+        return pages()
+
+    def info(self, streams, *, snapshot=None):
+        """Read the count and time bounds at one epoch."""
+        snapshot = self.engine.snapshot() if snapshot is None else snapshot
+        streams = list(dict.fromkeys(streams))
+        # A stream never written, or written but empty, has no extent row.
+        bounds = {row["stream"]: row for row in snapshot.extent(streams)}
+        result = {}
+        for stream in streams:
+            row = bounds.get(stream, {})
+            result[stream] = dict(
+                row_count=row.get("count", 0),
+                earliest=iso_from_ns(row.get("first")),
+                latest=iso_from_ns(row.get("last")),
+            )
+        return result
+
+    def close(self, *, drain=True, timeout: float | None = None) -> bool:
+        """Stop the engine, draining pending requests unless ``drain`` is false.
+
+        Returns false if it is still stopping after ``timeout`` seconds; a
+        later call waits on that same stop. A submission racing the close is
+        either admitted and drained, or raises ``Closed``.
+        """
+        return self.engine.close(drain=drain, timeout=timeout)

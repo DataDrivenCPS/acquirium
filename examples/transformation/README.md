@@ -1,25 +1,34 @@
-# Water-temperature app
+# Sine-wave driver and threshold transform
 
-This example supplies water-temperature readings from a treatment tank. The app
-selects all measurement streams with unit `DEG_F` and publishes a separate
-Celsius stream for each match. The example has three files:
+From the repository root, start the server with the example configuration.
 
-- `temperature_conversion.py` declares the app.
-- `acquirium.toml` deploys it when the server starts.
-- `publish.py` registers an input stream, publishes samples, and prints the
-  derived output.
-
-Start an isolated local server in one terminal:
-
-```bash
-uv run acquirium server --config examples/transformation/acquirium.toml
+```sh
+uv run --locked acquirium server --config examples/transformation/acquirium.toml
 ```
 
-Then run the example in another terminal:
+The [driver](publish.py) writes one reading per second. Add this entry to
+[acquirium.toml](acquirium.toml) to run the [threshold transform](sine_threshold.py)
+on that stream.
 
-```bash
-uv run python examples/transformation/publish.py
+```toml
+[[transforms]]
+spec = "sine_threshold.py:high_wave"
 ```
 
-The server writes its local graph and DuckDB data to
-`examples/transformation/.data/`.
+In a second terminal, reload the configuration.
+
+```sh
+uv run --locked acquirium reload --config examples/transformation/acquirium.toml
+```
+
+Open `uv run --locked python` and query the output. It contains the readings
+above 0.5.
+
+```python
+import acquirium as aq
+
+plant = aq.Acquirium(server_url="127.0.0.1", server_port=8000)
+print(plant.query().measurement(transform="high-wave", port="high").dataframe().tail(8))
+```
+
+Stop the server with Ctrl-C. It stores readings under `.data/`.

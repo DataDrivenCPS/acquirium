@@ -18,9 +18,10 @@ be kept side by side::
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+import json
+from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING
 
 import polars as pl
 from rdflib import URIRef
@@ -30,7 +31,6 @@ from acquirium.Client.explore.attributes import (
     normalize_value,
 )
 from acquirium.Client.explore.compile import attr_var, compile_parts, compile_sparql
-from acquirium.Client.explore.directions import EQUIPMENT_STEPS, PROPERTY_STEPS
 from acquirium.Client.explore.expr import ORDERING, BoolOp, Compare, Expr
 from acquirium.Client.explore.expr import attr_name as _path_name
 from acquirium.Client.explore.relations import RELATIONS
@@ -39,7 +39,8 @@ from acquirium.Client.explore.typed import (
     result_datatypes,
 )
 from acquirium.Client.query_graph import DataNodeInfo, QueryEdge, QueryGraph, QueryNode
-from acquirium.internals.internals_namespaces import S223
+from acquirium.internals.atomic_file import canonical_json
+from acquirium.internals.internals_namespaces import OUTPUT_SCOPE, S223
 from acquirium.internals._names import accepts_old_names, warn_deprecated
 
 if TYPE_CHECKING:
@@ -58,6 +59,60 @@ def _is_uri(text: Any) -> bool:
     )
 
 
+# Text such as ``entity("pump")`` resolves through a client, which a query
+# declared in a transform file (``aq.Query()``) does not have: the server
+# imports that file to install it, and every calculation worker imports it
+# again. Without a client, each such text becomes an ``Unresolved`` value
+# that carries the request to resolve it. The query graph keeps its shape, so
+# a declaration can check its nodes and aliases, and ``Query.bind`` swaps the
+# values for a client's answers before the query is compiled for use.
+@dataclass(frozen=True)
+class Unresolved:
+    """Text a query built without a client names, kept until ``Query.bind``.
+
+    ``request`` is what resolving it takes (see ``Query._answer``), held as
+    canonical JSON so the value stays hashable. ``inverted`` marks a
+    predicate walked backwards, which reads ``"^"`` once resolved.
+    """
+
+    request: str
+    inverted: bool = False
+
+    @property
+    def text(self) -> str:
+        """The text as the query named it."""
+        request = json.loads(self.request)
+        return request.get("text") or request.get("curie") or request["record"][request["key"]][0]
+
+
+def _unresolved(**request: Any) -> Unresolved:
+    return Unresolved(canonical_json(request))
+
+
+def _invert(term: "str | Unresolved") -> "str | Unresolved":
+    """``term`` walked backwards: a ``"^"`` predicate, or one once it resolves."""
+    return replace(term, inverted=True) if isinstance(term, Unresolved) else f"^{term}"
+
+
+def _map_unresolved(value: Any, swap: Callable[[Unresolved], Any]) -> Any:
+    """``value`` with ``swap`` applied to every ``Unresolved`` in it.
+
+    Walks the query graph's frozen dataclasses, dicts, lists and tuples, where
+    one may sit in a node constraint, an attribute filter, an expression, or
+    an edge's predicates.
+    """
+    if isinstance(value, Unresolved):
+        return swap(value)
+    if is_dataclass(value) and not isinstance(value, type):
+        return replace(value, **{f.name: _map_unresolved(getattr(value, f.name), swap)
+                                 for f in fields(value) if f.init})
+    if isinstance(value, dict):
+        return {key: _map_unresolved(item, swap) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return type(value)(_map_unresolved(item, swap) for item in value)
+    return value
+
+
 def _iso(v: "datetime | str | None") -> "str | None":
     return v.isoformat() if isinstance(v, datetime) else v
 
@@ -65,11 +120,17 @@ def _iso(v: "datetime | str | None") -> "str | None":
 @accepts_old_names
 @dataclass(frozen=True)
 class Query:
-    """Immutable explore query bound to an Acquirium client."""
+    """Immutable explore query, bound to an Acquirium client when it runs.
 
-    client: "AcquiriumClient | None"
+    A transform declaration can build one with ``aq.Query()``. The server
+    supplies the client when it resolves the query.
+    """
+
+    client: "AcquiriumClient | None" = None
     query_graph: QueryGraph = field(default_factory=QueryGraph)
     cache: Dict[str, Any] = field(default_factory=dict, compare=False)
+    # The replacement view set with ``view()``; reads and transform inputs use it.
+    selected_view: Optional[str] = None
 
     # ---------- internal helpers ----------
 
@@ -91,27 +152,56 @@ class Query:
         return max(self.query_graph.nodes, default=-1) + 1
 
     def _with_graph(self, g: QueryGraph) -> "Query":
-        return Query(client=self.client, query_graph=g)
+        return Query(client=self.client, query_graph=g, selected_view=self.selected_view)
+
+    def view(self, name: str) -> "Query":
+        """Read the matched measurements through ``"canonical"``, ``"raw"``
+        or ``"exact"``.
+
+        ``"canonical"``, the default, reads each measurement's last
+        replacement stage, even one the query names by transform, stream or
+        point; ``"raw"`` reads its original samples; ``"exact"`` reads the
+        stage the query matched, such as an intermediate transform's own output.
+        A transform input built from this query binds the same stage.
+        """
+        from acquirium.replacements import QUERY_VIEWS
+        if name not in QUERY_VIEWS:
+            raise ValueError("view must be 'canonical', 'raw' or 'exact'")
+        return Query(client=self.client, query_graph=self.query_graph, selected_view=name)
 
     def _as_uri(self, value: str | URIRef, kind: str) -> str:
         """Coerce a class/predicate input to a URI: passthrough or text-resolve."""
         if isinstance(value, URIRef) or _is_uri(value):
             return str(value)
-        uri = self.client.resolve(str(value), kind, min_score=RESOLVE_MIN_SCORE)
+        return self._resolve_one(str(value), kind, f"Could not resolve {value!r} as {kind}")
+
+    def _resolve_one(self, text: str, kind: str, error: str) -> str:
+        """Resolve one text of ``kind``, raising ``error`` when nothing matches.
+
+        Without a client the text is kept ``Unresolved``, and ``error`` is
+        raised by ``bind`` instead.
+        """
+        if self.client is None:
+            return _unresolved(text=text, kind=kind, error=error)
+        uri = self.client.resolve(text, kind, min_score=RESOLVE_MIN_SCORE)
         if uri is None:
-            raise ValueError(f"Could not resolve {value!r} as {kind}")
+            raise ValueError(error)
         return uri
 
     def _normalize_instance_uri(self, uri: str | URIRef | None, *, param: str = "uri") -> str | None:
+        """Accept an explicit node URI or expand a CURIE using the client namespaces."""
         if uri is None:
             return None
         if isinstance(uri, URIRef) or _is_uri(uri):
             return str(uri)
         if isinstance(uri, str):
+            error = f"Invalid URI or CURIE '{uri}' for parameter '{param}'"
+            if self.client is None:
+                return _unresolved(curie=uri, error=error)
             try:
                 return self.client.expand_uri(uri)
             except Exception as e:
-                raise ValueError(f"Invalid URI or CURIE '{uri}' for parameter '{param}': {e}")
+                raise ValueError(f"{error}: {e}")
         raise ValueError(
             f"{param} must be a URI (urn:..., http://..., https://...) "
             f"or a CURIE 'prefix:local' with a bound prefix"
@@ -149,16 +239,18 @@ class Query:
         return f"{base}_{i}"
 
     def _default_alias(self, g: QueryGraph, cls: Any) -> Optional[str]:
-        """Default node alias: the class text as given; a CURIE for a class
-        URI (local name when no prefix is bound); None -> numeric fallback."""
+        """Default node alias: the class text as given, or a class URI's
+        local name; None -> numeric fallback.
+
+        It never depends on the client, so a query declared with
+        ``aq.Query()`` in a transform file names its columns as the same query
+        built with a client does.
+        """
         if cls is None:
             return None
         s = str(cls)
         if isinstance(cls, URIRef) or _is_uri(s):
-            try:
-                name = self.client.compact_uri(s)
-            except Exception:
-                name = s.split("#")[-1].rsplit("/", 1)[-1]
+            name = s.split("#")[-1].rsplit("/", 1)[-1]
         else:
             name = s
         return self._unique_alias(g, name)
@@ -177,14 +269,11 @@ class Query:
         if not core:
             raise ValueError("related: empty via predicate")
         if not _is_uri(core):
-            resolved = self.client.resolve(core, "predicate", min_score=RESOLVE_MIN_SCORE)
-            if resolved is None:
-                raise ValueError(
-                    f"related: could not resolve via predicate {core!r} "
-                    f"(pass 'any', a predicate URI/text, or a list of predicates)"
-                )
-            core = resolved
-        pred_uri = f"^{core}" if inverted else core
+            core = self._resolve_one(core, "predicate", (
+                f"related: could not resolve via predicate {core!r} "
+                f"(pass 'any', a predicate URI/text, or a list of predicates)"
+            ))
+        pred_uri = _invert(core) if inverted else core
         program = ((((pred_uri, None),),), True),
         return program, 3
 
@@ -231,13 +320,19 @@ class Query:
         value; URIs pass through as strings."""
         record = {k: (str(v), attr.kind) for k, (attr, v) in items.items()
                   if not (attr.literal or isinstance(v, URIRef) or _is_uri(v))}
-        found = self.client.resolve(record, min_score=RESOLVE_MIN_SCORE) if record else {}
+        offline = self.client is None
+        found = {} if offline or not record else self.client.resolve(record, min_score=RESOLVE_MIN_SCORE)
         out: Dict[str, Any] = {}
         for k, (attr, v) in items.items():
+            error = f"Could not resolve {v!r} as {attr.kind} for attribute {attr.name!r}"
             if k not in record:
                 out[k] = v if attr.literal else str(v)
+            elif offline:
+                # Each value carries the whole record, so ``bind`` resolves
+                # the siblings jointly, as a client would here.
+                out[k] = _unresolved(record=record, key=k, error=error)
             elif found.get(k) is None:
-                raise ValueError(f"Could not resolve {v!r} as {attr.kind} for attribute {attr.name!r}")
+                raise ValueError(error)
             else:
                 out[k] = found[k]
         return out
@@ -247,6 +342,9 @@ class Query:
         CURIE also stands for the URI it expands to; anything else is kept
         as given."""
         if isinstance(value, str) and not _is_uri(value) and ":" in value:
+            if self.client is None:
+                # Expanded when the query is bound, as a client would here.
+                return [value, _unresolved(curie=value, optional=True)]
             try:
                 return [value, self.client.expand_uri(value)]
             except Exception:
@@ -476,7 +574,7 @@ class Query:
             patterns = ((tuple(via), True),)
         elif isinstance(via, (list, tuple)):
             preds = [
-                f"^{self._as_uri(str(p)[1:], 'predicate')}" if str(p).startswith("^")
+                _invert(self._as_uri(str(p)[1:], 'predicate')) if str(p).startswith("^")
                 else self._as_uri(p, "predicate")
                 for p in via
             ]
@@ -579,6 +677,12 @@ class Query:
 
             aq.query().measurement(uri="wbs:RO-in-pressure")
 
+        ``frm`` naming a measurement reaches the transform outputs scoped by
+        that measurement's point (an ``aq.Transform`` whose ``for_each``
+        query ends at a measurement)::
+
+            q.measurement(alias="turbidity").measurement(frm="turbidity", transform="spikes", port="count")
+
         ``ref`` keeps only the given streams: a reference URI, a
         :class:`~acquirium.Client.streams.Stream`, or a list of either (an
         empty list matches nothing)::
@@ -666,7 +770,7 @@ class Query:
         if isinstance(frm, str) and frm.strip().lower() in {"*", "all"}:
             if not g.nodes:
                 raise ValueError("measurement(frm='*'): query has no nodes to expand from")
-            src_ids = sorted(g.nodes.keys())
+            src_ids = sorted(nid for nid in g.nodes if nid not in g.data_nodes)
         elif isinstance(frm, (list, tuple)):
             src_ids = []
             for f in frm:
@@ -690,9 +794,14 @@ class Query:
                 self._require_free_alias(g, a, verb="measurement")
             new_id = max(g.nodes, default=-1) + 1
             g = g.with_node(QueryNode(id=new_id, alias=a, constraints={"is_data_node": True}))
-            g = g.with_edge(QueryEdge(source_id=src_id, target_id=new_id, hops=1,
-                                      cp_union=include_connection_points),
-                            new_pointer=new_id)
+            if src_id in g.data_nodes:
+                # From a measurement: the transform outputs scoped by that point.
+                edge = QueryEdge(source_id=src_id, target_id=new_id, hops=1,
+                                 predicates=[f"^{OUTPUT_SCOPE}"], cp_union=False)
+            else:
+                edge = QueryEdge(source_id=src_id, target_id=new_id, hops=1,
+                                 cp_union=include_connection_points)
+            g = g.with_edge(edge, new_pointer=new_id)
             g = g.with_data_node(DataNodeInfo(node_id=new_id, refs=refs))
             created.append(new_id)
 
@@ -750,19 +859,16 @@ class Query:
             if not core:
                 raise ValueError("context: empty via predicate")
             if not _is_uri(core):
-                resolved = self.client.resolve(core, "predicate", min_score=RESOLVE_MIN_SCORE)
-                if resolved is None:
-                    raise ValueError(
-                        f"context: {via!r} is neither a registered relation "
-                        f"({', '.join(RELATIONS)}) nor a resolvable predicate"
-                    )
-                core = resolved
-            return ((((f"^{core}" if inverted else core), None),),), "context"
+                core = self._resolve_one(core, "predicate", (
+                    f"context: {via!r} is neither a registered relation "
+                    f"({', '.join(RELATIONS)}) nor a resolvable predicate"
+                ))
+            return ((((_invert(core) if inverted else core), None),),), "context"
         if isinstance(via, (list, tuple)) and via and all(isinstance(c, tuple) for c in via):
             return tuple(via), "context"
         if isinstance(via, (list, tuple)) and via:
             preds = [
-                f"^{self._as_uri(str(p)[1:], 'predicate')}" if str(p).startswith("^")
+                _invert(self._as_uri(str(p)[1:], 'predicate')) if str(p).startswith("^")
                 else self._as_uri(p, "predicate")
                 for p in via
             ]
@@ -976,7 +1082,7 @@ class Query:
             q.include("tags", type="float", strict=False)
 
         ``"all"`` expands to the node's usual metadata attributes. ``type``,
-        ``cp_type`` and ``app`` are left out, and so is ``label`` on
+        ``cp_type`` and ``transform`` are left out, and so is ``label`` on
         measurement nodes, which already show it. A node with several values
         for one attribute (two media, say) yields one row per value::
 
@@ -1086,6 +1192,89 @@ class Query:
         return self._with_graph(replace(self.query_graph, current_pointer=nid))
 
     # ---------- writes ----------
+
+    def _log_targets(self, alias: Optional[str], *, verb: str) -> List[str]:
+        """URIs a logbook call addresses: the current node's matches, one
+        alias's matches, or every node's with ``alias="*"``."""
+        g = self.query_graph
+        if alias == "*":
+            return self.resolved_nodes()
+        if alias is None:
+            if g.current_pointer is None:
+                raise ValueError(
+                    f"{verb}: the query has no nodes; pass alias= or use "
+                    "Acquirium.insert_log()/read_logs() for plant-level notes"
+                )
+            alias = g.aliases_reverse.get(g.current_pointer, str(g.current_pointer))
+        if g.resolve_alias(alias) is None:
+            raise KeyError(f"{verb}: alias {alias!r} not in query; available: {sorted(g.aliases)}")
+        return self.resolved_nodes(alias=alias)
+
+    def insert_log(
+        self,
+        message: str,
+        *,
+        alias: Optional[str] = None,
+        observation_start: "datetime | str | None" = None,
+        observation_end: "datetime | str | None" = None,
+    ) -> List[str]:
+        """Write a logbook note on every entity the query matches.
+
+        The note goes to the current node's matches, to ``alias``'s, or to
+        every node's with ``alias="*"``. Returns the URIs written to; a
+        query that matches nothing raises ``ValueError`` rather than
+        logging to no one.
+        """
+        uris = self._log_targets(alias, verb="insert_log")
+        if not uris:
+            raise ValueError("insert_log: the query matches no entities")
+        now = datetime.now(timezone.utc).isoformat()
+        for uri in uris:
+            self.client.insert_log(
+                property_uri=uri,
+                log_message=message,
+                log_time=now,
+                observation_start=_iso(observation_start),
+                observation_end=_iso(observation_end),
+            )
+        return uris
+
+    def read_logs(
+        self,
+        *,
+        alias: Optional[str] = None,
+        log_time_start: "datetime | str | None" = None,
+        log_time_end: "datetime | str | None" = None,
+        observation_start: "datetime | str | None" = None,
+        observation_end: "datetime | str | None" = None,
+    ) -> pl.DataFrame:
+        """Read the logbook notes of every entity the query matches.
+
+        Same targeting as :meth:`insert_log`. Returns a frame with
+        ``property_uri``, ``message``, ``log_time``, ``observation_start`` and
+        ``observation_end``, oldest first.
+        """
+        schema = {
+            "property_uri": pl.Utf8,
+            "message": pl.Utf8,
+            "log_time": pl.Datetime(time_zone="UTC"),
+            "observation_start": pl.Datetime(time_zone="UTC"),
+            "observation_end": pl.Datetime(time_zone="UTC"),
+        }
+        rows: list[dict] = []
+        for uri in self._log_targets(alias, verb="read_logs"):
+            for entry in self.client.query_logs(
+                property_uri=uri,
+                log_time_start=_iso(log_time_start),
+                log_time_end=_iso(log_time_end),
+                observation_start=_iso(observation_start),
+                observation_end=_iso(observation_end),
+            ):
+                rows.append(entry.to_dict())
+        if not rows:
+            return pl.DataFrame(schema=schema)
+        return (pl.concat([pl.DataFrame(r, schema=schema) for r in rows], how="vertical")
+                .select(list(schema)).sort("log_time"))
 
     def insert_metadata(self, values: Dict[str, Any], *, of: Optional[str] = None,
                         include_dependencies: bool = True) -> dict:
@@ -1347,16 +1536,80 @@ class Query:
         return pl.Schema(out)
 
     def to_sparql(self) -> str:
+        """The query as SPARQL. A query built without a client must be bound first."""
+        if self.unresolved:
+            names = ", ".join(repr(text) for text in self.unresolved)
+            raise ValueError(f"the query names {names}, which only a client can resolve; bind it first")
         return compile_sparql(self.query_graph, self.registry)
+
+    @property
+    def unresolved(self) -> tuple:
+        """The texts this query still names, built without a client; see ``bind``."""
+        texts: list = []
+
+        def note(term: Unresolved) -> Unresolved:
+            texts.append(term.text)
+            return term
+
+        _map_unresolved(self.query_graph, note)
+        return tuple(dict.fromkeys(texts))
+
+    def bind(self, client: "AcquiriumClient") -> "Query":
+        """This query on ``client``, with every text it was built with resolved.
+
+        A query built with ``aq.Query()`` keeps texts such as
+        ``entity("pump")`` unresolved, since it has no client. The server
+        binds each configured transform's queries when it installs
+        them, in process (``ManagerReads``), and ``client.preview`` binds
+        with the caller's client.
+        Raises the same ``ValueError`` the builder would have raised with a
+        client, when a text matches nothing.
+        """
+        # One answer per request: the same text in several places, or both
+        # directions of a predicate, is resolved once.
+        answers: Dict[str, str] = {}
+        records: Dict[str, dict] = {}
+
+        def swap(term: Unresolved) -> str:
+            if term.request not in answers:
+                answers[term.request] = self._answer(json.loads(term.request), client, records)
+            return f"^{answers[term.request]}" if term.inverted else answers[term.request]
+
+        return Query(client=client, query_graph=_map_unresolved(self.query_graph, swap),
+                     selected_view=self.selected_view)
+
+    @staticmethod
+    def _answer(request: dict, client: "AcquiriumClient", records: Dict[str, dict]) -> str:
+        """Resolve one ``Unresolved`` request, as the builder would have."""
+        if "curie" in request:
+            try:
+                return client.expand_uri(request["curie"])
+            except Exception as e:
+                # An id that only looks like a CURIE matches as given.
+                if request.get("optional"):
+                    return request["curie"]
+                raise ValueError(f"{request['error']}: {e}") from e
+        if "record" in request:
+            # Siblings share one joint call, so each disambiguates the others.
+            key = json.dumps(request["record"], sort_keys=True)
+            if key not in records:
+                records[key] = client.resolve({name: tuple(item) for name, item in request["record"].items()},
+                                              min_score=RESOLVE_MIN_SCORE)
+            found = records[key].get(request["key"])
+        else:
+            found = client.resolve(request["text"], request["kind"], min_score=RESOLVE_MIN_SCORE)
+        if found is None:
+            raise ValueError(request["error"])
+        return found
 
     def execute(self, include_dependencies: bool = True) -> dict:
         """Execute the compiled SPARQL against the metadata graph (cached).
 
-        Traversal-program edges (via expressions / ``via="any"``) are
-        resolved first by client-side BFS (see ``explore.traverse``) —
-        nearest edges keep only the closest matches, others all reachable
-        matches. The final result always comes from one SPARQL query with
-        the matches injected as paired VALUES.
+        Resolve traversal-program edges (via expressions or ``via="any"``)
+        with a client-side breadth-first search, then bind the resulting
+        source-target pairs in SPARQL. For a nearest directional edge,
+        query candidates in distance order and keep the first place that
+        satisfies the complete query for each source.
         """
         cache_key = f"execute_{include_dependencies}"
         if self.cache.get(cache_key) is None:
@@ -1437,91 +1690,6 @@ class Query:
                 for nid, info in g.data_nodes.items()
             ],
         }
-
-    # ---------- logbook ----------
-
-    def _log_targets(self, alias: Optional[str], *, verb: str) -> List[str]:
-        """URIs a logbook call addresses: the current node's matches, one
-        alias's matches, or every node's with ``alias="*"``."""
-        g = self.query_graph
-        if alias == "*":
-            return self.resolved_nodes()
-        if alias is None:
-            if g.current_pointer is None:
-                raise ValueError(
-                    f"{verb}: the query has no nodes; pass alias= or use "
-                    "Acquirium.insert_log()/read_logs() for plant-level notes"
-                )
-            alias = g.aliases_reverse.get(g.current_pointer, str(g.current_pointer))
-        if g.resolve_alias(alias) is None:
-            raise KeyError(f"{verb}: alias {alias!r} not in query; available: {sorted(g.aliases)}")
-        return self.resolved_nodes(alias=alias)
-
-    def insert_log(
-        self,
-        message: str,
-        *,
-        alias: Optional[str] = None,
-        observation_start: "datetime | str | None" = None,
-        observation_end: "datetime | str | None" = None,
-    ) -> List[str]:
-        """Write a logbook note on every entity the query matches.
-
-        The note goes to the current node's matches, to ``alias``'s, or to
-        every node's with ``alias="*"``. Returns the URIs written to; a
-        query that matches nothing raises ``ValueError`` rather than
-        logging to no one.
-        """
-        uris = self._log_targets(alias, verb="insert_log")
-        if not uris:
-            raise ValueError("insert_log: the query matches no entities")
-        now = datetime.now(timezone.utc).isoformat()
-        for uri in uris:
-            self.client.insert_log(
-                property_uri=uri,
-                log_message=message,
-                log_time=now,
-                observation_start=_iso(observation_start),
-                observation_end=_iso(observation_end),
-            )
-        return uris
-
-    def read_logs(
-        self,
-        *,
-        alias: Optional[str] = None,
-        log_time_start: "datetime | str | None" = None,
-        log_time_end: "datetime | str | None" = None,
-        observation_start: "datetime | str | None" = None,
-        observation_end: "datetime | str | None" = None,
-    ) -> pl.DataFrame:
-        """Read the logbook notes of every entity the query matches.
-
-        Same targeting as :meth:`insert_log`. Returns a frame with
-        ``property_uri``, ``message``, ``log_time``, ``observation_start`` and
-        ``observation_end``, oldest first.
-        """
-        schema = {
-            "property_uri": pl.Utf8,
-            "message": pl.Utf8,
-            "log_time": pl.Datetime(time_zone="UTC"),
-            "observation_start": pl.Datetime(time_zone="UTC"),
-            "observation_end": pl.Datetime(time_zone="UTC"),
-        }
-        rows: list[dict] = []
-        for uri in self._log_targets(alias, verb="read_logs"):
-            for entry in self.client.query_logs(
-                property_uri=uri,
-                log_time_start=_iso(log_time_start),
-                log_time_end=_iso(log_time_end),
-                observation_start=_iso(observation_start),
-                observation_end=_iso(observation_end),
-            ):
-                rows.append(entry.to_dict())
-        if not rows:
-            return pl.DataFrame(schema=schema)
-        return (pl.concat([pl.DataFrame(r, schema=schema) for r in rows], how="vertical")
-                .select(list(schema)).sort("log_time"))
 
     def resolved_nodes(
         self,
@@ -1761,8 +1929,14 @@ class Query:
         include_dependencies: bool = True,
         cast_value: str | None = None,
         value_mode: str = "default",
+        view: str | None = None,
     ) -> "DataObject":
-        """Return a lazy DataObject with alias-driven access to the matched streams."""
+        """Return a lazy DataObject for the matched measurements.
+
+        ``view`` selects "canonical" or "raw", overriding ``view()``. By
+        default normal discovery reads the final replacement; transform/ref
+        filters read that stage.
+        """
         from acquirium.Client.data_object import DataObject
         return DataObject._from_query(
             self,
@@ -1773,6 +1947,7 @@ class Query:
             include_dependencies=include_dependencies,
             cast_value=cast_value,
             value_mode=value_mode,
+            view=view if view is not None else self.selected_view,
         )
 
     def dataframe(
@@ -1786,6 +1961,7 @@ class Query:
         include_dependencies: bool = True,
         cast_value: str | None = None,
         value_mode: str = "default",
+        view: str | None = None,
         include_stream: bool = False,
         compact: bool = True,
     ) -> pl.DataFrame:
@@ -1808,6 +1984,7 @@ class Query:
             include_dependencies=include_dependencies,
             cast_value=cast_value,
             value_mode=value_mode,
+            view=view,
         ).dataframe(shape=shape, include_stream=include_stream, compact=compact)
 
     # ---------- display helpers ----------
@@ -2058,6 +2235,7 @@ class Query:
         return names
 
     def _col_name_to_alias(self, col_name: str) -> str:
+        """Translate a compiled SPARQL variable into its public result column."""
         if col_name.startswith("attr"):
             head, _, attr_name = col_name[4:].partition("_")
             try:
@@ -2170,7 +2348,7 @@ Query.property = _property
 def _local_name(value: Any) -> str:
     """The part of a URI after its last ``#`` or ``/``; other values as text."""
     text = str(value)
-    if "://" in text or text.startswith("urn:"):
+    if _is_uri(text):
         return text.rstrip("#/").replace("#", "/").rsplit("/", 1)[-1] or text
     return text
 

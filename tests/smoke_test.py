@@ -7,34 +7,36 @@ runtime checks (server, drivers) are out of scope here.
 
 from acquirium import (
     Acquirium,
-    App,
+    CanonicalTransform,
     DataObject,
     Driver,
     EventIngestDriver,
     IngestDriver,
-    OutputSpec,
+    Output,
+    Pointwise,
+    FixedBucket,
+    Rolling,
     PollingIngestDriver,
     Query,
-    align,
-    console,
-    output,
+    Transform,
 )
 
 
 def main() -> None:
     exports = (
         Acquirium,
-        App,
+        CanonicalTransform,
         DataObject,
         Driver,
         EventIngestDriver,
         IngestDriver,
-        OutputSpec,
+        Output,
+        Pointwise,
+        FixedBucket,
+        Rolling,
         PollingIngestDriver,
         Query,
-            align,
-        console,
-        output,
+        Transform,
     )
     for obj in exports:
         assert obj is not None, f"{obj!r} import failed"

@@ -1,30 +1,77 @@
-from typing import Optional, Iterator, Iterable, Any, Callable, Mapping, TYPE_CHECKING
-from datetime import datetime, timezone
+from typing import Optional, Iterator, Iterable, Any, Mapping, TYPE_CHECKING
+from datetime import datetime
 import json
+import time
+import uuid
+import warnings
 import requests
 from requests import HTTPError
 from pathlib import Path
 from urllib.parse import quote, urlsplit
-import warnings
 import polars as pl
 import pyarrow.ipc as ipc
 from acquirium.internals.models import (
+    MAX_REQUEST_ROWS,
     Order,
-    LogEntry,
     StreamInsert,
-    compute_stream_uri,
-    looks_like_uri,
+    LogEntry,
 )
 from acquirium.internals.internals_namespaces import *
 from acquirium.Client.explore.attributes import ATTR_NS, REGISTRY, raw_predicate
-from acquirium.Storage.values import normalize_value_kind, normalize_value_mode
-from rdflib import Graph, URIRef
+from acquirium.Storage.values import normalize_value_mode
+from rdflib import Graph
 from rdflib.namespace import NamespaceManager
 import logging
 from acquirium.internals._names import accepts_old_names, new_names
 logger = logging.getLogger(__name__)
 
 DEFAULT_HEALTH_REQUEST_TIMEOUT = 30.0
+# Seconds a write the server refuses with 503 is resent for by default. A 503
+# means a full inbox, or the engine or its database unavailable; nothing
+# committed, so the same request can be sent again.
+CAPACITY_RETRY_S = 60.0
+
+
+def _insert_chunks(streams, replace, size=MAX_REQUEST_ROWS):
+    """Split ``{stream_name: rows}`` into requests of at most ``size`` rows, as
+    ``(stream_name, rows, replace)`` items. A replaced stream's clear counts as a
+    row and is sent atomically with all of its rows. Every stream appears
+    at least once, so the server checks the name of a stream with no rows too."""
+    for name in replace:
+        if len(streams[name]) + 1 > size:
+            raise ValueError(f"replacement of {name!r} may contain at most {size - 1:,} rows")
+
+    chunk, used = [], 0
+    for name, rows in streams.items():
+        start, clear = 0, name in replace
+        while True:
+            if chunk and (used == size or (clear and used + len(rows) + 1 > size)):
+                yield chunk
+                chunk, used = [], 0
+            room = size - used - clear
+            piece = rows[start:start + room]
+            chunk.append((name, piece, clear))
+            used += len(piece) + clear
+            start, clear = start + room, False
+            if start >= len(rows):
+                break
+    if chunk:
+        yield chunk
+
+
+def _send_in_order(chunks, request_id, wait, send):
+    """Send each chunk as its own request with ``send(chunk, request_id, wait)``
+    and combine the replies. Several chunks get ``request_id:index``, so a
+    retry resends the same requests; only the last waits for publication,
+    which covers the ones before it."""
+    result = {"ok": True, "rows_inserted": 0, "receipts": []}
+    for index, chunk in enumerate(chunks):
+        last = index == len(chunks) - 1
+        reply = send(chunk, request_id if len(chunks) == 1 else f"{request_id}:{index}",
+                     wait if last else 0)
+        result["rows_inserted"] += reply["rows_inserted"]
+        result["receipts"] += reply["receipts"]
+    return result
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -32,21 +79,25 @@ if TYPE_CHECKING:
 def _raise_for_status(response: requests.Response) -> None:
     """Like response.raise_for_status(), but enriches the HTTPError message with the
     response body. For FastAPI servers this extracts the 'detail' field so the caller
-    sees the server-side error message rather than just the status code."""
+    sees the server-side error message rather than just the status code.
+    Tests drive the client through an httpx transport, so the status is read
+    directly rather than through one library's exception type."""
+    if response.status_code < 400:
+        return
+    detail = response.text
     try:
-        response.raise_for_status()
-    except HTTPError as exc:
-        detail = response.text
-        try:
-            parsed = response.json()
-            detail = str(parsed.get("detail", parsed))
-        except ValueError:
-            pass
-        raise HTTPError(
-            f"{exc}; response body: {detail}",
-            response=response,
-            request=response.request,
-        ) from exc
+        parsed = response.json()
+        detail = str(parsed.get("detail", parsed))
+    except ValueError:
+        pass
+    error = HTTPError(
+        f"{response.status_code} error for {response.url}; response body: {detail}",
+        response=response,
+        request=response.request,
+    )
+    # The server's message alone, for callers such as the CLI that print it.
+    error.detail = detail
+    raise error
 
 
 #: RDF serialisations Acquirium accepts, keyed by file suffix.
@@ -59,7 +110,8 @@ RDF_FORMATS = {
 }
 
 from acquirium.StreamMetadata import POINT_FIELD_KINDS
-from acquirium.registration import GraphReads, _builtin_removal
+from acquirium.graph_reads import GraphReads, builtin_removal
+
 
 
 # Built-in keys of a property that hold one value: see ``_settle_builtins``.
@@ -130,6 +182,7 @@ class AcquiriumClient(GraphReads):
     # turns them into Study/Experiment/Variable objects in Experiments.py.
     def define_experiment(self, name: str) -> dict: return self._experiment_post("/experiments/templates", {"name": name})
     def sync_experiment_metadata(self) -> dict:
+        """Ask the server to publish pending experiment metadata and reconcile transforms."""
         try:
             return self._experiment_post("/experiments/metadata/sync", {})
         except HTTPError as error:
@@ -156,8 +209,15 @@ class AcquiriumClient(GraphReads):
         return self._experiment_get(f"/experiments/templates/{template_id}/runs", self._experiment_params(filters))
     def get_experiment(self, run_id: str) -> dict:
         return self._experiment_get(f"/experiments/runs/{run_id}")
-    def record_experiment_batch(self, run_id: str, entries: list[dict]) -> list[dict]:
-        return self._experiment_post(f"/experiments/runs/{run_id}/record", entries)
+    def record_experiment_batch(self, run_id: str, entries: list[dict], *,
+                                timeout: float = CAPACITY_RETRY_S, recording_id: str | None = None) -> list[dict]:
+        """Record a batch, resending it for up to ``timeout`` seconds while the
+        server answers 503."""
+        recording_id = uuid.uuid4().hex if recording_id is None else recording_id
+        return self._post_admitted(
+            f"/experiments/runs/{run_id}/record", retry_for=timeout, json=entries,
+            headers={"X-Acquirium-Recording-Id": recording_id},
+        ).json()
 
     def observe_experiment(self, run_id: str, variable_id: str, **body: Any) -> dict: return self._experiment_post(f"/experiments/runs/{run_id}/variables/{quote(variable_id, safe='')}/observations", body)
     def observe_experiment_batch(self, run_id: str, observations: list[dict]) -> list[dict]:
@@ -217,12 +277,12 @@ class AcquiriumClient(GraphReads):
         replace: bool = True,
         *,
         source_id: str,
-    ) -> None:
+    ) -> dict[str, Any]:
         """
         Insert RDF graph into an explicitly owned deployment data graph.
 
-        The server refreshes the embedding index synchronously before
-        responding, so inserted concepts are resolvable once this returns.
+        The response confirms the RDF write and includes
+        ``transform_reconciliation_error`` if rebuilding the transform plan failed.
 
         Args:
             rdf_graph: RDF graph content as text.
@@ -247,6 +307,7 @@ class AcquiriumClient(GraphReads):
         _raise_for_status(response)
         # the graph may bind new prefixes: read the list again when next needed
         self._namespaces_cache = None
+        return response.json()
 
     def insert_graph_file(
         self,
@@ -255,7 +316,7 @@ class AcquiriumClient(GraphReads):
         replace: bool = True,
         *,
         source_id: str,
-    ) -> None:
+    ) -> dict[str, Any]:
         """Read RDF from *path* and insert it into an explicitly owned graph."""
         source_path = Path(path)
         if not source_path.is_file():
@@ -265,7 +326,7 @@ class AcquiriumClient(GraphReads):
             raise ValueError(
                 f"cannot infer RDF format from {source_path.suffix!r}; pass format explicitly"
             )
-        self.insert_graph(
+        return self.insert_graph(
             source_path.read_text(),
             format=resolved_format,
             replace=replace,
@@ -282,10 +343,19 @@ class AcquiriumClient(GraphReads):
         timeout: float = 60.0,
         *,
         value_mode: str = "default",
+        epoch: int | None = None,
+        end_ns: int | None = None,
+        after: int | None = None,
+        view: str = "canonical",
     ) -> pl.DataFrame:
         """
         Fetch the full timeseries payload and return a single Polars DataFrame.
-        Best for small to medium responses.
+        Best for small to medium responses. Bounds are half-open; ``end_ns``
+        gives the end in UTC nanoseconds instead of ``end``. ``after`` is a
+        request sequence the read waits for and includes.
+        ``view`` selects the final replacement ("canonical") or original
+        input ("raw") at the read's epoch. The internal "stored" view reads one
+        physical stream exactly, the stage a ``view("exact")`` query selects.
         """
         value_mode = normalize_value_mode(value_mode)
         url = f"{self.base_url}/timeseries"
@@ -293,9 +363,13 @@ class AcquiriumClient(GraphReads):
             "uri": uri,
             "start": start,
             "end": end,
+            "end_ns": end_ns,
             "limit": limit,
             "order": order,
             "value_mode": value_mode,
+            "epoch": epoch,
+            "after": after,
+            "view": view,
         }
         headers = {"Accept": "application/vnd.apache.arrow.stream"}
 
@@ -315,11 +389,11 @@ class AcquiriumClient(GraphReads):
                 if tables:
                     return pl.concat(tables)
                 else:
-                    return pl.DataFrame()
+                    import pyarrow as pa
+                    return pl.from_arrow(pa.Table.from_batches([], schema=reader.schema))
             except Exception as e:
-                logger.error(f"Error reading Arrow IPC stream: {e}")
-                return pl.DataFrame()
-            
+                raise RuntimeError("could not read timeseries Arrow response") from e
+
 
     def timeseries_batches(
         self,
@@ -330,7 +404,10 @@ class AcquiriumClient(GraphReads):
         order: Order = "asc",
         *,
         value_mode: str = "default",
+        epoch: int | None = None,
         timeout: float = 60.0,
+        after: int | None = None,
+        view: str = "canonical",
     ) -> Iterator[pl.DataFrame]:
         """
         Stream an Arrow IPC response and yield Polars DataFrames per RecordBatch.
@@ -347,6 +424,9 @@ class AcquiriumClient(GraphReads):
             "limit": limit,
             "order": order,
             "value_mode": value_mode,
+            "epoch": epoch,
+            "view": view,
+            "after": after,
         }
         headers = {"Accept": "application/vnd.apache.arrow.stream"}
 
@@ -363,21 +443,27 @@ class AcquiriumClient(GraphReads):
             # Drain to EOF so the pooled connection is reused (see timeseries_df).
             r.raw.read()
 
-    def timeseries_info_batch(self, uris: list[str]) -> dict:
-        """Fetch lightweight stats (row_count, earliest, latest) for multiple URIs in one request."""
+    def timeseries_info_batch(self, uris: list[str], *, view="canonical", epoch: int | None = None) -> dict:
+        """Fetch counts and bounds for multiple URIs at one published epoch."""
         from acquirium.internals.models import TimeseriesInfo
         url = f"{self.base_url}/timeseries_info"
-        response = self._http.post(url, json={"uris": uris})
+        body = {"uris": uris, "view": view}
+        if epoch is not None:
+            body["epoch"] = epoch
+        response = self._http.post(url, json=body)
         _raise_for_status(response)
         data = response.json()
         return {uri: TimeseriesInfo.model_validate(info) for uri, info in data.items()}
 
-    def timeseries_exists_batch(self, uris: list[str]) -> set[str]:
+    def timeseries_exists_batch(self, uris: list[str], *, view="canonical", epoch: int | None = None) -> set[str]:
         """The URIs among ``uris`` that have at least one row, in one request.
 
         Cheaper than ``timeseries_info_batch``, which counts every row.
         """
-        response = self._http.post(f"{self.base_url}/timeseries_exists", json={"uris": uris})
+        body = {"uris": uris, "view": view}
+        if epoch is not None:
+            body["epoch"] = epoch
+        response = self._http.post(f"{self.base_url}/timeseries_exists", json=body)
         _raise_for_status(response)
         return set(response.json()["uris"])
 
@@ -431,6 +517,15 @@ class AcquiriumClient(GraphReads):
         ]
         return {"columns": columns, "rows": rows}
 
+    def sparql_snapshot(self, query: str, *, include_dependencies: bool, stream_columns: list[str]):
+        """Resolve query rows and stream views at one epoch."""
+        response = self._http.post(f"{self.base_url}/sparql_snapshot", json={
+            "query": query, "include_dependencies": include_dependencies,
+            "stream_columns": stream_columns,
+        })
+        _raise_for_status(response)
+        return response.json()
+
     def sparql_update(self, update: str, *, source_id: str) -> dict:
         """Execute a SPARQL UPDATE against one explicitly owned data graph."""
         url = f"{self.base_url}/sparql_update"
@@ -449,7 +544,7 @@ class AcquiriumClient(GraphReads):
     def namespace_manager(self) -> NamespaceManager:
         """Return the Graph that has the ``prefix -> namespace URI`` map from the server.
 
-        Stores (caches) in a rdf Graph object for use by other methods. 
+        Stores (caches) in a rdf Graph object for use by other methods.
         """
         if self._namespaces_cache is None:
             url = f"{self.base_url}/namespace/list"
@@ -459,79 +554,10 @@ class AcquiriumClient(GraphReads):
             for prefix, ns_uri in response.json().items():
                 self._namespaces_cache.bind(prefix, ns_uri)
         return self._namespaces_cache.namespace_manager
-      
-    def compact_uri(self, item: str|URIRef) -> str:
-        """Return ``prefix:local`` for a URI using bound namespaces.
 
-        Longest-prefix match against ``list_namespaces``. Falls back to the
-        bare local name (``strip_namespace``) when no prefix is bound, and
-        passes non-URI strings through unchanged.
-        """
-        s = str(item)
-        nm = self.namespace_manager()
-        try:
-            return nm.curie(s, generate=True)
-        except:
-            raise ValueError(f"Cannot compact '{s}': no matching namespace for URI and not a valid URI format")
-
-
-    def expand_uri(self, text: Any) -> str:
-        """Expand a ``prefix:local`` CURIE to a full URI using bound namespaces.
-
-        Accepts a CURIE only: a full URI (``urn:``, ``http://``, ...) or an
-        unbound prefix raises ``ValueError``. Non-string inputs are cast to
-        ``str``. Use :meth:`node_uri` where either form is acceptable.
-        """
-        s = str(text)
-        nm = self.namespace_manager()
-        try:
-            return str(nm.expand_curie(s))
-        except Exception as e:
-            raise ValueError(f"Cannot expand '{s}': no matching namespace for CURIE and not a full URI")
-
-    def node_uri(self, text: Any) -> str:
-        """A node given as a full URI or a bound CURIE, as a full URI string."""
-        s = str(text)
-        if s.startswith(("urn:", "http://", "https://")):
-            return s
-        return self.expand_uri(s)
-
-    def resolve(
-        self,
-        query: "str | dict[str, tuple[Any, Optional[str]]]",
-        kind: Optional[str] = None,
-        *,
-        top_k: int = 1,
-        min_score: float = 0.5,
-        context: Optional[list[str]] = None,
-    ) -> "Optional[str] | list[dict] | dict[str, Optional[str]]":
-        """Resolve free text to ontology/QUDT URIs — the one resolution method.
-
-        Three forms, chosen by the input:
-
-        - ``resolve("mg/l", "unit")`` -> best URI or ``None``. Values that
-          already look like URIs pass through unchanged, and CURIEs with a
-          prefix bound on the server expand without text matching.
-        - ``resolve("mg/l", "unit", top_k=3)`` -> ranked candidate dicts
-          (``uri``/``score``/``match_stage``/...), for disambiguation UIs and
-          debugging what a text almost matched.
-        - ``resolve({"eu": ("gal/min", "unit"), "qty": ("flow", "quantity_kind")})``
-          -> ``{label: URI-or-None}``; the fields are resolved **jointly**, so
-          a confident sibling disambiguates an ambiguous one. Labels are
-          echoed back unchanged; ``kind`` comes from each tuple.
-
-        ``context`` (single-text form only) is an optional list of
-        already-chosen URIs used to break symbol ambiguity.
-        """
-        if isinstance(query, dict):
-            return self.resolve_fields(query, min_score=min_score)
-
-        text = str(query)
-        uri = text if looks_like_uri(text) else self._expand_curie(text)
-        if uri is not None:
-            if top_k == 1:
-                return uri
-            return [{"uri": uri, "kind": kind, "score": 1.0, "match_stage": "passthrough"}]
+    def _resolve_text(self, text: str, kind: Optional[str], top_k: int, min_score: float,
+                      context: Optional[list[str]]) -> list[dict]:
+        """Ranked matches for one text, from the server; see ``GraphReads.resolve``."""
         params: dict[str, Any] = {"text": text, "top_k": top_k, "min_score": min_score}
         if kind:
             params["kind"] = kind
@@ -539,14 +565,12 @@ class AcquiriumClient(GraphReads):
             params["context"] = context
         response = self._http.get(f"{self.base_url}/resolve_text", params=params)
         _raise_for_status(response)
-        matches = response.json().get("matches", [])
-        if top_k == 1:
-            return matches[0]["uri"] if matches else None
-        return matches
+        return response.json().get("matches", [])
 
     def resolve_point_metadata(self, *args, **kwargs):
         """Alias of :meth:`resolve_property_metadata`."""
         return self.resolve_property_metadata(*args, **kwargs)
+
 
     def _resolve_texts(self, texts: dict[str, tuple[str, Optional[str]]], min_score: float) -> dict[str, Optional[str]]:
         """Resolve ``{label: (text, kind)}`` jointly on the server; see ``GraphReads.resolve_fields``."""
@@ -559,7 +583,6 @@ class AcquiriumClient(GraphReads):
         _raise_for_status(response)
         matches = response.json().get("matches", {})
         return {name: (matches.get(name) or [{}])[0].get("uri") for name in texts}
-
 
     def resolve_conversion(
         self,
@@ -605,7 +628,7 @@ class AcquiriumClient(GraphReads):
         """
         url = f"{self.base_url}/embedding_status"
         response = self._http.get(url)
-        response.raise_for_status()
+        _raise_for_status(response)
         return response.json()
 
     def graph_version(self) -> int:
@@ -620,7 +643,7 @@ class AcquiriumClient(GraphReads):
         """Return source and derived-query cache generations from the server."""
         url = f"{self.base_url}/graph_version"
         response = self._http.get(url)
-        response.raise_for_status()
+        _raise_for_status(response)
         return response.json()
 
     # -------------------- Unit conversion --------------------
@@ -690,74 +713,64 @@ class AcquiriumClient(GraphReads):
         response.raise_for_status()
         return response.json()
 
-    def list_apps(self) -> dict:
-        """Read summaries of every deployed app from the server."""
-        response = self._http.get(f"{self.base_url}/apps", timeout=30)
+    def list_transforms(self) -> dict:
+        """Read summaries of every installed transform from the server."""
+        response = self._http.get(f"{self.base_url}/transforms", timeout=30)
         _raise_for_status(response)
         return response.json()
 
-    def inspect_app(self, name: str) -> dict:
-        """Read declared schemas and the latest binding status for an app."""
+    def inspect_transform(self, name: str) -> dict:
+        """Read declared schemas and the latest binding status for a transform."""
         from urllib.parse import quote
         response = self._http.get(
-            f"{self.base_url}/apps/{quote(name, safe='')}", timeout=30
+            f"{self.base_url}/transforms/{quote(name, safe='')}", timeout=30
         )
         _raise_for_status(response)
         return response.json()
 
-    def deploy_app(self, definition: dict) -> dict:
-        response = self._http.put(
-            f"{self.base_url}/apps/{definition['name']}", json=definition
-        )
-        _raise_for_status(response)
-        return response.json()
-
-    def remove_app(self, name: str) -> dict:
-        response = self._http.delete(f"{self.base_url}/apps/{name}")
-        _raise_for_status(response)
-        return response.json()
-
-    def reprocess_app(self, name: str, start: "datetime | str", end: "datetime | str") -> dict:
-        from acquirium.internals.timestamps import to_timestamp
-
-        # A text such as "2025-01-01" is accepted, as in dataframe(start=...).
+    def preview_transforms(self, definitions: list[dict]) -> dict:
+        """Preview compiled declarations beside the installed transforms, changing nothing."""
         response = self._http.post(
-            f"{self.base_url}/apps/{name}/reprocess",
-            params={"start": to_timestamp(start).isoformat(), "end": to_timestamp(end).isoformat()},
+            f"{self.base_url}/transforms/preview", json={"transforms": definitions}, timeout=None
         )
         _raise_for_status(response)
         return response.json()
 
-    def check_app(self, definition: dict, limit: int | None = None,
-                  search_path: str | None = None) -> dict:
-        params = {}
-        if limit is not None:
-            params["limit"] = limit
-        if search_path is not None:
-            params["search_path"] = search_path
-        response = self._http.post(
-            f"{self.base_url}/apps/check", json=definition, params=params
-        )
+    def startup_status(self) -> dict:
+        """Whether the server has finished installing its configured transforms."""
+        response = self._http.get(f"{self.base_url}/startup", timeout=30)
         _raise_for_status(response)
         return response.json()
 
-    def materialization_dag(self) -> dict:
-        response = self._http.get(f"{self.base_url}/materialization/dag")
+    def reload(self, *, dry_run: bool = False) -> dict:
+        """Install the server configuration's transforms, or report what that would change."""
+        response = self._http.post(f"{self.base_url}/reload", json={"dry_run": dry_run}, timeout=None)
         _raise_for_status(response)
         return response.json()
 
-    def resolve_storage_keys(self, uris: list[str]) -> dict[str, str]:
-        """Map each property URI to its canonical stream URI used by timeseries APIs.
+    def stream_views(self, uris: list[str], *, epoch: int | None = None) -> dict[str, Any]:
+        """The pinned epoch and each reference's canonical and raw views."""
+        response = self._http.post(f"{self.base_url}/stream_views", json={"uris": uris, "epoch": epoch})
+        _raise_for_status(response)
+        return response.json()
 
-        An already-canonical stream URI passes through. The database may map the
-        returned URI to an internal integer key.
+    def resolve_storage_keys(self, uris: list[str], *, view="canonical", epoch=None) -> dict[str, str]:
+        """Resolve points and streams to the requested replacement view.
+
+        ``canonical`` selects the chain head and ``raw`` the base; the
+        internal ``stored`` keeps the requested stage. ``epoch`` selects a
+        historical plan.
         """
         if not uris:
             return {}
         url = f"{self.base_url}/resolve_storage_keys"
-        response = self._http.post(url, json={"uris": uris})
+        response = self._http.post(url, json={"uris": uris, "view": view, "epoch": epoch})
         _raise_for_status(response)
         return response.json()
+
+
+
+
 
     def stream_property(self, stream_uri: str) -> str:
         """The property a stream is linked to: where its metadata is written."""
@@ -770,6 +783,7 @@ class AcquiriumClient(GraphReads):
                 f"({', '.join(properties)}); pass the URI of one of them"
             )
         return properties[0]
+
 
     def register_streams(
         self,
@@ -840,10 +854,12 @@ class AcquiriumClient(GraphReads):
             _raise_for_status(response)
         except HTTPError as error:
             if response.status_code == 400:
-                raise ValueError(str(error)) from None
+                raise ValueError(error.detail) from None
             raise
         for message in response.json().get("warnings", []):
             warnings.warn(message, stacklevel=2)
+
+
 
     def node_roles(self, uris: Iterable[str], *, wait_for_fresh: bool = False) -> dict[str, str]:
         """``{uri: "data" | "entity"}`` for the nodes the data graphs know.
@@ -880,6 +896,7 @@ class AcquiriumClient(GraphReads):
                     roles[s] = "data" if row[ri] is not None else "entity"
         return roles
 
+
     def insert_metadata(self, records: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
         """Write value maps on nodes: ``{node_uri: {key: value}}``.
 
@@ -906,7 +923,7 @@ class AcquiriumClient(GraphReads):
         self._check_study_variable_terms(subjects)
         writes = self._plan_metadata(subjects, roles)
         for owner, nodes in self._settle_builtins(subjects, roles, writes).items():
-            self.sparql_update(_builtin_removal(nodes), source_id=owner)
+            self.sparql_update(builtin_removal(nodes), source_id=owner)
         return {**self._write_metadata(writes), "nodes": len(writes)}
 
     def _check_study_variable_terms(self, records: Mapping[str, Mapping[str, Any]]) -> None:
@@ -993,6 +1010,8 @@ class AcquiriumClient(GraphReads):
                     )
         return removals
 
+
+
     def metadata_documents(self, subjects: Iterable[str]) -> dict[str, dict]:
         """Read complete typed metadata from the authoritative source graph."""
         from acquirium.Metadata import loads
@@ -1001,73 +1020,129 @@ class AcquiriumClient(GraphReads):
         _raise_for_status(response)
         return {subject: loads(document) for subject, document in response.json().items()}
 
-    def insert_timeseries(
-        self,
-        *,
-        source_id: str,
-        stream_name: str,
-        rows: list[tuple[datetime, Any]],
-        property_uri: Optional[str] = None,
-        replace: bool = False,
-        publication_id: Optional[str] = None,
-    ) -> dict:
-        url = f"{self.base_url}/insert_timeseries"
-        body = StreamInsert(
-            source_id=source_id,
-            stream_name=stream_name,
-            property_uri=property_uri,
-            replace=replace,
-            values=rows,
-            publication_id=publication_id,
-        )
-        response = self._http.post(url, json=[body.model_dump(mode="json")])
-        _raise_for_status(response)
-        return response.json()
+    def _post_admitted(self, path: str, *, retry_for: float, **kwargs: Any) -> requests.Response:
+        """POST ``path``, resending it after ``Retry-After`` while the server
+        answers 503, for up to ``retry_for`` seconds. Raises for any other
+        error, or for the last 503."""
+        deadline = time.monotonic() + retry_for
+        while True:
+            response = self._http.post(f"{self.base_url}{path}", **kwargs)
+            if response.status_code != 503 or time.monotonic() >= deadline:
+                _raise_for_status(response)
+                return response
+            delay = float(response.headers.get("Retry-After", 1))
+            logger.debug("%s refused (%s), resending in %.1f s", path, response.text[:200], delay)
+            time.sleep(delay)
 
-    def insert_timeseries_batch(
-        self,
-        source_id: str,
-        streams: dict[str, list[tuple[datetime, Any]]],
-    ) -> dict:
-        """Insert timeseries data for multiple streams in one HTTP request.
+    def insert_timeseries(self, *, source_id, stream_name, rows, request_id=None, replace=False,
+                          wait=30, timeout=60, retry_for=CAPACITY_RETRY_S):
+        return self.insert_timeseries_batch(source_id, {stream_name: rows}, request_id=request_id,
+                                            replace=[stream_name] if replace else (),
+                                            wait=wait, timeout=timeout, retry_for=retry_for)
 
-        Args:
-            source_id: The registered datasource identifier.
-            streams: Mapping of stream_name → list of (timestamp, value) tuples.
+    def insert_timeseries_batch(self, source_id, streams, *, request_id=None, replace=(), wait=30,
+                                timeout=60, retry_for=CAPACITY_RETRY_S, batch_rows=MAX_REQUEST_ROWS):
+        """Upsert ``{stream_name: rows}``. Each stream named in ``replace`` holds
+        exactly its supplied rows afterwards.
+
+        Up to ``MAX_REQUEST_ROWS`` rows go in one atomic request. Larger inputs
+        are split into several, sent in order; only the last waits for
+        publication, and the result lists every request's receipt. Large
+        replacements that cannot fit in one request are rejected. Retrying
+        with the same ``request_id`` and streams resends the same requests.
         """
-        url = f"{self.base_url}/insert_timeseries"
-        payload = [
-            StreamInsert(
-                source_id=source_id,
-                stream_name=rn,
-                values=rows,
-            )
-            for rn, rows in streams.items()
-        ]
-        response = self._http.post(url, json=[s.model_dump(mode="json") for s in payload])
+        replace = set(replace)
+        if replace - streams.keys():
+            raise ValueError(f"replace names streams not in the insert: {sorted(replace - streams.keys())}")
+        if not 0 < batch_rows <= MAX_REQUEST_ROWS:
+            raise ValueError(f"batch_rows must be between 1 and {MAX_REQUEST_ROWS}")
+        from acquirium.internals.timestamps import times_ns
+        # Convert every timestamp to UTC nanoseconds before splitting, so an
+        # invalid one fails the call before any request is sent, and naive
+        # and aware datetimes never reach the server as differing text.
+        streams = {name: list(zip(times_ns(timestamp for timestamp, _ in rows), (value for _, value in rows)))
+                   for name, rows in streams.items()}
+        chunks = list(_insert_chunks(streams, replace, size=batch_rows))
+
+        def send(chunk, request_id, wait):
+            payload = [StreamInsert(source_id=source_id, stream_name=name, values=rows, replace=clear,
+                                    request_id=request_id).model_dump(mode="json")
+                       for name, rows, clear in chunk]
+            return self._post_admitted("/insert_timeseries", retry_for=retry_for, json=payload,
+                                       params={"wait": wait}, timeout=timeout).json()
+        return _send_in_order(chunks, request_id or str(uuid.uuid4()), wait, send)
+
+    def wait(self, receipt, *, timeout=30):
+        """Return the current engine snapshot once the receipt's sequence has applied.
+
+        Raise if a publication fault blocks the request or the wait expires.
+        """
+        import math
+        if not math.isfinite(timeout) or timeout < 0:
+            raise ValueError("timeout must be finite and nonnegative")
+        sequence = receipt["sequence"]
+        deadline = time.monotonic() + timeout
+        while True:
+            status = self.engine_status()
+            # A fault after this receipt applied still leaves its write visible.
+            if status["applied"] >= sequence:
+                return self.engine_snapshot()
+            if status["fault"]:
+                raise RuntimeError(f"accepted request {sequence} is blocked: {status['fault']}")
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"accepted request {sequence} remains pending")
+            time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+
+    def engine_status(self):
+        """Read the accepted and applied sequence counters and any engine fault."""
+        response = self._http.get(f"{self.base_url}/engine/status")
         _raise_for_status(response)
         return response.json()
+
+    def engine_snapshot(self):
+        """Read the latest published epoch, its plan, and which outputs are behind."""
+        response = self._http.get(f"{self.base_url}/engine/snapshot")
+        _raise_for_status(response)
+        return response.json()
+
+    def retry_engine(self):
+        """Request another attempt for failed soft sensors after repairing the cause."""
+        response = self._http.post(f"{self.base_url}/engine/retry")
+        _raise_for_status(response)
+        return response.json()
+
+    def delete_timeseries(self, source_id, stream_name, timestamps, *, request_id=None, wait=30, timeout=60,
+                          retry_for=CAPACITY_RETRY_S):
+        """Delete the specified timestamp keys from a stream and return the write receipt."""
+        from acquirium.internals.timestamps import time_ns
+        return self._post_admitted("/delete_timeseries", retry_for=retry_for, json={
+            "source_id": source_id, "stream_name": stream_name,
+            "timestamps": [time_ns(value) for value in timestamps],
+            "request_id": request_id or str(uuid.uuid4())}, params={"wait": wait}, timeout=timeout).json()
 
     def insert_timeseries_arrow(
-        self, source_id: str, table: "pa.Table", *, publication_id: Optional[str] = None
+        self, source_id: str, table: "pa.Table", *, request_id: Optional[str] = None,
+        wait=30, timeout=60, retry_for=CAPACITY_RETRY_S,
     ) -> dict[str, Any]:
+        """Insert a ``(ts, stream_name, value)`` table, split into requests of at
+        most ``MAX_REQUEST_ROWS`` rows as ``insert_timeseries_batch`` splits."""
         import io
         import pyarrow as pa
-        table_with_sid = table.append_column("source_id", pa.repeat(source_id, len(table)))
-        buf = io.BytesIO()
-        with ipc.new_stream(buf, table_with_sid.schema) as writer:
-            writer.write_table(table_with_sid)
-        buf.seek(0)
-        headers = {"Content-Type": "application/vnd.apache.arrow.stream"}
-        if publication_id is not None:
-            headers["X-Acquirium-Publication-Id"] = publication_id
-        response = self._http.post(
-            f"{self.base_url}/insert_timeseries_arrow",
-            data=buf,
-            headers=headers,
-        )
-        response.raise_for_status()
-        return response.json()
+        chunks = [table.slice(offset, MAX_REQUEST_ROWS)
+                  for offset in range(0, len(table), MAX_REQUEST_ROWS)]
+
+        def send(chunk, request_id, wait):
+            chunk = chunk.append_column("source_id", pa.repeat(source_id, len(chunk)))
+            buf = io.BytesIO()
+            with ipc.new_stream(buf, chunk.schema) as writer:
+                writer.write_table(chunk)
+            headers = {"Content-Type": "application/vnd.apache.arrow.stream",
+                       "X-Acquirium-Request-Id": request_id}
+            # Bytes rather than the buffer, so a resend sends the whole body again.
+            return self._post_admitted("/insert_timeseries_arrow", retry_for=retry_for,
+                                       data=buf.getvalue(), headers=headers,
+                                       params={"wait": wait}, timeout=timeout).json()
+        return _send_in_order(chunks, request_id or str(uuid.uuid4()), wait, send)
 
     def query_logs(
         self,
@@ -1120,4 +1195,3 @@ class AcquiriumClient(GraphReads):
         response = self._http.delete(url, params=params)
         response.raise_for_status()
         return response.json()
-

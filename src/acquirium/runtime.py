@@ -47,6 +47,24 @@ def _client(address: str, timeout: float | None) -> Acquirium:
     )
 
 
+def _wait_for_configuration(client: Acquirium, deadline: float) -> None:
+    """Wait until the server has installed its configured drivers and transforms.
+
+    A configuration that fails to install does not stop the server; its
+    error is reported here, since the script that started it expected those
+    transforms to run.
+    """
+    while True:
+        status = client.client.startup_status()
+        if status["installed"]:
+            if status["error"]:
+                _progress(f"the configured transforms were not installed: {status['error']}")
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError("the local server did not finish installing its configuration")
+        time.sleep(0.1)
+
+
 def _stop(process: subprocess.Popen) -> None:
     if process.poll() is not None:
         return
@@ -72,6 +90,7 @@ def _running(directory: Path) -> bool:
 
 
 def _discover(directory: Path) -> dict | None:
+    """Find the local server whose discovery endpoint confirms the stored record."""
     try:
         info = json.loads((directory / "server.json").read_text())
         # Only contact loopback; never treat arbitrary registry contents as a URL.
@@ -82,6 +101,8 @@ def _discover(directory: Path) -> dict | None:
             http.trust_env = False
             response = http.get(f"http://127.0.0.1:{port}/_local_runtime", timeout=0.5)
             response.raise_for_status()
+            # Confirm the instance as well as the port so a stale record
+            # cannot attach the client to a different server.
             if response.json() == info:
                 return info
     except (OSError, ValueError, KeyError, TypeError, requests.RequestException):
@@ -111,10 +132,8 @@ def _cold_start(root: Path) -> bool:
 def _configuration(
     config: str | Path | None, data_dir: str | Path | None
 ) -> tuple[LoadedConfig, Path]:
-    if config is not None and data_dir is not None:
-        raise ValueError("set data_dir in the config file when supplying config")
     path = Path(config).expanduser().resolve() if config is not None else None
-    loaded = load_local_config(path, discover=data_dir is None)
+    loaded = load_local_config(path, discover=config is None and data_dir is None)
     server = loaded.data["server"]
     if server["recreate"]:
         raise ValueError("aq.init() requires recreate=false to preserve existing data")
@@ -124,9 +143,11 @@ def _configuration(
         )
     if server["workers"] != 1:
         raise ValueError("aq.init() requires one server worker")
-    selected_data_dir = data_dir if data_dir is not None else server["data_dir"]
-    root = (loaded.directory / Path(selected_data_dir).expanduser()).resolve()
-    return loaded, root
+    # An explicit data_dir is relative to the caller, and overrides the
+    # config's, so a script can run one configuration against scratch data.
+    if data_dir is not None:
+        return loaded, Path(data_dir).expanduser().resolve()
+    return loaded, (loaded.directory / Path(server["data_dir"]).expanduser()).resolve()
 
 
 def init(
@@ -144,7 +165,10 @@ def init(
     even if other scripts are attached. Attachments only close their client.
     An explicit address connects to an independently managed server.
     With no arguments, load ./acquirium.toml if present. An explicit data_dir
-    selects local defaults instead; config paths resolve relative to their file.
+    selects local defaults instead, or, with config, replaces the config's
+    data directory; config paths resolve relative to their file. The
+    server installs the config's [[transforms]] when it starts;
+    ``client.reload()`` installs them again after the file changes.
     A server started without exact_only and without cached embedding indexes
     waits at least an hour, since building them can take several minutes.
     """
@@ -243,6 +267,7 @@ def init(
                                 "exact_only setting"
                             )
                         client = _client(f"http://127.0.0.1:{info['port']}", None)
+                        _wait_for_configuration(client, deadline)
                         _progress(f"ready at {client.address}")
                         _session = (os.getpid(), key, client, process, info["exact_only"])
                         return client

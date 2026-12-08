@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 
 import polars as pl
+import pytest
 
 from acquirium.Client.data_object import _pivot_split_values
 
@@ -15,6 +16,23 @@ def _tall(keys):
         "value_numeric": [1.0] * len(keys),
         "value_text": [None] * len(keys),
     })
+
+
+def test_stream_statistics_retry_after_failure():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from acquirium.Client.data_object import _StreamStats
+
+    client = Mock()
+    refs = ["a", "b"]
+    stats = _StreamStats(client, refs, view="canonical")
+    values = {"a": SimpleNamespace(row_count=1), "b": SimpleNamespace(row_count=1)}
+    client.timeseries_info_batch.side_effect = [RuntimeError("HTTP failure"), values]
+    with pytest.raises(RuntimeError, match="HTTP failure"):
+        stats.get()
+    assert set(stats.get()) == set(refs)
+    assert client.timeseries_info_batch.call_count == 2
 
 
 class TestWideColumnOrder:
@@ -333,10 +351,23 @@ class TestLazyStats:
         client = MagicMock()
         # two points with one stream each, hosted by ``entities`` (one by
         # default, so by("a") yields a single sub-object)
-        client.sparql_query.return_value = {
+        rows = {
             "columns": ["v0", "v1", "ext1", "unit1"],
             "rows": [[entities[0], "urn:t#p1", self.R1, "urn:unit#m"],
                      [entities[1], "urn:t#p2", self.R2, "urn:unit#m"]],
+        }
+        client.sparql_query.return_value = rows
+
+        def views(uris):
+            """No replacements: every stream reads as itself."""
+            return {
+                "epoch": 1, "raw_units": {},
+                "streams": {uri: {"canonical": uri, "raw": uri, "unit": None} for uri in uris},
+            }
+
+        client.stream_views.side_effect = views
+        client.sparql_snapshot.side_effect = lambda query, **_: {
+            "query": rows, "views": views([self.R1, self.R2]),
         }
         client.timeseries_info_batch.return_value = {
             self.R1: SimpleNamespace(row_count=3, earliest=self.T0, latest=self.T1),
@@ -385,19 +416,19 @@ class TestLazyStats:
         assert counts == {self.R1: 3, self.R2: 0}  # a stream without stats has no rows
         client.timeseries_info_batch.assert_called_once()
 
-    def test_is_empty_asks_only_which_streams_have_rows(self):
+    def test_is_empty_shares_the_stats_batch(self):
         data, client = self._data()
         assert not data.is_empty()
-        client.timeseries_exists_batch.return_value = set()
+        client.timeseries_info_batch.return_value = {}
         assert not data.is_empty()  # cached
-        client.timeseries_exists_batch.assert_called_once()
-        client.timeseries_info_batch.assert_not_called()
-        (uris,), _ = client.timeseries_exists_batch.call_args
+        assert data.total_rows == 3  # same cached batch
+        client.timeseries_info_batch.assert_called_once()
+        (uris,), _ = client.timeseries_info_batch.call_args
         assert sorted(uris) == [self.R1, self.R2]
 
     def test_is_empty_when_no_stream_has_rows(self):
         data, client = self._data()
-        client.timeseries_exists_batch.return_value = set()
+        client.timeseries_info_batch.return_value = {}
         assert data.is_empty()
 
     def test_lazy_repr_does_not_fetch(self):
@@ -420,9 +451,8 @@ class TestLazyStats:
             "urn:t#A": False, "urn:t#B": True,
         }
         assert not data.is_empty()
-        client.timeseries_exists_batch.assert_called_once()
-        client.timeseries_info_batch.assert_not_called()
-        (uris,), _ = client.timeseries_exists_batch.call_args
+        client.timeseries_info_batch.assert_called_once()
+        (uris,), _ = client.timeseries_info_batch.call_args
         assert sorted(uris) == [self.R1, self.R2]
 
     def test_by_loop_fetches_stats_once_for_the_whole_family(self):
@@ -483,11 +513,11 @@ class TestLazyStats:
         data, client = self._data()
         (_, sub), = data.by("a")
         assert not sub.is_empty()
-        client.timeseries_exists_batch.return_value = set()
+        client.timeseries_info_batch.return_value = {}
         assert not data.is_empty()  # cached
         data.refresh_stats()
         assert sub.is_empty()
-        assert client.timeseries_exists_batch.call_count == 2
+        assert client.timeseries_info_batch.call_count == 2
 
     def test_object_built_without_a_cache_fetches_its_own(self):
         from acquirium.Client.data_object import DataObject
@@ -519,7 +549,11 @@ class TestConvertToStoredUnitMismatch:
                          entity_contexts=[{}], property_unit=annotated, stream_unit=stored)],
             [("p", "urn:t#p1", "urn:t#r1")],
         )
+        from acquirium.Client.client import AcquiriumClient
+
         client = data._client
+        # The real check, over the mocked conversion factors.
+        client._units_compatible = lambda a, b: AcquiriumClient._units_compatible(client, a, b)
         client.get_conversion_factors.return_value = {"compatible": compatible}
         client.resolve_conversion.side_effect = lambda src, tgt: {
             "factors": {"from_uri": src, "to_uri": tgt, "from_multiplier": 2.0,

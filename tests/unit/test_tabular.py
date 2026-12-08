@@ -10,6 +10,21 @@ import pytest
 from acquirium import to_observations, to_timestamp
 
 
+def test_mixed_numeric_columns_do_not_round_integer_identifiers():
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    identifier = 2**53 + 1
+    frame = pl.DataFrame({"time": [now], "identifier": [identifier], "reading": [1.5]})
+    wide = to_observations(frame, time_col="time", layout="wide")
+    assert dict(wide.select("stream_name", "value").iter_rows()) == {
+        "identifier": str(identifier), "reading": "1.5"
+    }
+    narrow = to_observations(
+        frame.rename({"identifier": "value"}).with_columns(pl.lit("id").alias("id")),
+        time_col="time", layout="narrow",
+    )
+    assert narrow["value"].to_list() == [identifier]
+
+
 # ------------------------------------------------------------------ timestamps
 
 
@@ -257,7 +272,7 @@ def test_null_and_nan_values_are_dropped():
         "time": ["2024-01-01T00:00:00Z", "2024-01-02T00:00:00Z"],
         "temp": [float("nan"), 23.0],
     })
-    assert to_observations(df, layout="wide")["value"].to_list() == ["23.0"]
+    assert to_observations(df, layout="wide")["value"].to_list() == [23.0]
 
 
 def test_rows_with_unparseable_timestamps_are_dropped():
@@ -310,4 +325,16 @@ def test_custom_column_names():
         df, time_col="timestamp", id_col="tag", value_col="reading", layout="narrow"
     )
     assert out["stream_name"].to_list() == ["a"]
-    assert out["value"].to_list() == ["1.5"]
+    assert out["value"].to_list() == [1.5]
+
+
+def test_text_cells_travel_as_text():
+    df = pl.DataFrame({
+        "time": ["2024-01-01T00:00:00Z", "2024-01-02T00:00:00Z"],
+        "temp": [21.5, None],
+        "mode": ["AUTO", "Bad"],
+    })
+    out = to_observations(df, layout="wide")
+    assert sorted(zip(out["stream_name"], out["value"])) == [
+        ("mode", "AUTO"), ("mode", "Bad"), ("temp", "21.5"),
+    ]
