@@ -9,9 +9,8 @@ import polars as pl
 import pytest
 from requests import HTTPError
 
-from acquirium.internals.timestamps import to_timestamp
 from acquirium.Client.streams import Stream
-from acquirium.Experiments import Study, StudyService, _stream_name
+from acquirium.Experiments import Study, StudyService, timestamp, _stream_name
 from acquirium.internals.models import compute_stream_uri
 
 
@@ -87,7 +86,7 @@ def test_reusable_template_variables_are_isolated_and_timestamped(ac):
     first = client.start_experiment(template["template_id"], {"case": 1})
     first_observation = client.observe_experiment(first["run_id"], variable["variable_id"], value={"flow": 10})
     assert first_observation["sequence"] == 1
-    assert to_timestamp(first_observation["recorded_at"]).utcoffset() is not None
+    assert timestamp(first_observation["recorded_at"]).utcoffset() is not None
     client.finish_experiment(first["run_id"])
     with pytest.raises(HTTPError, match="terminal"):
         client.observe_experiment(first["run_id"], variable["variable_id"], value={"flow": 20})
@@ -915,7 +914,7 @@ def test_http_observation_ranges_require_both_bounds(study_api, ac, batch):
         receipt = response.json()[0] if batch else response.json()
         assert receipt["sequence"] == len(saved())
     ranges = [(item["range_start"], item["range_end"]) for item in saved()]
-    assert [tuple(to_timestamp(value) if value else None for value in pair) for pair in ranges] == [
+    assert [tuple(timestamp(value) if value else None for value in pair) for pair in ranges] == [
         (None, None), (None, None), (T0, T0.replace(hour=1))]
 
 
