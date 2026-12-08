@@ -152,7 +152,9 @@ changes, use the [streaming change feed](consume-streaming-changes.md).
 
 For a cleaning stage that becomes the default value for an existing
 measurement, use [`aq.CanonicalTransform`](../reference/transforms/outputs.md#canonical-measurements).
-Read with `view("raw")` to see the originals.
+Read with `view("raw")` to see the originals. The [turbidity pipeline
+tutorial](../tutorials/turbidity.md) walks through cleaning, interpolation,
+and a sustained alarm.
 
 ## Publish multiple outputs
 
@@ -171,13 +173,18 @@ class Summary(aq.Transform):
 ```
 
 Read one port in another transform with `summary.output("peak")`, or with a query
-naming `transform=` and `port=`.
+naming `transform=` and `port=`. The
+[bulk-ingest benchmark](https://github.com/DataDrivenCPS/acquirium/tree/main/benchmarks/bulk_ingest)
+chains a gap filler and publishes mean, maximum, and reporting count together.
 
 ## Set parameters by scope
 
 `parameters=` sets constants for every instance, and `scope_parameters=` maps
 a scope's URI to values that override them. `calculate` reads the merged
-values from `context["parameters"]`.
+values from `context["parameters"]`. In the
+[turbidity alarm](../tutorials/turbidity.md#sustained-turbidity-threshold), the
+combined outlet uses a limit of 0.3 NTU for five minutes, while the filters use
+0.5 NTU for fifteen minutes. Both use the same class.
 
 Changing a parameter and reloading recalculates the history of the instances
 it reaches. Preview a change before you edit the file; the report lists every
