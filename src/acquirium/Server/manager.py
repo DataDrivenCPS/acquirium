@@ -950,20 +950,19 @@ class Manager:
         # Hold the lock across planning and writing so two registrations of
         # the same point cannot both validate against its previous metadata.
         with self._registration_lock:
-            registrar = Registrar(self)
-            writes = registrar.register_streams(streams)
-            for operation, source_id, text in writes:
+            writes, warnings = Registrar(self).plan(streams)
+            for source_id, change in writes:
                 graph_uri = self.graph_store.source_graph_uri(source_id)
                 owned_metadata = source_id in {METADATA_SOURCE_ID, "experiments"} or source_id.startswith("experiment/")
                 with self.experiments.metadata.edit() if owned_metadata else nullcontext():
-                    if operation == "insert":
-                        self.graph_store.insert_graph(text, format="turtle", graph_uri=graph_uri)
+                    if isinstance(change, Graph):
+                        self.graph_store.insert_graph(change, graph_uri=graph_uri)
                     else:
-                        self.graph_store.sparql_update(text, graph_uri=graph_uri)
+                        self.graph_store.sparql_update(change, graph_uri=graph_uri)
             if writes:
                 self._sync_stream_refs_from_graph()
                 self._record_materialization_graph_revision()
-            return {"warnings": registrar.warnings}
+            return {"warnings": warnings}
 
     def validate_graph(self) -> dict[str, str | bool]:
         """Validate all registered deployment data against ontology shapes."""

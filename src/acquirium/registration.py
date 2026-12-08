@@ -1,13 +1,11 @@
 """Plan stream registration against the server's graph before writing.
 
-The request codec is plain JSON, with JSON-LD value objects for RDF terms
-and dates. GraphReads supplies metadata lookups shared with the HTTP
-client. Registrar reads through the manager and collects writes and
-warnings for it to apply after validation.
+The request codec uses JSON-LD value objects for RDF terms and dates.
+Registrar reads through the manager and returns ordered writes and warnings.
 """
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import date, datetime
 import re
 from typing import Any, Optional
@@ -240,53 +238,6 @@ class GraphReads:
         """Resolve one text value of the given kind to a URI, or None."""
         return self.resolve_fields({"v": (text, kind)}, min_score=RESOLVE_MIN_SCORE).get("v")
 
-    def _units_compatible(self, from_unit: Any, to_unit: Any) -> bool:
-        """True when the server can convert between the two unit URIs."""
-        try:
-            factors = self.get_conversion_factors(str(from_unit), str(to_unit))
-            return bool(factors.get("compatible"))
-        except Exception:
-            return False
-
-    def _property_metadata(self, property_uri: str) -> dict[str, "str | None"]:
-        """Return the semantic metadata a point already has in the graph.
-
-        Keys match the stream-registration field names (``unit``,
-        ``quantity_kind``, ``medium``, ``substance``, ``data_source``);
-        a field the point lacks maps to ``None``. Returns ``{}`` for a
-        point the graph does not know at all.
-        """
-        fields = {**POINT_FIELD_PREDICATES, "data_source": DATA_SOURCE}
-        select = " ".join(f"?{name}" for name in fields)
-        optionals = "\n".join(
-            f"            OPTIONAL {{ <{property_uri}> <{pred}> ?{name} . }}"
-            for name, pred in fields.items()
-        )
-        sparql = f"SELECT {select} WHERE {{\n{optionals}\n        }}"
-        result = self.sparql_query(sparql)
-        rows = result.get("rows") or []
-        if not rows:
-            return {}
-        return dict(zip(result["columns"], rows[0]))
-
-    def _builtin_values(self, property_uri: str) -> dict[str, set[str]]:
-        """``{key: {value, ...}}`` for the unit, quantity kind, medium and
-        substance of a property, read from every predicate the key has
-        (``insert_metadata`` writes the medium of a property with another
-        predicate than a registration does)."""
-        keys = {
-            pred: key for key in POINT_FIELD_PREDICATES for pred in REGISTRY[key].predicates
-        }
-        terms = " ".join(f"<{pred}>" for pred in keys)
-        result = self.sparql_query(
-            f"SELECT ?p ?o WHERE {{ VALUES ?p {{ {terms} }} <{property_uri}> ?p ?o . }}",
-            include_dependencies=False,
-        )
-        found: dict[str, set[str]] = {}
-        for pred, value in result.get("rows") or []:
-            found.setdefault(keys[str(pred)], set()).add(str(value))
-        return found
-
     def _stream_properties(self, stream_uris: Iterable[str]) -> dict[str, list[str]]:
         """``{stream_uri: [property_uri, ...]}`` for the streams the graph
         links to a property; a stream without one is left out."""
@@ -303,22 +254,6 @@ class GraphReads:
                 found.setdefault(str(stream_uri), []).append(str(property_uri))
         return {uri: sorted(properties) for uri, properties in found.items()}
 
-    def _node_labels(self, node_uris: Iterable[str]) -> dict[str, list[str]]:
-        """``{node_uri: [label, ...]}``, sorted; a node without a label is
-        left out."""
-        uris = list(dict.fromkeys(str(u) for u in node_uris))
-        found: dict[str, list[str]] = {}
-        for i in range(0, len(uris), 500):
-            chunk = " ".join(f"<{u}>" for u in uris[i:i + 500])
-            result = self.sparql_query(
-                f"SELECT DISTINCT ?n ?label WHERE {{ VALUES ?n {{ {chunk} }} "
-                f"?n <{RDFS.label}> ?label . }}",
-                include_dependencies=False,
-            )
-            for node, label in result.get("rows") or []:
-                found.setdefault(str(node), []).append(str(label))
-        return {uri: sorted(labels) for uri, labels in found.items()}
-
     def _plan_metadata(self, records: Mapping[str, Mapping[str, Any]],
                        roles: Mapping[str, str]) -> list:
         """One :class:`~acquirium.Client.metadata.Write` per node, planned
@@ -328,13 +263,6 @@ class GraphReads:
         return [plan_write(uri, values, role=roles[uri], resolve=self._resolve_one,
                            namespaces=namespaces)
                 for uri, values in records.items()]
-
-    def _write_metadata(self, writes: list) -> dict[str, Any]:
-        """Apply planned writes as one update to the metadata source graph."""
-        update = update_text(writes)
-        if not update:
-            return {"ok": True}
-        return self.sparql_update(update, source_id=METADATA_SOURCE_ID)
 
 
 class ManagerReads(GraphReads):
@@ -365,42 +293,16 @@ class ManagerReads(GraphReads):
 
 
 class Registrar(ManagerReads):
-    """Plans stream registrations against a ``Manager``, in process.
+    """Validate and plan stream registrations against the server's graph."""
 
-    Reads go straight to the manager. Writes are recorded in ``writes``
-    instead of applied, and warnings in ``warnings``, for
-    ``Manager.register_streams`` to apply and return.
-    """
+    def plan(
+        self, streams: Iterable[dict[str, Any]]
+    ) -> tuple[list[tuple[str, Graph | str]], list[str]]:
+        """Return ordered writes and warnings after validating the batch.
 
-    def __init__(self, manager):
-        super().__init__(manager)
-        self.writes: list[tuple[str, str, str]] = []
-        self.warnings: list[str] = []
-
-    def sparql_update(self, update: str, *, source_id: str) -> dict:
-        self.writes.append(("update", source_id, update))
-        return {"ok": True}
-
-    def insert_graph(self, rdf_graph: str, format: str = "turtle", replace: bool = False, *,
-                     source_id: str) -> None:
-        # Registration only ever adds Turtle to a source graph. A raise, not an
-        # assert, so the check survives python -O.
-        if format != "turtle" or replace:
-            raise ValueError("registration writes add Turtle to a source graph")
-        self.writes.append(("insert", source_id, rdf_graph))
-
-    def warn(self, message: str) -> None:
-        self.warnings.append(message)
-
-    def register_streams(self, streams: Iterable[dict[str, Any]]) -> list[tuple[str, str, str]]:
-        """Plan one call's registrations and return its graph writes, in order.
-
-        Each write is ``("update", source_id, sparql)`` or ``("insert",
-        source_id, turtle)``; ``self.warnings`` collects what the caller should
-        hear. Every read and check runs first, so an error leaves nothing
-        planned. See ``AcquiriumClient.register_streams`` for what a
-        registration means.
+        Each write pairs a source ID with triples to add or a SPARQL update.
         """
+        warnings: list[str] = []
         items = [_split_stream_metadata(stream) for stream in streams]
         for stream, _ in items:
             source_id = stream.get("source_id")
@@ -471,7 +373,7 @@ class Registrar(ManagerReads):
                 # was attached to it moves along. A value given in this call
                 # wins over the one the generated property had.
                 stream, carried = self._carry_generated_property(
-                    stream, extra, generated, str(property_uri), labels)
+                    stream, extra, generated, str(property_uri), labels, warnings.append)
                 replaced.setdefault(source_id, []).append(generated)
                 connecting = True
             meta = {
@@ -505,7 +407,7 @@ class Registrar(ManagerReads):
             elif current != [str(stream["label"])]:
                 relabeled.setdefault(source_id, []).append(str(node))
             try:
-                subj = _build_stream_triples(graph, stream, resolved, existing, self._units_compatible, self.warn)
+                subj = _build_stream_triples(graph, stream, resolved, existing, self._units_compatible, warnings.append)
             except ValueError as exc:
                 if not connecting:
                     raise
@@ -516,57 +418,109 @@ class Registrar(ManagerReads):
             moved = {**carried, **extra}
             if moved:
                 extras.setdefault(str(subj), {}).update(moved)
-        writes = self._plan_metadata(extras, dict.fromkeys(extras, "data"))
-        for source_id, graph in graphs.items():
+        metadata_update = update_text(self._plan_metadata(extras, dict.fromkeys(extras, "data")))
+        writes: list[tuple[str, Graph | str]] = []
+        for source_id in graphs:
             if relabeled.get(source_id):
-                self.sparql_update(
-                    " ;\n".join(
-                        f"DELETE WHERE {{ <{node}> <{RDFS.label}> ?label }}"
-                        for node in dict.fromkeys(relabeled[source_id])
-                    ),
-                    source_id=source_id,
+                removal = " ;\n".join(
+                    f"DELETE WHERE {{ <{node}> <{RDFS.label}> ?label }}"
+                    for node in dict.fromkeys(relabeled[source_id])
                 )
+                writes.append((source_id, removal))
             removal = _builtin_removal(rewritten.get(source_id, {}))
             if removal:
-                self.sparql_update(removal, source_id=source_id)
+                writes.append((source_id, removal))
         # A value insert_metadata wrote on a generated property is replaced
         # as well, so the property is left with the one value of this call.
         own = {
             node: keys for nodes in rewritten.values() for node, keys in nodes.items()
         }
-        for source_id, nodes in relabeled.items():
+        for nodes in relabeled.values():
             for node in nodes:
                 if node.endswith("__point"):
                     own.setdefault(node, [])
                     own[node] = [*own[node], "label"]
         removal = _builtin_removal(own)
         if removal:
-            self.sparql_update(removal, source_id=METADATA_SOURCE_ID)
-        for source_id, graph in graphs.items():
-            if len(graph):
-                self.insert_graph(
-                    graph.serialize(format="turtle"),
-                    format="turtle",
-                    replace=False,
-                    source_id=source_id,
-                )
-        # Same map and same update as insert_metadata: each key is replaced
-        # in the metadata graph, so registering again with a changed value
-        # leaves only the new one. Runs after the stream triples, which make
-        # the point a node the metadata graph may describe.
-        self._write_metadata(writes)
-        # Last, so a failure above leaves the generated properties in place.
+            writes.append((METADATA_SOURCE_ID, removal))
+        writes.extend((source_id, graph) for source_id, graph in graphs.items() if graph)
+        # Insert the points before writing their metadata.
+        if metadata_update:
+            writes.append((METADATA_SOURCE_ID, metadata_update))
+        # Remove generated properties after their replacements are written.
         for source_id, generated_nodes in replaced.items():
             removal = " ;\n".join(
                 f"DELETE WHERE {{ <{node}> ?p ?o }}" for node in dict.fromkeys(generated_nodes)
             )
-            self.sparql_update(removal, source_id=source_id)
-            self.sparql_update(removal, source_id=METADATA_SOURCE_ID)
-        return self.writes
+            writes.extend(((source_id, removal), (METADATA_SOURCE_ID, removal)))
+        return writes, warnings
+
+    def _units_compatible(self, from_unit: Any, to_unit: Any) -> bool:
+        """True when the server can convert between the two unit URIs."""
+        try:
+            factors = self.get_conversion_factors(str(from_unit), str(to_unit))
+            return bool(factors.get("compatible"))
+        except Exception:
+            return False
+
+    def _property_metadata(self, property_uri: str) -> dict[str, "str | None"]:
+        """Return the semantic metadata a point already has in the graph.
+
+        Keys match the stream-registration field names (``unit``,
+        ``quantity_kind``, ``medium``, ``substance``, ``data_source``);
+        a field the point lacks maps to ``None``. Returns ``{}`` for a
+        point the graph does not know at all.
+        """
+        fields = {**POINT_FIELD_PREDICATES, "data_source": DATA_SOURCE}
+        select = " ".join(f"?{name}" for name in fields)
+        optionals = "\n".join(
+            f"            OPTIONAL {{ <{property_uri}> <{pred}> ?{name} . }}"
+            for name, pred in fields.items()
+        )
+        sparql = f"SELECT {select} WHERE {{\n{optionals}\n        }}"
+        result = self.sparql_query(sparql)
+        rows = result.get("rows") or []
+        if not rows:
+            return {}
+        return dict(zip(result["columns"], rows[0]))
+
+    def _builtin_values(self, property_uri: str) -> dict[str, set[str]]:
+        """``{key: {value, ...}}`` for the unit, quantity kind, medium and
+        substance of a property, read from every predicate the key has
+        (``insert_metadata`` writes the medium of a property with another
+        predicate than a registration does)."""
+        keys = {
+            pred: key for key in POINT_FIELD_PREDICATES for pred in REGISTRY[key].predicates
+        }
+        terms = " ".join(f"<{pred}>" for pred in keys)
+        result = self.sparql_query(
+            f"SELECT ?p ?o WHERE {{ VALUES ?p {{ {terms} }} <{property_uri}> ?p ?o . }}",
+            include_dependencies=False,
+        )
+        found: dict[str, set[str]] = {}
+        for pred, value in result.get("rows") or []:
+            found.setdefault(keys[str(pred)], set()).add(str(value))
+        return found
+
+    def _node_labels(self, node_uris: Iterable[str]) -> dict[str, list[str]]:
+        """``{node_uri: [label, ...]}``, sorted; a node without a label is
+        left out."""
+        uris = list(dict.fromkeys(str(u) for u in node_uris))
+        found: dict[str, list[str]] = {}
+        for i in range(0, len(uris), 500):
+            chunk = " ".join(f"<{u}>" for u in uris[i:i + 500])
+            result = self.sparql_query(
+                f"SELECT DISTINCT ?n ?label WHERE {{ VALUES ?n {{ {chunk} }} "
+                f"?n <{RDFS.label}> ?label . }}",
+                include_dependencies=False,
+            )
+            for node, label in result.get("rows") or []:
+                found.setdefault(str(node), []).append(str(label))
+        return {uri: sorted(labels) for uri, labels in found.items()}
 
     def _carry_generated_property(
         self, stream: dict, extra: dict, generated: str, property_uri: str,
-        labels: Mapping[str, list[str]],
+        labels: Mapping[str, list[str]], warn: Callable[[str], None],
     ) -> tuple[dict, dict[str, Any]]:
         """What moves from a stream's generated property to ``property_uri``.
 
@@ -581,7 +535,7 @@ class Registrar(ManagerReads):
         from acquirium.Metadata import dumps
 
         def kept(key: str, ours: Any, theirs: Any) -> None:
-            self.warn(
+            warn(
                 f"{key!r} of stream {stream['source_id']!r}/{stream['stream_name']!r} "
                 f"is not moved: <{property_uri}> has {theirs!r}, the stream had "
                 f"{ours!r}. Use insert_metadata() to change it"

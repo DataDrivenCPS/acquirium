@@ -73,7 +73,7 @@ def _build_stream_triples(
     pass ``{}`` when there is nothing to resolve.
 
     ``existing`` is the metadata the point already carries in the server
-    graph (from ``GraphReads._property_metadata``); pass ``{}`` for a
+    graph (from ``Registrar._property_metadata``); pass ``{}`` for a
     point that does not exist yet. A provided field the point lacks is
     added; a conflicting value raises ``ValueError``. Units are the one
     exception: a provided unit that differs from the point's is accepted
