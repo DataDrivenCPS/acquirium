@@ -66,6 +66,10 @@ Between the source and publication, a reading is in one of these places:
 | Published | the store | a server crash or restart; recovery from storage loss requires a backup |
 
 Drivers run as children of the server, so a server restart stops them too.
+On shutdown the server refuses new driver starts and keeps HTTP open for up to
+10 seconds while the drivers flush. Run the server without `--reload` to use
+managed drivers.
+
 Accepted writes wait in the inbox, but while the drivers are down a broker
 has to queue what arrives, and its own limits decide how much it keeps. See
 [MQTT driver settings](../reference/drivers/built-in-drivers.md#mqttingestdriver).
