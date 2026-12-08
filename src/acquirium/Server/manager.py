@@ -940,19 +940,18 @@ class Manager:
         """
         from acquirium.registration import Registrar
 
-        registrar = Registrar(self)
-        writes = registrar.register_streams(streams)
-        for operation, source_id, text in writes:
+        writes, warnings = Registrar(self).plan(streams)
+        for source_id, change in writes:
             with self._editing_source(source_id):
                 graph_uri = self.graph_store.source_graph_uri(source_id)
-                if operation == "insert":
-                    self.graph_store.insert_graph(text, format="turtle", graph_uri=graph_uri)
+                if isinstance(change, Graph):
+                    self.graph_store.insert_graph(change, graph_uri=graph_uri)
                 else:
-                    self.graph_store.sparql_update(text, graph_uri=graph_uri)
+                    self.graph_store.sparql_update(change, graph_uri=graph_uri)
         if not writes:
-            return {"warnings": registrar.warnings}
+            return {"warnings": warnings}
         self._sync_stream_refs_from_graph()
-        return {"warnings": registrar.warnings, **self.transforms.reconcile()}
+        return {"warnings": warnings, **self.transforms.reconcile()}
 
     def validate_graph(self) -> dict[str, str | bool]:
         """Validate all registered deployment data against ontology shapes."""
