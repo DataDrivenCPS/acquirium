@@ -5,10 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
-from functools import cached_property
-from typing import Generic, TypeVar
+from typing import Any, Generic, TypeVar
 
-from escapement import Snapshot
 import polars as pl
 
 from acquirium.Client.explore.core import Query
@@ -37,15 +35,17 @@ class _BoundInput:
 
 @dataclass(frozen=True)
 class InputSnapshot:
-    """Read the actor's resolved inputs at one published epoch."""
+    """Read the actor's resolved inputs at one published epoch.
 
-    _snapshot: Snapshot
+    Reads go to the server over HTTP and name ``epoch``, so every read of
+    one callback sees the same data however long the callback runs. A server
+    opened with ``history_epochs`` may prune that epoch first; reads then fail.
+    """
+
+    _client: Any
+    epoch: int
     _inputs: Mapping[str, _BoundInput]
     graph_revision: int | None = None
-
-    @property
-    def epoch(self) -> int:
-        return self._snapshot.epoch
 
     def read(self, name: str, *, start: Timestamp | None = None,
              end: Timestamp | None = None) -> pl.DataFrame:
@@ -69,40 +69,15 @@ class InputSnapshot:
                 raise KeyError(name)
         return SnapshotQuery(self, selected)
 
-    @cached_property
-    def _plan(self):
-        return self._snapshot.plan()
-
     def _read_streams(self, binding: _BoundInput, start: int | None,
                       end: int | None) -> pl.DataFrame:
-        # Read all resolved stages in one storage call, then relabel each row
-        # with the bound stream URI in binding order. Unwritten streams return
-        # no rows.
-        from acquirium.replacements import ready_canonical, resolve
-
-        streams = binding.streams
-        if not streams:
+        # The server resolves each stream's stage in the binding's view at
+        # the pinned epoch and labels rows with the bound URI, in binding
+        # order. Unwritten streams return no rows.
+        if not binding.streams:
             return pl.DataFrame(schema=_STREAM_SCHEMA)
-        stages = resolve(self._plan, streams, view=binding.view)
-        if binding.view == "canonical":
-            stages = ready_canonical(self._snapshot, stages, plan=self._plan)
-        unique_stages = list(dict.fromkeys(stages.values()))
-        raw = pl.DataFrame(self._snapshot.read(unique_stages, start=start, end=end))
-        if raw.is_empty():
-            return pl.DataFrame(schema=_STREAM_SCHEMA)
-        mapping = pl.DataFrame({
-            "stream_uri": list(streams),
-            "stage": [stages[stream] for stream in streams],
-            "_order": list(range(len(streams))),
-        })
-        return (
-            mapping.join(
-                raw.select(pl.col("stream").cast(pl.String).alias("stage"),
-                           "time", pl.col("number").alias("value"), "text"),
-                on="stage", how="inner",
-            )
-            .sort("_order", "time")
-            .select("stream_uri", "time", "value", "text")
+        return self._client.actor_read(
+            list(binding.streams), view=binding.view, epoch=self.epoch, start=start, end=end,
         )
 
 
@@ -187,7 +162,9 @@ class Actor:
 
     An instance takes ``name`` and ``inputs``, ``{label: stream or query}``,
     and is installed by listing it in an ``[[actors]]`` configuration entry.
-    Stream and query inputs read each measurement's canonical stage.
+    The server runs each installed actor in its own process, which imports
+    the class from its file and talks to the server over HTTP. Stream and
+    query inputs read each measurement's canonical stage.
     """
 
     inputs: tuple[str, ...] = ()

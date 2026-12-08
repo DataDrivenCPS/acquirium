@@ -24,7 +24,7 @@ import uuid
 
 from acquirium.Server import deployment
 from acquirium.Server.config import load_active_config
-from acquirium.Server.actors import DEFAULT_MAX_STATE_BYTES, ActorSupervisor
+from acquirium.Server.actors import DEFAULT_MAX_STATE_BYTES, ActorSupervisor, commit_transition, load_checkpoint
 from acquirium.Server.manager import Manager
 from acquirium.Storage.graph_store import sparql_results_to_rows as _sparql_results_to_rows
 from escapement import Capacity, Closed, Fault, NotFound, Refused, Timeout
@@ -42,7 +42,7 @@ from acquirium.internals.timestamps import to_timestamp
 from acquirium.internals.internals_namespaces import PLANT_URI
 from acquirium.Storage.values import normalize_value_mode
 from acquirium.Server.insert_stats import insert_stats, start_insert_summary_thread
-from acquirium.Drivers.supervisor import DriverStartsUnavailable, DriverSupervisor
+from acquirium.Server.children import ChildStartsUnavailable, ChildSupervisor
 
 
 
@@ -438,7 +438,7 @@ async def _wait_until_healthy(base_url: str) -> bool:
     return False
 
 
-async def _start_config_drivers(supervisor: DriverSupervisor, cfg: dict) -> None:
+async def _start_config_drivers(supervisor: ChildSupervisor, cfg: dict) -> None:
     """Start every [[drivers]] entry from the config as a driver process.
 
     The caller must wait for /health first (_wait_until_healthy) — driver
@@ -559,15 +559,17 @@ async def lifespan(app: FastAPI):
     # Drivers run as child processes that connect back over HTTP.
     _host, _port, _use_ssl = _self_connect_cfg(_cfg)
     reload_mode = os.environ.get("ACQUIRIUM_SERVER_RELOAD") == "1"
-    supervisor = DriverSupervisor(
+    supervisor = ChildSupervisor(
         server_url=_host, server_port=_port, use_ssl=_use_ssl,
-        start_disabled="Managed drivers are unavailable with --reload" if reload_mode else None,
+        start_disabled="Managed drivers and actors are unavailable with --reload" if reload_mode else None,
+        log_directory=Path(m.data_dir) / "logs",
     )
     app.state.drivers = supervisor
-    # Encoded actor states live beside the engine's data; an actor's
-    # directory there also records that it has run (see reconcile).
+    # Actors run as child processes too. Encoded actor states live beside
+    # the engine's data; an actor's directory there also records that it
+    # has run (see reconcile).
     actors = ActorSupervisor(
-        m.core, m.graph_store, directory=m.data_dir,
+        m.core, supervisor, directory=m.data_dir,
         max_state_bytes=int(os.getenv("ACQUIRIUM_ACTOR_STATE_MAX_BYTES", DEFAULT_MAX_STATE_BYTES)),
     )
     app.state.actors = actors
@@ -611,8 +613,7 @@ async def lifespan(app: FastAPI):
         try:
             await asyncio.to_thread(supervisor.stop_all)
         except Exception:
-            log.exception("Error stopping drivers during shutdown")
-        await asyncio.to_thread(actors.close, m.drain_timeout)
+            log.exception("Error stopping drivers and actors during shutdown")
         try:
             m.close()
         except Exception:
@@ -701,13 +702,14 @@ def embedding_status():
 
 
 @app.get("/graph_version")
-def graph_version() -> dict[str, int | bool]:
+def graph_version(fresh: bool = False) -> dict[str, int | bool]:
     """Return source and derived-query generations.
 
     ``published_version`` identifies the source generation represented by the
-    last complete query cache.
+    last complete query cache. ``fresh`` waits for that cache to include
+    every earlier graph write.
     """
-    return app.state.manager.graph_status()
+    return app.state.manager.graph_status(fresh=fresh)
 
 
 
@@ -863,6 +865,71 @@ def engine_changes(
     return app.state.manager.core.changes(after=after, skip=skip, limit=limit)
 
 
+#### ACTORS API ENDPOINTS ####
+# Each configured actor runs in a child process (acquirium.actor_runner),
+# which restores, reads and commits through these routes.
+
+
+class ActorTransition(BaseModel):
+    request_id: str
+    checkpoint: str
+    rows: dict[str, list]
+
+
+class ActorRead(BaseModel):
+    uris: list[str]
+    view: View = "canonical"
+    epoch: int
+    start: int | None = None
+    end: int | None = None
+
+
+@app.get("/actors")
+def list_actors() -> dict[str, Any]:
+    """Each configured actor's process and status; see ``ActorSupervisor.status``."""
+    return {"ok": True, "actors": app.state.actors.status()}
+
+
+@app.get("/actors/{name}/logs")
+def actor_logs(name: str, lines: int = Query(100, ge=0), offset: int | None = Query(None, ge=0)) -> dict[str, Any]:
+    """The actor process's log; see ``ChildSupervisor.read_log``."""
+    return _child_log("actor", name, lines, offset)
+
+
+def _child_log(kind: str, name: str, lines: int, offset: int | None) -> dict[str, Any]:
+    try:
+        return app.state.drivers.read_log(kind, name, lines=lines, offset=offset)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=str(error.args[0])) from error
+
+
+@app.get("/actors/{name}/checkpoint")
+@_engine_errors
+def actor_checkpoint(name: str, timeout: float = Query(60, gt=0, le=600)) -> dict[str, Any]:
+    """The actor's last published checkpoint; 503 while earlier requests are still publishing."""
+    return {"checkpoint": load_checkpoint(app.state.manager.core, name, timeout=timeout)}
+
+
+@app.post("/actors/{name}/transition")
+@_engine_errors
+def actor_transition(name: str, request: ActorTransition, wait: float = Query(5, ge=0)) -> dict[str, Any]:
+    """Submit an actor's outputs and checkpoint as one request and report its receipt."""
+    receipt = commit_transition(app.state.manager, name, request.request_id, request.checkpoint, request.rows)
+    return _receipt(receipt, f"actor:{name}", request.request_id, wait)
+
+
+@app.post("/actors/read")
+@_engine_errors
+def actor_read(request: ActorRead) -> Response:
+    """Several streams at one epoch as one Arrow stream; see ``Manager.read_streams``."""
+    frame = app.state.manager.read_streams(
+        request.uris, view=request.view, epoch=request.epoch, start=request.start, end=request.end,
+    )
+    buffer = io.BytesIO()
+    frame.write_ipc_stream(buffer)
+    return Response(buffer.getvalue(), media_type="application/vnd.apache.arrow.stream")
+
+
 #### DRIVERS API ENDPOINTS ####
 
 
@@ -893,7 +960,7 @@ def start_driver(req: DriverStartRequest) -> dict[str, Any]:
             name=req.name,
         )
         return {"ok": True, "driver": info}
-    except DriverStartsUnavailable as e:
+    except ChildStartsUnavailable as e:
         raise HTTPException(status_code=503, detail=str(e)) from e
     except Exception as e:
         log.exception("start_driver failed")
@@ -910,6 +977,12 @@ def stop_driver(req: DriverStopRequest) -> dict[str, Any]:
     except Exception as e:
         log.exception("stop_driver failed")
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/drivers/{name}/logs")
+def driver_logs(name: str, lines: int = Query(100, ge=0), offset: int | None = Query(None, ge=0)) -> dict[str, Any]:
+    """The driver process's log; see ``ChildSupervisor.read_log``."""
+    return _child_log("driver", name, lines, offset)
 
 
 @app.get("/drivers/list")

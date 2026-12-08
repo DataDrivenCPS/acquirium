@@ -10,8 +10,13 @@ uv run --locked acquirium server
 The server reads [acquirium.toml](acquirium.toml) in this folder. It starts
 [driver.py](driver.py) to publish synthetic readings, then starts the
 `alarm` actor from [turbidity_alarm.py](turbidity_alarm.py) and the
-`fit` actor from [membrane_fit.py](membrane_fit.py). Each file defines an
-`aq.Actor` class and the instance its `[[actors]]` entry names.
+`fit` actor from [membrane_fit.py](membrane_fit.py), each in its own
+process. Each file defines an `aq.Actor` class and the instance its
+`[[actors]]` entry names.
+
+From another terminal in this folder, `uv run acquirium actor list` shows
+each actor process and `uv run acquirium actor logs turbidity-alarm -f` follows one's
+output. If an actor crashes, `uv run acquirium reload` restarts it.
 The membrane file also defines the prediction transform, which its `[[transforms]]` entry
 installs after the server registers the fitting actor's output.
 
@@ -29,7 +34,7 @@ import acquirium as aq
 client = aq.Acquirium(server_url="127.0.0.1", server_port=8000)
 print(client.stream("actor:turbidity-alarm", "alarm").dataframe().tail(5))
 print(client.stream("actor:membrane-fit", "permeability").dataframe().tail(10))
-print(client.query().measurement(app="predict-membrane-flux").dataframe().tail(10))
+print(client.query().measurement(transform="predict-membrane-flux").dataframe().tail(10))
 ```
 
 Stop the server with Ctrl-C. Readings and actor state persist in `.acquirium/`

@@ -81,8 +81,9 @@ def reload(manager, actors, config, *, dry_run=False):
     ``Transforms.apply`` and the actors' from ``ActorSupervisor.reconcile``.
     Both sections are loaded and checked before either is installed. Transforms
     install first, since an actor may read their outputs, after the actors'
-    output streams are registered, since a transform may read those; an actor
-    whose callbacks cannot start fails in its own thread and is logged.
+    output streams are registered, since a transform may read those. Each
+    actor then starts in its own process; one that fails to start is listed
+    under the actors' ``failed`` with its error, and the rest still start.
     """
     from acquirium.actors import Actor
     from acquirium.declarations import CanonicalTransform, Transform

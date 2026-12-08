@@ -2,9 +2,8 @@
 
 ``write_atomic`` replaces one file so readers see either the old or the new
 bytes. ``ContentStore`` builds on it for immutable files named by the SHA-256
-of their bytes: the app module cache and the stream catalogs that published
-epochs refer to. Each write is durable, directory entry included, before the
-caller hands the name to Escapement.
+of their bytes, such as an actor's encoded state. Each write is durable,
+directory entry included, before the caller hands the name to Escapement.
 """
 
 import json
