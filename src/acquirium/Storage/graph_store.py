@@ -16,7 +16,7 @@ from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Condition, Lock, RLock, Thread
+from threading import Condition, Event, Lock, RLock, Thread
 from typing import Any
 from urllib.parse import unquote
 
@@ -408,6 +408,7 @@ class OxigraphGraphStore:
         # fresh readers wait for its complete publication.
         self._lock = RLock()
         self._rebuild_condition = Condition(self._lock)
+        self._query_watchers: set[Event] = set()
         # Held by the one selection snapshot that may exist at a time.
         self._selection_lock = Lock()
         self._query_rebuild_in_progress = False
@@ -842,6 +843,8 @@ class OxigraphGraphStore:
             self._commit_dataset(self.query_dataset)
         self._query_cache_source_version = self._source_version
         self._query_cache_closure_version = self._closure_version
+        for watcher in self._query_watchers:
+            watcher.set()
 
     def _start_query_rebuild_locked(self) -> None:
         """Start the sole background rebuild owner. Caller holds ``_lock``."""
@@ -1049,6 +1052,17 @@ class OxigraphGraphStore:
             }
 
     # -------------------- SPARQL surface --------------------
+    @contextmanager
+    def watch_query_revisions(self, wake: Event):
+        """Signal the worker when a complete query view is published."""
+        with self._lock:
+            self._query_watchers.add(wake)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._query_watchers.remove(wake)
+
     @contextmanager
     def current_query_view(self):
         """Keep successive queries on one fresh inferred graph revision."""

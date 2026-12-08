@@ -353,10 +353,10 @@ def reload_command(
     server_url: _ServerUrlOpt = None,
     server_port: _ServerPortOpt = None,
 ) -> None:
-    """Install the [[transforms]] the server's configuration lists now.
+    """Install the transforms and actors in the server configuration.
 
     Entries removed from the configuration are uninstalled. Use --dry-run
-    to see the transform, instance, and binding changes before installing.
+    to see the transform, actor, instance, and binding changes before installing.
     """
     import requests
 
@@ -369,8 +369,9 @@ def reload_command(
     except requests.RequestException as error:
         typer.echo(f"Could not reach {client.base_url}: {error}", err=True)
         raise typer.Exit(1)
-    transforms = result["transforms"]
+    transforms, actors = result["transforms"], result.get("actors", {})
     lines = [f"{label}: transform {name}" for label in ("added", "removed") for name in transforms[label]]
+    lines += [f"{label}: actor {name}" for label in ("added", "removed", "changed") for name in actors.get(label, [])]
     for item in transforms["transforms"]:
         lines += [f"{item['name']}: {change['message']}" for change in item.get("changes", [])]
         lines += [f"{item['name']}: {warning}" for warning in item.get("warnings", [])]
