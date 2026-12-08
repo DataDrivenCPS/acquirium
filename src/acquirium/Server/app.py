@@ -42,7 +42,7 @@ from acquirium.internals.timestamps import to_timestamp
 from acquirium.internals.internals_namespaces import PLANT_URI
 from acquirium.Storage.values import normalize_value_mode
 from acquirium.Server.insert_stats import insert_stats, start_insert_summary_thread
-from acquirium.Drivers.supervisor import DriverSupervisor
+from acquirium.Drivers.supervisor import DriverStartsUnavailable, DriverSupervisor
 
 
 
@@ -442,8 +442,7 @@ async def _start_config_drivers(supervisor: DriverSupervisor, cfg: dict) -> None
     """Start every [[drivers]] entry from the config as a driver process.
 
     The caller must wait for /health first (_wait_until_healthy) — driver
-    processes talk to this server over HTTP. Setup ordering stays serial because
-    DriverSupervisor.start_driver holds its lock across setup.
+    processes talk to this server over HTTP. The supervisor runs setup serially.
     """
     entries = cfg.get("drivers", [])
     if not entries:
@@ -559,7 +558,11 @@ async def lifespan(app: FastAPI):
 
     # Drivers run as child processes that connect back over HTTP.
     _host, _port, _use_ssl = _self_connect_cfg(_cfg)
-    supervisor = DriverSupervisor(server_url=_host, server_port=_port, use_ssl=_use_ssl)
+    reload_mode = os.environ.get("ACQUIRIUM_SERVER_RELOAD") == "1"
+    supervisor = DriverSupervisor(
+        server_url=_host, server_port=_port, use_ssl=_use_ssl,
+        start_disabled="Managed drivers are unavailable with --reload" if reload_mode else None,
+    )
     app.state.drivers = supervisor
     # Encoded actor states live beside the engine's data; an actor's
     # directory there also records that it has run (see reconcile).
@@ -581,7 +584,8 @@ async def lifespan(app: FastAPI):
                 log.error("Server never became healthy at %s; skipping configured drivers", supervisor.base_url)
                 app.state.startup["error"] = "the server never became healthy"
                 return
-            await _start_config_drivers(supervisor, _cfg)
+            if not reload_mode:
+                await _start_config_drivers(supervisor, _cfg)
             try:
                 await asyncio.to_thread(_reload_config, _cfg, actors)
             except Exception as error:
@@ -591,6 +595,7 @@ async def lifespan(app: FastAPI):
             app.state.startup["installed"] = True
 
     startup_task = asyncio.create_task(_startup_drivers())
+    app.state.deployment_startup_task = startup_task
 
     try:
         yield
@@ -888,6 +893,8 @@ def start_driver(req: DriverStartRequest) -> dict[str, Any]:
             name=req.name,
         )
         return {"ok": True, "driver": info}
+    except DriverStartsUnavailable as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
     except Exception as e:
         log.exception("start_driver failed")
         raise HTTPException(status_code=400, detail=str(e))

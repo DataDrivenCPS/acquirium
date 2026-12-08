@@ -16,26 +16,30 @@ from typing import Any
 logger = logging.getLogger("acquirium.driver.supervis")
 
 
+class DriverStartsUnavailable(RuntimeError):
+    """The server cannot start drivers in its current mode."""
+
+
 class DriverSupervisor:
     """Owns the driver processes of one server process, keyed by name.
 
-    Lives in the FastAPI process. start_driver() spawns a
-    ``python -m acquirium.Drivers.runner`` child that imports the driver,
-    connects back to this server over HTTP, runs setup, reports the result,
-    and starts the tick loop. The internal lock is held across setup so two
-    drivers' setup-time graph writes can never race.
-
-    Closing stdin asks a running child to stop and makes a child still in
-    setup exit immediately. During an orderly shutdown the supervisor waits
-    for cleanup and kills children that exceed the shutdown deadline.
+    Children report setup over stdout. Running drivers stop when stdin closes.
+    Setup runs serially. Shutdown tracks children from spawn to exit and
+    gives them one deadline to finish while the server can still accept writes.
     """
 
-    def __init__(self, server_url: str, server_port: int, use_ssl: bool = False):
+    def __init__(
+        self, server_url: str, server_port: int, use_ssl: bool = False,
+        *, start_disabled: str | None = None,
+    ):
         self.server_url = server_url
         self.server_port = int(server_port)
         self.use_ssl = bool(use_ssl)
         self._drivers: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
+        self._setup_lock = threading.Lock()
+        self._shutdown_lock = threading.Lock()
+        self._start_disabled = start_disabled
 
     @property
     def base_url(self) -> str:
@@ -49,11 +53,7 @@ class DriverSupervisor:
         interval: float | None = None,
         name: str | None = None,
     ) -> dict[str, Any]:
-        """Start a child and expose it only after the runner reports successful setup.
-
-        The name stays reserved under the supervisor lock through the setup
-        handshake. The returned record describes the child process.
-        """
+        """Start a child and return its status after setup succeeds."""
         driver_section = config.get("driver", {})
         setup_timeout = float(driver_section.get("setup_timeout", 60.0))
         if not math.isfinite(setup_timeout) or setup_timeout <= 0:
@@ -66,18 +66,29 @@ class DriverSupervisor:
         driver_name = name or spec.rsplit(":", 1)[-1]
 
         with self._lock:
-            if driver_name in self._drivers:
-                raise ValueError(f"Driver '{driver_name}' is already running")
-
-            proc = subprocess.Popen(
-                [sys.executable, "-m", "acquirium.Drivers.runner"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                # Its own session: a terminal Ctrl-C reaches only the server,
-                # which then stops drivers in order instead of mid-tick.
-                start_new_session=True,
-            )
-            assert proc.stdin is not None and proc.stdout is not None
+            self._check_starts_enabled()
+        # Keep setup writes serial and let shutdown see children still in setup.
+        with self._setup_lock:
+            with self._lock:
+                self._check_starts_enabled()
+                if driver_name in self._drivers:
+                    raise ValueError(f"Driver '{driver_name}' is already running")
+                proc = subprocess.Popen(
+                    [sys.executable, "-m", "acquirium.Drivers.runner"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    # Let the server handle terminal Ctrl-C and flush the drivers.
+                    start_new_session=True,
+                )
+                record = {
+                    "name": driver_name,
+                    "spec": spec,
+                    "interval": effective_interval,
+                    "proc": proc,
+                    "ready": False,
+                    "stopping": False,
+                }
+                self._drivers[driver_name] = record
             payload = {
                 "spec": spec,
                 "config": config,
@@ -88,8 +99,7 @@ class DriverSupervisor:
             }
             ready: Future[None] = Future()
             try:
-                # Both pipe I/O and a failed child's exit are covered by
-                # the deadline before we release the setup lock.
+                # The setup deadline also covers pipe I/O and a failed child's exit.
                 threading.Thread(
                     target=_await_setup, args=(proc, payload, driver_name, ready),
                     name="driver-setup", daemon=True,
@@ -101,38 +111,59 @@ class DriverSupervisor:
                         f"Driver '{driver_name}' setup timed out after {setup_timeout:g}s"
                     ) from error
             except BaseException:
+                with self._lock:
+                    if record["stopping"]:
+                        self._check_starts_enabled()
+                        raise
+                    record["stopping"] = True
                 proc.kill()
                 proc.wait()
-                _signal_stop(proc)
+                self._forget(record)
                 raise
 
-            record = {
-                "name": driver_name,
-                "spec": spec,
-                "interval": effective_interval,
-                "started_at": datetime.now(timezone.utc).isoformat(),
-                "proc": proc,
-            }
-            self._drivers[driver_name] = record
+            with self._lock:
+                self._check_starts_enabled()
+                record["started_at"] = datetime.now(timezone.utc).isoformat()
+                record["ready"] = True
             logger.info(
                 "Started driver '%s' (%s, interval=%.1fs, pid=%d)",
                 driver_name, spec, effective_interval, proc.pid,
             )
             return self._public_info(record)
 
-    def stop_driver(self, name: str, *, timeout: float = 10.0) -> dict[str, Any]:
-        """Remove a named child from the registry and wait for its cleanup."""
+    def _check_starts_enabled(self) -> None:
+        """Raise if starts are disabled. Call with the registry lock held."""
+        if self._start_disabled is not None:
+            raise DriverStartsUnavailable(self._start_disabled)
+
+    def _forget(self, record: dict[str, Any]) -> None:
+        """Drop a reaped child if its name still points to it."""
+        proc = record["proc"]
+        if proc.poll() is None:
+            return
+        if not record["ready"]:
+            _signal_stop(proc)
         with self._lock:
-            record = self._drivers.pop(name, None)
-        if record is None:
-            raise KeyError(f"No running driver named '{name}'")
+            if self._drivers.get(record["name"]) is record:
+                del self._drivers[record["name"]]
+
+    def stop_driver(self, name: str, *, timeout: float = 10.0) -> dict[str, Any]:
+        """Ask a named child to stop and wait for its cleanup."""
+        with self._lock:
+            record = self._drivers.get(name)
+            if record is None or not record["ready"] or record["stopping"]:
+                raise KeyError(f"No running driver named '{name}'")
+            record["stopping"] = True
 
         _signal_stop(record["proc"])
-        return self._wait_for_exit(record, timeout)
+        try:
+            return self._wait_for_exit(record, timeout)
+        finally:
+            self._forget(record)
 
     @staticmethod
     def _wait_for_exit(record: dict[str, Any], timeout: float) -> dict[str, Any]:
-        """Report a clean exit, kill a timed-out child, or raise for a failed exit."""
+        """Reap a child and report exit failures or shutdown timeouts."""
         name, proc = record["name"], record["proc"]
         try:
             code = proc.wait(timeout=timeout)
@@ -141,35 +172,44 @@ class DriverSupervisor:
             proc.kill()
             proc.wait()
             return {"name": name, "stopped": False, "error": "shutdown timed out"}
-        if code != 0:
+        if code != 0 and record["ready"]:
             raise RuntimeError(f"Driver '{name}' shutdown failed: exit code {code}")
         logger.info("Stopped driver '%s'", name)
         return {"name": name, "stopped": True}
 
     def list_drivers(self) -> list[dict[str, Any]]:
         with self._lock:
-            records = list(self._drivers.values())
+            records = [r for r in self._drivers.values() if r["ready"] and not r["stopping"]]
         return [self._public_info(r) for r in records]
 
     def stop_all(self, *, timeout: float = 10.0) -> None:
-        """Ask all registered children to stop and apply one deadline to the group."""
-        with self._lock:
-            records = list(self._drivers.values())
-            self._drivers.clear()
-        if not records:
-            return
+        """Close the start gate and reap every child against one deadline."""
+        with self._shutdown_lock:
+            with self._lock:
+                if self._start_disabled is None:
+                    self._start_disabled = "The server is shutting down"
+                records = list(self._drivers.values())
+                for record in records:
+                    record["stopping"] = True
 
-        # Signal every driver to exit first, then join them against one
-        # deadline, so N drivers' shutdown timeouts overlap instead of
-        # stacking serially the way a loop over stop_driver() would.
-        for record in records:
-            _signal_stop(record["proc"])
-        deadline = time.monotonic() + timeout
-        for record in records:
-            try:
-                self._wait_for_exit(record, max(0.0, deadline - time.monotonic()))
-            except RuntimeError as error:
-                logger.error("%s", error)
+            if not records:
+                return
+            deadline = time.monotonic() + timeout
+            # Signal everyone before waiting so their cleanup runs concurrently.
+            for record in records:
+                proc = record["proc"]
+                if record["ready"]:
+                    _signal_stop(proc)
+                else:
+                    # The setup thread may still be writing to stdin.
+                    proc.terminate()
+            for record in records:
+                try:
+                    self._wait_for_exit(record, max(0.0, deadline - time.monotonic()))
+                except RuntimeError as error:
+                    logger.error("%s", error)
+                finally:
+                    self._forget(record)
 
     def _public_info(self, record: dict[str, Any]) -> dict[str, Any]:
         code = record["proc"].poll()
@@ -199,7 +239,6 @@ def _await_setup(proc: subprocess.Popen, payload: dict, name: str, ready: Future
             line = proc.stdout.readline()
         status = json.loads(line) if line else {"ok": False, "error": None}
         if not status["ok"]:
-            _signal_stop(proc)
             code = proc.wait()
             detail = status["error"] or f"process exited with code {code}"
             raise RuntimeError(f"Driver '{name}' failed to start: {detail}")

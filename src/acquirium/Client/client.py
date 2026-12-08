@@ -18,6 +18,8 @@ from acquirium.internals.models import (
 )
 from acquirium.internals.internals_namespaces import *
 from acquirium.Client.explore.attributes import ATTR_NS, REGISTRY, raw_predicate
+from acquirium.Client.metadata import update_text
+from acquirium.Storage.graph_registry import METADATA_SOURCE_ID
 from acquirium.Storage.values import normalize_value_mode
 from rdflib import Graph
 from rdflib.namespace import NamespaceManager
@@ -924,7 +926,9 @@ class AcquiriumClient(GraphReads):
         writes = self._plan_metadata(subjects, roles)
         for owner, nodes in self._settle_builtins(subjects, roles, writes).items():
             self.sparql_update(builtin_removal(nodes), source_id=owner)
-        return {**self._write_metadata(writes), "nodes": len(writes)}
+        update = update_text(writes)
+        result = self.sparql_update(update, source_id=METADATA_SOURCE_ID) if update else {"ok": True}
+        return {**result, "nodes": len(writes)}
 
     def _check_study_variable_terms(self, records: Mapping[str, Mapping[str, Any]]) -> None:
         """Raise if a write sets a ``POINT_FIELD_KINDS`` field on a Study
