@@ -1,23 +1,17 @@
-# Consume the change feed
+# Streaming examples
 
-Run this from the repository root with an Acquirium server on port 8000. The
-consumer starts with the published history and prints the current readings
-once it catches up.
+Deploy the high-mean alarm from the
+[soft sensor calculation guide](../../docs/how-to/write-soft-sensors.md#chain-transforms), then
+run the webhook consumer:
 
-```python
-from pathlib import Path
-
-from acquirium import Acquirium
-from examples.streaming.consumer import ChangeConsumer
-
-consumer = ChangeConsumer(Acquirium(), Path("stream-checkpoint.json"))
-while consumer.poll()["has_more"]:
-    pass
-
-print(consumer.values())
+```sh
+WEBHOOK=https://example.com/hook uv run --locked python -m examples.streaming.alarm_webhook
 ```
 
-Call `poll()` again to read new changes. The cursor and the current rows are
-saved together after a complete epoch. If the consumer stops partway through
-an epoch, it rereads those changes on restart. Keep the checkpoint with the
-engine database that issued it.
+[alarm_webhook.py](alarm_webhook.py) posts when the alarm is raised or cleared.
+The [streaming guide](../../docs/how-to/consume-streaming-changes.md) walks
+through the change feed, retractions, and cursor checkpoints.
+
+[consumer.py](consumer.py) buffers partial epochs and saves the last complete
+epoch's visible rows and cursor together. Restarting rereads uncommitted
+pages. Use a checkpoint with the engine database that issued it.

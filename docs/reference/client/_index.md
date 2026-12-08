@@ -19,9 +19,9 @@ acq = aq.init()
 | [Metadata](metadata.md) | Attaching metadata to nodes and matching text to URIs |
 | [Querying](querying.md) | The methods that start a query |
 | [Logs](logs.md) | Plant log entries |
-| [Apps](apps.md) | Deploying and inspecting apps |
+| [Transforms](transforms.md) | Deploying and inspecting transforms |
 
-The query builder returned by `acq.query()` is described in the [query reference](../query/_index.md). Apps are described in the [app reference](../apps/_index.md) and experiments in the [experiment reference](../experiments/_index.md).
+The query builder returned by `acq.query()` is described in the [query reference](../query/_index.md). Transforms are described in the [transform reference](../transforms/_index.md) and experiments in the [experiment reference](../experiments/_index.md).
 
 ## All items
 
@@ -62,10 +62,7 @@ The query builder returned by `acq.query()` is described in the [query reference
 | [`Acquirium.insert_log`](logs.md#acquiriuminsert_log) | method | Add a plant log entry |
 | [`Acquirium.read_logs`](logs.md#acquiriumread_logs) | method | Read plant log entries |
 | [`Acquirium.delete_logs`](logs.md#acquiriumdelete_logs) | method | Delete all plant log entries |
-| [`Acquirium.check_app`](apps.md#acquiriumcheck_app) | method | Run an app without saving anything |
-| [`Acquirium.deploy_app`](apps.md#acquiriumdeploy_app) | method | Deploy an app |
-| [`Acquirium.list_apps`](apps.md#acquiriumlist_apps) | method | List deployed apps |
-| [`Acquirium.inspect_app`](apps.md#acquiriuminspect_app) | method | Details of one deployed app |
-| [`Acquirium.reprocess_app`](apps.md#acquiriumreprocess_app) | method | Recompute a time range of an app's output |
-| [`Acquirium.remove_app`](apps.md#acquiriumremove_app) | method | Remove a deployed app |
-| [`Acquirium.app_dag`](apps.md#acquiriumapp_dag) | method | The deployed apps as a dependency graph |
+| [`Acquirium.reload`](transforms.md) | method | Install the configured transforms |
+| [`Acquirium.preview`](transforms.md) | method | Report what installing transform instances would do |
+| [`Acquirium.list_transforms`](transforms.md) | method | List installed transforms |
+| [`Acquirium.inspect_transform`](transforms.md) | method | Details of one installed transform |

@@ -1,0 +1,131 @@
+---
+title: Installing transforms
+---
+
+## The configuration lists the transforms
+
+The server installs the transforms and canonicals its configuration lists, and only
+those. Each `[[transforms]]` entry names a spec, `path/to/module.py:name`, where
+`name` is a module-level transform or canonical instance, or a list of them:
+
+```toml
+[[transforms]]
+spec = "transforms/turbidity.py:transforms"
+
+[[transforms]]
+spec = "transforms/pumps.py:pump_efficiency"
+```
+
+A relative path is relative to the configuration file. `spec` is an entry's
+only key: constants such as limits belong in the declaring file.
+
+The server installs the configured transforms when it starts, and `aq.init` waits
+for that before it returns. After editing the configuration or a captured
+file, run `acquirium reload` (or `client.reload()`). A reload reads the
+configuration again and installs exactly what it lists, as one plan, ordered
+so each transform comes after the transforms it reads:
+
+- A transform no longer listed is removed. Its current outputs are retracted;
+  historical versions remain, and output ownership stays reserved.
+- An unchanged transform keeps its outputs and recalculates nothing.
+- A changed transform recalculates the history of the instances the change reaches.
+
+If an entry fails to load, has an ambiguous input, reads an unlisted transform, or
+forms a cycle, the server rejects the new plan. `acquirium reload --dry-run`
+reports the transforms added and removed, and each instance's change.
+
+A reload waits up to 30 seconds for the engine to publish the new plan. If
+the wait expires, the accepted plan stays in the engine and is installed when
+it publishes. Large activations whose history exceeds Escapement's chunked backfill
+budget publish immediately with status `"backfilling"` and catch up across
+bounded background epochs; while a canonical stream is backfilling, reads of
+`view="canonical"` fall back to its prior ready stage. Transform inputs do not
+fall back: a transform that reads the stream waits until the backfill
+finishes, and inspection reports it `stale` with the reason `held`. It never
+calculates on values the canonical is about to replace.
+`client.engine_status()` reports `building` and `backfilling` progress.
+
+## Previewing an instance
+
+`client.preview(*instances)` reports what installing instances beside the
+installed transforms would do, without changing anything. Each report lists every
+instance with its `scope`, `status`, what each input matched and the stage it
+reads, and its `work`: the change from the installed version, the estimated
+windows, input rows, and stored output rows that may be replaced or
+retracted. `may_change` flags a dependency that could change the instance's
+inputs, and `within_limits` checks the counted work against engine limits.
+
+```python
+import acquirium as aq
+from turbidity import transforms
+
+client = aq.init()
+for report in client.preview(*transforms):
+    for instance in report["instances"]:
+        print(report["name"], instance["scope"], instance["status"])
+```
+
+`client.list_transforms()` lists the installed transforms, and `client.inspect_transform(name)`
+reports one transform's state and instances. For operating steps and failure
+recovery, see [install and inspect transforms](../../how-to/check-deploy-transforms.md).
+
+### Instance status
+
+| Status | Means |
+| --- | --- |
+| `ready` / `active` | Every input is bound; the instance calculates |
+| `waiting` | An input has no match yet, or a collection input has none |
+| `ambiguous` | An input matches more than one stream. A reload with it fails |
+
+### What installing captures
+
+Installing captures the file of each class, the local modules it imports, and
+pins the installed distributions it imports; see
+[What a calculation is](transform-class.md#what-a-calculation-is). Installing the
+same instance again changes nothing. Installing after editing a captured file,
+or after upgrading a pinned distribution, recalculates that transform's history,
+and a dry run shows how much work that is. If the worker reports a runtime
+mismatch after an upgrade, run `acquirium reload` to accept the current
+runtime.
+
+Installed libraries come from the worker's Python environment. Manage package
+installation, and external assets such as models, as part of the server's
+environment. Complete any work a calculation spawns before it returns.
+
+### Background refresh
+
+Set `freshness = "asynchronous"` on an `aq.Transform` class to run an expensive calculation,
+such as a rolling aggregate over a long history, on Escapement's background
+workers. Transforms default to `"synchronous"` and evaluate as part of the
+epoch that changed their inputs.
+
+The refresher reads a published snapshot and computes the affected windows.
+Source writes continue publishing, and readers use the results already
+published while the refresh runs. A successful refresh publishes its results
+together with updates to synchronous transforms that read them.
+
+Window declarations set the event-time calculation intervals. The refresher
+runs when work is due. Publishing a reload or write receipt can precede
+the first results from an asynchronous transform.
+
+### Transform status
+
+`inspect_transform(name)["transform"]` includes `freshness` and `status`. The status can
+be `active`, `refreshing` while a background refresh is due or in progress,
+`failed` for an evaluation error or a rejected refresh, or `blocked` by an
+upstream failure. `pending` describes a plan publication in progress. The
+inspection describes the currently published plan.
+
+`stale` indicates that at least one instance is behind. `failures` maps those
+instances to the epoch their output reflects and the reason they are behind.
+`engine_snapshot()["failures"]` reports the same information by output stream.
+
+Failed calculations retain their last successful outputs. Readers of a failed
+synchronous transform wait for recovery. Readers of an asynchronous transform can continue
+using its last published output, including after a failed refresh. Failure
+status survives restart. A corrected reload, a changed input, or
+`retry_engine()` requests another attempt. Recovery recomputes the affected
+branch from current inputs, including missed deletions, before clearing its
+failure status. A database commit failure still stops publication globally.
+
+Worker-pool settings and limits are in [server configuration](../server/configuration.md).

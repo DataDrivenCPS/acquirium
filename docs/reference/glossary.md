@@ -23,8 +23,7 @@ This is a reference for the vocabulary of the other guides.
 | Turtle | the text format RDF is written in (`.ttl` files, graph inserts) | `model.ttl` |
 | SPARQL | the query language for RDF graphs; every `Query` compiles to it | `q.to_sparql()` |
 
-
-## The plant model
+## Plant model
 
 | term | meaning | example |
 |---|---|---|
@@ -35,7 +34,7 @@ This is a reference for the vocabulary of the other guides.
 | label | a property's display name (`rdfs:label`), shown in place of its CURIE in results | `"P1 outlet pressure"` |
 | placeholder property | the property minted for a stream registered without a `property_uri`, labelled with its `stream_name` | `<stream_uri>__point` |
 | stream | the timeseries behind a property | the rows stored under that reference node |
-| source | the owner of a set of streams and of its own graph | a driver, an app, `plant` |
+| source | the owner of a set of streams and of its own graph | a driver, a transform, `plant` |
 | deployment graph | the inferred union of every source's data, which queries run against | — |
 | dependencies | the resolved ontology and shape triples queried alongside it | `include_dependencies=True` |
 | medium | what flows at a connection point, or what a property is measured in | `watr:Water-Brine` |
@@ -68,7 +67,7 @@ accepted as another name for `property_uri`.
 | entity node | a node holding equipment, systems or connection points | `entity("pump")` |
 | data node | a node holding measurements | `measurement()` |
 | alias | the name of a node, used as its column name and as its handle in `frm=`, `target=` and `of=` | `entity("pump", alias="p1")` |
-| attribute | a property of a node the interface exposes by name instead of by predicate | `unit`, `medium`, `substance`, `quantity_kind`, `process`, `type`, `cp_type`, `enumeration_kind`, `data_source`, `app`, `label` |
+| attribute | a property of a node the interface exposes by name instead of by predicate | `unit`, `medium`, `substance`, `quantity_kind`, `process`, `type`, `cp_type`, `enumeration_kind`, `data_source`, `transform`, `label` |
 | user attribute | an attribute written with `insert_metadata()`, named by its key or its dotted path into a nested value; a predicate under `urn:acquirium:attr#` | `last_cleaned`, `product_info.year`, `tags` |
 | attribute expression | a comparison on an `acq.attr` path, or a combination of comparisons with `&`, `\|`, `~`, passed to `where()` | `acq.attr.product_info.year >= 2015` |
 | metadata graph | the reserved `metadata` source graph that `insert_metadata()` writes to; pruned of triples about nodes that no other graph mentions | `urn:acquirium:graph:data:source:metadata` |
@@ -77,18 +76,16 @@ accepted as another name for `property_uri`.
 | `max_depth` | how many hops a traversal may take | `related("tank", max_depth=1)` |
 | `nearest` | keep only the closest match per source instead of every match in range; along a direction, the first place (own connection points, pipe, entity with its connection points, ...) holding a match | `related("pump", nearest=False)` |
 
-
 ## Data
 
 | term | meaning | example |
 |---|---|---|
 | observation | one reading: a timestamp and a value on one stream | `(2026-08-08 05:51:47, 7e6)` |
-| `value_kind` | whether a stream is numeric or text; declared at registration or inferred from its first numeric value | `"numeric"` |
+| `value_kind` | whether a stream is numeric or text; declared at registration; numeric when not given | `"numeric"` |
 | `value_mode` | which of the two value columns a read returns | `"default"`, `"numeric"`, `"text"`, `"coalesce"` |
 | `cast_value` | a client-side cast applied after the values arrive | `"float"`, `"int"`, `"str"`, `None` |
 | wide | one column per property, aligned on the timestamp | `time, m__wbs:RO-in-pressure, ...` |
 | narrow | one row per reading, with its property in its own column | `data_alias, property_id, time, value_numeric, ...` |
-
 
 ## Experiments
 
@@ -103,13 +100,16 @@ accepted as another name for `property_uri`.
 Experiment metadata uses the shared attribute registry and `.where()` syntax.
 See the [experiment reference](experiments/_index.md) for the interface and read formats.
 
-## The platform
+## Acquirium components
 
 | term | meaning | example |
 |---|---|---|
 | driver | a class the server runs on a schedule to ingest data | `PollingIngestDriver` |
 | tick | one scheduled run of a driver | `interval = 10.0` |
-| app | a class the server runs to compute on data and write results back | `App` |
+| transform | a calculation class and the instances that bind it to input queries; Escapement runs each instance | `aq.Transform` |
+| instance | one binding of a transform to one scope, with its inputs and outputs | `inspect_transform(name)["transform"]["instances"]` |
+| scope | what a transform instance is for: a match of the `for_each` query's last node, or the transform itself without one | `for_each=tanks` |
+| input label | a name the transform class declares in `inputs` or `collection_inputs`; each instance binds it, and `calculate` receives its frame under it | `inputs = ("raw",)` |
+| canonical | the cleaned version of a measurement that reads and other transforms see by default, declared with a subclass of `aq.CanonicalTransform`; `view("raw")` reads the original, and `view("exact")` the stage a query names | `class Clean(aq.CanonicalTransform)` |
 | graph store | the embedded Oxigraph store holding the model and the ontologies | `data_dir/.oxigraph` |
-| timeseries store | where observations are stored | duckdb (default) or timescale |
-| logbook | the event log stored alongside the timeseries | `POST /insert_log` |
+| engine store | where Escapement keeps observations, derived values and history | DuckDB file (default) or `postgres://` URL |
