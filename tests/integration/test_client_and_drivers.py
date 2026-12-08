@@ -43,6 +43,10 @@ class CounterDriver(PollingIngestDriver):
         self.n += 1
         self.add("count", VALUE, START + timedelta(seconds=self.n))
 
+    def stop(self):
+        if self.config["driver"].get("write_on_stop"):
+            self.add("count", 99.0, START + timedelta(days=1))
+
 
 class BrokenDriver(PollingIngestDriver):
     def setup(self):
@@ -122,7 +126,7 @@ def test_drivers_run_as_child_processes(tmp_path):
         start = {
             "spec": "./drivers/counter_driver.py:CounterDriver",
             "name": "counter",
-            "config": {"__config_dir": str(tmp_path), "driver": {"interval": 0.2}},
+            "config": {"__config_dir": str(tmp_path), "driver": {"interval": 0.2, "write_on_stop": True}},
         }
         response = requests.post(f"{base}/drivers/start", json=start, timeout=60)
         assert response.status_code == 200, response.text
@@ -131,6 +135,12 @@ def test_drivers_run_as_child_processes(tmp_path):
         aq.shutdown()
     _poll(lambda: True if not _pid_alive(restarted) else None,
           timeout=15, message="driver process exits with its server")
+    reopened = aq.init(data_dir=tmp_path / "data", exact_only=True, timeout=120)
+    try:
+        frame = reopened.client.timeseries_df("urn:test:counter")
+        assert 99.0 in frame["value"].to_list()
+    finally:
+        aq.shutdown()
 
 
 def _running_names(base: str) -> list[str]:

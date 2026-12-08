@@ -485,6 +485,7 @@ The `acquirium driver` CLI group is a thin wrapper over these three. See the [dr
 ### `POST /drivers/start`
 
 Start a driver as a child process of this server.
+Returns HTTP 503 during shutdown or when the server runs with `--reload`.
 
 **Request body**
 

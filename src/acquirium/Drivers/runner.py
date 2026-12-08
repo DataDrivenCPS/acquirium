@@ -103,7 +103,8 @@ class DriverRunner:
         """Tick immediately, then run ticks and graph checks on separate schedules."""
         name = type(self.driver).__name__
         self.logger.info("Starting driver runner for %s", name)
-        self._tick()
+        if not self._stop_event.is_set():
+            self._tick()
         next_tick = time.monotonic() + self.interval
         next_graph_poll = self._last_graph_poll + self.graph_poll_interval
         while not self._stop_event.is_set():
@@ -214,9 +215,9 @@ def main() -> int:
         logger.error("driver %s failed to start:\n%s", payload["spec"], traceback.format_exc())
         _report(status, ok=False, error=f"{type(exc).__name__}: {exc}")
         return 1
+    signal.signal(signal.SIGTERM, lambda *_: runner.stop())
     setup_finished.set()
     _report(status, ok=True)
-    signal.signal(signal.SIGTERM, lambda *_: runner.stop())
     try:
         runner.run()
     except Exception:

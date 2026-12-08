@@ -42,7 +42,7 @@ import polars as pl
 
 from acquirium.Storage.values import normalize_value_mode
 from acquirium.Server.insert_stats import insert_stats, start_insert_summary_thread
-from acquirium.Drivers.supervisor import DriverSupervisor
+from acquirium.Drivers.supervisor import DriverStartsUnavailable, DriverSupervisor
 
 
 
@@ -455,8 +455,7 @@ async def _start_config_drivers(supervisor: DriverSupervisor, cfg: dict) -> None
     """Start every [[drivers]] entry from the config as a driver process.
 
     The caller must wait for /health first (_wait_until_healthy) — driver
-    processes talk to this server over HTTP. Setup ordering stays serial because
-    DriverSupervisor.start_driver holds its lock across setup.
+    processes talk to this server over HTTP. The supervisor runs setup serially.
     """
     entries = cfg.get("drivers", [])
     if not entries:
@@ -655,7 +654,11 @@ async def lifespan(app: FastAPI):
 
     # Drivers run as child processes that connect back over HTTP.
     _host, _port, _use_ssl = _self_connect_cfg(_cfg)
-    supervisor = DriverSupervisor(server_url=_host, server_port=_port, use_ssl=_use_ssl)
+    reload_mode = os.environ.get("ACQUIRIUM_SERVER_RELOAD") == "1"
+    supervisor = DriverSupervisor(
+        server_url=_host, server_port=_port, use_ssl=_use_ssl,
+        start_disabled="Managed drivers are unavailable with --reload" if reload_mode else None,
+    )
     app.state.drivers = supervisor
 
     async def _durable_worker(label: str, operation) -> None:
@@ -694,10 +697,12 @@ async def lifespan(app: FastAPI):
         if not await _wait_until_healthy(supervisor.base_url):
             log.error("Server never became healthy at %s; skipping configured drivers", supervisor.base_url)
             return
-        await _start_config_drivers(supervisor, _cfg)
+        if not reload_mode:
+            await _start_config_drivers(supervisor, _cfg)
         await asyncio.to_thread(_deploy_config_apps, _cfg)
 
     startup_task = asyncio.create_task(_startup_drivers())
+    app.state.deployment_startup_task = startup_task
 
     try:
         yield
@@ -963,6 +968,8 @@ def start_driver(req: DriverStartRequest) -> dict[str, Any]:
             name=req.name,
         )
         return {"ok": True, "driver": info}
+    except DriverStartsUnavailable as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
     except Exception as e:
         log.exception("start_driver failed")
         raise HTTPException(status_code=400, detail=str(e))

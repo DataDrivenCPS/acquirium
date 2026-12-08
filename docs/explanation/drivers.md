@@ -137,7 +137,9 @@ INFO acquirium.driver.supervis Stopped driver 'TankDriver'
 INFO:     Application shutdown complete.
 ```
 
-A driver that has not finished after 10 seconds is ended by the server.
+The server refuses new driver starts during shutdown. Drivers share 10 seconds
+to finish before the server kills any that are still running.
+Run the server without `--reload` to use managed drivers.
 
 After a restart `setup()` runs again and the streams are registered again.
 Registering a stream that already exists does not change its data, so a driver can be restarted at any time.
