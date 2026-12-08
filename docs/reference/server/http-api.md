@@ -484,7 +484,7 @@ The `acquirium driver` CLI group is a thin wrapper over these three. See the [dr
 
 ### `POST /drivers/start`
 
-Start a driver as a Ray actor on this server.
+Start a driver as a child process of this server.
 
 **Request body**
 
@@ -506,17 +506,17 @@ Start a driver as a Ray actor on this server.
 
 The driver's `setup()` runs before this returns, so a slow setup means a slow response, and a setup that raises fails the request rather than leaving a registered driver behind.
 
-**Response** `{"ok": true, "driver": {"name": ..., "spec": ..., "interval": ..., "started_at": ..., "status": "running"}}`
+**Response** `{"ok": true, "driver": {"name": ..., "spec": ..., "interval": ..., "started_at": ..., "pid": ..., "status": "running"}}`
 
 ### `POST /drivers/stop`
 
-Signal a driver to stop, wait up to 10 seconds for the current tick, run its `stop()`, flush what is buffered, then kill the actor.
+Signal a driver to stop, then give the child process up to 10 seconds to finish its tick and run its shutdown hooks.
 
 **Request body** `{"name": "ro-skid"}`
 
 **Response** `{"ok": true, "name": "ro-skid", "stopped": true}`
 
-`stopped: false` with an `error` means the driver did not exit within the window and the actor was killed anyway. An unknown name returns 404.
+`stopped: false` with an `error` means the driver did not exit within the window and the server killed the child process. An unknown name returns 404.
 
 ### `GET /drivers/list`
 
@@ -533,13 +533,14 @@ List the drivers running on this server. Takes no parameters.
       "spec": "../../scripts/parquet_driver.py:WaterTAPParquetDriver",
       "interval": 120.0,
       "started_at": "2026-08-26T22:22:39.362884+00:00",
+      "pid": 12345,
       "status": "running"
     }
   ]
 }
 ```
 
-`status` is `running`, `stopped`, or `failed: <error>`.
+`status` is `running`, `stopped`, or `failed: exit code <code>`.
 
 ---
 

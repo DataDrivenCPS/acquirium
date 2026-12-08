@@ -29,9 +29,8 @@ An error or a slow read in one driver does not stop the server or the other driv
 Note that the server only remembers the drivers of its own `acquirium.toml`.
 A driver added with `acquirium driver start` has to be started again after the server restarts.
 
-Be aware that the server imports the driver class, so the file has to be on the machine where the server runs.
-The processes are started with Ray, and the first driver also starts Ray.
-In our runs it took about half a minute from the start of the server until the first driver was running.
+The child imports the driver class on the server host, so that host must have the driver file and its dependencies.
+Startup waits for the child to report the result of setup, up to `[driver] setup_timeout` (60 seconds by default).
 
 ## The calls the server makes
 
