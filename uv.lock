@@ -36,7 +36,7 @@ wheels = [
 
 [[package]]
 name = "acquirium"
-version = "0.4.1"
+version = "0.4.3b3"
 source = { editable = "." }
 dependencies = [
     { name = "duckdb" },
