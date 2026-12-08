@@ -5,10 +5,12 @@ property in the graph, records its kind, unit and label, and, when a stream
 first registered on its own is later given a plant property, moves what its
 generated property held onto that property. This module owns that logic.
 
-Reads. ``ManagerReads`` supplies ``graph_reads.GraphReads`` in process from a
-``Manager``: the server binds the queries of configured transforms with it,
-so a reload never calls the server's own HTTP API. ``Registrar`` extends it
-with the writes registration plans.
+Reads. ``GraphStoreReads`` supplies ``graph_reads.GraphReads`` in process
+from a graph store alone, for actor queries. ``ManagerReads`` extends it
+with a ``Manager``'s text resolution and unit conversion: the server binds
+the queries of configured transforms with it, so a reload never calls the
+server's own HTTP API. ``Registrar`` extends it with the writes
+registration plans.
 
 Flow. A client sends its streams with ``encode_streams`` as plain JSON, with
 JSON-LD value objects for rdflib terms and dates, and the server decodes
@@ -151,11 +153,36 @@ def _split_stream_metadata(stream: dict) -> tuple[dict, dict]:
     return merged, rest
 
 
-class ManagerReads(GraphReads):
+class GraphStoreReads(GraphReads):
+    """``GraphReads`` directly over an ``OxigraphGraphStore``: the read
+    methods ``Query`` needs in process when no ``Manager`` is involved."""
+
+    def __init__(self, graph):
+        self._graph = graph
+
+    def graph_version(self) -> int:
+        return self._graph.graph_status()["published_version"]
+
+    def sparql_query(self, sparql: str, include_dependencies: bool = True, *, wait_for_fresh: bool = False) -> dict:
+        from acquirium.Storage.graph_store import sparql_results_to_rows
+
+        serialized = self._graph.sparql_query_json(
+            sparql, include_dependencies=include_dependencies, wait_for_fresh=wait_for_fresh,
+        )
+        if serialized is None:
+            raise ValueError("queries must return tabular SPARQL results")
+        return sparql_results_to_rows(serialized)
+
+    def namespace_manager(self):
+        return self._graph.namespace_manager()
+
+
+class ManagerReads(GraphStoreReads):
     """``GraphReads`` over a ``Manager``, in process: what a query needs to
     resolve its text and run, without the server's HTTP API."""
 
     def __init__(self, manager):
+        super().__init__(manager.graph_store)
         self._manager = manager
 
     def graph_version(self) -> int:
@@ -180,9 +207,6 @@ class ManagerReads(GraphReads):
 
     def metadata_documents(self, subjects: Iterable[str]) -> dict[str, dict]:
         return self._manager.experiments.metadata.documents(list(subjects))
-
-    def namespace_manager(self):
-        return self._manager.namespace_manager()
 
 
 class Registrar(ManagerReads):
