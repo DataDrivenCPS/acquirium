@@ -8,6 +8,7 @@ import acquirium as aq
 from acquirium.transforms import AmbiguousInputs, output_reference
 from acquirium.internals.models import compute_stream_uri
 from tests.epoch_helpers import epoch_server
+from tests.transform_helpers import active
 
 NTU = "http://qudt.org/vocab/unit/NTU"
 MILLI_NTU = "http://qudt.org/vocab/unit/MilliNTU"
@@ -56,11 +57,14 @@ class CollectionMean(aq.Transform):
 
 class Describe(aq.Transform):
     inputs = ("turbidity",)
-    outputs = {"scope": aq.Output(value_kind="text")}
+    outputs = {"scope": aq.Output(value_kind="text"), "scaled": aq.Output()}
     window = aq.FixedBucket("1h")
 
     def calculate(self, inputs, context):
-        return {"scope": context["scope"] + " " + str(context["parameters"]["label"])}
+        assert set(context) == {"output_time", "window_start", "window_end", "scope", "parameters"}
+        parameters = context["parameters"]
+        return {"scope": context["scope"] + " " + parameters["label"],
+                "scaled": inputs["turbidity"]["value"].mean() * parameters["scale"]}
 
 
 class Columns(aq.Transform):
@@ -277,13 +281,33 @@ def test_scoped_outputs_cannot_feed_an_unscoped_transform(system):
         install(manager, counts, total)
 
 
-def test_parameters_and_scope_parameters(system):
+def test_scope_parameters_override_defaults_and_repair_only_the_changed_scope(system):
     manager, client, module = system
-    transform = module.Describe(name="describe", for_each=tanks(client), inputs={"turbidity": turbidity(tanks(client))},
-                          parameters={"label": "default"}, scope_parameters={f"{T}tank2": {"label": "second"}})
-    install(manager, transform)
-    assert text(client, output_reference("describe", f"{T}tank1", "scope")) == [f"{T}tank1 default"]
-    assert text(client, output_reference("describe", f"{T}tank2", "scope")) == [f"{T}tank2 second"]
+    scope = tanks(client)
+    tank1, tank2 = f"{T}tank1", f"{T}tank2"
+
+    def describe(tank2_scale, *, scale=2):
+        return module.Describe(name="describe", for_each=scope, inputs={"turbidity": turbidity(scope)},
+                               parameters={"label": "default", "scale": scale},
+                               scope_parameters={tank2: {"label": "second", "scale": tank2_scale}})
+
+    with pytest.raises(ValueError, match="must be JSON"):
+        describe(3, scale=float("nan")).to_dict()
+
+    (before,) = install(manager, describe(3))
+    assert {item["scope"]: item["parameters"]["scale"] for item in active(before)} == {tank1: 2, tank2: 3}
+    assert text(client, output_reference("describe", tank1, "scope")) == [f"{tank1} default"]
+    assert text(client, output_reference("describe", tank2, "scope")) == [f"{tank2} second"]
+    assert values(client, output_reference("describe", tank1, "scaled")) == [4.0]
+    assert values(client, output_reference("describe", tank2, "scaled")) == [18.0]
+
+    (after,) = install(manager, describe(4))
+    old_versions = {item["scope"]: item["version"] for item in active(before)}
+    new_versions = {item["scope"]: item["version"] for item in active(after)}
+    assert new_versions[tank1] == old_versions[tank1]
+    assert new_versions[tank2] != old_versions[tank2]
+    assert values(client, output_reference("describe", tank1, "scaled")) == [4.0]
+    assert values(client, output_reference("describe", tank2, "scaled")) == [24.0]
 
 
 def test_canonical_stages_replace_reads_and_inputs(system):
@@ -351,24 +375,38 @@ def test_sequential_calculations_take_previous(system):
     assert values(client, output_reference("running", f"{T}tank1", "total")) == [1.0, 4.0]
 
 
-def test_preview_reports_instances_matches_and_changes_nothing(system):
+def test_preview_reports_bindings_and_repair_work_without_installing(system):
     manager, client, module = system
-    transform = module.Mean(name="preview", for_each=tanks(client), inputs={"turbidity": turbidity(tanks(client))})
+    scope = tanks(client)
+    query = turbidity(scope)
+    transform = module.Mean(name="preview", for_each=scope, inputs={"turbidity": query})
+
+    def tank1(report):
+        return next(item for item in report["instances"] if item["scope"] == f"{T}tank1")
+
     (report,) = client.preview(transform)
+    assert report["dry_run"] and report["within_limits"]
+    assert report["warnings"] == [f"{T}tank3: input 'turbidity' matches no streams"]
     assert instances(report) == {f"{T}tank1": "ready", f"{T}tank2": "ready", f"{T}tank3": "waiting"}
-    tank1 = next(item for item in report["instances"] if item["scope"] == f"{T}tank1")
-    (match,) = tank1["inputs"]["turbidity"]["matches"]
+    (match,) = tank1(report)["inputs"]["turbidity"]["matches"]
     assert match["stream"] == REF1 and match["point"] == f"{T}p1"
     assert match["aliases"] == {"tank": f"{T}tank1", "turbidity": f"{T}p1"}
-    assert "work" in tank1 and [change["change"] for change in report["changes"]] == ["added"] * 3
+    work = tank1(report)["work"]
+    assert (work["windows"], work["input_rows"], work["output_rows"]) == (1, 2, 0)
+    assert [change["change"] for change in report["changes"]] == ["added"] * 3
     assert client.list_transforms()["transforms"] == []
+    assert not list(manager.graph_store.data_graph("derived:preview"))
 
+    install(manager, transform)
+    (same,) = client.preview(transform)
+    work = tank1(same)["work"]
+    assert work["windows"] == work["output_rows"] == 0
 
-def test_preview_reports_binding_changes_from_the_installed_version(system):
-    manager, client, module = system
-    query = turbidity(tanks(client))
-    install(manager, module.Mean(name="moving", for_each=tanks(client), inputs={"turbidity": query}))
-    moved = module.Mean(name="moving", for_each=tanks(client), inputs={"turbidity": client.stream(uri=REF2)})
+    (redefined,) = client.preview(module.Count(name="preview", for_each=scope, inputs={"turbidity": query}))
+    work = tank1(redefined)["work"]
+    assert (work["windows"], work["input_rows"], work["output_rows"]) == (1, 2, 1)
+
+    moved = module.Mean(name="preview", for_each=scope, inputs={"turbidity": client.stream(uri=REF2)})
     (report,) = client.preview(moved)
     messages = sorted(change["message"] for change in report["changes"])
     assert messages[0] == (f"{T}tank1 / turbidity: {T}p1 → {REF2}. "
