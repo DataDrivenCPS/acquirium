@@ -146,6 +146,9 @@ def test_configured_retention_advances_and_drops_expired_history(tmp_path):
         assert value(core.engine.snapshot(), "urn:sensor", 1001) == 2
         with pytest.raises(Refused, match="retention"):
             core.engine.snapshot(first)
+        with pytest.raises(Refused, match="retention"):
+            core.changes(after=first)
+        assert core.changes(after=latest)["changes"] == []
     finally:
         core.close()
 

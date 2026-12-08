@@ -87,6 +87,8 @@ change in any release.
 - `list_transforms()` / `inspect_transform(name)` (`GET /transforms`,
   `GET /transforms/{name}`, `acquirium transform list/inspect`). Queries
   select transform outputs with `.measurement(transform=..., port=...)`.
+- `GET /engine/changes` (`client.changes(after=0, skip=0, limit=1000)`) streams
+  signed changes using Escapement's `(after, skip)` cursor.
 - `[server] engine_path` accepts a `postgres://` URL to keep the engine store
   in PostgreSQL; `[server] drain_timeout` (default 10s) bounds shutdown drain.
 - Text values on Escapement: each reading is a number or text stored by the

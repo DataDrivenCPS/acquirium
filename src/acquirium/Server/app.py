@@ -839,6 +839,16 @@ def engine_retry():
     return engine_status()
 
 
+@app.get("/engine/changes")
+@_engine_errors
+def engine_changes(
+    after: int = Query(0, ge=0, lt=2**64),
+    skip: int = Query(0, ge=0, lt=2**64),
+    limit: int = Query(1000, ge=1, le=10_000),
+):
+    return app.state.manager.core.changes(after=after, skip=skip, limit=limit)
+
+
 #### DRIVERS API ENDPOINTS ####
 
 
