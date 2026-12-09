@@ -164,9 +164,13 @@ pull the average below 0.5, and the alarm is withdrawn.
 
 That is the consumer working correctly: it reports what the published results
 say, and those results change as data arrives. An alarm that should page
-someone needs a calculation that tolerates late readings. A late reading can
-still withdraw a published alarm. The receiver should expect `cleared`
-events for alarms it has already announced.
+someone needs a calculation that does not change its mind so easily, such as the
+sustained alarm in the
+[turbidity tutorial](../tutorials/turbidity.md#sustained-turbidity-threshold).
+Even then, a late reading can withdraw an alarm that has already gone out, as
+the same tutorial [shows](../tutorials/turbidity.md#late-readings-and-alarm-recalculation),
+so the receiver should expect `cleared` events for alarms it has already
+announced.
 
 ## Cursor persistence and restart
 
