@@ -45,7 +45,7 @@ class Acquirium:
             server_url: str = "127.0.0.1",
             server_port: int = 8000,
             use_ssl: bool = False,
-            insert_batch_rows: int = 50_000,
+            insert_batch_rows: int = MAX_REQUEST_ROWS,
             health_timeout: float | None = 60.0,
             token: str | None = None,
         ):
@@ -61,6 +61,10 @@ class Acquirium:
         for the server's ``/health`` to answer, retrying while it boots, and
         raises ``ConnectionError`` if it never does. Pass
         ``health_timeout=None`` (or 0) to skip the check.
+
+        ``insert_batch_rows`` can lower the rows ``insert_timeseries_batch``
+        sends per request below the server's limit, ``MAX_REQUEST_ROWS``;
+        a larger value is capped at that limit.
         """
         self.insert_batch_rows = int(insert_batch_rows)
         if self.insert_batch_rows <= 0:
