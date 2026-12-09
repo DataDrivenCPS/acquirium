@@ -250,6 +250,7 @@ The server reads the graph and checks the whole call before it writes anything, 
 | `POST /insert_timeseries_arrow` | Arrow `source_id, stream_name, ts, value`; required `X-Acquirium-Request-Id` |
 | `POST /delete_timeseries` | `{source_id, stream_name, timestamps: [UTC-ns], request_id}` |
 | `GET /timeseries` | Arrow columns `ts`, `value`, and `uri`. `after=<sequence>` waits for the receipt to publish |
+| `POST /timeseries` | Several streams at one epoch. Takes the `GET /timeseries` parameters as JSON, with `uris: [...]` in place of `uri`, and returns Arrow columns `ts`, `uri`, `number` and `text`. `uri` is the URI that asked for the row; `limit` and `order` apply to each URI |
 | `POST /timeseries_info` | `{uris: [...], view: "canonical", epoch: optional}` to counts and UTC bounds |
 | `POST /timeseries_exists` | Same read selectors; returns `{uris: [...]}` with rows present |
 | `GET /engine/status` | Accepted/applied frontiers, backlog, per-operator failures, processor error, timings, worker queue/RSS, server PID and peak RSS |
@@ -260,7 +261,7 @@ The server reads the graph and checks the whole call before it writes anything, 
 Timeseries reads accept `view="canonical"` (the last canonical stage) or `"raw"`
 (the chain's original input). The internal `"stored"` view reads the
 requested physical stream as is.
-`GET /timeseries` uses query parameters. `/resolve_storage_keys`,
+`GET /timeseries` uses query parameters. `POST /timeseries`, `/resolve_storage_keys`,
 `/timeseries_info`, and `/timeseries_exists` accept `view` and `epoch` in their
 JSON bodies. Resolution, counts, and readings use the selected epoch. Without
 an explicit epoch, `/timeseries` captures the current one after waiting for
