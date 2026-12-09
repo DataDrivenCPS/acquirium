@@ -180,6 +180,12 @@ class AcquiriumClient(GraphReads):
         """The HTTP(S) address of the server this client uses."""
         return self.base_url
 
+    def _new_connection(self) -> "AcquiriumClient":
+        """Open a separate HTTP session for a worker using the same request headers."""
+        client = AcquiriumClient(self.address)
+        client._http.headers.update(self._http.headers)
+        return client
+
     # These intentionally thin methods are transport only. The public client
     # turns them into Study/Experiment/Variable objects in Experiments.py.
     def define_experiment(self, name: str) -> dict: return self._experiment_post("/experiments/templates", {"name": name})
