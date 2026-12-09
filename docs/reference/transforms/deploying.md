@@ -20,7 +20,8 @@ A relative path is relative to the configuration file. `spec` is an entry's
 only key: constants such as limits belong in the declaring file.
 
 The server installs the configured transforms when it starts, and `aq.init` waits
-for that before it returns. After editing the configuration or a captured
+for that before it returns. If the install fails, the server keeps running the
+transforms recovered from its last run, and `aq.init` reports the error. After editing the configuration or a captured
 file, run `acquirium reload` (or `client.reload()`). A reload reads the
 configuration again and installs exactly what it lists, as one plan, ordered
 so each transform comes after the transforms it reads:

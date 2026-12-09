@@ -623,7 +623,7 @@ automatically. See [storage upgrades and backups](storage-migrations.md).
 - `GET /transforms/{name}` inspects one installed transform: its declaration and each instance's bindings and outputs.
 - `POST /transforms/preview` reports what installing `{"transforms": [...]}`, a list of compiled declarations, beside the installed transforms would do. It installs nothing, and answers 400 with the error when a declaration fails. `client.preview` compiles `aq.Transform` and `aq.CanonicalTransform` instances into this form.
 - `POST /reload` reads the server's configuration file again and installs exactly its `[[transforms]]`, all or nothing. With `{"dry_run": true}` it reports the changes instead.
-- `GET /startup` reports `{"installed": bool, "error": str | null}`: whether the configured transforms were installed at startup. `aq.init` waits for it.
+- `GET /startup` reports `{"installed": bool, "error": str | null}`. `installed` turns true once the startup install has finished, whether or not it succeeded. `error` is then null, or says why the configured transforms were not installed; in that case the transforms recovered from the last run keep running. `aq.init` waits for it and reports the error without raising.
 
 See the [transform reference](../transforms/_index.md) for declaration fields.
 The server reports `pending` while a transform activation is publishing.

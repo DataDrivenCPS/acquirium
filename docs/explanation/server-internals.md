@@ -137,7 +137,7 @@ The server does these in order:
 - It builds the indexes of the text matcher.
 - It rebuilds the stream lookup from the graph and adopts the engine's published transform plan.
 - It starts answering requests.
-- It starts the drivers of `acquirium.toml`, then installs its `[[transforms]]`. `aq.init` returns once they are installed; `GET /startup` reports whether that succeeded.
+- It starts the drivers of `acquirium.toml`, then installs its `[[transforms]]`. `aq.init` returns once the install has finished; `GET /startup` reports whether it succeeded.
 
 In our runs a server with `exact_only = true` answered requests about 45 seconds after the command on a new data folder, and about 15 seconds on later starts.
 
