@@ -78,6 +78,26 @@ def _send_in_order(chunks, request_id, wait, send):
 if TYPE_CHECKING:
     import pyarrow as pa
 
+def _arrow_frame(response) -> pl.DataFrame:
+    """Read a streamed Arrow IPC response into one frame, raising for an
+    error status first."""
+    _raise_for_status(response)
+    try:
+        reader = ipc.RecordBatchStreamReader(response.raw)
+        tables = [pl.from_arrow(batch) for batch in reader]
+        # The Arrow reader stops at the IPC end-of-stream marker and leaves
+        # the HTTP chunked terminator unread, so urllib3 would close the
+        # socket instead of returning it to the pool. Drain to EOF so the
+        # next request reuses the connection.
+        response.raw.read()
+        if tables:
+            return pl.concat(tables)
+        import pyarrow as pa
+        return pl.from_arrow(pa.Table.from_batches([], schema=reader.schema))
+    except Exception as e:
+        raise RuntimeError("could not read timeseries Arrow response") from e
+
+
 def _raise_for_status(response: requests.Response) -> None:
     """Like response.raise_for_status(), but enriches the HTTPError message with the
     response body. For FastAPI servers this extracts the 'detail' field so the caller
@@ -376,25 +396,51 @@ class AcquiriumClient(GraphReads):
         headers = {"Accept": "application/vnd.apache.arrow.stream"}
 
         with self._http.get(url, params=params, headers=headers, stream=True, timeout=timeout) as r:
-            _raise_for_status(r)
+            return _arrow_frame(r)
 
-            try:
-                # r.raw is a file-like object
-                reader = ipc.RecordBatchStreamReader(r.raw)
-                # Collect all batches into a single table
-                tables = [pl.from_arrow(batch) for batch in reader]
-                # The Arrow reader stops at the IPC end-of-stream marker and
-                # leaves the HTTP chunked terminator unread, so urllib3 would
-                # close the socket instead of returning it to the pool. Drain
-                # to EOF so the next request reuses the connection.
-                r.raw.read()
-                if tables:
-                    return pl.concat(tables)
-                else:
-                    import pyarrow as pa
-                    return pl.from_arrow(pa.Table.from_batches([], schema=reader.schema))
-            except Exception as e:
-                raise RuntimeError("could not read timeseries Arrow response") from e
+    def timeseries_df_many(
+        self,
+        uris: list[str],
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+        limit: Optional[int] = None,
+        order: Order = "asc",
+        timeout: float = 60.0,
+        *,
+        value_mode: str = "default",
+        epoch: int | None = None,
+        end_ns: int | None = None,
+        after: int | None = None,
+        view: str = "canonical",
+    ) -> pl.DataFrame:
+        """Read several streams at one epoch in one request.
+
+        Returns a frame of ``ts``, ``uri``, ``number`` and ``text``, where
+        ``uri`` is the requested URI a row belongs to and each row sets
+        ``number`` or ``text`` as its stream's value mode selects. The other
+        arguments mean what they mean for :meth:`timeseries_df`, and
+        ``limit`` and ``order`` apply to each URI, so a URI's rows are the
+        ones ``timeseries_df`` returns for it at the same epoch. Pass
+        ``epoch`` to read where an earlier call read; without it the server
+        reads its latest epoch.
+        """
+        value_mode = normalize_value_mode(value_mode)
+        body = {
+            "uris": list(uris),
+            "start": start,
+            "end": end,
+            "end_ns": end_ns,
+            "limit": limit,
+            "order": order,
+            "value_mode": value_mode,
+            "epoch": epoch,
+            "after": after,
+            "view": view,
+        }
+        headers = {"Accept": "application/vnd.apache.arrow.stream"}
+        with self._http.post(f"{self.base_url}/timeseries", json=body, headers=headers,
+                             stream=True, timeout=timeout) as r:
+            return _arrow_frame(r)
 
 
     def timeseries_batches(

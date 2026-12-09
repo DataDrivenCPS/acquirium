@@ -16,14 +16,15 @@ class RecordingClient:
     def engine_snapshot(self):
         return {"epoch": 7}
 
-    def timeseries_df(self, stream_uri, **kwargs):
-        self.calls.append((stream_uri, kwargs))
-        value = 21.5 if kwargs["value_mode"] == "numeric" else "Manual Control"
+    def timeseries_df_many(self, uris, **kwargs):
+        self.calls.append((uris, kwargs))
+        numeric = kwargs["value_mode"] == "numeric"
         return pl.DataFrame(
             {
-                "ts": [datetime(2026, 1, 1, tzinfo=timezone.utc)],
-                "value": [value],
-                "uri": [stream_uri],
+                "ts": [datetime(2026, 1, 1, tzinfo=timezone.utc)] * len(uris),
+                "uri": uris,
+                "number": pl.Series([21.5 if numeric else None] * len(uris), dtype=pl.Float64),
+                "text": pl.Series([None if numeric else "Manual Control"] * len(uris), dtype=pl.String),
             }
         )
 
@@ -97,3 +98,30 @@ def test_the_server_answers_400_to_a_bad_value_mode(monkeypatch):
         module.get_timeseries(Request(), uri="urn:ref:1", value_mode="x")
     assert error.value.status_code == 400
     assert "value_mode must be" in error.value.detail
+
+
+def test_data_object_reads_every_stream_in_one_request():
+    client = RecordingClient()
+    bindings = [
+        BindingInfo(nid=n, property_uri=point, stream_uri=ref, alias=alias,
+                    entity_contexts=[{}], row_count=1)
+        for n, (point, ref, alias) in enumerate([
+            ("urn:point:pump", "urn:ref:1", "pump"),
+            # Another data node on the same stream shares its rows.
+            ("urn:point:port", "urn:ref:1", "port"),
+            ("urn:point:tank", "urn:ref:2", "tank"),
+        ])
+    ]
+    data = DataObject(
+        _bindings=bindings, _entity_columns=[], _query_graph=QueryGraph(), _client=client,
+        _query_params={"start": None, "end": None, "limit": 5, "order": "desc",
+                       "cast_value": None, "value_mode": "numeric"},
+    )
+
+    df = data.dataframe(shape="narrow", compact=False)
+
+    assert [uris for uris, _ in client.calls] == [["urn:ref:1", "urn:ref:2"]]
+    assert client.calls[0][1]["limit"] == 5 and client.calls[0][1]["order"] == "desc"
+    assert sorted(zip(df["data_alias"], df["stream_uri"])) == [
+        ("port", "urn:ref:1"), ("pump", "urn:ref:1"), ("tank", "urn:ref:2"),
+    ]
