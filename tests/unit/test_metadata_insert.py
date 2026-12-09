@@ -10,7 +10,8 @@ from rdflib import Dataset, Graph, Literal, URIRef
 from rdflib.namespace import OWL, RDF, RDFS
 
 from acquirium.Client.acquirium import Acquirium
-from acquirium.Client.client import AcquiriumClient, _split_stream_metadata
+from acquirium.Client.client import AcquiriumClient
+from acquirium.registration import Registrar, _split_stream_metadata
 from acquirium.Client.explore.attributes import ATTR_NS, clear_registry_cache
 from acquirium.Client.explore.compile import _term
 from acquirium.Client.explore.core import Query
@@ -233,13 +234,22 @@ def make_client(roles_rows, resolved=None):
     client.sparql_query = MagicMock(side_effect=lambda sparql, **_: {
         "columns": ["s", "ref"], "rows": [] if "experiment:Variable" in sparql else roles_rows})
     client.sparql_update = MagicMock(return_value={"ok": True, "message": "update applied"})
-    client.resolve = MagicMock(side_effect=lambda record, min_score=0.4: {
+    client.resolve_fields = MagicMock(side_effect=lambda record, min_score=0.4: {
         k: (resolved or {}).get(t) for k, (t, kind) in record.items()})
     client.expand_uri = MagicMock(side_effect=expand)
     client.graph_version = MagicMock(return_value=1)
     client._namespace_uris = MagicMock(return_value=("urn:x#",))
     client.asserted_values = MagicMock(return_value={})
     return client
+
+
+def make_registrar():
+    """A planner over an empty graph that binds ``urn:x#``."""
+    registrar = Registrar(MagicMock())
+    registrar.sparql_query = MagicMock(return_value={"columns": [], "rows": []})
+    registrar.resolve_fields = MagicMock(side_effect=lambda record, min_score=0.4: {k: None for k in record})
+    registrar._namespace_uris = MagicMock(return_value=("urn:x#",))
+    return registrar
 
 
 XSD_INTEGER = "http://www.w3.org/2001/XMLSchema#integer"
@@ -366,72 +376,65 @@ class TestRegisterStreamsMetadata:
             _split_stream_metadata({"unit": UNIT, "metadata": {"unit": "urn:other"}})
 
     def test_register_streams_keeps_resolved_text(self):
-        client = make_client([])
-        client.insert_graph = MagicMock()
-        client.resolve_property_metadata = MagicMock(return_value={"unit": UNIT})
-        client._property_metadata = MagicMock(return_value={})
-        client._units_compatible = MagicMock(return_value=True)
-        client.register_streams([{"source_id": "src", "stream_name": "flow", "property_uri": NODE, "unit": "mg/L"},
-                                 {"source_id": "src", "stream_name": "f2", "property_uri": "urn:x#p2", "unit": UNIT}])
-        g = Graph().parse(data=client.insert_graph.call_args[0][0], format="turtle")
+        registrar = make_registrar()
+        registrar.resolve_property_metadata = MagicMock(return_value={"unit": UNIT})
+        registrar._property_metadata = MagicMock(return_value={})
+        registrar._units_compatible = MagicMock(return_value=True)
+        writes, _ = registrar.plan([
+            {"source_id": "src", "stream_name": "flow", "property_uri": NODE, "unit": "mg/L"},
+            {"source_id": "src", "stream_name": "f2", "property_uri": "urn:x#p2", "unit": UNIT},
+        ])
+        [(_, g)] = writes
         assert (URIRef(NODE), URIRef(f"{ATTR_NS}unit.raw"), Literal("mg/L")) in g
         assert not list(g.triples((URIRef("urn:x#p2"), URIRef(f"{ATTR_NS}unit.raw"), None)))  # a URI has no text
 
     def test_register_streams_keeps_text_that_did_not_resolve(self):
-        client = make_client([])
-        client.insert_graph = MagicMock()
-        client.resolve_property_metadata = MagicMock(return_value={"quantity_kind": None})
-        client._property_metadata = MagicMock(return_value={})
-        with pytest.warns(UserWarning, match="Could not resolve"):
-            client.register_streams([{"source_id": "src", "stream_name": "f", "property_uri": NODE,
-                                      "quantity_kind": "VolumeFlowRate"}])
-        g = Graph().parse(data=client.insert_graph.call_args[0][0], format="turtle")
+        registrar = make_registrar()
+        registrar.resolve_property_metadata = MagicMock(return_value={"quantity_kind": None})
+        registrar._property_metadata = MagicMock(return_value={})
+        writes, warnings = registrar.plan([{"source_id": "src", "stream_name": "f", "property_uri": NODE,
+                                           "quantity_kind": "VolumeFlowRate"}])
+        [warning] = warnings
+        assert "Could not resolve" in warning
+        [(_, g)] = writes
         assert (URIRef(NODE), URIRef(f"{ATTR_NS}quantity_kind.raw"), Literal("VolumeFlowRate")) in g
 
     def test_register_streams_writes_the_extra_triples(self):
-        client = make_client([])
-        client.insert_graph = MagicMock()
-        client.resolve_property_metadata = MagicMock(return_value={"unit": UNIT})
-        client._property_metadata = MagicMock(return_value={})
-        client._units_compatible = MagicMock(return_value=True)
-        client.register_streams([{
+        registrar = make_registrar()
+        registrar.resolve_property_metadata = MagicMock(return_value={"unit": UNIT})
+        registrar._property_metadata = MagicMock(return_value={})
+        registrar._units_compatible = MagicMock(return_value=True)
+        writes, _ = registrar.plan([{
             "source_id": "src", "stream_name": "flow", "property_uri": NODE,
             "metadata": {"unit": UNIT, "product_info": {"year": 2019}},
         }])
-        turtle, kwargs = client.insert_graph.call_args[0][0], client.insert_graph.call_args[1]
-        g = Graph().parse(data=turtle, format="turtle")
+        (stream_source, g), (metadata_source, update) = writes
         # the stream field merges into the stream, in the driver's graph
         assert (URIRef(NODE), HAS_UNIT, URIRef(UNIT)) in g
-        assert kwargs["source_id"] == "src" and kwargs["replace"] is False
+        assert stream_source == "src"
         # the user attribute goes to the metadata graph, replacing the key
         assert not list(g.triples((None, URIRef(f"{ATTR_NS}product_info.year"), None)))
-        update, ukw = client.sparql_update.call_args[0][0], client.sparql_update.call_args[1]
-        assert ukw == {"source_id": METADATA_SOURCE_ID}
+        assert metadata_source == METADATA_SOURCE_ID
         assert f'STRSTARTS(STR(?p), "{ATTR_NS}product_info.")' in update
         assert f'<{NODE}> <{ATTR_NS}product_info.year> "2019"^^<{XSD_INTEGER}>' in update
-        assert client.insert_graph.call_count == 1   # the stream first, then the metadata
 
     def test_register_streams_merges_metadata_per_point(self):
-        client = make_client([])
-        client.insert_graph = MagicMock()
-        client._property_metadata = MagicMock(return_value={})
-        client.register_streams([
+        registrar = make_registrar()
+        registrar._property_metadata = MagicMock(return_value={})
+        writes, _ = registrar.plan([
             {"source_id": "src", "stream_name": "a", "property_uri": NODE, "metadata": {"year": 2019, "loop": "L1"}},
             {"source_id": "src", "stream_name": "b", "property_uri": NODE, "metadata": {"year": 2020}},
         ])
-        update = client.sparql_update.call_args[0][0]
+        _, (_, update) = writes
         assert f'<{NODE}> <{ATTR_NS}year> "2020"^^<{XSD_INTEGER}>' in update and "2019" not in update
         assert f'<{NODE}> <{ATTR_NS}loop> "L1"' in update
 
-    def test_register_streams_bad_metadata_writes_nothing(self):
-        client = make_client([])
-        client.insert_graph = MagicMock()
-        client._property_metadata = MagicMock(return_value={})
+    def test_register_streams_rejects_bad_metadata(self):
+        registrar = make_registrar()
+        registrar._property_metadata = MagicMock(return_value={})
         with pytest.raises(ValueError, match="invalid metadata key"):
-            client.register_streams([{"source_id": "src", "stream_name": "a", "property_uri": NODE,
-                                      "metadata": {"bad key": 1}}])
-        client.insert_graph.assert_not_called()
-        client.sparql_update.assert_not_called()
+            registrar.plan([{"source_id": "src", "stream_name": "a", "property_uri": NODE,
+                             "metadata": {"bad key": 1}}])
 
 
 META = source_graph_uri(METADATA_SOURCE_ID)

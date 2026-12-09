@@ -219,6 +219,7 @@ class Manager:
         self.embedding_matcher = self._graph_matcher
 
         # Embedding index status tracking
+        self._registration_lock = Lock()
         self._embedding_status_lock = Lock()
         self._embedding_status: dict[str, dict[str, Any]] = {
             "graph": {"state": "idle", "concepts": 0, "surfaces": 0, "error": None, "last_built": None, "duration_s": None},
@@ -941,6 +942,27 @@ class Manager:
         self._sync_stream_refs_from_graph()
         self._record_materialization_graph_revision()
         return result
+
+    def register_streams(self, streams) -> dict[str, Any]:
+        """Plan the entire batch, apply its writes, and make references visible to ingest."""
+        from acquirium.registration import Registrar
+
+        # Hold the lock across planning and writing so two registrations of
+        # the same point cannot both validate against its previous metadata.
+        with self._registration_lock:
+            writes, warnings = Registrar(self).plan(streams)
+            for source_id, change in writes:
+                graph_uri = self.graph_store.source_graph_uri(source_id)
+                owned_metadata = source_id in {METADATA_SOURCE_ID, "experiments"} or source_id.startswith("experiment/")
+                with self.experiments.metadata.edit() if owned_metadata else nullcontext():
+                    if isinstance(change, Graph):
+                        self.graph_store.insert_graph(change, graph_uri=graph_uri)
+                    else:
+                        self.graph_store.sparql_update(change, graph_uri=graph_uri)
+            if writes:
+                self._sync_stream_refs_from_graph()
+                self._record_materialization_graph_revision()
+            return {"warnings": warnings}
 
     def validate_graph(self) -> dict[str, str | bool]:
         """Validate all registered deployment data against ontology shapes."""

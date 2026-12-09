@@ -8,10 +8,10 @@ from unittest.mock import MagicMock
 
 import polars as pl
 import pytest
-from rdflib import Graph, Literal, URIRef
+from rdflib import Literal, URIRef
 
 from acquirium.Drivers.BuiltInDrivers.csv_ingest import CSVIngestDriver
-from acquirium.Client.client import AcquiriumClient
+from acquirium.registration import Registrar
 from acquirium.internals.models import compute_stream_uri
 from acquirium.internals.internals_namespaces import (
     ACQUIRIUM_REF_NAME,
@@ -26,10 +26,17 @@ from acquirium.internals.internals_namespaces import (
 
 def make_driver(cfg_overrides: dict | None = None, tmp_path: Path | None = None) -> CSVIngestDriver:
     aq = MagicMock()
-    aq.client = MagicMock()
-    aq.client._stream_properties.return_value = {}
-    aq.client._node_labels.return_value = {}
-    aq.register_streams.side_effect = lambda streams: AcquiriumClient.register_streams(aq.client, streams)
+    # Let the real planner build registrations from the driver's declarations.
+    registrar = Registrar(MagicMock())
+    for read in ("_stream_properties", "_node_labels", "_property_metadata", "resolve_property_metadata"):
+        setattr(registrar, read, MagicMock(return_value={}))
+    aq.registration_writes = []
+
+    def register_streams(streams):
+        writes, _ = registrar.plan(streams)
+        aq.registration_writes.extend(writes)
+
+    aq.register_streams.side_effect = register_streams
     aq.insert_timeseries_arrow.return_value = {"ok": True, "rows_inserted": 0}
     watch = str(tmp_path) if tmp_path else "/tmp/csv_test_watch"
     driver = CSVIngestDriver(aq, {"driver": {
@@ -381,7 +388,7 @@ def test_loop_registers_streams_before_insert(tmp_path):
     _wide_csv(tmp_path)
 
     def assert_registered_first(source_id, table):
-        assert driver.aq.client.insert_graph.called
+        assert driver.aq.registration_writes
         return {"ok": True, "rows_inserted": table.num_rows}
 
     driver.aq.insert_timeseries_arrow.side_effect = assert_registered_first
@@ -394,7 +401,7 @@ def test_loop_leaves_the_value_kind_of_csv_streams_to_the_server(tmp_path):
     driver = make_driver(tmp_path=tmp_path)
     driver.tick()
 
-    g = Graph().parse(data=driver.aq.client.insert_graph.call_args[0][0], format="turtle")
+    [(_, g)] = driver.aq.registration_writes
     assert list(g.triples((None, ACQUIRIUM_VALUE_KIND, None))) == []
 
 
@@ -405,7 +412,7 @@ def test_loop_mints_valid_dummy_point_uri_for_messy_stream_name(tmp_path):
     driver = make_driver(tmp_path=tmp_path)
     driver.tick()
 
-    g = Graph().parse(data=driver.aq.client.insert_graph.call_args[0][0], format="turtle")
+    [(_, g)] = driver.aq.registration_writes
     source_id = "csv_files"
     stream_name = "UV-Ultraviolet Intensity (mW/cm^2)"
     stream_uri = compute_stream_uri(source_id, stream_name)
