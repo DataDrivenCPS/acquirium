@@ -11,6 +11,7 @@ from pathlib import Path
 
 import polars as pl
 import pyarrow as pa
+import pyarrow.compute as pc
 from escapement import Engine, Receipt
 
 from acquirium.internals.models import MAX_REQUEST_ROWS
@@ -26,6 +27,17 @@ SCHEMA = pa.schema(
 )
 # Text and coalesced reads return the value column as strings.
 TEXT_SCHEMA = SCHEMA.set(1, pa.field("value", pa.string()))
+# A read of several streams keeps both value columns, so streams of different
+# kinds share one Arrow stream: each row sets ``number`` or ``text``. ``uri``
+# is the URI the caller asked for, not the stage it resolved to.
+LABELLED_SCHEMA = pa.schema(
+    [
+        ("ts", pa.timestamp("ns", tz="UTC")),
+        ("uri", pa.string()),
+        ("number", pa.float64()),
+        ("text", pa.string()),
+    ]
+)
 
 
 @dataclass(frozen=True)
@@ -38,16 +50,21 @@ def schema(mode: str) -> pa.Schema:
     return SCHEMA if mode == "numeric" else TEXT_SCHEMA
 
 
+def _coalesced(numbers, texts) -> pa.Array:
+    """Every reading as text. Python's str() keeps numbers as they read
+    elsewhere ("20.0", not "20")."""
+    return pa.array(
+        [str(n) if s is None else s for n, s in zip(numbers.to_pylist(), texts.to_pylist())],
+        type=pa.string(),
+    )
+
+
 def _selected(times, values, texts, mode: str, stream: str) -> pa.RecordBatch:
     """Reshape an Escapement batch into a read in ``mode``. The engine has
     already kept only numbers or only text (see ``_VALUES``); "coalesce"
     returns every reading as text."""
     if mode == "coalesce":
-        # Python's str() keeps numbers as they read elsewhere ("20.0", not "20").
-        values = pa.array(
-            [str(n) if s is None else s for n, s in zip(values.to_pylist(), texts.to_pylist())],
-            type=pa.string(),
-        )
+        values = _coalesced(values, texts)
     elif mode == "text":
         values = texts
     return pa.RecordBatch.from_arrays(
@@ -58,6 +75,32 @@ def _selected(times, values, texts, mode: str, stream: str) -> pa.RecordBatch:
         ],
         schema=schema(mode),
     )
+
+
+def _labelled(rows: pa.RecordBatch, labels: dict[str, list[str]], mode: str):
+    """Yield an Escapement batch as ``LABELLED_SCHEMA`` batches, its rows
+    under each label of their stream.
+
+    ``labels`` maps each stream of the read to the labels that resolved to
+    it. A stream with several labels repeats its rows under each, so every
+    label gets the rows it would get read alone.
+    """
+    streams = rows["stream"].cast(pa.string())
+    numbers, texts = rows["number"], rows["text"]
+    if mode == "coalesce":
+        numbers, texts = pa.nulls(rows.num_rows, pa.float64()), _coalesced(numbers, texts)
+    times = rows["time"].cast(LABELLED_SCHEMA.field("ts").type)
+    # Pass k gives each stream its k-th label; most reads need one pass.
+    for k in range(max(len(names) for names in labels.values())):
+        names = {stream: own[k] for stream, own in labels.items() if len(own) > k}
+        index = pc.index_in(streams, value_set=pa.array(list(names), pa.string()))
+        uris = pc.take(pa.array(list(names.values()), pa.string()), index)
+        batch = pa.RecordBatch.from_arrays([times, uris, numbers, texts], schema=LABELLED_SCHEMA)
+        if index.null_count:
+            # Rows of streams with fewer than k + 1 labels.
+            batch = batch.filter(pc.is_valid(index))
+        if batch.num_rows:
+            yield batch
 
 
 def latest_per_key(rows: pl.DataFrame) -> pl.DataFrame:
@@ -219,6 +262,54 @@ class Core:
                         yield batch.slice(offset, batch_size)
             if not found:
                 yield pa.RecordBatch.from_pylist([], schema=schema(mode))
+
+        return pages()
+
+    def labelled_batches(
+        self,
+        reads,
+        *,
+        start=None,
+        end=None,
+        limit=None,
+        order="asc",
+        batch_size=10_000,
+        snapshot=None,
+    ):
+        """Stream one half-open time range of several streams from
+        ``snapshot``, or the latest one, as ``LABELLED_SCHEMA`` batches.
+
+        ``reads`` maps each label, the URI a caller asked for, to the
+        ``(stream, mode)`` it reads. ``limit`` and ``order`` apply to each
+        label on its own, so a label gets the rows ``batches`` would give it.
+        A label's rows arrive in that order, though the batches of different
+        labels may interleave. Even an empty result yields a batch.
+        """
+        lo, hi = _read_range(start, end, limit, order, batch_size, "numeric")
+        groups: dict[str, dict[str, list[str]]] = {}
+        for label, (stream, mode) in reads.items():
+            if mode not in _VALUES:
+                raise ValueError("mode must be numeric, text or coalesce")
+            groups.setdefault(mode, {}).setdefault(stream, []).append(label)
+        if snapshot is None:
+            snapshot = self.engine.snapshot()
+
+        def pages():
+            found = False
+            # One scan per value mode, at most three: Escapement filters by
+            # kind before the limit, so each stream gives exactly the rows its
+            # mode selects.
+            for mode, labels in groups.items():
+                data = snapshot.read(list(labels), start=lo, end=hi, limit=limit,
+                                     newest_first=order == "desc", values=_VALUES[mode])
+                with pa.RecordBatchReader.from_stream(data) as reader:
+                    for rows in reader:
+                        for batch in _labelled(rows, labels, mode):
+                            for offset in range(0, batch.num_rows, batch_size):
+                                found = True
+                                yield batch.slice(offset, batch_size)
+            if not found:
+                yield pa.RecordBatch.from_pylist([], schema=LABELLED_SCHEMA)
 
         return pages()
 

@@ -1074,6 +1074,33 @@ class _ArrowResponse(StreamingResponse):
             self._close_batches()
 
 
+def _arrow_response(batches) -> _ArrowResponse:
+    """Send a pinned batch generator as one Arrow IPC stream."""
+    def arrow_stream() -> Iterator[bytes]:
+        # Keep the writer for the whole response so each chunk belongs to
+        # the same Arrow stream. Reuse the buffer after yielding its bytes.
+        buf = io.BytesIO()
+        writer: ipc.RecordBatchStreamWriter | None = None
+        try:
+            for batch in batches:
+                if writer is None:
+                    writer = ipc.new_stream(buf, batch.schema)
+                writer.write_batch(batch)
+                data = buf.getvalue()
+                if data:
+                    yield data
+                    buf.seek(0)
+                    buf.truncate(0)
+        finally:
+            if writer is not None:
+                writer.close()
+        data = buf.getvalue()
+        if data:
+            yield data
+
+    return _ArrowResponse(arrow_stream(), batches.close)
+
+
 @app.get("/timeseries")
 @_engine_errors
 def get_timeseries(
@@ -1106,30 +1133,53 @@ def get_timeseries(
         batch_size=request.app.state.read_batch_size,
         value_mode=value_mode,
     )
+    return _arrow_response(batches)
 
-    def arrow_stream() -> Iterator[bytes]:
-        # Keep the writer for the whole response so each chunk belongs to
-        # the same Arrow stream. Reuse the buffer after yielding its bytes.
-        buf = io.BytesIO()
-        writer: ipc.RecordBatchStreamWriter | None = None
-        try:
-            for batch in batches:
-                if writer is None:
-                    writer = ipc.new_stream(buf, batch.schema)
-                writer.write_batch(batch)
-                data = buf.getvalue()
-                if data:
-                    yield data
-                    buf.seek(0)
-                    buf.truncate(0)
-        finally:
-            if writer is not None:
-                writer.close()
-        data = buf.getvalue()
-        if data:
-            yield data
 
-    return _ArrowResponse(arrow_stream(), batches.close)
+class TimeseriesRead(BaseModel):
+    """The body of ``POST /timeseries``: the query parameters of
+    ``GET /timeseries``, with ``uris`` in place of ``uri``."""
+    uris: list[str] = Field(min_length=1)
+    start: str | None = None
+    end: str | None = None
+    start_ns: int | None = None
+    end_ns: int | None = None
+    limit: int | None = None
+    order: str = "asc"
+    value_mode: str = "default"
+    epoch: int | None = None
+    after: int | None = None
+    view: View = "canonical"
+
+
+@app.post("/timeseries")
+@_engine_errors
+def read_timeseries(request: Request, req: TimeseriesRead):
+    """Read several streams at one epoch as one Arrow stream of ``ts``,
+    ``uri``, ``number`` and ``text``.
+
+    Each row's ``uri`` is the requested URI it belongs to, and sets
+    ``number`` or ``text`` as its stream's value mode selects. ``limit`` and
+    ``order`` apply to each URI, so a URI gets the rows ``GET /timeseries``
+    returns for it at that epoch. The URIs travel in the body because a
+    query's worth of stream URIs can exceed what a request line holds.
+    """
+    if req.order not in ("asc", "desc"):
+        raise ValueError("order must be 'asc' or 'desc'")
+    normalize_value_mode(req.value_mode)
+    batches = app.state.manager.timeseries_batches_many(
+        req.uris,
+        start=req.start_ns if req.start_ns is not None else req.start,
+        end=req.end_ns if req.end_ns is not None else req.end,
+        epoch=req.epoch,
+        after=req.after,
+        view=req.view,
+        limit=req.limit,
+        order=req.order,
+        batch_size=request.app.state.read_batch_size,
+        value_mode=req.value_mode,
+    )
+    return _arrow_response(batches)
 
 
 
