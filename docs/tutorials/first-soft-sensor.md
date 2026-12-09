@@ -61,7 +61,7 @@ shape: (8, 2)
 Open `examples/transformation/sine_threshold.py`. This file contains the
 calculation the server will run.
 
-```{literalinclude} ../../../examples/transformation/sine_threshold.py
+```{literalinclude} ../../examples/transformation/sine_threshold.py
 :language: python
 :pyobject: Threshold
 ```
@@ -78,7 +78,7 @@ same time.
 The class says what to calculate, not which streams to read. An instance
 binds it to the plant. The same file creates one:
 
-```{literalinclude} ../../../examples/transformation/sine_threshold.py
+```{literalinclude} ../../examples/transformation/sine_threshold.py
 :language: python
 :start-at: wave = aq.Query()
 ```
@@ -145,4 +145,4 @@ finished, stop the server with Ctrl-C in the first terminal, and remove the
 
 ## Next steps
 
-- [Write a soft sensor](../../how-to/write-soft-sensors.md) to use this server to calculate a windowed mean and chain another detector.
+- [Write a soft sensor](../how-to/write-soft-sensors.md) to use this server to calculate a windowed mean and chain another detector.

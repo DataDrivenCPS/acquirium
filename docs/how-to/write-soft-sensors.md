@@ -8,7 +8,7 @@ and publishes an alarm when the mean exceeds a limit. Adapt its queries,
 window, and outputs to your own streams.
 
 If you haven't installed a transform before, start with [Build your first soft
-sensor](../tutorials/advanced/first-soft-sensor.md).
+sensor](../tutorials/first-soft-sensor.md).
 
 ## Transform classes
 
@@ -101,7 +101,7 @@ A correction revisits each window that reads the affected sample.
 
 ## Install the transforms
 
-[Start the sine-wave server](../tutorials/advanced/first-soft-sensor.md#start-the-server)
+[Start the sine-wave server](../tutorials/first-soft-sensor.md#start-the-server)
 from the repository root. Then list `transforms` in
 `examples/transformation/acquirium.toml`:
 

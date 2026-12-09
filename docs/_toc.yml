@@ -11,7 +11,7 @@ chapters:
   - file: tutorials/inserting-metadata.md
   - file: tutorials/inserting-plant-model.md
   - file: tutorials/a-full-example.md
-  - file: tutorials/advanced/first-soft-sensor.md
+  - file: tutorials/first-soft-sensor.md
   - file: tutorials/acquirium-at-a-glance.md
   - file: tutorials/advanced/_index.md
     sections:
