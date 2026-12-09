@@ -75,14 +75,13 @@ publishes, Acquirium projects its output metadata into the graph. A restart
 rebuilds that projection from the active plan. Each activation has its own
 retry identity, so returning to an earlier plan activates it again.
 
-A failed calculation retains its last successful outputs. Downstream instances of
-a failed synchronous transform are held, while source data and independent
-branches continue publishing. Readers of an asynchronous transform continue
-using its published outputs.
-Failure status is committed with the values and survives restart.
-[How derived streams stay current](transforms.md#published-snapshots-and-failure-recovery)
-describes freshness and recovery; [transform installation and recovery](../how-to/check-deploy-transforms.md#recover-from-a-failed-calculation)
-shows how to retry.
+Failure status is committed in the same transaction as the values, so it
+survives restart along with the outputs it retains. An epoch with a failed
+instance still publishes: the engine leaves that instance's outputs and its
+synchronous downstream instances at their last values and commits everything
+else. [Derived stream updates](transforms.md#published-snapshots-and-failure-recovery)
+explains why, and [failure and recovery](../reference/transforms/deploying.md#failure-and-recovery)
+lists the statuses and how to retry.
 
 Shutdown waits up to `drain_timeout` seconds for pending writes to publish.
 Escapement cannot interrupt a running calculation, so one still running at the

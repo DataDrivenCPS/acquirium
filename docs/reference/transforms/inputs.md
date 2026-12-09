@@ -18,13 +18,10 @@ An input can also be bound to:
 - another transform's output, `upstream.output("port")`. See
   [Reading another transform's output](#reading-another-transforms-output).
 
-An input query reads each measurement's
-[canonical](outputs.md#canonical-measurements) stage, even when it names a
-stream (`stream=`), a point (`uri=`) or a transform (`transform=`), so a canonical
-added later reaches it. `.view("raw")` reads the original readings, and
-`.view("exact")` exactly the stage the query names, as
-`upstream.output("port")` does. Client reads follow the same
-rule. A transform never reads its own outputs, even when its query would
+An input query reads each measurement's last
+[canonical](outputs.md#canonical-measurements) stage, as client reads do;
+[Reading stages](outputs.md#reading-stages) lists the views that read another
+stage. A transform never reads its own outputs, even when its query would
 match them.
 
 ## Scopes

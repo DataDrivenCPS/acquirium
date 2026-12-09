@@ -115,15 +115,14 @@ client.query().measurement(transform="turbidity-clean").view("exact").dataframe(
 ```
 
 A query reads the last stage however it names the measurement: by
-discovery, by stream, by point, or by an earlier stage's transform. That way a
-stage added later reaches every reader. Normal discovery collapses the
-stages into one logical measurement per query node and entity context. Transform
-inputs read the same way: the last stage by default, the original
-readings with `.view("raw")`, and the stage the query names with
-`.view("exact")`. A transform input bound to `upstream.output()` always reads
-that transform's stage.
+discovery, by stream (`stream=`), by point (`uri=`), or by an earlier stage's
+transform (`transform=`), so a stage added later reaches every reader.
+Discovery collapses the stages into one logical measurement per query node and
+entity context. Transform inputs take the same views, and an input bound to
+`upstream.output()` always reads that transform's stage.
 
-The active plan chooses the last stage. If it fails, its last successful
-values remain visible with the transform's stale status. A new stage that has never
+The active plan chooses the last stage, and historical reads resolve the chain
+from the plan active at their epoch. If the last stage fails, its last
+successful values remain visible while it reports
+[`failed`](deploying.md#transform-status). A new stage that has never
 succeeded has no values, and a successful empty result is authoritative too.
-Historical reads resolve the chain from the plan active at their epoch.

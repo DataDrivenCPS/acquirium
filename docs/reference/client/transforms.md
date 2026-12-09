@@ -14,5 +14,8 @@ title: Transforms and engine status
 | `wait(receipt, timeout=30)` | Wait for an accepted write to publish |
 | `changes(after=0, skip=0, limit=1000, timeout=30)` | Read a page of signed changes |
 
-Inspection can report `pending` during plan activation. Transforms are installed
-only from the configuration; see [installing transforms](../transforms/deploying.md) for details and [the change feed guide](../../how-to/consume-streaming-changes.md) for cursor handling.
+Transforms are installed only from the configuration; see
+[installing transforms](../transforms/deploying.md),
+[transform status](../transforms/deploying.md#transform-status) for what inspection
+reports, and [the change feed guide](../../how-to/consume-streaming-changes.md) for
+cursor handling.

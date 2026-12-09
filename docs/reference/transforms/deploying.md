@@ -82,14 +82,12 @@ Once installed, an instance reports the runtime status described under
 
 ### What installing captures
 
-Installing captures the file of each class, the local modules it imports, and
-pins the installed distributions it imports; see
-[What a calculation is](transform-class.md#what-a-calculation-is). Installing the
-same instance again changes nothing. Installing after editing a captured file,
-or after upgrading a pinned distribution, recalculates that transform's history,
-and a dry run shows how much work that is. If the worker reports a runtime
-mismatch after an upgrade, run `acquirium reload` to accept the current
-runtime.
+Installing captures each class's calculation, as
+[What a calculation is](transform-class.md#what-a-calculation-is) describes.
+Installing the same instance again changes nothing; a new calculation
+recalculates the transform's history, and a dry run shows how much work that
+is. If the worker reports a runtime mismatch after an upgrade, run
+`acquirium reload` to accept the current runtime.
 
 Installed libraries come from the worker's Python environment. Manage package
 installation, and external assets such as models, as part of the server's
@@ -123,20 +121,33 @@ each of its instances has a status of its own:
 | `refreshing` | A background refresh is due or in progress |
 | `backfilling` | A large activation is catching up across background epochs |
 | `failed` | An evaluation error or a rejected refresh |
-| `stale` | Held behind an upstream failure; its failure reason is `held` |
+| `stale` | Held behind an upstream failure or backfill |
 
-The inspection describes the currently published plan.
+A transform reports `failed` if any instance failed; otherwise `pending`
+during a publication, the status its behind instances share, or `stale` when
+they differ. The
+inspection describes the currently published plan.
 
-`stale` indicates that at least one instance is behind. `failures` maps those
-instances to the epoch their output reflects and the reason they are behind.
-`engine_snapshot()["failures"]` reports the same information by output stream.
+When any instance is behind, `stale` is `True` and `failures` maps each such
+scope to a record: `reflects`, the epoch its output reflects; `reason`; the
+error `message` of a failed instance; and, with the reason `held`, `by`, the
+upstream instances holding it. `engine_snapshot()["failures"]` reports the
+same records by output stream.
 
-Failed calculations retain their last successful outputs. Readers of a failed
-synchronous transform wait for recovery. Readers of an asynchronous transform can continue
-using its last published output, including after a failed refresh. Failure
-status survives restart. A corrected reload, a changed input, or
+### Failure and recovery
+
+A failed calculation keeps its last successful outputs; one that never
+succeeded has none. Readers of a failed synchronous transform are held until
+it recovers, while raw readings and independent branches continue publishing.
+Readers of an asynchronous transform continue using its last published output,
+including after a failed refresh. Failure status is committed with the values
+and survives restart.
+
+A corrected reload, a change to a failed instance's inputs, or
 `retry_engine()` requests another attempt. Recovery recomputes the affected
-branch from current inputs, including missed deletions, before clearing its
-failure status. A database commit failure still stops publication globally.
+branch from current inputs, including corrections and deletions received
+while it was held, and publishes the recovered results together with their
+downstream updates before clearing the failure status. A database commit
+failure still stops publication globally.
 
 Worker-pool settings and limits are in [server configuration](../server/configuration.md).

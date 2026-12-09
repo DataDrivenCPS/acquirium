@@ -42,30 +42,19 @@ canonical that names the first as its measurement continues the identity
 further. Each stage has at most one successor, so the chain has one last
 stage.
 
-Measurement reads select that last stage, even when the query names an
-earlier stage's transform, such as `.measurement(transform="clean")`. `view("raw")`
-selects the original readings, and `view("exact")` the stage the query
-names.
+Reads and transform inputs select that last stage however they name the
+measurement, so adding a stage reaches every reader without editing them. An
+alarm on a filter's turbidity moves to the new stage and recalculates its
+history. The stage being cleaned is the exception: a canonical reads exactly
+the stage before it, which keeps each stage's place in the chain explicit.
 
-Transform inputs follow the same authority. An alarm whose query matches a filter's
-turbidity reads the last stage, so adding a stage moves the alarm to it and
-recalculates its history. The stage being cleaned is the exception: a
-canonical reads exactly the stage before it, which keeps each stage's place in
-the chain explicit. A transform that needs the original readings or one particular
-stage asks for `view("raw")`, names that stage's transform with `view("exact")`,
-or reads it with `upstream.output()`.
-
-A canonical is a complete maintained result. A filtered reading stays absent;
-an empty result does not reveal the original value underneath. Each call
-returns its calculated series, and Acquirium keeps the row at that
-call's output time. The window rules still determine which results a late
-reading repairs.
-
-The active plan records the chain. A historical read uses that epoch's chain
-as well as its values. If the last stage fails, its last successful values
-remain stale. A new stage that has never succeeded has no values; it does not
-silently fall back to an earlier stage. See
-[canonical measurements](../reference/transforms/outputs.md#canonical-measurements).
+A canonical is a complete maintained result. A filtered reading stays absent
+rather than revealing the original underneath, and a new stage whose
+calculation has never succeeded has no values rather than silently falling
+back to an earlier stage. The
+active plan records the chain, so a historical read uses that epoch's chain as
+well as its values. [Canonical measurements](../reference/transforms/outputs.md#canonical-measurements)
+describes the chain and the views that read other stages.
 
 ## Classes, instances, and scopes
 
@@ -108,11 +97,11 @@ without running `__init__`, so nothing set on `self` carries from one window
 to the next. Everything a calculation needs arrives in its frames and its
 context.
 
-The same reasoning applies to the code itself. When the server installs a
-transform, Acquirium captures the class's whole file, the local modules it imports,
-and the versions of the libraries it uses. Editing the original file leaves
-the running calculation unchanged. Reloading after an edit recomputes the
-transform's history with the new code; reloading the same file changes nothing.
+The same reasoning applies to the code itself. Installing captures the
+calculation's code and library versions, so editing the original file leaves
+the running calculation unchanged until a reload, which then recomputes the
+transform's history with the new code. See
+[What a calculation is](../reference/transforms/transform-class.md#what-a-calculation-is).
 
 ## Installation from configuration
 
@@ -138,20 +127,13 @@ it causes become visible together in a later epoch.
 Earlier snapshots stay readable. That is what lets you look at an alarm as it
 was when someone acted on it, even after later data withdrew it.
 
-If a calculation fails, Acquirium retains its last successful outputs. A
-failed synchronous transform also holds its downstream consumers until recovery. Raw
-readings and independent branches continue updating.
-
-Transform inspection reports `failed` for a calculation error, `refreshing`
-for normal background lag, and `stale` for consumers held by an upstream
-failure, with the reason `held`. Each sets `stale=True` and reports the reason
-by instance.
-
-After a corrected reload or an explicit retry, Acquirium recomputes the
-affected branch from current inputs. It includes changes received while the
-branch was held and clears the failure status on success. The retained
-values and failure status survive restart. See
-[recovering from a failed calculation](../how-to/check-deploy-transforms.md#recover-from-a-failed-calculation).
+If a calculation fails, Acquirium retains its last successful outputs and
+holds the synchronous transforms downstream of it, rather than let them
+calculate on results it knows are wrong. Raw readings and independent branches
+continue updating. Recovery recomputes the held branch from current inputs,
+so nothing received while it was held is lost. See
+[failure and recovery](../reference/transforms/deploying.md#failure-and-recovery)
+for the statuses and how to retry.
 
 A failure to commit the database still stops publication: no part of an epoch
 can become visible without a successful transaction.

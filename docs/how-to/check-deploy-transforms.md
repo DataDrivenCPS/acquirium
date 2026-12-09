@@ -84,17 +84,15 @@ See [Transform commands](../reference/transforms/cli.md).
 
 ## Change a calculation
 
-Edit the class's file and run `acquirium reload`. Installing captures the file
-as it is then, with the local modules it imports and the versions of the
-libraries it imports, and saves a copy. Editing or removing the original file
-does not change a running transform until the next reload.
+Edit the class's file and run `acquirium reload`. The running transform keeps
+the copy captured at the last reload until then.
 
-Changed bytes in any captured file create a new version and recompute the
-transform's history, so an edit anywhere in the file counts, comments included.
-Keep code that changes often without changing results in its own file. A
-reload also records a changed worker runtime. A dry run shows how much work
-that involves. When the captured files and runtime are the same, moving the
-source file preserves the calculation version.
+Changed bytes in any captured file recompute the transform's history, so an
+edit anywhere in the file counts, comments included. Keep code that changes
+often without changing results in its own file, and run
+`acquirium reload --dry-run` first to see how much work a change involves.
+[What a calculation is](../reference/transforms/transform-class.md#what-a-calculation-is)
+lists what is captured.
 
 ## Recover from a failed calculation
 
@@ -142,14 +140,11 @@ ZeroDivisionError: float division by zero
 ```
 
 The reload installs the transform, and the calculation fails on a zero reading.
-Acquirium keeps this transform's last successful results and marks it `failed`,
-with `stale=True`. Transforms that read its outputs keep their results and become
-`stale`. Their `failures` entries have the reason `held`, and `by` names the
-failed upstream instances. A first calculation that fails has no earlier results to retain.
-
-Raw readings and unrelated transforms continue updating. A published receipt confirms
-that the write was committed; check transform status to see whether a calculation is
-current.
+`wave-ratio` reports `failed`, and any transform that read it would report
+`stale`, held until it recovers. Raw readings and unrelated transforms continue
+updating, so a published write receipt does not mean a calculation is current:
+check its status. [Transform status](../reference/transforms/deploying.md#transform-status)
+lists the statuses and the `failures` records.
 
 To recover, edit `calculate` in `ratio.py`:
 
@@ -174,14 +169,12 @@ client.inspect_transform("wave-ratio")["transform"]["status"]
 'active'
 ```
 
-Acquirium recomputes the failed branch from current inputs, including corrections
-and deletions received while it was held. Recovered results and downstream
-updates become visible together. Their failure status clears.
+Acquirium recomputes the failed branch from current inputs, including what
+arrived while it was held, and clears its failure status.
 
 When the cause is outside the code, such as a missing package, fix that and call
-`client.retry_engine()`. This requests another attempt without requiring a new
-reading. A change to a failed instance's inputs also triggers another attempt.
-Failure status and retained results survive a server restart.
+`client.retry_engine()` to request another attempt without waiting for a new
+reading. See [failure and recovery](../reference/transforms/deploying.md#failure-and-recovery).
 
 ## Remove a transform
 
