@@ -62,7 +62,7 @@ Adds an entity node. The node matches every instance of the class, or one node w
 
 - `cls` (`str | URIRef | None`, default `None`): the class of the entity.
 - `uri` (`str | URIRef | None`, default `None`): the URI of one node to match.
-- `alias` (`str | None`, default `None`): the name of the node. Without it, the alias is the text given as `cls`. A class URI gives its CURIE. With no `cls`, the alias is the number of the node, such as `"0"`. A default alias that is already taken gets a suffix (`Pump_2`).
+- `alias` (`str | None`, default `None`): the name of the node. Without it, the alias is the text given as `cls`. A class URI gives its local name (`Pump` for `http://data.ashrae.org/standard223#Pump`), with or without a client. With no `cls`, the alias is the number of the node, such as `"0"`. A default alias that is already taken gets a suffix (`Pump_2`).
 - `**attrs`: attribute filters on the new node, such as `label="Booster Pump P2"`.
 
 **Returns**
