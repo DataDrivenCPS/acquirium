@@ -1,0 +1,209 @@
+"""Configured actors: encoded state checkpoints and loading [[actors]].
+
+Codec tests run an actor's runner on a thread against an in-process server;
+tests/integration/test_actor_processes.py covers reconciling real processes.
+"""
+
+import json
+import logging
+import pickle
+import sys
+from time import monotonic, sleep
+from unittest.mock import Mock
+from uuid import uuid4
+
+import pytest
+
+from acquirium.internals.models import compute_stream_uri
+from acquirium.Server import deployment
+from acquirium.Server.actors import checkpoint_stream, commit_transition
+from acquirium.Server.config import load_target
+from tests.epoch_helpers import epoch_server, readings, run_actor
+
+ACTORS = '''
+import acquirium as aq
+
+
+class Bag(aq.Actor):
+    """Grows a frozenset, which JSON cannot hold, by one member per tick."""
+
+    outputs = {"size": aq.Output()}
+    timers = {"tick": "100ms"}
+    state_codec = aq.PickleCodec
+
+    def initial_state(self):
+        return frozenset()
+
+    def on_timer(self, tick):
+        state = self.state | {len(self.state)}
+        return aq.Transition(state, {"size": [(tick.scheduled_at, len(state))]})
+
+
+class Counter(aq.Actor):
+    outputs = {"count": aq.Output()}
+    timers = {"tick": "100ms"}
+
+    def initial_state(self):
+        return 0
+
+    def on_timer(self, tick):
+        return aq.Transition(self.state + 1, {"count": [(tick.scheduled_at, self.state + 1)]})
+
+
+counters = [Counter(name="a"), Counter(name="b")]
+single = Counter(name="a")
+'''
+
+
+def actor_file(tmp_path, source=ACTORS):
+    """Write the actor classes under a module name no other test uses."""
+    path = tmp_path / f"actors_{uuid4().hex}.py"
+    path.write_text(source)
+    return path
+
+
+def output(manager, actor, port):
+    return readings(manager.core.engine.snapshot(), str(compute_stream_uri(f"actor:{actor}", port)))
+
+
+def wait_for(manager, actor, port, minimum):
+    deadline = monotonic() + 15
+    while len(values := output(manager, actor, port)) < minimum:
+        assert monotonic() < deadline, f"{actor} published {values}"
+        sleep(0.02)
+    return values
+
+
+def checkpoint(manager, actor):
+    values = readings(manager.core.engine.snapshot(), checkpoint_stream(actor))
+    return json.loads(values[0]) if values else None
+
+
+def test_codec_state_is_stored_beside_its_checkpoint_and_resumes(tmp_path):
+    Bag = load_target(f"{actor_file(tmp_path)}:Bag")
+    store = tmp_path / "actor-state" / "bag"
+    with epoch_server(tmp_path) as (manager, _, client):
+        with run_actor(Bag(name="bag"), client, tmp_path):
+            wait_for(manager, "bag", "size", 3)
+        # The checkpoint names the bytes; only the latest published bytes remain.
+        saved = checkpoint(manager, "bag")
+        last = output(manager, "bag", "size")[-1]
+        assert saved["codec"] == "acquirium.ObjectCodecs:PickleCodec"
+        assert saved["runtime"]["interpreter"][1:] == list(sys.version_info[:2])
+        # Stopping can interrupt a tick after it stored its bytes but before it
+        # published; those unreferenced bytes are deleted when the actor restarts.
+        blob = store / f"{saved['sha256']}.state"
+        assert blob.stat().st_size == saved["size"]
+        assert pickle.loads(blob.read_bytes()) == frozenset(range(int(last)))
+
+    with epoch_server(tmp_path) as (manager, _, client):
+        with run_actor(Bag(name="bag"), client, tmp_path):
+            # The restarted actor decodes the committed set and keeps growing it.
+            sizes = wait_for(manager, "bag", "size", int(last) + 1)
+            assert sizes[int(last)] == last + 1
+        # Each commit deletes the earlier states. A tick interrupted by stop
+        # may leave its own bytes too: its checkpoint can still publish, so
+        # they are kept until the next start has waited for it.
+        latest = checkpoint(manager, "bag")["sha256"]
+        assert f"{latest}.state" in {path.name for path in store.glob("*.state")}
+        assert len(list(store.glob("*.state"))) <= 2
+
+
+def test_a_checkpoint_from_other_library_versions_fails_the_start(tmp_path, monkeypatch):
+    Bag = load_target(f"{actor_file(tmp_path)}:Bag")
+    with epoch_server(tmp_path) as (manager, _, client):
+        with run_actor(Bag(name="bag"), client, tmp_path):
+            wait_for(manager, "bag", "size", 1)
+        committed = checkpoint(manager, "bag")
+
+        # Decoding with other versions could build the wrong objects, so the actor refuses.
+        monkeypatch.setattr("acquirium.actor_runner._state_runtime",
+                            lambda actor: {"interpreter": ["cpython", 2, 7], "distributions": {}})
+        with pytest.raises(ValueError, match="was written with another runtime"):
+            with run_actor(Bag(name="bag"), client, tmp_path):
+                pass
+        assert checkpoint(manager, "bag") == committed
+
+
+def test_a_state_over_the_size_limit_is_not_committed(tmp_path, caplog, monkeypatch):
+    Bag = load_target(f"{actor_file(tmp_path)}:Bag")
+    # An empty frozenset pickles under the limit; one member does not fit.
+    monkeypatch.setattr("acquirium.actor_runner.MAX_STATE_BYTES", len(pickle.dumps(frozenset(), protocol=5)))
+    with epoch_server(tmp_path) as (manager, _, client):
+        with caplog.at_level(logging.ERROR, logger="acquirium.actor_runner"):
+            with run_actor(Bag(name="bag"), client, tmp_path):
+                deadline = monotonic() + 15
+                while "limit for actor state" not in caplog.text:
+                    assert monotonic() < deadline
+                    sleep(0.02)
+        assert output(manager, "bag", "size") == []
+
+
+def test_the_server_rejects_outputs_that_do_not_match_their_value_kind(tmp_path):
+    import requests
+
+    source = "actor:probe"
+    with epoch_server(tmp_path) as (manager, _, client):
+        client.register_streams([dict(source_id=source, stream_name="level", value_kind="numeric"),
+                                 dict(source_id=source, stream_name="note", value_kind="text")])
+
+        def commit(request_id, port, number, text):
+            rows = {"stream_name": [port], "ts": [1], "number": [number], "text": [text]}
+            return client.client.actor_commit("probe", request_id, '{"state": 1, "timers": {}}', rows)
+
+        # Each mismatch is a 400 and commits neither the reading nor the checkpoint.
+        for request_id, port, number, text, expected in [
+            ("text-for-number", "level", None, "high", "'level' requires a finite number"),
+            ("number-for-text", "note", 1.0, None, "'note' requires text"),
+            ("unknown-port", "missing", 1.0, None, "is not registered"),
+        ]:
+            with pytest.raises(requests.HTTPError, match=expected) as raised:
+                commit(request_id, port, number, text)
+            assert raised.value.response.status_code == 400
+        # The client cannot send NaN as JSON, but another HTTP client can.
+        with pytest.raises(ValueError, match="'level' requires a finite number"):
+            commit_transition(manager, "probe", "nan", "{}",
+                              {"stream_name": ["level"], "ts": [1], "number": [float("nan")], "text": [None]})
+        assert checkpoint(manager, "probe") is None
+
+        commit("valid", "level", 2.5, None)
+        assert output(manager, "probe", "level") == [2.5]
+        assert checkpoint(manager, "probe")["state"] == 1
+
+
+def test_reload_installs_nothing_when_an_entry_fails(tmp_path):
+    path = actor_file(tmp_path)
+    config = {"__config_dir": str(tmp_path), "actors": [
+        {"spec": f"{path.name}:single"},
+        {"spec": f"{path.name}:missing"},
+    ]}
+    manager, actors = Mock(), Mock()
+    with pytest.raises(ValueError, match=r"\[\[actors\]\] .*:missing"):
+        deployment.reload(manager, actors, config)
+    manager.apply_transforms.assert_not_called()
+    actors.reconcile.assert_not_called()
+    manager.register_streams.assert_not_called()
+
+
+def test_reload_refuses_entry_keys_besides_spec(tmp_path):
+    path = actor_file(tmp_path)
+    config = {"__config_dir": str(tmp_path), "actors": [{"spec": f"{path.name}:single", "limit": 3}]}
+    manager, actors = Mock(), Mock()
+    with pytest.raises(ValueError, match=r"unknown key\(s\) limit"):
+        deployment.reload(manager, actors, config)
+    actors.reconcile.assert_not_called()
+
+
+def test_reload_installs_listed_instances_and_registers_outputs(tmp_path):
+    path = actor_file(tmp_path)
+    config = {"__config_dir": str(tmp_path), "actors": [{"spec": f"{path.name}:counters"}]}
+    manager, actors = Mock(), Mock()
+    actors.reconcile.return_value = {"added": ["a", "b"]}
+    result = deployment.reload(manager, actors, config)
+    assert result["actors"] == {"added": ["a", "b"]}
+    manager.register_streams.assert_called_once_with([
+        {"source_id": f"actor:{name}", "stream_name": "count", "value_kind": "numeric"} for name in ("a", "b")
+    ])
+    manager.apply_transforms.assert_called_once_with([])
+    # The dry run first checks the actors; the real reconcile follows the transforms.
+    assert [call.kwargs.get("dry_run", False) for call in actors.reconcile.call_args_list] == [True, False]

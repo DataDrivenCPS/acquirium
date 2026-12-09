@@ -1,7 +1,6 @@
 """Installing transforms against the graph: chains, recovery, scopes, parameters and previews."""
 
 from datetime import datetime, timezone
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest

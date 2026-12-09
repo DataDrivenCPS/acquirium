@@ -1,18 +1,18 @@
-"""Install the configuration's transforms: the only way to deploy.
+"""Install the configuration's transforms and actors: the only way to deploy.
 
-The ``[[transforms]]`` entries of the server's configuration state what should
-run. Each entry's ``spec = "file.py:target"`` names a module-level instance or
-a list of them; ``spec`` is an entry's only key. Queries declared with
-``aq.Query()`` can name classes and quantity kinds by text; ``load`` resolves
-them in process, against the manager's graph and resolver (``ManagerReads``),
-so a reload never calls the server over HTTP.
+The ``[[transforms]]`` and ``[[actors]]`` entries of the server's configuration
+state what should run. Each entry's ``spec = "file.py:target"`` names a
+module-level instance or a list of them; ``spec`` is an entry's only key.
+Queries declared with ``aq.Query()`` can name classes and quantity kinds by
+text; ``load`` resolves them in process, against the manager's graph and
+resolver (``ManagerReads``), so a reload never calls the server over HTTP.
 
 ``reload`` reads the entries, builds every declaration, and installs exactly
-that set: transforms no longer listed are removed. It is all or nothing. When
-any entry fails to load or build, or the plan would leave an input ambiguous,
-nothing changes and the error propagates, so a typo never removes a working
-transform. The server runs it at startup and for ``acquirium reload``; one
-lock keeps two reloads from interleaving.
+that set: transforms and actors no longer listed are removed. It is all or
+nothing. When any entry fails to load or build, or the plan would leave an
+input ambiguous, nothing changes and the error propagates, so a typo never
+removes a working transform. The server runs it at startup and for
+``acquirium reload``; one lock keeps two reloads from interleaving.
 """
 
 from __future__ import annotations
@@ -74,14 +74,35 @@ def load(config, reads, section, kinds):
     return found
 
 
-def reload(manager, config, *, dry_run=False):
-    """Install exactly the configured transforms, or report what that would change.
+def reload(manager, actors, config, *, dry_run=False):
+    """Install exactly the configured transforms and actors, or report what that would change.
 
-    Returns ``{"transforms": ...}``, the report from ``Transforms.apply``.
+    Returns ``{"transforms": ..., "actors": ...}``: the transforms' report from
+    ``Transforms.apply`` and the actors' from ``ActorSupervisor.reconcile``.
+    Both sections are loaded and checked before either is installed. Transforms
+    install first, since an actor may read their outputs, after the actors'
+    output streams are registered, since a transform may read those. Each
+    actor then starts in its own process; one that fails to start is listed
+    under the actors' ``failed`` with its error, and the rest still start.
     """
+    from acquirium.actors import Actor
     from acquirium.declarations import CanonicalTransform, Transform
 
     with _reloading:
         reads = ManagerReads(manager)
         transforms = load(config, reads, "transforms", (Transform, CanonicalTransform))
-        return {"transforms": manager.apply_transforms(transforms, dry_run=dry_run)}
+        configured = load(config, reads, "actors", (Actor,))
+        # Check the actors (names, captured files) before changing any transform.
+        planned = actors.reconcile(configured, dry_run=True)
+        if dry_run:
+            return {"transforms": manager.apply_transforms(transforms, dry_run=True), "actors": planned}
+        if configured:
+            # Registering is idempotent; it gives each output its unit and kind.
+            manager.register_streams([
+                {"source_id": actor.source_id, "stream_name": port, "value_kind": spec.value_kind,
+                 **({"unit": spec.unit} if spec.unit else {}),
+                 **({"quantity_kind": spec.quantity_kind} if spec.quantity_kind else {})}
+                for actor in configured for port, spec in type(actor).outputs.items()
+            ])
+        result = manager.apply_transforms(transforms)
+        return {"transforms": result, "actors": actors.reconcile(configured)}

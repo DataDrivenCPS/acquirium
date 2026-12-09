@@ -580,14 +580,20 @@ class Manager:
         """Return the store-owned source-data generation."""
         return int(self.graph_status()["source_version"])
 
-    def graph_status(self) -> dict[str, int | bool]:
+    def graph_status(self, *, fresh: bool = False) -> dict[str, int | bool]:
         """Return source and derived-query generation status.
 
         Queued experiment writes are published first, so the version covers
         every committed write. Clients cache attribute discovery by version;
         a version that missed queued runs would keep their new keys unknown.
+        With ``fresh``, wait until the query view reflects every write made
+        before the call, so queries sent afterwards see at least
+        ``published_version``.
         """
         self.experiments.publish_queued_metadata()
+        if fresh:
+            with self.graph_store.current_query_view():
+                pass
         return self.graph_store.graph_status()
 
     @semantic_operation
@@ -745,6 +751,40 @@ class Manager:
         batches = pinned_batches()
         next(batches)
         return batches
+
+    def read_streams(self, uris, *, view="canonical", epoch=None, start=None, end=None):
+        """Read ``uris`` in ``view`` at one epoch: ``stream_uri``, ``time``,
+        ``value`` (numbers) and ``text`` rows, ordered by the position of
+        each stream in ``uris`` and then by time.
+
+        Unlike ``timeseries_batch`` this keeps numbers and text side by side
+        and reads every stage in one engine call. Streams with no readings
+        contribute no rows.
+        """
+        import polars as pl
+        from escapement import NotFound
+
+        snapshot = self.core.engine.snapshot(epoch)
+        stages = self._resolve_at(uris, view, self._catalog_at(snapshot), snapshot=snapshot)
+        schema = {"stream_uri": pl.String, "time": pl.Datetime("ns", "UTC"),
+                  "value": pl.Float64, "text": pl.String}
+        try:
+            raw = pl.DataFrame(snapshot.read(list(dict.fromkeys(stages.values())), start=start, end=end))
+        except NotFound:
+            raw = pl.DataFrame()
+        if raw.is_empty():
+            return pl.DataFrame(schema=schema)
+        # Several URIs can resolve to one stage; each keeps its own copy of the rows.
+        mapping = pl.DataFrame({"stream_uri": list(uris), "stage": [stages[uri] for uri in uris],
+                                "_order": list(range(len(uris)))})
+        return (
+            mapping.join(raw.select(pl.col("stream").cast(pl.String).alias("stage"), "time",
+                                    pl.col("number").alias("value"), "text"),
+                         on="stage", how="inner")
+            .sort("_order", "time")
+            .select(*schema)
+            .cast(schema)
+        )
 
     def stream_views(self, uris, *, epoch=None):
         """Pin an epoch and resolve each stream's views at that snapshot."""

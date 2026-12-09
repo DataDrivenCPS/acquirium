@@ -273,6 +273,47 @@ def driver_stop(
         raise typer.Exit(1)
 
 
+_LinesOpt = Annotated[int, typer.Option("--lines", "-n", help="How many of the last lines to show")]
+_FollowOpt = Annotated[bool, typer.Option("--follow", "-f", help="Keep printing new lines until Ctrl-C")]
+
+
+def _print_log(client, kind: str, name: str, lines: int, follow: bool) -> None:
+    """Print a child process's log from the server, optionally following it."""
+    import time
+
+    import requests
+
+    offset = None
+    try:
+        while True:
+            try:
+                result = client.child_log(kind, name, lines=lines, offset=offset)
+            except requests.RequestException as error:
+                typer.echo(f"Could not read the log of {kind} '{name}' at {client.base_url}: "
+                           f"{getattr(error, 'detail', error)}", err=True)
+                raise typer.Exit(1)
+            typer.echo(result["text"], nl=False)
+            if not follow:
+                return
+            offset = result["offset"]
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+
+
+@driver_app.command("logs")
+def driver_logs(
+    name: Annotated[str, typer.Argument(help="Driver name as shown by 'acquirium driver list'")],
+    lines: _LinesOpt = 100,
+    follow: _FollowOpt = False,
+    config: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to acquirium.toml (for server address)")] = None,
+    server_url: _ServerUrlOpt = None,
+    server_port: _ServerPortOpt = None,
+) -> None:
+    """Show a driver process's log, including after it stopped or crashed."""
+    _print_log(_server_client(config, server_url, server_port), "driver", name, lines, follow)
+
+
 # ---------------------------------------------------------------------------
 # transform subcommand
 # ---------------------------------------------------------------------------
@@ -346,6 +387,51 @@ def transform_inspect(
     typer.echo(json.dumps(result["transform"], indent=2))
 
 
+# ---------------------------------------------------------------------------
+# actor subcommand
+# ---------------------------------------------------------------------------
+
+actor_app = typer.Typer(help="Inspect the actors running on an Acquirium server.", add_completion=False)
+app.add_typer(actor_app, name="actor")
+
+
+@actor_app.command("list")
+def actor_list(
+    config: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to acquirium.toml (for server address)")] = None,
+    server_url: _ServerUrlOpt = None,
+    server_port: _ServerPortOpt = None,
+) -> None:
+    """List the configured actors and their processes. 'acquirium reload' restarts any that are not running."""
+    import requests
+
+    client = _server_client(config, server_url, server_port)
+    try:
+        actors = client.list_actors()
+    except requests.RequestException as error:
+        typer.echo(f"Could not list actors at {client.base_url}: {getattr(error, 'detail', error)}", err=True)
+        raise typer.Exit(1)
+    if not actors:
+        typer.echo("No actors configured.")
+        return
+    width = max(len(actor["name"]) for actor in actors)
+    for actor in actors:
+        process = f"  pid={actor['pid']}  started={actor['started_at']}" if "pid" in actor else ""
+        typer.echo(f"{actor['name']:<{width}}  {actor['status']}{process}")
+
+
+@actor_app.command("logs")
+def actor_logs(
+    name: Annotated[str, typer.Argument(help="Actor name as shown by 'acquirium actor list'")],
+    lines: _LinesOpt = 100,
+    follow: _FollowOpt = False,
+    config: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to acquirium.toml (for server address)")] = None,
+    server_url: _ServerUrlOpt = None,
+    server_port: _ServerPortOpt = None,
+) -> None:
+    """Show an actor process's log, including after it crashed."""
+    _print_log(_server_client(config, server_url, server_port), "actor", name, lines, follow)
+
+
 @app.command("reload")
 def reload_command(
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Report what installing would change.")] = False,
@@ -353,10 +439,10 @@ def reload_command(
     server_url: _ServerUrlOpt = None,
     server_port: _ServerPortOpt = None,
 ) -> None:
-    """Install the [[transforms]] the server's configuration lists now.
+    """Install the transforms and actors in the server configuration.
 
     Entries removed from the configuration are uninstalled. Use --dry-run
-    to see the transform, instance, and binding changes before installing.
+    to see the transform, actor, instance, and binding changes before installing.
     """
     import requests
 
@@ -369,13 +455,19 @@ def reload_command(
     except requests.RequestException as error:
         typer.echo(f"Could not reach {client.base_url}: {error}", err=True)
         raise typer.Exit(1)
-    transforms = result["transforms"]
+    transforms, actors = result["transforms"], result.get("actors", {})
     lines = [f"{label}: transform {name}" for label in ("added", "removed") for name in transforms[label]]
+    lines += [f"{label}: actor {name}" for label in ("added", "removed", "changed", "restarted")
+              for name in actors.get(label, [])]
+    lines += [f"failed: actor {name}: {error}" for name, error in actors.get("failed", {}).items()]
     for item in transforms["transforms"]:
         lines += [f"{item['name']}: {change['message']}" for change in item.get("changes", [])]
         lines += [f"{item['name']}: {warning}" for warning in item.get("warnings", [])]
     for line in lines:
         typer.echo(line)
+    if not dry_run and actors.get("failed"):
+        typer.echo("Installed the rest; the failed actors are not running.", err=True)
+        raise typer.Exit(1)
     if not dry_run:
         typer.echo("Installed.")
     elif not lines:
@@ -398,9 +490,9 @@ def _run_uvicorn(
 
     class _DriversFirstServer(uvicorn.Server):
         async def shutdown(self, sockets=None) -> None:
-            # Drivers flush buffered rows over HTTP as they stop, so stop them
-            # while the server still accepts connections; uvicorn closes its
-            # listeners before the app's lifespan shutdown runs.
+            # Drivers flush buffered rows and actors commit over HTTP as they
+            # stop, so stop them while the server still accepts connections;
+            # uvicorn closes its listeners before the app's lifespan shutdown runs.
             from acquirium.Server.app import app as server_app
 
             startup_task = getattr(server_app.state, "deployment_startup_task", None)
@@ -512,8 +604,8 @@ def server_cmd(
     if not server_cfg.get("enabled", True):
         _push_drivers_to_server(cfg)
         return
-    if reload and cfg.get("drivers"):
-        typer.echo("Managed drivers are unavailable with --reload. Start without --reload to run them.", err=True)
+    if reload and (cfg.get("drivers") or cfg.get("actors")):
+        typer.echo("Managed drivers and actors are unavailable with --reload. Start without --reload to run them.", err=True)
         raise typer.Exit(1)
 
     # The lifespan, ontology loader, and reload child all consume this exact
