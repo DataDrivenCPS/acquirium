@@ -17,6 +17,13 @@ change in any release.
 - Use `acquirium.to_timestamp()` for scalar timestamps and timestamp columns.
   It replaces `acquirium.timestamp()`.
 
+- **Drivers run as plain child processes; Ray is no longer a dependency.**
+  Each `[[drivers]]` entry runs as `python -m acquirium.Drivers.runner` with
+  bounded setup and coordinated shutdown.
+- A driver's `source_id` from its `[[drivers]]` config is set before `setup()`
+  runs, as the error for a missing `source_id` said. A value assigned in
+  `setup()` still wins.
+
 ## [0.4.1] - 2026-11-25
 
 ### Added
