@@ -4,7 +4,7 @@ title: Server configuration
 
 This is the reference for `acquirium.toml`: every key of the `[server]`
 section, the environment variables that override them, the `[ontologies]`
-section, and the endpoint map.
+section, and the `[[transforms]]` section.
 The driver sections are in the [driver reference](../drivers/configuration.md).
 For starting the server, see [run the server](cli.md#acquirium-server).
 
@@ -12,7 +12,6 @@ Relative paths in a config file always resolve against that file's own
 directory, never the working directory.
 
 All servers use one embedded Escapement engine and one embedded Oxigraph graph.
-Paths resolve relative to the configuration file.
 
 ```toml
 [server]
@@ -38,7 +37,8 @@ max_pending_requests = 100000
 | `history_epochs` | unlimited | Optional number of recent epochs to retain. Escapement prunes as each epoch publishes, never past a live snapshot or an unfinished read. Older snapshots and feed cursors can expire, including epochs referenced by experiments |
 | `drain_timeout` | 10 | Seconds shutdown waits for pending writes to publish; what's left is processed at the next start |
 | `graph_path` | `data_dir/.oxigraph` | Embedded RDF storage |
-| `exact_only` | false | Resolve exact ontology surfaces without downloading an embedding model |
+| `embedding_model` | `BAAI/bge-small-en-v1.5-fp32` | Model that embeds ontology concepts for close text matches |
+| `exact_only` | false | Match text exactly, without an embedding model; see [exact-only matching](#exact-only-matching) |
 | `recreate` | false | Explicitly erase the configured data directory and the experiment ledger at startup |
 | `read_batch_size` | 50000 | Arrow response page size |
 | `workers` | 1 | HTTP processes; must remain one |
@@ -55,6 +55,23 @@ Environment overrides include `ACQUIRIUM_DATA_DIR`, `ACQUIRIUM_ENGINE_PATH`, `AC
 `ACQUIRIUM_MAX_PENDING_REQUESTS`, `ACQUIRIUM_HISTORY_EPOCHS`, `ACQUIRIUM_DRAIN_TIMEOUT`, `ACQUIRIUM_GRAPH_PATH`,
 `ACQUIRIUM_EXACT_ONLY`, `ACQUIRIUM_EMBEDDING_MODEL`, `ACQUIRIUM_RECREATE`, and
 `ACQUIRIUM_WORKERS`.
+
+## Exact-only matching
+
+With `exact_only = true`, the server indexes ontology concepts without
+embedding them. It downloads and loads no model, writes nothing under
+`data_dir/embedding_cache`, and builds its indexes in seconds instead of
+several minutes on first start. That suits a small deployment, a host without
+internet access, or CI.
+
+It gives up close matches. Text resolution still answers exact names, labels
+and unit symbols (`"aeration basin"`, `"mg/L"`) with the same URIs it would
+return with embeddings. Text that is only close (`"basin for aeration"`)
+matches nothing instead of the nearest concept. `GET /embedding_status`
+reports `"semantic": false`.
+
+The setting applies to each start, not to the data directory: a later start
+without it builds the embeddings.
 
 ## The [driver] and [[drivers]] sections
 
