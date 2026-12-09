@@ -15,11 +15,11 @@ import numbers
 import io
 import base64
 import polars as pl
-
-from acquirium.internals.timestamps import to_timestamp
 from typing import Any
 
 import numpy as np
+
+from acquirium.internals.timestamps import to_timestamp as timestamp
 
 # A handler returns something closer to JSON; its result is converted again,
 # so it may return containers that still hold numpy or date values.
@@ -78,8 +78,7 @@ def to_json(value: Any, *, path: str = "value") -> Any:
 
 register_value_handler(np.generic, lambda value: value.item())
 register_value_handler(np.ndarray, lambda value: value.tolist())
-# Like the experiment API, a naive datetime is UTC.
-register_value_handler(datetime, lambda value: to_timestamp(value).isoformat())
+register_value_handler(datetime, lambda value: timestamp(value).isoformat())
 register_value_handler(date, date.isoformat)
 register_value_handler(time, time.isoformat)
 
@@ -134,7 +133,7 @@ def sample_rows(rows: Any) -> list[tuple[datetime, Any]]:
             if column in rows.columns and rows[column].n_unique() > 1:
                 raise ValueError("these rows come from several streams; record one stream at a time")
         rows = zip(rows[time].to_list(), rows[value].to_list())
-    pairs = [(to_timestamp(when), to_json(value)) for when, value in rows]
+    pairs = [(timestamp(when), to_json(value)) for when, value in rows]
     if any(not isinstance(value, numbers.Real) for _, value in pairs):
         raise ValueError("time-series rows need a numeric value in every row")
     return pairs
@@ -158,7 +157,7 @@ def sampled_values(component, value):
 
 def value_entry(variable_id, kind, label, value, *, occurred_at=None):
     return {"form": "value", "variable_id": variable_id, "value": json_value(kind, value, label=repr(label)),
-            "occurred_at": to_timestamp(occurred_at).isoformat() if occurred_at else None}
+            "occurred_at": timestamp(occurred_at).isoformat() if occurred_at else None}
 
 
 def artifact_entry(variable_id, data, *, filename, media_type=None):

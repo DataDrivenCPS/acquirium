@@ -1,4 +1,4 @@
-"""Wide/narrow observation reshaping for drivers.
+"""Reusable timestamp conversion and wide/narrow observation reshaping.
 
 These are plain functions, not a base class: a driver reads its own file format
 however it likes, then calls :func:`to_observations` to get canonical
@@ -13,9 +13,79 @@ import re
 
 import polars as pl
 
-from acquirium.internals.timestamps import to_timestamp
-
 logger = logging.getLogger("acquirium.tabular")
+
+
+def to_timestamp(
+    date_or_timestamp: pl.Series,
+    time: pl.Series | None = None,
+    *,
+    date_format: str | None = None,
+    timezone: str = "UTC",
+    day_first: bool = False,
+) -> pl.Series:
+    """Convert one timestamp column, or separate date/time columns, to UTC.
+
+    Native Date/Datetime values, ISO/RFC3339 text, common delimited date/time
+    forms, and integer Unix epochs are accepted. ``date_format`` overrides the
+    string heuristics. Naive values are interpreted in ``timezone`` and the
+    result is always UTC. Set ``day_first`` to prefer day/month ordering when a
+    delimited date is genuinely ambiguous.
+
+    Passing ``time`` joins a common split date/clock representation before
+    parsing. This is deliberately a plain data conversion helper: it does not
+    know about driver configuration or stream registration.
+    """
+    col = date_or_timestamp
+    if time is not None:
+        col = pl.DataFrame({
+            "__date": date_or_timestamp,
+            "__time": time,
+        }).select(
+            pl.concat_str(
+                pl.col("__date").cast(pl.Utf8),
+                pl.col("__time").cast(pl.Utf8),
+                separator=" ",
+                ignore_nulls=False,
+            ).alias(date_or_timestamp.name)
+        ).to_series()
+
+    if col.dtype == pl.Date:
+        col = col.cast(pl.Datetime("us"))
+
+    integer_types = (
+        pl.Int8, pl.Int16, pl.Int32, pl.Int64,
+        pl.UInt8, pl.UInt16, pl.UInt32, pl.UInt64,
+    )
+    if col.dtype in integer_types:
+        non_null = col.drop_nulls()
+        if non_null.is_empty():
+            col = col.cast(pl.Datetime("us"))
+        else:
+            # Use the median to limit the effect of outliers on the epoch unit.
+            magnitude = abs(int(non_null.median()))
+            unit = "s" if magnitude < 100_000_000_000 else "ms"
+            if magnitude >= 100_000_000_000_000:
+                unit = "us"
+            if magnitude >= 100_000_000_000_000_000:
+                unit = "ns"
+            col = pl.from_epoch(col, time_unit=unit)
+
+    if col.dtype in (pl.String, pl.Utf8):
+        if col.drop_nulls().len() == 0:
+            col = col.cast(pl.Datetime("us"))
+        else:
+            col = _parse_timestamp_text(col, date_format=date_format, day_first=day_first)
+
+    if not isinstance(col.dtype, pl.Datetime):
+        raise TypeError(f"unsupported timestamp dtype {col.dtype}")
+
+    tz = getattr(col.dtype, "time_zone", None)
+    if tz is None:
+        return col.dt.replace_time_zone(
+            timezone, ambiguous="null", non_existent="null"
+        ).dt.convert_time_zone("UTC")
+    return col if tz == "UTC" else col.dt.convert_time_zone("UTC")
 
 
 def to_observations(
@@ -157,6 +227,70 @@ def _values(df: pl.DataFrame, columns: list[str], names: list[str]) -> list[pl.E
             for column, name in zip(columns, names)
         ]
     return [_as_text(df, column).alias(name) for column, name in zip(columns, names)]
+
+
+def _parse_timestamp_text(
+    col: pl.Series,
+    *,
+    date_format: str | None,
+    day_first: bool,
+) -> pl.Series:
+    """Parse a text column using one date format."""
+    if date_format is not None:
+        return col.str.to_datetime(format=date_format, strict=False)
+
+    # Treat a trailing UTC as an explicit offset.
+    col = col.str.strip_chars().str.replace(r"(?i)\s+UTC$", "Z")
+
+    # Try Polars inference before the export formats.
+    try:
+        parsed = col.str.to_datetime(strict=False)
+        if parsed.drop_nulls().len():
+            return parsed
+    except pl.exceptions.ComputeError:
+        pass
+
+    month_first = [
+        "%m/%d/%Y",
+        "%m/%d/%Y %H:%M",
+        "%m/%d/%Y %H:%M:%S",
+        "%m/%d/%Y %I:%M %p",
+        "%m/%d/%Y %I:%M:%S %p",
+    ]
+    day_first_formats = [
+        "%d/%m/%Y",
+        "%d/%m/%Y %H:%M",
+        "%d/%m/%Y %H:%M:%S",
+        "%d/%m/%Y %I:%M %p",
+        "%d/%m/%Y %I:%M:%S %p",
+    ]
+    other = [
+        "%Y-%m-%d %I:%M %p",
+        "%Y-%m-%d %I:%M:%S %p",
+        "%Y/%m/%d",
+        "%Y/%m/%d %H:%M",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d %I:%M %p",
+        "%Y/%m/%d %I:%M:%S %p",
+        "%d-%b-%Y",
+        "%d-%b-%Y %H:%M",
+        "%d-%b-%Y %H:%M:%S",
+    ]
+    formats = (
+        day_first_formats + month_first + other
+        if day_first else month_first + day_first_formats + other
+    )
+    best: pl.Series | None = None
+    best_count = 0
+    # Pick the format that parses the most rows. The first wins ties.
+    for date_format_candidate in formats:
+        candidate = col.str.to_datetime(format=date_format_candidate, strict=False)
+        count = candidate.drop_nulls().len()
+        if count > best_count:
+            best, best_count = candidate, count
+    if best is None:
+        return pl.Series(col.name, [None] * len(col), dtype=pl.Datetime("us"))
+    return best
 
 
 def _as_text(df: pl.DataFrame, column: str) -> pl.Expr:

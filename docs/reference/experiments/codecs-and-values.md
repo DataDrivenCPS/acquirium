@@ -273,7 +273,8 @@ TypeError: value is a Money, which cannot be recorded as JSON; convert it first 
 aq.to_timestamp(value)
 ```
 
-Parses a time and returns it in UTC. The experiment methods use it for every time argument, such as `occurred_at`, `start`, `end` and `at`.
+Experiments convert timestamps to UTC when recording and querying.
+For timestamp columns, see the [tabular examples](../drivers/tabular-helpers.md#to_timestamp).
 
 **Parameters**
 
@@ -285,7 +286,7 @@ A timezone-aware `datetime` in UTC.
 
 **Raises**
 
-- `ValueError`: when a string is not ISO 8601.
+- `ValueError` for invalid, ambiguous, or nonexistent times.
 
 **Example**
 
