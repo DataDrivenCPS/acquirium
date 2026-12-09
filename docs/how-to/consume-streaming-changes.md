@@ -51,22 +51,25 @@ nothing on another.
 ## Epoch contents
 
 Changes are published in *epochs*, and one epoch holds a source change together
-with everything it caused. Here is one epoch from the sine-wave server, with the
-rolling spread transform installed, and with stream names, times and values
-shortened:
+with everything it caused. Here is one epoch from the sine-wave server, with
+`wave-mean` and `high-mean` installed, and with stream names shortened and
+values rounded:
 
 ```text
 epoch  ordinal  weight  stream  time         value
-   44        0      +1  wave    17:10:52.58  0.0
-   44        1      -1  spread  17:10:54     0.293
-   44        2      +1  spread  17:10:54     1.0
-   44        3      +1  spread  17:10:56     0.0
+   16        0      -1  mean    06:33:00     0.707
+   16        1      +1  mean    06:33:00     0.354
+   16        2      +1  wave    06:33:01.17  0.0
+   16        3      -1  alarm   06:33:00     0.707
 ```
 
-A new wave reading arrived. It changed the spread of the window ending at
-17:10:54, so that result appears twice: retracted with weight −1 at its old
-value, then inserted at its new one. It also opened the next window, at
-17:10:56. A correction to a source reading looks the same, a retraction and an
+A wave reading of 0.0 arrived. It falls in the four-second bucket that starts
+at 06:33:00, so that bucket's mean appears twice: retracted with weight −1 at
+its old value, then inserted at its new one. The new mean is below the alarm's
+limit of 0.5, so the alarm at 06:33:00 is retracted with no insertion: it was
+withdrawn. Ordinals number the changes within an epoch but do not follow cause
+and effect, so the mean's rows can come before the reading that changed them.
+A correction to a source reading looks the same, a retraction and an
 insertion; a deletion is a retraction alone.
 
 The `time` is when a reading was taken, and the `epoch` is when the change was
@@ -156,7 +159,9 @@ On the sine-wave server, the receiver sees this:
 {'id': '655/1794333068000000000', 'event': 'cleared', 'time': 1794333068000000000, 'value': 0.569…}
 ```
 
-Each alarm is raised and then cleared for the same timestamp. The alarm reads
+Your values will differ, since they depend on where the driver's readings fall
+within each bucket. Each alarm is raised and then cleared for the same
+timestamp. The alarm reads
 four-second averages, and an average is published as soon as its bucket has a
 reading. Here the bucket's first reading is the wave's peak, so the average
 starts at 1.0 and the alarm is raised. The next readings in the same bucket
