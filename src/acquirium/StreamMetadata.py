@@ -99,7 +99,7 @@ def _build_stream_triples(
                 Literal(normalize_value_kind(stream["value_kind"])),
             ))
         g.add((stream_uri, STORED_AT,           ACQUIRIUM_DB_URI))
-        g.add((ACQUIRIUM_DB_URI, RDFS.label, Literal("Acquirium TimescaleDB")))
+        g.add((ACQUIRIUM_DB_URI, RDFS.label, Literal("Acquirium Escapement")))
 
     if property_uri_raw is not None:
         subj = URIRef(str(property_uri_raw))
@@ -109,6 +109,7 @@ def _build_stream_triples(
                 "a stream registration needs a property_uri or a "
                 "(source_id, stream_name) pair to mint one"
             )
+        # A disconnected point gives unlinked streams a queryable property.
         subj = URIRef(f"{stream_uri}__point")
         g.add((subj, IS_DISCONNECTED, Literal(True)))
         if label is None:
@@ -166,6 +167,7 @@ def _build_stream_triples(
     if stream_uri is not None:
         g.add((subj, HAS_EXTERNAL_REFERENCE, stream_uri))
 
+    # Custom fields describe the stored reference when one is registered.
     target = stream_uri if stream_uri is not None else subj
     for pred, value in (stream.get("properties") or {}).items():
         _add_triple(g, target, pred, value)

@@ -1,14 +1,29 @@
-"""Run configured drivers against the server through their HTTP process boundary."""
+"""The real client and driver processes against a real local server.
+
+These cover the paths drivers take in production: inserts without a caller
+request id, frames larger than the server's per-request row cap, error
+messages surfacing to the client, and drivers running as child processes.
+No Docker services are required.
+"""
 
 from __future__ import annotations
 
 import os
 import textwrap
 import time
+from datetime import datetime, timedelta, timezone
 
+import polars as pl
+import pytest
 import requests
 
 import acquirium as aq
+from acquirium.Drivers.Driver import PollingIngestDriver
+from acquirium.internals.models import MAX_REQUEST_ROWS
+
+pytestmark = pytest.mark.usefixtures("separate_server")
+
+START = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
 
 def _poll(check, *, timeout: float, message: str):
@@ -20,6 +35,64 @@ def _poll(check, *, timeout: float, message: str):
             return result
         time.sleep(0.25)
     raise AssertionError(f"timed out after {timeout}s: {message}")
+
+
+def _frame(rows: int, stream_name: str) -> pl.DataFrame:
+    """Make a series of consecutive timestamped readings for one stream."""
+    return pl.DataFrame({
+        "ts": [START + timedelta(seconds=i) for i in range(rows)],
+        "stream_name": [stream_name] * rows,
+        "value": [float(i) for i in range(rows)],
+    })
+
+
+class _BulkDriver(PollingIngestDriver):
+    """Returns one frame larger than the server's per-request cap."""
+
+    rows = 2 * MAX_REQUEST_ROWS + 5
+
+    def setup(self) -> None:
+        self.source_id = "bulk"
+        self.declare("level", property_uri="urn:test:bulk-level")
+
+    def collect(self) -> pl.DataFrame:
+        return _frame(self.rows, "level")
+
+
+def test_client_inserts_round_trip_without_request_ids(tmp_path):
+    client = aq.init(data_dir=tmp_path, exact_only=True, timeout=120)
+    try:
+        client.register_streams([
+            {"source_id": "gateway", "stream_name": "flow", "property_uri": "urn:test:flow",
+             "value_kind": "numeric"},
+            {"source_id": "gateway", "stream_name": "pressure", "property_uri": "urn:test:pressure",
+             "value_kind": "numeric"},
+        ])
+
+        # Drivers rely on the client to create a request ID for both transports.
+        client.insert_timeseries("gateway", "flow", [(START, 1.5)])
+        client.insert_timeseries_arrow("gateway", _frame(3, "pressure").to_arrow())
+
+        flow = client.client.timeseries_df("urn:test:flow")
+        assert flow["value"].to_list() == [1.5]
+        pressure = client.client.timeseries_df("urn:test:pressure")
+        assert pressure["value"].to_list() == [0.0, 1.0, 2.0]
+
+        # The server's reason must reach the caller, not just the status code.
+        with pytest.raises(requests.HTTPError, match="is not registered") as error:
+            client.insert_timeseries_arrow("gateway", _frame(1, "unregistered").to_arrow())
+        assert error.value.response.status_code == 400
+
+        # Frames over the per-request cap go up as several requests.
+        driver = _BulkDriver(client, {"server": {"data_dir": str(tmp_path)}})
+        driver.setup()
+        result = driver.insert_observations(driver.collect())
+        assert len(result["receipts"]) == 3
+        client.client.wait(result["receipts"][-1])
+        level = client.client.timeseries_df("urn:test:bulk-level")
+        assert level.height == _BulkDriver.rows
+    finally:
+        aq.shutdown()
 
 
 DRIVER_SOURCE = """

@@ -1,4 +1,11 @@
-"""Reusable, variable-centric experiment tracking."""
+"""Track experiment runs against reusable study and variable declarations.
+
+The SQL ledger owns run state, recording order, and artifact references.
+Escapement publishes sampled readings, and the experiment metadata outbox
+delivers graph updates after the ledger commits. An observation can point
+at samples the engine has accepted but has yet to publish. Readers use the
+saved sequence to find the epoch that contains those samples.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -8,24 +15,30 @@ from hashlib import sha256
 import functools
 import math
 from copy import deepcopy
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import base64
 from fnmatch import fnmatchcase
 import io
 import json
-import re
+import logging
 import reprlib
+import threading
 import warnings
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 import polars as pl
+from escapement import Capacity, Refused
+from acquirium.internals.timestamps import to_timestamp
+from acquirium.internals.atomic_file import is_sha256
 from acquirium.internals.models import compute_stream_uri
+from acquirium.Storage.graph_registry import EXPERIMENT_SOURCE_PREFIX
+from acquirium.Storage.ledger import sql_timestamp
 from acquirium.Storage.migrations import EXPERIMENT_MIGRATIONS, migrate
 from acquirium.Storage.metadata_outbox import enqueue, execute
-from acquirium.Storage.publication.revision import RevisionPublisher
+from acquirium.ExperimentSamples import sample_frame
 from acquirium.Client.streams import Stream, StreamInterval
-from acquirium.ExperimentValues import ARTIFACT_KINDS, TABLE_MEDIA_TYPE, check_kind, to_json, timestamp, parquet as _parquet, sample_rows as _sample_rows, value_entry, recording_entries, artifact_entry
+from acquirium.ExperimentValues import ARTIFACT_KINDS, TABLE_MEDIA_TYPE, check_kind, to_json, parquet as _parquet, sample_rows as _sample_rows, value_entry, recording_entries, artifact_entry
 from acquirium.ObjectCodecs import codec_path, encode as _encode, load_codec
 from acquirium.ModelAdapters import (
     AdapterDefinition, Component, ModelAdapter, UNSET, read_component,
@@ -43,14 +56,12 @@ from acquirium.ExperimentDeclarations import (
 from acquirium.internals._names import accepts_old_names
 
 UTC = timezone.utc
+logger = logging.getLogger("acquirium.experiments")
 
 # Server receipt time is deliberately distinct from a caller's occurred_at.
 # The former answers when Acquirium learned something; the latter answers when
 # the outside-world event happened.
 def _now() -> datetime: return datetime.now(UTC)
-def _database_timestamp(value: datetime | str) -> datetime:
-    """Store UTC wall time consistently in SQL TIMESTAMP columns."""
-    return timestamp(value).replace(tzinfo=None)
 def _json(value: Any) -> str:
     try: return json.dumps(value, sort_keys=True, default=str, allow_nan=False)
     except (TypeError, ValueError) as error: raise ValueError("experiment values must be JSON serializable, without NaN or infinity") from error
@@ -83,6 +94,8 @@ def _publishes(method):
 
 @dataclass
 class _PreparedObservation:
+    """One validated ledger entry and any artifact or sample write it needs."""
+
     variable_id: str
     key: tuple | None = None
     occurred_at: datetime | None = None
@@ -92,10 +105,13 @@ class _PreparedObservation:
     interval: tuple[datetime, datetime] | None = None
     attachment: tuple[dict, bytes] | None = None
     sample_ref: str | None = None
+    accepted: int | None = None
 
 
 @dataclass
 class _PreparedBatch:
+    """Validated observations and the stream registrations they depend on."""
+
     observations: list[_PreparedObservation] = field(default_factory=list)
     registrations: list[tuple] = field(default_factory=list)
     updates: list[dict] = field(default_factory=list)
@@ -109,32 +125,36 @@ ARTIFACT_CHUNK_BYTES = 4 << 20
 
 class ExperimentStore:
     """Transactional recordings and durable handoff to graph-owned metadata."""
-    def __init__(self, store: Any, *, graph_store, resolve=None) -> None:
+    def __init__(self, store: Any, *, graph_store, resolve=None,
+                 metadata_lock=None, on_metadata_published=None) -> None:
+        if store.samples is None:
+            raise ValueError("an experiment ledger needs a sample store for its time-series samples")
         self.store = store
         self._live_resolve = resolve
-        self.metadata = ExperimentMetadata(store, graph_store, self._resolve)
+        self.metadata = ExperimentMetadata(
+            store, graph_store, self._resolve,
+            lock=metadata_lock, on_publish=on_metadata_published,
+        )
         self.metadata_graph = self.metadata.writer
         # Serialize graph delivery with metadata reads and lifecycle writes.
         # The store's separate writer lock remains available during graph I/O.
-        # Keep the experiment ledger beside canonical time-series storage.  The
-        # ledger stores provenance records and artifact bytes; time-series
-        # samples continue to live in the normal Acquirium tables.
+        # The ledger stores provenance records and artifact bytes; time-series
+        # samples are Escapement streams (``store.samples``).
         with store._lock, store._write_conn() as conn:
-            self._execute(conn, "CREATE TABLE IF NOT EXISTS experiment_templates (template_id VARCHAR PRIMARY KEY, name VARCHAR UNIQUE NOT NULL, created_at TIMESTAMP NOT NULL)")
-            self._execute(conn, "CREATE TABLE IF NOT EXISTS experiment_variables (variable_id VARCHAR PRIMARY KEY, template_id VARCHAR NOT NULL, label VARCHAR NOT NULL, role VARCHAR NOT NULL, kind VARCHAR NOT NULL, metadata_json VARCHAR NOT NULL, created_at TIMESTAMP NOT NULL, UNIQUE(template_id, label))")
-            self._execute(conn, "CREATE TABLE IF NOT EXISTS experiment_runs (run_id VARCHAR PRIMARY KEY, template_id VARCHAR NOT NULL, status VARCHAR NOT NULL, metadata_json VARCHAR NOT NULL, started_at TIMESTAMP NOT NULL, finished_at TIMESTAMP, error_json VARCHAR)")
-            self._execute(conn, "CREATE TABLE IF NOT EXISTS experiment_observations (run_id VARCHAR NOT NULL, variable_id VARCHAR, sequence BIGINT NOT NULL, recorded_at TIMESTAMP NOT NULL, occurred_at TIMESTAMP, value_json VARCHAR, artifact_digest VARCHAR, stream_uri VARCHAR, range_start TIMESTAMP, range_end TIMESTAMP, PRIMARY KEY(run_id, sequence))")
-            self.metadata.preflight_legacy(conn)
-            migrate(conn, backend="postgres" if conn.__class__.__module__.startswith("psycopg") else "duckdb", component="experiments",
-                    migrations=EXPERIMENT_MIGRATIONS)
-            self._execute(conn, "CREATE TABLE IF NOT EXISTS experiment_artifacts (digest VARCHAR PRIMARY KEY, filename VARCHAR NOT NULL, media_type VARCHAR, byte_length BIGINT NOT NULL, created_at TIMESTAMP NOT NULL)")
-            # Artifact bytes commit with the rows that reference them.
-            self._execute(conn, "CREATE TABLE IF NOT EXISTS experiment_artifact_chunks (digest VARCHAR NOT NULL, seq INTEGER NOT NULL, data BYTEA NOT NULL, PRIMARY KEY(digest, seq))")
-            self._execute(conn, "CREATE INDEX IF NOT EXISTS experiment_variables_template_idx ON experiment_variables(template_id)")
-            self._execute(conn, "CREATE INDEX IF NOT EXISTS experiment_runs_template_idx ON experiment_runs(template_id, status, started_at)")
-            self._execute(conn, "CREATE INDEX IF NOT EXISTS experiment_observations_variable_idx ON experiment_observations(variable_id, run_id, sequence)")
-            self._execute(conn, "CREATE INDEX IF NOT EXISTS experiment_observations_stream_idx ON experiment_observations(stream_uri, range_start, range_end)")
+            migrate(conn, backend=store.backend, component="experiments", migrations=EXPERIMENT_MIGRATIONS)
         self._resolutions = {}
+        # A recording holds its run's lock from reserving streams to
+        # committing, so finishing the run waits for it; runs never wait on
+        # each other. Lock order: run locks, then the metadata lock, then SQL.
+        self._run_locks: dict[str, threading.RLock] = {}
+        self._run_locks_guard = threading.Lock()
+        self._cleanup_lock = threading.Lock()
+        # Finish any deletion a crash interrupted. A failure leaves the rows
+        # for the next deletion or start; it must not keep the server down.
+        try:
+            self._cleanup_streams()
+        except Exception:
+            logger.exception("could not clear the samples of deleted experiment runs")
 
     def _resolve(self, text, kind):
         key = (text, kind)
@@ -206,6 +226,7 @@ class ExperimentStore:
         return sequence, _now()
     @_publishes
     def define(self, name: str) -> dict[str, Any]:
+        """Return the existing study for a name or create it and queue its graph record."""
         if not name.strip(): raise ValueError("experiment name is required")
         item = {"template_id": str(uuid4()), "name": name, "created_at": _now()}
         update = self.metadata_graph.record_update(study_record(item))
@@ -214,7 +235,7 @@ class ExperimentStore:
             # than once. The name therefore identifies a reusable declaration.
             row = self._execute(conn, "SELECT template_id, created_at FROM experiment_templates WHERE name=?", [name]).fetchone()
             if row: return {"template_id": row[0], "name": name, "created_at": row[1]}
-            self._execute(conn, "INSERT INTO experiment_templates VALUES (?, ?, ?)", [item["template_id"], item["name"], _database_timestamp(item["created_at"])])
+            self._execute(conn, "INSERT INTO experiment_templates VALUES (?, ?, ?)", [item["template_id"], item["name"], sql_timestamp(item["created_at"])])
             self._queue_metadata(conn, update)
         return item
     def declare(self, template_id: str, label: str, role: str, kind: str, metadata: dict[str, Any]) -> dict[str, Any]:
@@ -233,11 +254,12 @@ class ExperimentStore:
                     # Prepare again so it is compared rather than reinserted.
                     continue
                 for item, update in pending:
-                    self._execute(conn, "INSERT INTO experiment_variables VALUES (?, ?, ?, ?, ?, ?)", [item["variable_id"], template_id, item["label"], item["role"], item["kind"], _database_timestamp(item["created_at"])])
+                    self._execute(conn, "INSERT INTO experiment_variables VALUES (?, ?, ?, ?, ?, ?)", [item["variable_id"], template_id, item["label"], item["role"], item["kind"], sql_timestamp(item["created_at"])])
                     self._queue_metadata(conn, update)
             return result
 
     def _prepare_declarations(self, template_id, declarations):
+        """Return declaration results in request order and updates for new variables."""
         # Only labels in this request are compared, so a new declaration does
         # not load (or wait for graph delivery of) the rest of the Study.
         labels = list(dict.fromkeys(declaration["label"] for declaration in declarations))
@@ -246,7 +268,7 @@ class ExperimentStore:
                 raise KeyError(template_id)
             rows = self._execute(conn, f"SELECT variable_id, label, role, kind, created_at FROM experiment_variables WHERE template_id=? AND label IN ({self._marks(labels)})", [template_id, *labels]).fetchall() if labels else []
         saved = self._metadata(EXPERIMENT.Variable, [row[0] for row in rows]) if rows else {}
-        existing = {row[1]: dict(variable_id=row[0], label=row[1], role=row[2], kind=row[3], metadata=saved[row[0]], created_at=timestamp(row[4]), created=False) for row in rows}
+        existing = {row[1]: dict(variable_id=row[0], label=row[1], role=row[2], kind=row[3], metadata=saved[row[0]], created_at=to_timestamp(row[4]), created=False) for row in rows}
         result, pending = [], []
         for declaration in declarations:
             label, role, kind = (declaration[name] for name in ("label", "role", "kind"))
@@ -268,6 +290,7 @@ class ExperimentStore:
 
     @_publishes
     def start(self, template_id: str, metadata: dict[str, Any]) -> dict[str, Any]:
+        """Create a running experiment under an existing study."""
         # Metadata belongs to this execution, while declarations belong to the
         # reusable study. This is what lets a parameter sweep share variables.
         run = {"run_id": str(uuid4()), "template_id": template_id, "status": "running", "metadata": metadata, "started_at": _now()}
@@ -276,7 +299,7 @@ class ExperimentStore:
         with self.store._lock, self.store._write_conn() as conn:
             if self._execute(conn, "SELECT 1 FROM experiment_templates WHERE template_id=?", [template_id]).fetchone() is None:
                 raise KeyError(template_id)
-            self._execute(conn, "INSERT INTO experiment_runs (run_id,template_id,status,started_at) VALUES (?,?,?,?)", [run["run_id"], template_id, "running", _database_timestamp(run["started_at"])])
+            self._execute(conn, "INSERT INTO experiment_runs (run_id,template_id,status,started_at) VALUES (?,?,?,?)", [run["run_id"], template_id, "running", sql_timestamp(run["started_at"])])
             self._queue_metadata(conn, update)
         return run
     def observe(self, run_id: str, variable_id: str, *, value: Any = None, occurred_at: datetime | None = None, artifact_digest: str | None = None, stream_uri: str | None = None, interval: tuple[datetime,datetime] | None = None, key: tuple | list | None = None) -> dict[str, Any]:
@@ -297,11 +320,84 @@ class ExperimentStore:
             entries.append({**item, "form": forms[field], field: value})
         return self.record_batch(run_id, entries)
 
-    def record_batch(self, run_id: str, entries: list[dict]) -> list[dict]:
-        # Sample metadata must serialize with source clears. Attachments and
-        # value-only batches queue no graph intent and need only the SQL lock.
-        with self.metadata.lock if any(e.get("form") == "samples" for e in entries) else nullcontext():
-            return self._write_recording(run_id, self._prepare_recording(run_id, entries))
+    @contextmanager
+    def _holding_run(self, run_id):
+        """Serialize recording and finishing across the run's separate transactions."""
+        with self._run_locks_guard:
+            lock = self._run_locks.setdefault(run_id, threading.RLock())
+        with lock:
+            yield
+
+    def record_batch(self, run_id: str, entries: list[dict], *, recording_id=None) -> list[dict]:
+        """Record a batch in order, replaying the result for a stable recording ID."""
+        with self._holding_run(run_id):
+            recording_id = uuid4().hex if recording_id is None else recording_id
+            if not isinstance(recording_id, str) or not 1 <= len(recording_id) <= 200:
+                raise ValueError("recording_id must contain between 1 and 200 characters")
+            return self._record_intent(run_id, recording_id, entries)
+
+    def _record_intent(self, run_id, recording_id, entries):
+        """Replay a durable intent until both sample admission and the ledger commit succeed."""
+        serialized = _json(entries)
+        digest = sha256(serialized.encode()).hexdigest()
+        with self.store._own_conn() as conn:
+            known = self._execute(conn, "SELECT digest, receipts, group_sequence, acknowledged "
+                                  "FROM experiment_recordings WHERE run_id=? AND recording_id=?",
+                                  [run_id, recording_id]).fetchone()
+        if known is not None:
+            if known[0] != digest:
+                raise Refused("recording ID was already used with another payload")
+            if known[1] is not None:
+                if known[2] is not None and not known[3]:
+                    self._acknowledge_recording(run_id, recording_id, known[2])
+                receipts = json.loads(known[1])
+                for receipt in receipts:
+                    receipt["recorded_at"] = to_timestamp(receipt["recorded_at"])
+                return receipts
+        else:
+            # A run's observation order also orders recovery after an
+            # ambiguous response to the previous recording.
+            self.recover_recordings(run_id)
+        normalized = json.loads(serialized)
+        batch = self._prepare_recording(run_id, normalized)
+        if known is None:
+            with self.store._lock, self.store._write_conn() as conn:
+                # Recovery replays every stored intent. Check referenced
+                # artifacts in the same transaction that makes it durable.
+                self._check_recording(conn, run_id, batch)
+                self._execute(conn, "INSERT INTO experiment_recordings "
+                              "(run_id, recording_id, digest, entries) VALUES (?, ?, ?, ?)",
+                              [run_id, recording_id, digest, serialized])
+        return self._write_recording(run_id, batch, recording_id=recording_id)
+
+    def _acknowledge_recording(self, run_id, recording_id, sequence):
+        """Release engine deduplication after the receipt is durable; retry after faults."""
+        try:
+            self.store.samples.acknowledge_group(f"{EXPERIMENT_SOURCE_PREFIX}{run_id}", recording_id, sequence)
+            with self.store._lock, self.store._write_conn() as conn:
+                self._execute(conn, "UPDATE experiment_recordings SET acknowledged=TRUE "
+                              "WHERE run_id=? AND recording_id=?", [run_id, recording_id])
+                self._execute(conn, "DELETE FROM experiment_recordings WHERE run_id=? AND recording_id=? "
+                              "AND NOT EXISTS (SELECT 1 FROM experiment_runs WHERE run_id=?)",
+                              [run_id, recording_id, run_id])
+        except Exception:
+            logger.exception("could not acknowledge experiment recording %s; will retry", recording_id)
+
+    def recover_recordings(self, run_id=None):
+        """Resume admitted or ambiguous recordings and outstanding acknowledgments."""
+        where = " AND run_id=?" if run_id is not None else ""
+        with self.store._own_conn() as conn:
+            pending = self._execute(conn, "SELECT run_id, recording_id, entries, group_sequence "
+                                    "FROM experiment_recordings WHERE "
+                                    "(entries IS NOT NULL OR (group_sequence IS NOT NULL AND NOT acknowledged))"
+                                    + where + " ORDER BY run_id, recording_id",
+                                    [run_id] if run_id is not None else []).fetchall()
+        for run, recording, entries, sequence in pending:
+            with self._holding_run(run):
+                if entries is not None:
+                    self._record_intent(run, recording, json.loads(entries))
+                else:
+                    self._acknowledge_recording(run, recording, sequence)
 
     def _prepare_recording(self, run_id, entries):
         """Validate inputs and prepare samples/graph intent before taking the writer lock."""
@@ -311,7 +407,7 @@ class ExperimentStore:
             template_id, declarations = self._recording_variables(conn, run_id, (e["variable_id"] for e in entries))
         series = [identifier for identifier, (_, kind) in declarations.items() if kind == "timeseries"]
         definitions = self._metadata(EXPERIMENT.Variable, series) if series else {}
-        source = f"experiment/{run_id}"
+        source = f"{EXPERIMENT_SOURCE_PREFIX}{run_id}"
         stream_ids = set()
         forms = {"value": "value", "artifact": "artifact", "artifact_reference": "artifact_digest",
                  "samples": "samples", "reference": "stream_uri"}
@@ -339,7 +435,7 @@ class ExperimentStore:
             if occurred_at is not None:
                 if kind not in {"scalar", "text", "json", "log"}:
                     raise ValueError("occurred_at is only supported for JSON, text, scalar, and log values")
-                occurred_at = timestamp(occurred_at)
+                occurred_at = to_timestamp(occurred_at)
             item = _PreparedObservation(entry["variable_id"], key=key, occurred_at=occurred_at)
             if form == "samples":
                 if kind != "timeseries":
@@ -357,7 +453,7 @@ class ExperimentStore:
                 stream_ids.add(ref)
                 point = f"{ref}__point"
                 batch.registrations.append((point, source, name, ref, "numeric"))
-                frames.append(self.store._prepare_frame(self.store._rows_frame(ref, rows, "numeric")))
+                frames.append(sample_frame(ref, rows))
                 batch.updates.append(stream_update(self.metadata_graph, source, name, template_id, run_id,
                     entry["variable_id"], label, metadata, keys, key))
                 item.stream_uri = item.sample_ref = ref
@@ -376,6 +472,8 @@ class ExperimentStore:
                 if kind not in ARTIFACT_KINDS or item.artifact_digest is None:
                     raise ValueError(f"{label!r} is a {kind} variable; attach its bytes instead")
             elif form == "reference":
+                # External streams keep their own lifecycle. Only sample
+                # entries above reserve streams for this run to clean up.
                 if kind != "timeseries":
                     raise ValueError(f"{label!r} is a {kind} variable and cannot reference a stream or file")
                 item.stream_uri = entry["stream_uri"]
@@ -385,7 +483,7 @@ class ExperimentStore:
                 if interval is not None:
                     if len(interval) != 2:
                         raise ValueError("a stream interval requires start and end")
-                    item.interval = tuple(timestamp(t) for t in interval)
+                    item.interval = tuple(to_timestamp(t) for t in interval)
                     if item.interval[1] < item.interval[0]:
                         raise ValueError("a stream interval must have start <= end")
             elif form == "value":
@@ -395,51 +493,129 @@ class ExperimentStore:
                 except TypeError as error:
                     raise ValueError(str(error)) from error
             batch.observations.append(item)
-        batch.frame = self.store._prepare_frame(pl.concat(frames)) if frames else None
+        batch.frame = pl.concat(frames) if frames else None
         return batch
 
-    def _write_recording(self, run_id, batch):
-        """Commit prepared data with authoritative SQL state checks and one revision."""
-        results = []
-        with self.store._lock, self.store._write_conn() as conn:
-            self._recording_variables(conn, run_id, (item.variable_id for item in batch.observations))
-            for item in batch.observations:
-                if item.artifact_digest and item.attachment is None and self._execute(conn,
-                        "SELECT 1 FROM experiment_artifacts WHERE digest=?", [item.artifact_digest]).fetchone() is None:
-                    raise ValueError("unknown artifact digest")
-            if batch.registrations:
-                self.store._ensure_stream_refs(conn, batch.registrations)
+    def _write_recording(self, run_id, batch, *, recording_id):
+        """Write samples, then commit the observations that point at them.
+
+        1. Reserve the recording's streams in `experiment_streams`, so a run's
+           deletion finds every stream it may have written.
+        2. Send the samples to Escapement. Its receipt means they are durable;
+           they publish shortly after, and nothing here waits for that.
+        3. Commit observations, artifacts, and graph intent in one transaction.
+
+        Each time-series observation stores the sequence Escapement had
+        accepted by step 2, which covers its samples and everything written
+        before it. Readers wait for that sequence. The durable recording
+        intent lets recovery repeat admission under the same identity and
+        finish the ledger transaction.
+        """
+        if batch.frame is not None:
+            with self.store._lock, self.store._write_conn() as conn:
+                self._check_recording(conn, run_id, batch)
+                self._own_streams(conn, run_id, batch.registrations)
+        series = [item for item in batch.observations if item.stream_uri is not None]
+        group_sequence = None
+        if series:
+            # A batch of references writes nothing and only notes the sequence.
+            source = f"{EXPERIMENT_SOURCE_PREFIX}{run_id}"
             if batch.frame is not None:
-                RevisionPublisher(self.store).publish_frame(conn, batch.frame)
+                try:
+                    accepted = group_sequence = self.store.samples.write_group(source, recording_id, batch.frame)
+                except (Capacity, Refused):
+                    # Definite refusal admitted no samples. A caller can
+                    # retry this ID from scratch after capacity returns.
+                    with self.store._lock, self.store._write_conn() as conn:
+                        self._execute(conn, "DELETE FROM experiment_recordings WHERE run_id=? AND recording_id=?",
+                                      [run_id, recording_id])
+                    raise
+            else:
+                accepted = self.store.samples.accepted()
+            for item in series:
+                item.accepted = accepted
+        results = []
+        # Graph intent for new streams serializes with source clears.
+        with self.metadata.lock if batch.frame is not None else nullcontext(), \
+                self.store._lock, self.store._write_conn() as conn:
+            self._check_recording(conn, run_id, batch)
             sequence, recorded = self._next_observation(conn, run_id)
             for offset, item in enumerate(batch.observations):
                 if item.attachment is not None:
                     self._store_artifact(conn, item.artifact_digest, *item.attachment, recorded)
-                self._execute(conn, "INSERT INTO experiment_observations (run_id, variable_id, sequence, recorded_at, occurred_at, value_json, artifact_digest, stream_uri, range_start, range_end, key_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [run_id, item.variable_id, sequence + offset, _database_timestamp(recorded), _database_timestamp(item.occurred_at) if item.occurred_at else None, _json(item.value) if item.value is not None else None, item.artifact_digest, item.stream_uri, _database_timestamp(item.interval[0]) if item.interval else None, _database_timestamp(item.interval[1]) if item.interval else None, _json(item.key) if item.key is not None else None])
+                self._execute(conn, "INSERT INTO experiment_observations (run_id, variable_id, sequence, recorded_at, occurred_at, value_json, artifact_digest, stream_uri, range_start, range_end, key_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [run_id, item.variable_id, sequence + offset, sql_timestamp(recorded), sql_timestamp(item.occurred_at) if item.occurred_at else None, _json(item.value) if item.value is not None else None, item.artifact_digest, item.stream_uri, sql_timestamp(item.interval[0]) if item.interval else None, sql_timestamp(item.interval[1]) if item.interval else None, _json(item.key) if item.key is not None else None])
+                if item.accepted is not None:
+                    self._execute(conn, "INSERT INTO experiment_observation_accepted VALUES (?, ?, ?)", [run_id, sequence + offset, item.accepted])
                 receipt = {"sequence": sequence + offset, "recorded_at": recorded}
                 if item.sample_ref is not None:
                     receipt["stream_uri"] = item.sample_ref
+                    receipt["accepted"] = item.accepted
                 results.append(receipt)
             for update in batch.updates:
                 self.metadata.enqueue(conn, update)
+            self._execute(conn, "UPDATE experiment_recordings SET entries=NULL, receipts=?, group_sequence=? "
+                          "WHERE run_id=? AND recording_id=?",
+                          [_json(results), group_sequence, run_id, recording_id])
+        if group_sequence is not None:
+            self._acknowledge_recording(run_id, recording_id, group_sequence)
         return results
+
+    def _check_recording(self, conn, run_id, batch):
+        """Authoritative SQL state checks, repeated in each transaction."""
+        self._recording_variables(conn, run_id, (item.variable_id for item in batch.observations))
+        for item in batch.observations:
+            if item.artifact_digest is not None and item.attachment is None and self._execute(conn,
+                    "SELECT 1 FROM experiment_artifacts WHERE digest=?", [item.artifact_digest]).fetchone() is None:
+                raise ValueError("unknown artifact digest")
+
+    def _own_streams(self, conn, run_id, registrations):
+        """Reserve the streams a recording writes, before any sample is."""
+        for _point, source, name, ref, _kind in registrations:
+            self._execute(conn, "INSERT INTO experiment_streams (stream_uri, run_id, source_id, stream_name) VALUES (?, ?, ?, ?) "
+                          "ON CONFLICT (stream_uri) DO NOTHING", [ref, run_id, source, name])
+
+    def _cleanup_streams(self) -> None:
+        """Clear the samples of streams whose run is gone, then forget them.
+
+        A stream's row outlives its run until its samples are cleared, so this
+        finishes every deletion, including one a crash interrupted. Running it
+        again does nothing new.
+        """
+        # Its own lock: a long clear must not hold up recordings.
+        with self._cleanup_lock:
+            with self.store._own_conn() as conn:
+                refs = [row[0] for row in self._execute(conn, "SELECT stream_uri FROM experiment_streams "
+                        "WHERE run_id NOT IN (SELECT run_id FROM experiment_runs)").fetchall()]
+            if not refs:
+                return
+            self.store.samples.clear(refs)
+            with self.store._lock, self.store._write_conn() as conn:
+                self._execute(conn, f"DELETE FROM experiment_streams WHERE stream_uri IN ({self._marks(refs)})", refs)
 
     def _store_artifact(self, conn, digest, artifact, data, recorded):
         # Identical bytes are stored once, under the first name they arrived with.
         if self._execute(conn, "SELECT 1 FROM experiment_artifacts WHERE digest=?", [digest]).fetchone():
             return
-        self._execute(conn, "INSERT INTO experiment_artifacts VALUES (?, ?, ?, ?, ?)", [digest, artifact["filename"], artifact.get("media_type"), len(data), _database_timestamp(recorded)])
+        self._execute(conn, "INSERT INTO experiment_artifacts VALUES (?, ?, ?, ?, ?)", [digest, artifact["filename"], artifact.get("media_type"), len(data), sql_timestamp(recorded)])
         for seq, start in enumerate(range(0, len(data), ARTIFACT_CHUNK_BYTES)):
             self._execute(conn, "INSERT INTO experiment_artifact_chunks VALUES (?, ?, ?)", [digest, seq, data[start:start + ARTIFACT_CHUNK_BYTES]])
 
-    @_publishes
     def finish(self, run_id: str, status: str, error: Any = None) -> dict[str, Any]:
+        with self._holding_run(run_id):
+            self.recover_recordings(run_id)
+            result = self._finish(run_id, status, error)
+        with self._run_locks_guard:
+            self._run_locks.pop(run_id, None)
+        return result
+
+    @_publishes
+    def _finish(self, run_id: str, status: str, error: Any = None) -> dict[str, Any]:
         if status not in {"succeeded", "failed"}: raise ValueError("status must be succeeded or failed")
         finished = _now()
         update = self.metadata_graph.fields_update(run_uri(run_id), {"status": status, "finished_at": finished})
         with self.store._lock, self.store._write_conn() as conn:
             self._active(conn, run_id)
-            self._execute(conn, "UPDATE experiment_runs SET status=?, finished_at=?, error_json=? WHERE run_id=?", [status, _database_timestamp(finished), _json(error) if error else None, run_id])
+            self._execute(conn, "UPDATE experiment_runs SET status=?, finished_at=?, error_json=? WHERE run_id=?", [status, sql_timestamp(finished), _json(error) if error else None, run_id])
             self._queue_metadata(conn, update)
         return {"run_id": run_id, "status": status, "finished_at": finished}
     def attach_file(self, run_id: str, variable_id: str, filename: str, media_type: str | None, data: bytes) -> dict[str, Any]:
@@ -449,7 +625,7 @@ class ExperimentStore:
 
     def artifact(self, digest: str) -> dict[str, Any]:
         """Return a stored file's bytes with the name and type it was saved under."""
-        if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+        if not is_sha256(digest):
             raise KeyError(digest)
         with self.store._own_conn() as conn:
             row = self._execute(conn, "SELECT filename, media_type, byte_length FROM experiment_artifacts WHERE digest=?", [digest]).fetchone()
@@ -466,8 +642,8 @@ class ExperimentStore:
         """Associate a live stream interval with a run without copying samples."""
         if not stream_uri or not stream_uri.strip():
             raise ValueError("a stream reference URI is required")
-        start_at = timestamp(start)
-        end_at = timestamp(end) if end is not None else None
+        start_at = to_timestamp(start)
+        end_at = to_timestamp(end) if end is not None else None
         if end_at is not None and end_at < start_at:
             raise ValueError("annotation end must be at or after start")
         metadata = {} if metadata is None else metadata
@@ -485,9 +661,9 @@ class ExperimentStore:
                 INSERT INTO experiment_observations
                 (run_id, variable_id, sequence, recorded_at, value_json, stream_uri, range_start, range_end)
                 VALUES (?, NULL, ?, ?, ?, ?, ?, ?)
-                """, [run_id, sequence, _database_timestamp(recorded), None, stream_uri,
-                      _database_timestamp(start_at),
-                      _database_timestamp(end_at) if end_at is not None else None])
+                """, [run_id, sequence, sql_timestamp(recorded), None, stream_uri,
+                      sql_timestamp(start_at),
+                      sql_timestamp(end_at) if end_at is not None else None])
             item = {"annotation_id": f"{run_id}:{sequence}", "run_id": run_id,
                     "template_id": row[0], "stream_uri": stream_uri, "range_start": start_at,
                     "range_end": end_at, "metadata": metadata, "created_at": recorded}
@@ -497,7 +673,7 @@ class ExperimentStore:
     @_publishes
     def close_stream_annotation(self, annotation_id: str, end: datetime | str) -> dict[str, Any]:
         """Set the end of an open interval, including after a run finishes."""
-        end_at = timestamp(end)
+        end_at = to_timestamp(end)
         run_id, separator, sequence_text = annotation_id.rpartition(":")
         if not separator or not sequence_text.isdecimal():
             raise KeyError(annotation_id)
@@ -511,9 +687,9 @@ class ExperimentStore:
                 raise KeyError(annotation_id)
             if row[1] is not None:
                 raise ValueError("stream annotation is already closed")
-            if end_at < timestamp(row[0]):
+            if end_at < to_timestamp(row[0]):
                 raise ValueError("annotation end must be at or after start")
-            self._execute(conn, "UPDATE experiment_observations SET range_end=? WHERE run_id=? AND sequence=?", [_database_timestamp(end_at), run_id, int(sequence_text)])
+            self._execute(conn, "UPDATE experiment_observations SET range_end=? WHERE run_id=? AND sequence=?", [sql_timestamp(end_at), run_id, int(sequence_text)])
             self._queue_metadata(conn, update)
         return {"annotation_id": annotation_id, "range_end": end_at}
 
@@ -521,7 +697,7 @@ class ExperimentStore:
                            stream_uri: str | None = None, start: datetime | str | None = None,
                            end: datetime | str | None = None) -> list[dict[str, Any]]:
         """Find annotations by experiment, Study, stream, or overlapping time."""
-        if start is not None and end is not None and timestamp(end) < timestamp(start):
+        if start is not None and end is not None and to_timestamp(end) < to_timestamp(start):
             raise ValueError("query end must be at or after start")
         clauses, parameters = ["o.variable_id IS NULL", "o.stream_uri IS NOT NULL"], []
         for clause, value in (("o.run_id=?", run_id), ("r.template_id=?", template_id), ("o.stream_uri=?", stream_uri)):
@@ -529,10 +705,10 @@ class ExperimentStore:
                 clauses.append(clause); parameters.append(value)
         if start is not None:
             clauses.append("(o.range_end IS NULL OR o.range_end>=?)")
-            parameters.append(_database_timestamp(start))
+            parameters.append(sql_timestamp(start))
         if end is not None:
             clauses.append("o.range_start<=?")
-            parameters.append(_database_timestamp(end))
+            parameters.append(sql_timestamp(end))
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self.store._own_conn() as conn:
             rows = self._execute(conn, f"""
@@ -544,8 +720,8 @@ class ExperimentStore:
                 ORDER BY o.range_start, o.run_id, o.sequence
                 """, parameters).fetchall()
         items = [{"annotation_id": f"{row[0]}:{row[1]}", "run_id": row[0], "template_id": row[2], "stream_uri": row[3],
-                 "range_start": timestamp(row[4]), "range_end": timestamp(row[5]) if row[5] is not None else None,
-                 "metadata": {}, "created_at": timestamp(row[7])} for row in rows]
+                 "range_start": to_timestamp(row[4]), "range_end": to_timestamp(row[5]) if row[5] is not None else None,
+                 "metadata": {}, "created_at": to_timestamp(row[7])} for row in rows]
         return self.read_metadata(items, EXPERIMENT.StreamAnnotation, "annotation_id")
 
     def studies(self, name: str | None = None) -> list[dict[str, Any]]:
@@ -558,7 +734,7 @@ class ExperimentStore:
         with self.store._own_conn() as conn:
             rows = self._execute(conn, statement, parameters).fetchall()
         return [
-            {"template_id": row[0], "name": row[1], "created_at": timestamp(row[2])}
+            {"template_id": row[0], "name": row[1], "created_at": to_timestamp(row[2])}
             for row in rows
         ]
 
@@ -575,7 +751,7 @@ class ExperimentStore:
             ).fetchone()
         if row is None:
             raise KeyError(identifier)
-        return {"template_id": row[0], "name": row[1], "created_at": timestamp(row[2])}
+        return {"template_id": row[0], "name": row[1], "created_at": to_timestamp(row[2])}
 
     def variables(self, template_id: str) -> list[dict[str, Any]]:
         with self.store._own_conn() as conn:
@@ -603,7 +779,7 @@ class ExperimentStore:
                 "role": row[2],
                 "kind": row[3],
                 "metadata": {},
-                "created_at": timestamp(row[4]),
+                "created_at": to_timestamp(row[4]),
             }
             for row in rows
         ]
@@ -633,7 +809,7 @@ class ExperimentStore:
         ):
             if value is not None:
                 clauses.append(condition)
-                parameters.append(_database_timestamp(value) if "started_at" in condition else value)
+                parameters.append(sql_timestamp(value) if "started_at" in condition else value)
         with self.store._own_conn() as conn:
             rows = self._execute(
                 conn,
@@ -670,8 +846,8 @@ class ExperimentStore:
             "template_id": template_id,
             "status": row[1],
             "metadata": {},
-            "started_at": timestamp(row[2]),
-            "finished_at": timestamp(row[3]) if row[3] else None,
+            "started_at": to_timestamp(row[2]),
+            "finished_at": to_timestamp(row[3]) if row[3] else None,
             "error": json.loads(row[4]) if row[4] else None,
         }
 
@@ -688,6 +864,7 @@ class ExperimentStore:
         run_ids: list[str] | None = None,
         kind: str | None = None,
     ) -> list[dict[str, Any]]:
+        """Read ledger observations in run order and resolve their sample epochs."""
         if run_ids == []:
             return []
         clauses = ["r.template_id=?"]
@@ -705,7 +882,7 @@ class ExperimentStore:
         ):
             if value is not None:
                 clauses.append(condition)
-                parameters.append(_database_timestamp(value) if "started_at" in condition else value)
+                parameters.append(sql_timestamp(value) if "started_at" in condition else value)
         with self.store._own_conn() as conn:
             rows = self._execute(
                 conn,
@@ -715,11 +892,12 @@ class ExperimentStore:
                        o.value_json, o.artifact_digest, o.stream_uri,
                        o.range_start, o.range_end, v.variable_id, v.label,
                        v.role, v.kind, a.filename,
-                       a.media_type, a.byte_length, o.key_json
+                       a.media_type, a.byte_length, o.key_json, e.accepted
                 FROM experiment_observations AS o
                 JOIN experiment_runs AS r ON r.run_id=o.run_id
                 JOIN experiment_variables AS v ON v.variable_id=o.variable_id
                 LEFT JOIN experiment_artifacts AS a ON a.digest=o.artifact_digest
+                LEFT JOIN experiment_observation_accepted AS e ON e.run_id=o.run_id AND e.sequence=o.sequence
                 WHERE {' AND '.join(clauses)}
                 ORDER BY r.started_at, r.run_id, o.sequence
                 """,
@@ -730,16 +908,16 @@ class ExperimentStore:
                 "experiment_id": row[0],
                 "status": row[1],
                 "experiment_metadata": {},
-                "started_at": timestamp(row[2]),
-                "finished_at": timestamp(row[3]) if row[3] else None,
+                "started_at": to_timestamp(row[2]),
+                "finished_at": to_timestamp(row[3]) if row[3] else None,
                 "sequence": row[4],
-                "recorded_at": timestamp(row[5]),
-                "occurred_at": timestamp(row[6]) if row[6] else None,
+                "recorded_at": to_timestamp(row[5]),
+                "occurred_at": to_timestamp(row[6]) if row[6] else None,
                 "value": json.loads(row[7]) if row[7] is not None else None,
                 "artifact_digest": row[8],
                 "stream_uri": row[9],
-                "range_start": timestamp(row[10]) if row[10] else None,
-                "range_end": timestamp(row[11]) if row[11] else None,
+                "range_start": to_timestamp(row[10]) if row[10] else None,
+                "range_end": to_timestamp(row[11]) if row[11] else None,
                 "variable_id": row[12],
                 "variable": row[13],
                 "role": row[14],
@@ -749,9 +927,16 @@ class ExperimentStore:
                 "media_type": row[17],
                 "byte_length": row[18],
                 "key": json.loads(row[19]) if row[19] is not None else None,
+                "epoch": None,
             }
             for row in rows
         ]
+        # Wait for the newest data these observations name, then find the
+        # epoch each was recorded at: one lookup for the whole selection.
+        accepted = [row[20] for row in rows]
+        epochs = self.store.samples.epochs(sequence for sequence in accepted if sequence is not None)
+        for item, sequence in zip(result, accepted):
+            item["epoch"] = epochs.get(sequence)
         result = self.read_observation_metadata(result)
         return self._filter_metadata(result, EXPERIMENT.Run, "experiment_id", metadata)
 
@@ -762,26 +947,27 @@ class ExperimentStore:
         return ",".join("?" for _ in values)
 
     def _run_sources(self, run_ids):
-        return [f"experiment/{run_id}" for run_id in run_ids]
+        return [f"{EXPERIMENT_SOURCE_PREFIX}{run_id}" for run_id in run_ids]
 
     def _owned_refs(self, conn, run_ids) -> list[str]:
         """Streams a run's recording created, as opposed to streams it used."""
         if not run_ids:
             return []
-        sources = self._run_sources(run_ids)
-        rows = self._execute(conn, f"SELECT stream_uri FROM streams WHERE source_id IN ({self._marks(sources)})", sources).fetchall()
+        rows = self._execute(conn, f"SELECT stream_uri FROM experiment_streams WHERE run_id IN ({self._marks(run_ids)})", run_ids).fetchall()
         return [row[0] for row in rows]
 
-    def _delete_runs(self, conn, run_ids, *, sweep=False) -> dict[str, Any]:
-        """Remove runs, their observations, samples, and unshared files in `conn`.
+    def _delete_runs(self, conn, run_ids, *, sweep=False) -> tuple[dict[str, Any], list[str]]:
+        """Remove runs, their observations, and unshared files in `conn`.
 
-        Returns the counts removed; graph node deletions are queued in the same
-        transaction. With `sweep`, every experiment stream and unreferenced
-        artifact goes too.
+        Returns the counts removed and the streams the runs recorded; graph
+        node deletions are queued in the same transaction. With `sweep`, every
+        unreferenced artifact goes too. The runs' stream rows stay: the caller
+        counts their samples and runs `_cleanup_streams` after the commit,
+        which clears them in Escapement and then the rows.
         """
         run_ids = list(dict.fromkeys(run_ids))
         removed = {"runs": len(run_ids), "observations": 0, "annotations": 0, "samples": 0, "files": 0}
-        keys, digests = [(EXPERIMENT.Run, run_id) for run_id in run_ids], []
+        keys, digests, refs = [(EXPERIMENT.Run, run_id) for run_id in run_ids], [], []
         if run_ids:
             marks = self._marks(run_ids)
             refs = self._owned_refs(conn, run_ids)
@@ -806,23 +992,16 @@ class ExperimentStore:
             digests = [row[0] for row in self._execute(conn, f"""
                 SELECT DISTINCT artifact_digest FROM experiment_observations
                 WHERE run_id IN ({marks}) AND artifact_digest IS NOT NULL""", run_ids).fetchall()]
+            self._execute(conn, f"DELETE FROM experiment_observation_accepted WHERE run_id IN ({marks})", run_ids)
             self._execute(conn, f"DELETE FROM experiment_observations WHERE run_id IN ({marks})", run_ids)
+            # Keep failed acknowledgments recoverable after run deletion.
+            self._execute(conn, f"DELETE FROM experiment_recordings WHERE run_id IN ({marks}) "
+                          "AND (group_sequence IS NULL OR acknowledged)", run_ids)
             self._execute(conn, f"DELETE FROM experiment_runs WHERE run_id IN ({marks})", run_ids)
-        else:
-            refs = []
         sweep_sources = []
         if sweep:
-            sweep_sources = [row[0] for row in self._execute(conn, "SELECT DISTINCT source_id FROM streams WHERE source_id LIKE ?", ["experiment/%"]).fetchall()]
-            refs = [row[0] for row in self._execute(conn, "SELECT stream_uri FROM streams WHERE source_id LIKE ?", ["experiment/%"]).fetchall()]
+            sweep_sources = [row[0] for row in self._execute(conn, "SELECT DISTINCT source_id FROM experiment_streams").fetchall()]
             digests = [row[0] for row in self._execute(conn, "SELECT digest FROM experiment_artifacts").fetchall()]
-        if refs:
-            ref_marks = self._marks(refs)
-            removed["samples"] = int(self._execute(conn, f"""
-                SELECT count(*) FROM timeseries
-                WHERE stream_id IN (SELECT stream_id FROM stream_ids WHERE stream_uri IN ({ref_marks})) AND NOT deleted
-                """, refs).fetchone()[0])
-            RevisionPublisher(self.store).reset(conn, refs)
-            self._execute(conn, f"DELETE FROM streams WHERE stream_uri IN ({ref_marks})", refs)
         if digests:
             # Identical bytes are stored once, so keep a file another run still uses.
             unused = [row[0] for row in self._execute(conn, f"""
@@ -831,6 +1010,15 @@ class ExperimentStore:
                   AND NOT EXISTS (SELECT 1 FROM experiment_observations AS o WHERE o.artifact_digest=experiment_artifacts.digest)
                 """, digests).fetchall()]
             if unused:
+                # An intent has validated its references, but its observations
+                # can still be missing after a crash. Keep those artifacts
+                # available for replay until their new owner commits.
+                removing = set(unused)
+                pending = self._execute(conn, "SELECT entries FROM experiment_recordings "
+                                        "WHERE entries IS NOT NULL").fetchall()
+                if any(entry.get("form") == "artifact_reference" and entry["artifact_digest"] in removing
+                       for (entries,) in pending for entry in json.loads(entries)):
+                    raise ValueError("a pending experiment recording references an artifact these runs own")
                 self._execute(conn, f"DELETE FROM experiment_artifact_chunks WHERE digest IN ({self._marks(unused)})", unused)
                 self._execute(conn, f"DELETE FROM experiment_artifacts WHERE digest IN ({self._marks(unused)})", unused)
             removed["files"] = len(unused)
@@ -841,11 +1029,37 @@ class ExperimentStore:
             enqueue(conn, {"clear": [str(graph.source_graph_uri(source))]})
         if sweep_sources:
             enqueue(conn, {"clear": [str(graph.source_graph_uri(source)) for source in sweep_sources]})
-        return removed
+        return removed, refs
 
     def _after_delete(self, removed) -> dict[str, Any]:
-        """Deliver the deleted records' graph changes after the SQL commit."""
+        """After the SQL commit, under the metadata lock: deliver the graph
+        changes. The caller then clears the samples outside it."""
         self.sync_metadata_graph()
+        return removed
+
+    def delete_runs(self, run_ids: list[str]) -> dict[str, Any]:
+        """Delete finished runs with everything they recorded."""
+        return self._cleared(*self._delete_runs_committed(run_ids))
+
+    def delete_study(self, template_id: str) -> dict[str, Any]:
+        """Delete a Study, its declarations, and every run."""
+        return self._cleared(*self._delete_study_committed(template_id))
+
+    def clear(self) -> dict[str, Any]:
+        """Delete every Study and its records; other Acquirium data is untouched."""
+        return self._cleared(*self._clear_committed())
+
+    def _cleared(self, removed, refs):
+        """Count and clear the samples of the deleted runs' streams ``refs``.
+
+        The runs were not running and are gone, so none can still record:
+        every sample they wrote was accepted before this settles. An error
+        clearing leaves the deletion complete; the next deletion or start
+        finishes it.
+        """
+        if refs:
+            removed["samples"] = self.store.samples.count(refs, self.store.samples.settled())
+        self._cleanup_streams()
         return removed
 
     def _refuse_running(self, conn, clause, parameters) -> None:
@@ -856,11 +1070,10 @@ class ExperimentStore:
             raise ValueError("finish or fail running experiments before deleting them: " + ", ".join(running))
 
     @_publishes
-    def delete_runs(self, run_ids: list[str]) -> dict[str, Any]:
-        """Delete finished runs with everything they recorded."""
+    def _delete_runs_committed(self, run_ids: list[str]) -> dict[str, Any]:
         run_ids = list(dict.fromkeys(run_ids))
         if not run_ids:
-            return {"runs": 0, "observations": 0, "annotations": 0, "samples": 0, "files": 0}
+            return {"runs": 0, "observations": 0, "annotations": 0, "samples": 0, "files": 0}, []
         with self.store._lock, self.store._write_conn() as conn:
             marks = self._marks(run_ids)
             found = {row[0] for row in self._execute(conn, f"SELECT run_id FROM experiment_runs WHERE run_id IN ({marks})", run_ids).fetchall()}
@@ -868,34 +1081,32 @@ class ExperimentStore:
             if missing:
                 raise KeyError(missing[0])
             self._refuse_running(conn, f"run_id IN ({marks})", run_ids)
-            result = self._delete_runs(conn, run_ids)
-        return self._after_delete(result)
+            result, refs = self._delete_runs(conn, run_ids)
+        return self._after_delete(result), refs
 
     @_publishes
-    def delete_study(self, template_id: str) -> dict[str, Any]:
-        """Delete a Study, its declarations, and every run."""
+    def _delete_study_committed(self, template_id: str) -> dict[str, Any]:
         with self.store._lock, self.store._write_conn() as conn:
             if self._execute(conn, "SELECT 1 FROM experiment_templates WHERE template_id=?", [template_id]).fetchone() is None:
                 raise KeyError(template_id)
             self._refuse_running(conn, "template_id=?", [template_id])
             run_ids = [row[0] for row in self._execute(conn, "SELECT run_id FROM experiment_runs WHERE template_id=?", [template_id]).fetchall()]
-            result = self._delete_runs(conn, run_ids)
+            result, refs = self._delete_runs(conn, run_ids)
             variables = [row[0] for row in self._execute(conn, "SELECT variable_id FROM experiment_variables WHERE template_id=?", [template_id]).fetchall()]
             self._execute(conn, "DELETE FROM experiment_variables WHERE template_id=?", [template_id])
             self._execute(conn, "DELETE FROM experiment_templates WHERE template_id=?", [template_id])
             for uri in [study_uri(template_id), *map(variable_uri, variables)]:
                 enqueue(conn, {"operation": "delete", "subject": uri})
-        return {"studies": 1, "variables": len(variables), **self._after_delete(result)}
+        return {"studies": 1, "variables": len(variables), **self._after_delete(result)}, refs
 
     @_publishes
-    def clear(self) -> dict[str, Any]:
-        """Delete every Study and its records; other Acquirium data is untouched."""
+    def _clear_committed(self) -> dict[str, Any]:
         with self.store._lock, self.store._write_conn() as conn:
             self._refuse_running(conn, "1=1", [])
             run_ids = [row[0] for row in self._execute(conn, "SELECT run_id FROM experiment_runs").fetchall()]
             studies = int(self._execute(conn, "SELECT count(*) FROM experiment_templates").fetchone()[0])
             variables = int(self._execute(conn, "SELECT count(*) FROM experiment_variables").fetchone()[0])
-            result = self._delete_runs(conn, run_ids, sweep=True)
+            result, refs = self._delete_runs(conn, run_ids, sweep=True)
             identifiers = self._execute(conn, "SELECT variable_id FROM experiment_variables").fetchall()
             study_ids = self._execute(conn, "SELECT template_id FROM experiment_templates").fetchall()
             for uri in [*(variable_uri(row[0]) for row in identifiers), *(study_uri(row[0]) for row in study_ids)]:
@@ -903,7 +1114,7 @@ class ExperimentStore:
             for table in ("experiment_variables", "experiment_templates"):
                 self._execute(conn, f"DELETE FROM {table}")
         self._resolutions = {}
-        return {"studies": studies, "variables": variables, **self._after_delete(result)}
+        return {"studies": studies, "variables": variables, **self._after_delete(result)}, refs
 
     def usage(self, *, template_id: str | None = None, run_ids: list[str] | None = None) -> dict[str, Any]:
         """Count what the selected experiments store and estimate its size.
@@ -922,6 +1133,8 @@ class ExperimentStore:
                 clauses.append(f"run_id IN ({self._marks(run_ids)})"); parameters.extend(run_ids)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         whole_studies = run_ids is None
+        # Count every sample whose write has returned, before reading the ledger.
+        samples = self.store.samples.settled()
         with self.store._own_conn() as conn:
             if template_id is not None and self._execute(conn, "SELECT 1 FROM experiment_templates WHERE template_id=?", [template_id]).fetchone() is None:
                 raise KeyError(template_id)
@@ -961,11 +1174,7 @@ class ExperimentStore:
                 usage["files"], usage["file_bytes"] = int(files[0]), int(files[1])
                 refs = self._owned_refs(conn, selected)
                 if refs:
-                    samples = self._execute(conn, f"""
-                        SELECT count(*), coalesce(sum(8 + coalesce(length(text_value), 8)), 0) FROM timeseries
-                        WHERE stream_id IN (SELECT stream_id FROM stream_ids WHERE stream_uri IN ({self._marks(refs)})) AND NOT deleted
-                        """, refs).fetchone()
-                    usage["samples"], usage["sample_bytes"] = int(samples[0]), int(samples[1])
+                    usage["samples"], usage["sample_bytes"] = self.store.samples.usage(refs, samples)
         usage["total_bytes"] = usage["sample_bytes"] + usage["file_bytes"] + usage["ledger_bytes"]
         return usage
 
@@ -991,13 +1200,13 @@ class StreamAnnotation:
     @classmethod
     def from_item(cls, item: dict[str, Any], client: Any) -> "StreamAnnotation":
         return cls(item["annotation_id"], item["run_id"], item["template_id"], item["stream_uri"],
-                   timestamp(item["range_start"]),
-                   timestamp(item["range_end"]) if item.get("range_end") else None,
-                   dict(item["metadata"]), timestamp(item["created_at"]), client)
+                   to_timestamp(item["range_start"]),
+                   to_timestamp(item["range_end"]) if item.get("range_end") else None,
+                   dict(item["metadata"]), to_timestamp(item["created_at"]), client)
 
     def close(self, end: datetime | str) -> None:
-        result = self._client.close_experiment_stream_annotation(self.annotation_id, end=timestamp(end).isoformat())
-        self.range_end = timestamp(result["range_end"])
+        result = self._client.close_experiment_stream_annotation(self.annotation_id, end=to_timestamp(end).isoformat())
+        self.range_end = to_timestamp(result["range_end"])
 
     @property
     def stream(self) -> Stream:
@@ -1033,10 +1242,17 @@ class Observation:
     media_type: str | None = None
     byte_length: int | None = None
     key: tuple | None = None
+    #: The Escapement epoch a time-series observation was recorded at.
+    epoch: int | None = None
     _client: Any = field(default=None, repr=False, compare=False)
 
     def dataframe(self, **kwargs: Any):
-        """Read a table, or fetch a time-series observation's samples."""
+        """Read a table, or fetch a time-series observation's samples.
+
+        Samples are read as they are now. Pass ``epoch=observation.epoch`` to
+        read them exactly as they were when recorded, even if the stream has
+        since been corrected.
+        """
         if self.variable.kind == "table":
             if kwargs:
                 raise TypeError("a table observation's dataframe() takes no options")
@@ -1119,6 +1335,7 @@ class Observation:
             "media_type": self.media_type,
             "byte_length": self.byte_length,
             "key": self.key,
+            "epoch": self.epoch,
         }
 
 class _Builder:
@@ -1163,7 +1380,7 @@ class ExperimentVariable:
     ):
         self.study = study
         self.declaration = Declaration.from_document(label, role, kind, metadata or {}, variable_id=variable_id)
-        self.created_at = timestamp(created_at) if created_at is not None else None
+        self.created_at = to_timestamp(created_at) if created_at is not None else None
     @property
     def variable_id(self):
         return self.declaration.variable_id
@@ -1291,7 +1508,7 @@ class ExperimentVariable:
         if isinstance(rows, StreamInterval):
             raise TypeError("add() records rows; use record() for a stream interval")
         entries = recording_entries(self, rows)
-        streams = {tuple(entry["key"] or ()): Stream(receipt["stream_uri"], self.study.client)
+        streams = {tuple(entry["key"] or ()): Stream(receipt["stream_uri"], self.study.client, receipt.get("accepted"))
                    for entry, receipt in zip(entries, _record_snapshot(self.study, entries))}
         return streams if self.keys else streams.get(())
 
@@ -1367,7 +1584,7 @@ class DeclaredVariables(Mapping):
     def sample(self, *, at: datetime | str, model_time=UNSET) -> list[dict]:
         """Read time-varying values, selecting model_time and storing them at at."""
         self._active()
-        when = timestamp(at)
+        when = to_timestamp(at)
         entries = [entry for c in self._components if c.kind == "timeseries"
                    for entry in read_component(self.adapter, c, sampling=True, model_time=model_time,
                        prepare=lambda value: recording_entries(self[c.label], value, at=when))]
@@ -1426,8 +1643,8 @@ class Experiment:
         self.run_id = item["run_id"]
         self.status = item.get("status", "running")
         self.metadata = dict(item.get("metadata") or {})
-        self.started_at = timestamp(item["started_at"]) if item.get("started_at") else None
-        self.finished_at = timestamp(item["finished_at"]) if item.get("finished_at") else None
+        self.started_at = to_timestamp(item["started_at"]) if item.get("started_at") else None
+        self.finished_at = to_timestamp(item["finished_at"]) if item.get("finished_at") else None
         self.error = item.get("error")
         self.output = ExperimentOutputs(self)
 
@@ -1460,8 +1677,8 @@ class Experiment:
                         metadata: dict[str, Any] | None = None) -> StreamAnnotation:
         """Tag historical or live samples from an existing stream as part of this run."""
         item = self.study.client.annotate_experiment_stream(
-            self.run_id, stream_uri, start=timestamp(start).isoformat(),
-            end=timestamp(end).isoformat() if end is not None else None,
+            self.run_id, stream_uri, start=to_timestamp(start).isoformat(),
+            end=to_timestamp(end).isoformat() if end is not None else None,
             metadata=to_json({} if metadata is None else metadata, path="metadata"),
         )
         return StreamAnnotation.from_item(item, self.study.client)
@@ -1474,7 +1691,7 @@ class Experiment:
     def finish(self):
         result = self.study.client.finish_experiment(self.run_id)
         self.status = result["status"]
-        self.finished_at = timestamp(result["finished_at"])
+        self.finished_at = to_timestamp(result["finished_at"])
         if self.study._experiment is not None and self.study._experiment.run_id == self.run_id:
             self.study._experiment = None
         return result
@@ -1482,7 +1699,7 @@ class Experiment:
     def fail(self, error: BaseException | Any):
         result = self.study.client.finish_experiment(self.run_id, failed=True, error={"type": type(error).__name__, "message": str(error)})
         self.status = result["status"]
-        self.finished_at = timestamp(result["finished_at"])
+        self.finished_at = to_timestamp(result["finished_at"])
         if self.study._experiment is not None and self.study._experiment.run_id == self.run_id:
             self.study._experiment = None
         return result
@@ -1688,9 +1905,9 @@ class ExperimentCollection:
         from acquirium.Client.explore.expr import AttrProxy
         attr = AttrProxy()
         if self._filters.get("started_after") is not None:
-            query = query.where(attr.started_at >= timestamp(self._filters["started_after"]))
+            query = query.where(attr.started_at >= to_timestamp(self._filters["started_after"]))
         if self._filters.get("started_before") is not None:
-            query = query.where(attr.started_at < timestamp(self._filters["started_before"]))
+            query = query.where(attr.started_at < to_timestamp(self._filters["started_before"]))
         return query
 
     def where(
@@ -1834,6 +2051,7 @@ class ObservationCollection:
         self.selection = selection
 
     def _rows(self) -> list[dict[str, Any]]:
+        """Apply the parent run selection before fetching persisted observations."""
         selected_ids = self.selection._selected_run_ids() if self.selection is not None else None
         if selected_ids == set():
             return []
@@ -1848,6 +2066,7 @@ class ObservationCollection:
         )
 
     def all(self) -> list[Observation]:
+        """Build observation handles with shared variable definitions and saved epochs."""
         observations = []
         rows = self._rows()
         variables = self.study._variables_by_id(item["variable_id"] for item in rows)
@@ -1857,21 +2076,22 @@ class ObservationCollection:
                 experiment_id=item["experiment_id"],
                 variable=variable,
                 sequence=item["sequence"],
-                recorded_at=timestamp(item["recorded_at"]),
-                occurred_at=timestamp(item["occurred_at"]) if item.get("occurred_at") else None,
+                recorded_at=to_timestamp(item["recorded_at"]),
+                occurred_at=to_timestamp(item["occurred_at"]) if item.get("occurred_at") else None,
                 value=item.get("value"),
                 status=item["status"],
                 experiment_metadata=dict(item.get("experiment_metadata") or {}),
-                started_at=timestamp(item["started_at"]),
-                finished_at=timestamp(item["finished_at"]) if item.get("finished_at") else None,
+                started_at=to_timestamp(item["started_at"]),
+                finished_at=to_timestamp(item["finished_at"]) if item.get("finished_at") else None,
                 stream_uri=item.get("stream_uri"),
-                range_start=timestamp(item["range_start"]) if item.get("range_start") else None,
-                range_end=timestamp(item["range_end"]) if item.get("range_end") else None,
+                range_start=to_timestamp(item["range_start"]) if item.get("range_start") else None,
+                range_end=to_timestamp(item["range_end"]) if item.get("range_end") else None,
                 artifact_digest=item.get("artifact_digest"),
                 filename=item.get("filename"),
                 media_type=item.get("media_type"),
                 byte_length=item.get("byte_length"),
                 key=tuple(item["key"]) if item.get("key") is not None else None,
+                epoch=item.get("epoch"),
                 _client=self.study.client,
             ))
         return observations
@@ -1897,7 +2117,7 @@ class Study:
     """Reusable variable declarations plus a single active Experiment."""
     def __init__(self, ac: Any, item: dict, variables: list[dict[str, Any]] | None = None):
         self.ac, self.client, self.study_id, self.name, self._experiment = ac, ac.client, item["template_id"], item["name"], None
-        self.created_at = timestamp(item["created_at"]) if item.get("created_at") else None
+        self.created_at = to_timestamp(item["created_at"]) if item.get("created_at") else None
         self.input = VariableCollection(self, "input")
         self.output = VariableCollection(self, "output")
         self.log = VariableCollection(self, "annotation")
@@ -2009,8 +2229,8 @@ class Study:
                            end: datetime | str | None = None) -> list[StreamAnnotation]:
         items = self.client.list_experiment_stream_annotations(
             template_id=self.study_id, run_id=run_id, stream_uri=stream_uri,
-            start=timestamp(start).isoformat() if start is not None else None,
-            end=timestamp(end).isoformat() if end is not None else None,
+            start=to_timestamp(start).isoformat() if start is not None else None,
+            end=to_timestamp(end).isoformat() if end is not None else None,
         )
         return [StreamAnnotation.from_item(item, self.client) for item in items]
 
@@ -2041,7 +2261,7 @@ class StudyService:
                            end: datetime | str | None = None) -> list[StreamAnnotation]:
         items = self.ac.client.list_experiment_stream_annotations(
             stream_uri=stream_uri,
-            start=timestamp(start).isoformat() if start is not None else None,
-            end=timestamp(end).isoformat() if end is not None else None,
+            start=to_timestamp(start).isoformat() if start is not None else None,
+            end=to_timestamp(end).isoformat() if end is not None else None,
         )
         return [StreamAnnotation.from_item(item, self.ac.client) for item in items]

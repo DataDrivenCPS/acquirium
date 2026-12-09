@@ -1,7 +1,18 @@
+"""Public entry points for collecting, querying, and processing readings.
+
+`Acquirium` connects to the HTTP API. `init` manages a local server or
+attaches to an existing one. On the server, Acquirium resolves streams and
+their metadata, and Escapement publishes readings and transform outputs in
+epochs. Drivers feed the same write API that the Python client exposes.
+"""
+
+# TODO: import lazily (module __getattr__) so calculation workers importing
+# acquirium.functions skip the client stack (~0.25 s per cold worker).
 from acquirium.Client.acquirium import Acquirium
 from acquirium.runtime import init, shutdown
-from acquirium.Materialization import App, OutputSpec, align, output
-from acquirium.debug import console
+from acquirium.transforms import Output
+from acquirium.declarations import CanonicalTransform, Transform
+from acquirium.transform_spec import FixedBucket, Pointwise, Rolling
 from acquirium.Client.streams import Stream, StreamInterval
 from acquirium.ExperimentValues import register_value_handler
 from acquirium.ModelAdapters import AdapterDefinition, Component, ModelAdapter

@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import importlib
-import importlib.util
+import functools
+import inspect
 import io
 import json
 import logging
@@ -17,29 +16,29 @@ from typing import Annotated, Any, Iterator, Optional, Literal
 import pyoxigraph as ox
 
 from urllib.parse import quote, unquote
-from fastapi import Body, FastAPI, HTTPException, Query, Request
+from fastapi import Body, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse, Response
-from dateutil import parser as dtparser
 from pydantic import BaseModel, Field
 from datetime import datetime
+import uuid
 
+from acquirium.Server import deployment
 from acquirium.Server.config import load_active_config
 from acquirium.Server.manager import Manager
-from acquirium.Materialization import App as MaterializationApp
-from acquirium.Materialization.planner import Deployment
+from acquirium.Storage.graph_store import sparql_results_to_rows as _sparql_results_to_rows
+from escapement import Capacity, Closed, Fault, NotFound, Refused, Timeout
 
 from acquirium.internals.models import (
-    LogEntry,
-    TimeIntervalModel,
     StreamInsert,
-    AppRegistration,
+    LogEntry, TimeIntervalModel,
 )
-from acquirium.internals.internals_namespaces import PLANT_URI
 
 import pyarrow.ipc as ipc
 import pyarrow as pa
 import polars as pl
 
+from acquirium.internals.timestamps import to_timestamp
+from acquirium.internals.internals_namespaces import PLANT_URI
 from acquirium.Storage.values import normalize_value_mode
 from acquirium.Server.insert_stats import insert_stats, start_insert_summary_thread
 from acquirium.Drivers.supervisor import DriverStartsUnavailable, DriverSupervisor
@@ -47,15 +46,48 @@ from acquirium.Drivers.supervisor import DriverStartsUnavailable, DriverSupervis
 
 
 log = logging.getLogger("acquirium.api")
+# A read view: the replacement chain head, its base, or the selected stage.
+# "stored" reads one physical stage, the one an exact query selects.
+View = Literal["canonical", "raw", "stored"]
 
 
-def _cell_datatype(cell: dict[str, Any] | None) -> str | None:
-    """``"iri"`` for a node, the XSD IRI of a typed literal, else ``None``."""
-    if not cell:
-        return None
-    if cell.get("type") == "uri":
-        return "iri"
-    return cell.get("datatype")
+def _engine_http_error(error: Exception) -> HTTPException:
+    """Bad input is the client's to fix (400); validation raises ``ValueError``,
+    ``TypeError`` or ``LookupError``. A full inbox, or an engine or database
+    failure, may clear, so clients retry it (503). Anything else is a server
+    bug (500)."""
+    if isinstance(error, (Capacity, Closed, Fault, Timeout, OSError)):
+        return HTTPException(status_code=503, detail=str(error), headers={"Retry-After": "1"})
+    if isinstance(error, (ValueError, TypeError, LookupError, NotFound, Refused)):
+        return HTTPException(status_code=400, detail=str(error))
+    log.exception("engine request failed")
+    return HTTPException(status_code=500, detail=str(error))
+
+
+def _engine_errors(route):
+    """Map the errors a route raises with ``_engine_http_error``; an
+    ``HTTPException`` the route raises itself passes through."""
+    if inspect.iscoroutinefunction(route):
+        @functools.wraps(route)
+        async def mapped(*args, **kwargs):
+            try:
+                return await route(*args, **kwargs)
+            except HTTPException:
+                raise
+            except Exception as error:
+                raise _engine_http_error(error) from error
+    else:
+        @functools.wraps(route)
+        def mapped(*args, **kwargs):
+            try:
+                return route(*args, **kwargs)
+            except HTTPException:
+                raise
+            except Exception as error:
+                raise _engine_http_error(error) from error
+    return mapped
+
+
 class ExperimentTemplateRequest(BaseModel):
     """Transport names retain template/run wording; the Python API says Study."""
     name: str
@@ -141,20 +173,16 @@ class ExperimentUsageRequest(BaseModel):
     run_ids: list[str] | None = None
 
 def define_experiment(request: ExperimentTemplateRequest):
-    try: return app.state.manager.experiments.define(request.name)
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
+    return app.state.manager.experiments.define(request.name)
 
 def sync_experiment_metadata():
-    try: return app.state.manager.experiments.sync_metadata_graph()
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
+    return app.state.manager.experiments.sync_metadata_graph()
 
 def declare_experiment_variable(template_id: str, request: ExperimentVariableRequest):
-    try: return app.state.manager.experiments.declare(template_id, request.label, request.role, request.kind, request.metadata)
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
+    return app.state.manager.experiments.declare(template_id, request.label, request.role, request.kind, request.metadata)
 
 def declare_experiment_variables(template_id: str, request: list[ExperimentVariableRequest]):
-    try: return app.state.manager.experiments.declare_batch(template_id, [item.model_dump() for item in request])
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
+    return app.state.manager.experiments.declare_batch(template_id, [item.model_dump() for item in request])
 
 def list_experiment_studies(name: str | None = None):
     return app.state.manager.experiments.studies(name=name)
@@ -181,8 +209,7 @@ def _experiment_metadata_filter(value: str | None) -> dict[str, Any] | None:
     return parsed
 
 def start_experiment(template_id: str, request: ExperimentStartRequest):
-    try: return app.state.manager.experiments.start(template_id, request.metadata)
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
+    return app.state.manager.experiments.start(template_id, request.metadata)
 
 def list_experiments(
     template_id: str,
@@ -191,18 +218,13 @@ def list_experiments(
     started_before: datetime | None = None,
     metadata: str | None = None,
 ):
-    try:
-        ledger = app.state.manager.experiments
-        items = ledger.runs(
-            template_id,
-            status=status,
-            started_after=started_after,
-            started_before=started_before,
-            metadata=_experiment_metadata_filter(metadata),
-        )
-        return items
-    except Exception as error:
-        raise HTTPException(status_code=400, detail=str(error))
+    return app.state.manager.experiments.runs(
+        template_id,
+        status=status,
+        started_after=started_after,
+        started_before=started_before,
+        metadata=_experiment_metadata_filter(metadata),
+    )
 
 def get_experiment(run_id: str):
     try:
@@ -214,19 +236,13 @@ def query_experiments(template_id: str, request: ExperimentSelectionRequest):
     filters = request.model_dump(exclude_none=True)
     if "metadata" in filters:
         filters["metadata"] = _experiment_metadata_filter(filters["metadata"])
-    try:
-        ledger = app.state.manager.experiments
-        return ledger.runs(template_id, **filters)
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
+    return app.state.manager.experiments.runs(template_id, **filters)
 
 def query_experiment_observations(template_id: str, request: ExperimentObservationSelectionRequest):
     filters = request.model_dump(exclude_none=True)
     if "metadata" in filters:
         filters["metadata"] = _experiment_metadata_filter(filters["metadata"])
-    try:
-        ledger = app.state.manager.experiments
-        return ledger.observations(template_id, **filters)
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
+    return app.state.manager.experiments.observations(template_id, **filters)
 
 def list_experiment_observations(
     template_id: str,
@@ -238,21 +254,16 @@ def list_experiment_observations(
     metadata: str | None = None,
     kind: str | None = None,
 ):
-    try:
-        ledger = app.state.manager.experiments
-        items = ledger.observations(
-            template_id,
-            run_id=run_id,
-            variable_id=variable_id,
-            kind=kind,
-            status=status,
-            started_after=started_after,
-            started_before=started_before,
-            metadata=_experiment_metadata_filter(metadata),
-        )
-        return items
-    except Exception as error:
-        raise HTTPException(status_code=400, detail=str(error))
+    return app.state.manager.experiments.observations(
+        template_id,
+        run_id=run_id,
+        variable_id=variable_id,
+        kind=kind,
+        status=status,
+        started_after=started_after,
+        started_before=started_before,
+        metadata=_experiment_metadata_filter(metadata),
+    )
 
 def observe_experiment_variable(run_id: str, variable_id: str, request: ExperimentObservationRequest):
     observation = ExperimentBatchObservationRequest(variable_id=variable_id, **request.model_dump())
@@ -270,38 +281,34 @@ def observe_experiment_batch(run_id: str, request: list[ExperimentBatchObservati
             items.append(item)
         return app.state.manager.experiments.observe_batch(run_id, items)
     except KeyError: raise HTTPException(status_code=404, detail="unknown experiment run or variable")
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
 
-def record_experiment_batch(run_id: str, request: list[ExperimentRecordEntry]):
+# A full inbox fails before the observations commit, so a retry is safe.
+def record_experiment_batch(
+    run_id: str, request: list[ExperimentRecordEntry],
+    recording_id: Annotated[str | None, Header(alias="X-Acquirium-Recording-Id")] = None,
+):
     try:
-        return app.state.manager.experiments.record_batch(run_id, [item.model_dump(exclude_unset=True) for item in request])
+        entries = [item.model_dump(exclude_unset=True) for item in request]
+        return app.state.manager.experiments.record_batch(run_id, entries, recording_id=recording_id)
     except KeyError:
         raise HTTPException(status_code=404, detail="unknown experiment run or variable")
-    except (TypeError, ValueError) as error:
-        raise HTTPException(status_code=400, detail=str(error))
 
 def annotate_experiment_stream(run_id: str, request: ExperimentStreamAnnotationRequest):
     try:
         return app.state.manager.experiments.annotate_stream(
             run_id, request.stream_uri, request.start, request.end, request.metadata)
     except KeyError: raise HTTPException(status_code=404, detail="unknown experiment run")
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
 
 def close_experiment_stream_annotation(annotation_id: str, request: ExperimentStreamAnnotationCloseRequest):
     try: return app.state.manager.experiments.close_stream_annotation(annotation_id, request.end)
     except KeyError: raise HTTPException(status_code=404, detail="unknown stream annotation")
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
 
 def list_experiment_stream_annotations(
     run_id: str | None = None, template_id: str | None = None, stream_uri: str | None = None,
     start: datetime | None = None, end: datetime | None = None,
 ):
-    try:
-        ledger = app.state.manager.experiments
-        items = ledger.stream_annotations(
-            run_id=run_id, template_id=template_id, stream_uri=stream_uri, start=start, end=end)
-        return items
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
+    return app.state.manager.experiments.stream_annotations(
+        run_id=run_id, template_id=template_id, stream_uri=stream_uri, start=start, end=end)
 
 async def attach_experiment_file(run_id: str, variable_id: str, request: Request):
     try:
@@ -309,7 +316,6 @@ async def attach_experiment_file(run_id: str, variable_id: str, request: Request
         # multipart/form-data API for a single artifact.
         return app.state.manager.experiments.attach_file(run_id, variable_id, unquote(request.headers.get("X-Filename", "attachment")), request.headers.get("Content-Type"), await request.body())
     except KeyError: raise HTTPException(status_code=404, detail="unknown experiment run or variable")
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
 
 def get_experiment_artifact(digest: str):
     try: artifact = app.state.manager.experiments.artifact(digest)
@@ -319,12 +325,10 @@ def get_experiment_artifact(digest: str):
                     headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"})
 
 def finish_experiment(run_id: str, request: ExperimentFinishRequest):
-    try: return app.state.manager.experiments.finish(run_id, "succeeded")
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
+    return app.state.manager.experiments.finish(run_id, "succeeded")
 
 def fail_experiment(run_id: str, request: ExperimentFinishRequest):
-    try: return app.state.manager.experiments.finish(run_id, "failed", request.error)
-    except Exception as error: raise HTTPException(status_code=400, detail=str(error))
+    return app.state.manager.experiments.finish(run_id, "failed", request.error)
 
 def delete_experiments(request: ExperimentDeleteRequest):
     try: return app.state.manager.experiments.delete_runs(request.run_ids)
@@ -346,24 +350,6 @@ def clear_experiments(request: ExperimentClearRequest):
 def experiment_usage(request: ExperimentUsageRequest):
     try: return app.state.manager.experiments.usage(template_id=request.template_id, run_ids=request.run_ids)
     except KeyError: raise HTTPException(status_code=404, detail="unknown study")
-
-
-def _sparql_results_to_rows(serialized: bytes) -> dict[str, Any]:
-    """Preserve Acquirium's SPARQL response contract without RDFLib terms.
-
-    ``rows`` holds every cell as text, as it always has. ``datatypes`` is a
-    matrix of the same shape saying what each cell is: ``"iri"`` for a node,
-    the XSD datatype IRI of a typed literal, ``None`` for a plain string or
-    an unbound cell. The client parses typed values back from it.
-    """
-    payload = json.loads(serialized)
-    if "boolean" in payload:
-        return {"columns": [], "rows": [[bool(payload["boolean"])]]}
-    columns = payload["head"].get("vars", [])
-    bindings = payload["results"].get("bindings", [])
-    rows = [[binding.get(column, {}).get("value") for column in columns] for binding in bindings]
-    datatypes = [[_cell_datatype(binding.get(column)) for column in columns] for binding in bindings]
-    return {"columns": columns, "rows": rows, "datatypes": datatypes}
 
 
 _SPARQL_RESULT_FORMATS = {
@@ -482,89 +468,9 @@ async def _start_config_drivers(supervisor: DriverSupervisor, cfg: dict) -> None
             log.exception("Config driver %s failed to start", spec)
 
 
-def _load_config_app_target(spec: str, *, base_dir: Path) -> object:
-    """Load a transformation class or registrar from a config ``spec``."""
-    if ":" not in spec:
-        raise ValueError("app spec must be module_or_file:target")
-    module_part, target_name = spec.rsplit(":", 1)
-    file_path = Path(module_part)
-    is_file = "/" in module_part or file_path.suffix == ".py" or file_path.exists()
-    if is_file:
-        # Config files may name a project-local module without packaging it.
-        # Resolve relative paths against the config, never the server's cwd.
-        if not file_path.is_absolute():
-            file_path = (base_dir / file_path).resolve()
-        if not file_path.is_file():
-            raise ValueError(f"app file not found: {module_part}")
-        module_name = file_path.stem
-        if not module_name.isidentifier():
-            raise ValueError(f"app file name must be a Python module name: {file_path.name}")
-        # Deployments re-import the class by module name, so the file stem
-        # must name this file and nothing else: not a loaded or installed
-        # module, and not a same-named file in another directory.
-        importlib.invalidate_caches()
-        try:
-            found = importlib.util.find_spec(module_name)
-        except (ImportError, ValueError):
-            found = False
-        origin = getattr(found, "origin", None)
-        if found is not None and (origin is None or Path(origin).resolve() != file_path):
-            raise ValueError(f"app file {file_path} would import as {module_name!r}, which is already "
-                             f"{origin or 'another module'}; rename the file or install it as a package")
-        module_dir = str(file_path.parent)
-        if module_dir not in sys.path:
-            # Appended, so app directories never shadow installed modules.
-            sys.path.append(module_dir)
-        module = importlib.import_module(module_name)
-    else:
-        module = importlib.import_module(module_part)
-    try:
-        return getattr(module, target_name)
-    except AttributeError as error:
-        raise ValueError(f"app target {target_name!r} was not found in {module.__name__!r}") from error
-
-
-def _deploy_config_apps(cfg: dict) -> None:
-    """Deploy the materialization applications declared in ``[[apps]]``."""
-    entries = cfg.get("apps", [])
-    if not entries:
-        return
-    from acquirium.Client.acquirium import Acquirium
-
-    host, port, use_ssl = _self_connect_cfg(cfg)
-    aq = Acquirium(server_url=host, server_port=port, use_ssl=use_ssl)
-    base_dir = Path(cfg.get("__config_dir", Path.cwd()))
-    for entry in entries:
-        spec = entry.get("spec")
-        if not isinstance(spec, str) or not spec:
-            log.warning("[[apps]] entry missing 'spec'; skipping")
-            continue
-        try:
-            target = _load_config_app_target(spec, base_dir=base_dir)
-            # Only non-reserved fields become constructor parameters. ``name``
-            # remains display/config metadata and cannot alter binding identity.
-            parameters = {key: value for key, value in entry.items() if key not in {"spec", "name"}}
-            if isinstance(target, type) and issubclass(target, MaterializationApp):
-                deployments = (target,)
-                deployment_parameters = parameters
-            elif callable(target):
-                result = target(aq, parameters)
-                if result is None:
-                    deployments = ()
-                elif isinstance(result, type) and issubclass(result, MaterializationApp):
-                    deployments = (result,)
-                else:
-                    deployments = tuple(result)
-                    if not all(isinstance(item, type) and issubclass(item, MaterializationApp) for item in deployments):
-                        raise TypeError("an app registrar must return App classes or None")
-                deployment_parameters = {}
-            else:
-                raise TypeError("app spec target must be an App class or callable registrar")
-            for app_class in deployments:
-                aq.deploy_app(app_class, parameters=deployment_parameters)
-            log.info("Deployed config app '%s' (%s): %d app(s)", entry.get("name", spec), spec, len(deployments))
-        except Exception:
-            log.exception("Config app %s failed to deploy", spec)
+def _reload_config(cfg: dict, *, dry_run: bool = False) -> dict:
+    """Install the configured transforms; see ``acquirium.Server.deployment``."""
+    return deployment.reload(app.state.manager, cfg, dry_run=dry_run)
 
 
 class Health(BaseModel):
@@ -598,6 +504,8 @@ class InsertGraphRequest(BaseModel):
 
 class TimeseriesInfoRequest(BaseModel):
     uris: list[str]
+    view: View = "canonical"
+    epoch: int | None = Field(default=None, ge=0)
 
 
 class RecordFieldSpec(BaseModel):
@@ -614,7 +522,8 @@ class ResolveRecordRequest(BaseModel):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    from acquirium.internals._log import configure_logging
+    """Recover server state before serving requests and close owned resources on exit."""
+    from acquirium.internals._log import StartupProgress, configure_logging
     configure_logging()  # honors ACQUIRIUM_VERBOSE env var set by `acquirium server -v`
 
     loaded_config = load_active_config()
@@ -624,23 +533,17 @@ async def lifespan(app: FastAPI):
         # Appended, so a config-directory file never shadows an installed module.
         sys.path.append(config_dir)
     server_cfg = _cfg.get("server", {})
-    idle_seconds = float(server_cfg.get("materialization_poll_seconds", 0.25))
-    error_log_seconds = float(server_cfg.get("materialization_error_log_seconds", 30.0))
-    worker_count = int(server_cfg.get("materialization_workers", 2))
-    if idle_seconds <= 0 or error_log_seconds <= 0:
-        raise ValueError("materialization polling and error log intervals must be positive")
-    if worker_count < 1:
-        raise ValueError("server.materialization_workers must be positive")
-
-    # Materialization runs through one coordinator and a bounded local pool.
-    m = Manager.from_env()
-    m.materializer.configure_workers(worker_count)
+    # Use the same formatter as Uvicorn's readiness messages.
+    startup = StartupProgress(logging.getLogger("uvicorn.error"), total=6)
+    m = Manager.from_env(startup=startup)
     app.state.manager = m
     app.state.read_batch_size = int(server_cfg.get("read_batch_size", 50_000))
 
     try:
-        m._sync_stream_refs_from_graph()
-        m.recover_materialization_state()
+        with startup.phase("Preparing the query graph and indexing stream references"):
+            m._sync_stream_refs_from_graph()
+        with startup.phase("Recovering installed transforms"):
+            m.recover_transforms()
     except Exception as e:
         log.exception("Startup failed: %s", e)
         try:
@@ -661,45 +564,27 @@ async def lifespan(app: FastAPI):
     )
     app.state.drivers = supervisor
 
-    async def _durable_worker(label: str, operation) -> None:
-        """Run one failure-isolated durable control-plane worker."""
-        next_error_log = 0.0
-        while True:
-            try:
-                ran = await asyncio.to_thread(operation)
-                errors = m.materializer.failures()
-                if errors and asyncio.get_running_loop().time() >= next_error_log:
-                    log.error("Materialization failures: %s", errors)
-                    next_error_log = asyncio.get_running_loop().time() + error_log_seconds
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                # A bad deployment must not stop ingestion or other durable
-                # workers. Rate-limit repeats until its configuration changes.
-                now = asyncio.get_running_loop().time()
-                if now >= next_error_log:
-                    log.exception("%s worker failed", label)
-                    next_error_log = now + error_log_seconds
-                ran = False
-            await asyncio.sleep(0 if ran else idle_seconds)
+    # Once the server answers /health, start configured drivers, then install
+    # the configured transforms. Drivers load their plant models during
+    # setup, so application queries resolve against the intended graph. A
+    # configuration that fails to install leaves the recovered transforms running.
+    app.state.startup = {"installed": False, "error": None}
 
-    durable_tasks = [
-        asyncio.create_task(_durable_worker(
-            "materialization", m.run_materialization_once,
-        ))
-    ]
-    app.state.durable_tasks = durable_tasks
-
-    # Once the server answers /health, start configured drivers, then deploy
-    # configured transformations. Drivers load their plant models during setup,
-    # so application queries resolve against the intended graph.
     async def _startup_drivers() -> None:
-        if not await _wait_until_healthy(supervisor.base_url):
-            log.error("Server never became healthy at %s; skipping configured drivers", supervisor.base_url)
-            return
-        if not reload_mode:
-            await _start_config_drivers(supervisor, _cfg)
-        await asyncio.to_thread(_deploy_config_apps, _cfg)
+        try:
+            if not await _wait_until_healthy(supervisor.base_url):
+                log.error("Server never became healthy at %s; skipping configured drivers", supervisor.base_url)
+                app.state.startup["error"] = "the server never became healthy"
+                return
+            if not reload_mode:
+                await _start_config_drivers(supervisor, _cfg)
+            try:
+                await asyncio.to_thread(_reload_config, _cfg)
+            except Exception as error:
+                log.exception("The configured transforms could not be installed; the recovered ones keep running")
+                app.state.startup["error"] = str(error)
+        finally:
+            app.state.startup["installed"] = True
 
     startup_task = asyncio.create_task(_startup_drivers())
     app.state.deployment_startup_task = startup_task
@@ -709,11 +594,12 @@ async def lifespan(app: FastAPI):
     finally:
         summary_stop.set()
         startup_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
+        try:
             await startup_task
-        for task in durable_tasks:
-            task.cancel()
-        await asyncio.gather(*durable_tasks, return_exceptions=True)
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            log.exception("Configured startup failed")
         try:
             await asyncio.to_thread(supervisor.stop_all)
         except Exception:
@@ -728,33 +614,35 @@ app = FastAPI(title="Acquirium API", version="0.1", lifespan=lifespan)
 
 # The client facade owns the pleasant Study/Experiment vocabulary. These
 # stable endpoint names stay deliberately storage-oriented and small.
-app.post("/experiments/templates")(define_experiment)
-app.post("/experiments/metadata/sync")(sync_experiment_metadata)
-app.get("/experiments/templates")(list_experiment_studies)
-app.get("/experiments/templates/lookup")(get_experiment_study)
-app.post("/experiments/templates/{template_id}/variables")(declare_experiment_variable)
-app.post("/experiments/templates/{template_id}/variables/batch")(declare_experiment_variables)
-app.get("/experiments/templates/{template_id}/variables")(list_experiment_variables)
-app.post("/experiments/templates/{template_id}/runs")(start_experiment)
-app.get("/experiments/templates/{template_id}/runs")(list_experiments)
-app.post("/experiments/templates/{template_id}/runs/query")(query_experiments)
-app.get("/experiments/templates/{template_id}/observations")(list_experiment_observations)
-app.post("/experiments/templates/{template_id}/observations/query")(query_experiment_observations)
-app.get("/experiments/runs/{run_id}")(get_experiment)
-app.post("/experiments/runs/{run_id}/variables/{variable_id}/observations")(observe_experiment_variable)
-app.post("/experiments/runs/{run_id}/observations/batch")(observe_experiment_batch)
-app.post("/experiments/runs/{run_id}/record")(record_experiment_batch)
-app.post("/experiments/runs/{run_id}/stream-annotations")(annotate_experiment_stream)
-app.get("/experiments/stream-annotations")(list_experiment_stream_annotations)
-app.post("/experiments/stream-annotations/{annotation_id}/close")(close_experiment_stream_annotation)
-app.post("/experiments/runs/{run_id}/variables/{variable_id}/file")(attach_experiment_file)
-app.get("/experiments/artifacts/{digest}")(get_experiment_artifact)
-app.post("/experiments/runs/{run_id}/finish")(finish_experiment)
-app.post("/experiments/runs/{run_id}/fail")(fail_experiment)
-app.post("/experiments/runs/delete")(delete_experiments)
-app.post("/experiments/templates/{template_id}/delete")(delete_experiment_study)
-app.post("/experiments/clear")(clear_experiments)
-app.post("/experiments/usage")(experiment_usage)
+# Each maps its errors like the engine routes: bad input is 400, a full
+# inbox or a database failure 503, anything else 500.
+app.post("/experiments/templates")(_engine_errors(define_experiment))
+app.post("/experiments/metadata/sync")(_engine_errors(sync_experiment_metadata))
+app.get("/experiments/templates")(_engine_errors(list_experiment_studies))
+app.get("/experiments/templates/lookup")(_engine_errors(get_experiment_study))
+app.post("/experiments/templates/{template_id}/variables")(_engine_errors(declare_experiment_variable))
+app.post("/experiments/templates/{template_id}/variables/batch")(_engine_errors(declare_experiment_variables))
+app.get("/experiments/templates/{template_id}/variables")(_engine_errors(list_experiment_variables))
+app.post("/experiments/templates/{template_id}/runs")(_engine_errors(start_experiment))
+app.get("/experiments/templates/{template_id}/runs")(_engine_errors(list_experiments))
+app.post("/experiments/templates/{template_id}/runs/query")(_engine_errors(query_experiments))
+app.get("/experiments/templates/{template_id}/observations")(_engine_errors(list_experiment_observations))
+app.post("/experiments/templates/{template_id}/observations/query")(_engine_errors(query_experiment_observations))
+app.get("/experiments/runs/{run_id}")(_engine_errors(get_experiment))
+app.post("/experiments/runs/{run_id}/variables/{variable_id}/observations")(_engine_errors(observe_experiment_variable))
+app.post("/experiments/runs/{run_id}/observations/batch")(_engine_errors(observe_experiment_batch))
+app.post("/experiments/runs/{run_id}/record")(_engine_errors(record_experiment_batch))
+app.post("/experiments/runs/{run_id}/stream-annotations")(_engine_errors(annotate_experiment_stream))
+app.get("/experiments/stream-annotations")(_engine_errors(list_experiment_stream_annotations))
+app.post("/experiments/stream-annotations/{annotation_id}/close")(_engine_errors(close_experiment_stream_annotation))
+app.post("/experiments/runs/{run_id}/variables/{variable_id}/file")(_engine_errors(attach_experiment_file))
+app.get("/experiments/artifacts/{digest}")(_engine_errors(get_experiment_artifact))
+app.post("/experiments/runs/{run_id}/finish")(_engine_errors(finish_experiment))
+app.post("/experiments/runs/{run_id}/fail")(_engine_errors(fail_experiment))
+app.post("/experiments/runs/delete")(_engine_errors(delete_experiments))
+app.post("/experiments/templates/{template_id}/delete")(_engine_errors(delete_experiment_study))
+app.post("/experiments/clear")(_engine_errors(clear_experiments))
+app.post("/experiments/usage")(_engine_errors(experiment_usage))
 
 
 @app.middleware("http")
@@ -780,6 +668,17 @@ async def _debug_log_requests(request: Request, call_next):
 def health():
     # If we got here, the app is up
     return Health(ok=True)
+
+
+@app.get("/startup")
+def startup_status() -> dict[str, Any]:
+    """Whether the configured drivers and transforms have been started and installed.
+
+    ``installed`` turns true once the startup install has finished, whether
+    or not it succeeded; ``error`` then says why it did not.
+    """
+    state = getattr(app.state, "startup", None) or {"installed": True, "error": None}
+    return dict(state)
 
 @app.get("/embedding_status", response_model=EmbeddingStatus)
 def embedding_status():
@@ -809,13 +708,13 @@ def graph_version() -> dict[str, int | bool]:
 @app.post("/insert_graph")
 def insert_graph(req: InsertGraphRequest) -> dict[str, Any]:
     try:
-        app.state.manager.insert_graph(
+        reconciliation = app.state.manager.insert_graph(
             rdf_graph=req.rdf_graph,
             format=req.format,
             replace=req.replace,
             source_id=req.source_id,
         )
-        return {"ok": True, "embedding_ready": True}
+        return {"ok": True, "embedding_ready": True, **reconciliation}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -866,76 +765,93 @@ def list_namespaces() -> dict[str, str]:
         raise HTTPException(status_code=400, detail=str(e))
     
 \
-#### MATERIALIZATION API ENDPOINTS ####
+#### TRANSFORM API ENDPOINTS ####
 
 
-@app.get("/apps")
-def list_apps() -> dict[str, Any]:
-    """List all deployments, including unmatched and failed apps."""
-    return {"ok": True, "apps": app.state.manager.materializer.list_apps()}
+@app.get("/transforms")
+@_engine_errors
+def list_transforms() -> dict[str, Any]:
+    """List every installed transform, including waiting, ambiguous and failed ones."""
+    return {"ok": True, "transforms": app.state.manager.transforms.list()}
 
 
-@app.get("/apps/{name}")
-def inspect_app(name: str) -> dict[str, Any]:
-    """Read a deployment's declarations, output schemas, and binding progress."""
+@app.get("/transforms/{name}")
+@_engine_errors
+def inspect_transform(name: str) -> dict[str, Any]:
+    """Read one installed transform's declaration, instances, and progress."""
     try:
-        return {"ok": True, "app": app.state.manager.materializer.inspect_app(name)}
+        return {"ok": True, "transform": app.state.manager.transforms.inspect(name)}
     except KeyError:
-        raise HTTPException(status_code=404, detail=f"unknown app {name!r}")
+        raise HTTPException(status_code=404, detail=f"unknown transform {name!r}")
 
 
-@app.put("/apps/{name}")
-def deploy_app(name: str, request: AppRegistration) -> dict[str, Any]:
-    """Validate and select an immutable definition for a named deployment."""
-    try:
-        if name != request.name:
-            raise ValueError("deployment name must match the definition name")
-        deployment = Deployment.from_json(request.model_dump_json())
-        return {"ok": True, **app.state.manager.deploy_app(deployment)}
-    except Exception as error:
-        raise HTTPException(status_code=400, detail=str(error))
+class TransformPreview(BaseModel):
+    transforms: list[dict]
 
 
-@app.post("/apps/check")
-def check_app(request: AppRegistration, limit: int | None = None,
-              search_path: str | None = None) -> dict[str, Any]:
-    """Run an app against stored data and return its output without saving it.
+class Reload(BaseModel):
+    dry_run: bool = False
 
-    Every computed row is returned unless ``limit`` keeps only the first few
-    of each output. ``search_path`` is a directory on the server's filesystem
-    to look in for the app's module, letting a file that is not otherwise
-    importable be checked; deployment has no such escape hatch.
+
+@app.post("/transforms/preview")
+@_engine_errors
+def preview_transforms(request: TransformPreview) -> dict[str, Any]:
+    """Report what installing declarations beside the installed transforms would do."""
+    return {"ok": True, "transforms": app.state.manager.transforms.preview(request.transforms)}
+
+
+@app.post("/reload")
+@_engine_errors
+def reload_config(request: Reload) -> dict[str, Any]:
+    """Install the configuration's transforms as the file now lists them.
+
+    Invalid declarations fail before submitting the plan. A publication
+    timeout leaves accepted engine work pending.
     """
+    cfg = load_active_config().data
+    return {"ok": True, **_reload_config(cfg, dry_run=request.dry_run)}
+
+
+@app.get("/engine/status")
+def engine_status():
+    status = app.state.manager.core.engine.status()
     try:
-        deployment = Deployment.from_json(request.model_dump_json())
-        return {"ok": True, **app.state.manager.check_app(
-            deployment, limit=limit, search_path=search_path)}
-    except Exception as error:
-        raise HTTPException(status_code=400, detail=str(error))
+        import resource
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        peak_bytes = int(peak if sys.platform == "darwin" else peak * 1024)
+    except ImportError:
+        peak_bytes = None
+    status["process"] = {"pid": os.getpid(), "peak_rss_bytes": peak_bytes}
+    return status
 
 
-@app.delete("/apps/{name}")
-def remove_app(name: str) -> dict[str, Any]:
-    try:
-        return {"ok": True, **app.state.manager.remove_app(name)}
-    except KeyError:
-        raise HTTPException(status_code=404, detail=f"unknown app {name!r}")
+@app.get("/engine/snapshot")
+def engine_snapshot():
+    # plan_current: the plan reflects the metadata graph as of this request.
+    snapshot, current = app.state.manager.engine_snapshot()
+    core = app.state.manager.core
+    failures = {item["stream"]: item["behind"] for item in core.failures(snapshot)}
+    return {
+        "epoch": snapshot.epoch, "applied": snapshot.applied,
+        "plan": snapshot.plan(), "failures": failures, "plan_current": current,
+    }
 
 
-@app.post("/apps/{name}/reprocess")
-def reprocess_app(name: str, start: datetime, end: datetime) -> dict[str, Any]:
-    try:
-        return {"ok": True, **app.state.manager.materializer.reprocess(name, start, end)}
-    except KeyError:
-        raise HTTPException(status_code=404, detail=f"unknown app {name!r}")
-    except ValueError as error:
-        raise HTTPException(status_code=400, detail=str(error))
+@app.post("/engine/retry")
+@_engine_errors
+def engine_retry():
+    app.state.manager.core.engine.retry(uuid.uuid4().hex)
+    return engine_status()
 
 
-@app.get("/materialization/dag")
-def materialization_dag() -> dict[str, Any]:
-    """Observational node-link representation of the active compiled DAG."""
-    return {"ok": True, **app.state.manager.materializer.dag()}
+@app.get("/engine/changes")
+@_engine_errors
+def engine_changes(
+    after: int = Query(0, ge=0, lt=2**64),
+    skip: int = Query(0, ge=0, lt=2**64),
+    limit: int = Query(1000, ge=1, le=10_000),
+):
+    return app.state.manager.core.changes(after=after, skip=skip, limit=limit)
 
 
 #### DRIVERS API ENDPOINTS ####
@@ -1020,100 +936,146 @@ def metadata_asserted(subjects: Annotated[list[str], Body()]) -> dict[str, list[
         raise HTTPException(status_code=400, detail=str(error)) from error
 
 
-class ResolveStorageKeysRequest(BaseModel):
+class StreamViewsRequest(BaseModel):
     uris: list[str]
+    epoch: int | None = Field(default=None, ge=0)
 
 
 @app.post("/resolve_storage_keys")
-def resolve_storage_keys(req: ResolveStorageKeysRequest) -> dict[str, str]:
-    """Map each semantic property_uri (or already-canonical stream_uri) in *uris*
-    to its canonical stream_uri. Callers do this before reading or subscribing;
-    the database's internal integer stream_id is never exposed."""
+@_engine_errors
+def resolve_storage_keys(req: TimeseriesInfoRequest) -> dict[str, str]:
+    """Resolve each property or stream URI in ``uris`` to its view at ``epoch``."""
+    return app.state.manager.resolve_storage_keys(req.uris, view=req.view, epoch=req.epoch)
+
+
+@app.post("/stream_views")
+@_engine_errors
+def stream_views(req: StreamViewsRequest) -> dict[str, Any]:
+    """The pinned epoch, resolved views, and replacement head units."""
+    return app.state.manager.stream_views(req.uris, epoch=req.epoch)
+
+
+class SemanticSnapshotRequest(BaseModel):
+    query: str
+    include_dependencies: bool = True
+    stream_columns: list[str]
+
+
+@app.post("/sparql_snapshot")
+@_engine_errors
+def sparql_snapshot(req: SemanticSnapshotRequest):
+    """Resolve stream bindings and capture the data epoch that serves them."""
+    result = app.state.manager.sparql_snapshot(
+        req.query, req.include_dependencies, set(req.stream_columns),
+    )
+    if result.get("plan_current") is False:
+        raise HTTPException(status_code=409, detail="the published plan is behind the metadata graph")
+    return result
+
+
+
+def _receipt(receipt, source_id, request_id, wait):
+    """Report an admitted request and whether publication has caught up.
+
+    A timeout or engine fault during the wait is reported on the receipt.
+    The admitted request remains available for later publication.
+    """
+    core = app.state.manager.core
+    error = None
     try:
-        return app.state.manager.timescale.resolve_storage_keys(req.uris)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        if wait > 0:
+            core.wait(receipt, timeout=wait)
+    except (Fault, Timeout) as exception:
+        error = str(exception)
+    status = core.engine.status()
+    applied, fault = status["applied"], status["fault"]
+    return {"source_id": source_id, "request_id": request_id, "sequence": receipt.sequence,
+            "accepted": True, "published": applied >= receipt.sequence, "error": error or fault}
 
 
 @app.post("/insert_timeseries")
-def insert_timeseries(streams: Annotated[list[StreamInsert], Body()]) -> dict[str, Any]:
-    """Insert timeseries data for one or more streams.
-
-    Each element specifies ``source_id``/``stream_name``, an optional semantic
-    ``property_uri``, an optional ``replace`` flag, and a list of
-    ``[timestamp, value]`` pairs. A single-stream insert is a one-element list.
-    """
-    try:
-        total = 0
-        bulk_streams: dict[str, dict[str, list[tuple[datetime, Any]]]] = {}
-        individual_streams: list[StreamInsert] = []
-        for s in streams:
-            # A stream needing its own publication_id, property_uri registration,
-            # or replace semantics can't share one bulk publication with its
-            # source-id siblings, so it always takes the individual path.
-            if s.property_uri is None and not s.replace and s.publication_id is None:
-                bulk_streams.setdefault(s.source_id, {})[s.stream_name] = s.values
-            else:
-                individual_streams.append(s)
-
-        for source_id, source_streams in bulk_streams.items():
-            total += app.state.manager.insert_timeseries_batch(source_id, source_streams).row_count
-        for s in individual_streams:
-            total += app.state.manager.insert_timeseries(
-                source_id=s.source_id,
-                stream_name=s.stream_name,
-                rows=s.values,
-                property_uri=s.property_uri,
-                replace=s.replace,
-                publication_id=s.publication_id,
-            ).row_count
-        insert_stats.record(
-            origin="http",
-            rows=sum(len(s.values) for s in streams),
-            streams=[s.stream_name or str(s.property_uri) for s in streams],
+@_engine_errors
+def insert_timeseries(streams: Annotated[list[StreamInsert], Body()], wait: float = Query(30, ge=0)):
+    receipts, total = [], 0
+    groups, replaced = {}, {}
+    # All streams sharing the source and request ID form one engine request.
+    for stream in streams:
+        key = (stream.source_id, stream.request_id)
+        groups.setdefault(key, {}).setdefault(stream.stream_name, []).extend(stream.values)
+        if stream.replace:
+            replaced.setdefault(key, set()).add(stream.stream_name)
+    for (source_id, request_id), observations in groups.items():
+        result = app.state.manager.insert_timeseries_batch(
+            source_id, observations, request_id=request_id,
+            replace=replaced.get((source_id, request_id), ()),
         )
-        return {"ok": True, "rows_inserted": total}
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        total += result.rows_inserted
+        receipts.append(_receipt(result.receipt, source_id, request_id, wait))
+    insert_stats.record(origin="http", rows=sum(len(s.values) for s in streams),
+                        streams=[s.stream_name for s in streams])
+    return {"ok": True, "rows_inserted": total, "receipts": receipts}
 
 
 @app.post("/insert_timeseries_arrow")
-async def insert_timeseries_arrow(request: Request):
-    try:
-        body = await request.body()
-        log.debug("/insert_timeseries_arrow: received %d bytes", len(body))
-        reader = ipc.RecordBatchStreamReader(pa.BufferReader(body))
-        df = pl.from_arrow(reader.read_all())
-        log.debug("/insert_timeseries_arrow: parsed Arrow stream into df rows=%d", len(df))
-
-        # Preserve a caller-supplied publication identifier on each per-source
-        # publication. The revision publisher currently records no receipt
-        # ledger, so this identifier does not deduplicate retried requests.
-        base_publication_id = request.headers.get("X-Acquirium-Publication-Id")
-
-        total = 0
-        for key, source_df in df.partition_by("source_id", as_dict=True).items():
-            sid = key[0] if isinstance(key, tuple) else key
-            log.debug("/insert_timeseries_arrow: dispatching source=%s rows=%d", sid, len(source_df))
-            pub_id = f"{base_publication_id}:{sid}" if base_publication_id else None
-            total += app.state.manager.insert_timeseries_arrow(
-                str(sid), source_df.drop("source_id").to_arrow(), publication_id=pub_id
-            ).row_count
-
-        return {"ok": True, "rows_inserted": total}
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+@_engine_errors
+async def insert_timeseries_arrow(request: Request, wait: float = Query(30, ge=0)):
+    request_id = request.headers.get("X-Acquirium-Request-Id")
+    if not request_id:
+        raise ValueError("X-Acquirium-Request-Id is required")
+    return await asyncio.to_thread(_insert_arrow_body, await request.body(), request_id, wait)
 
 
-def _parse_dt(s: Optional[str]) -> Optional[datetime]:
-    if s is None:
-        return None
-    # Accept ISO strings like "2025-12-17T10:30:00Z" or "2025-12-17 10:30:00"
-    return dtparser.isoparse(s)
+def _insert_arrow_body(body: bytes, request_id: str, wait: float):
+    """Submit the Arrow rows as one request per source under the supplied ID."""
+    with ipc.open_stream(body) as reader:
+        frame = pl.from_arrow(reader.read_all())
+    if not {"source_id", "stream_name"}.issubset(frame.columns):
+        raise ValueError("Arrow ingest requires source_id and stream_name columns")
+    receipts, total = [], 0
+    for (source,), source_frame in frame.partition_by("source_id", as_dict=True).items():
+        source_id = str(source)
+        result = app.state.manager.insert_timeseries_frame(
+            source_id, source_frame, request_id=request_id,
+        )
+        total += result.rows_inserted
+        receipts.append(_receipt(result.receipt, source_id, request_id, wait))
+    insert_stats.record(origin="arrow", rows=len(frame),
+                        streams=frame["stream_name"].unique().to_list())
+    return {"ok": True, "rows_inserted": total, "receipts": receipts}
+
+
+class DeleteObservations(BaseModel):
+    source_id: str
+    stream_name: str
+    timestamps: list[int]
+    request_id: str
+
+
+@app.post("/delete_timeseries")
+@_engine_errors
+def delete_timeseries(request: DeleteObservations, wait: float = Query(30, ge=0)):
+    result = app.state.manager.delete_timeseries(request.source_id, request.stream_name,
+        request.timestamps, request_id=request.request_id)
+    return _receipt(result.receipt, request.source_id, request.request_id, wait)
 
 
 #### TIMESERIES API ENDPOINTS ####
+class _ArrowResponse(StreamingResponse):
+    """Close the pinned batch iterator when the response ends or disconnects."""
+
+    def __init__(self, stream, close_batches):
+        super().__init__(stream, media_type="application/vnd.apache.arrow.stream")
+        self._close_batches = close_batches
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._close_batches()
+
+
 @app.get("/timeseries")
+@_engine_errors
 def get_timeseries(
     request: Request,
     uri: str,
@@ -1122,81 +1084,65 @@ def get_timeseries(
     limit: Optional[int] = None,
     order: str = "asc",
     value_mode: str = "default",
+    epoch: int | None = None,
+    start_ns: int | None = None,
+    end_ns: int | None = None,
+    after: int | None = None,
+    view: View = "canonical",
     ):
-    try:
-        if order not in ("asc", "desc"):
-            raise ValueError("order must be 'asc' or 'desc'")
-        # Checked here, before the response starts. The store checks it too,
-        # but only once the stream is being read, where an error can no
-        # longer become a 400 and cuts the response instead.
-        normalize_value_mode(value_mode)
+    if order not in ("asc", "desc"):
+        raise ValueError("order must be 'asc' or 'desc'")
 
-        start_dt = _parse_dt(start)
-        end_dt = _parse_dt(end)
+    normalize_value_mode(value_mode)
+    batches = app.state.manager.timeseries_batch(
+        uri=uri,
+        start=start_ns if start_ns is not None else start,
+        end=end_ns if end_ns is not None else end,
+        epoch=epoch,
+        after=after,
+        view=view,
+        limit=limit,
+        order=order,        # type: ignore[arg-type]
+        batch_size=request.app.state.read_batch_size,
+        value_mode=value_mode,
+    )
 
-        batches: Iterator[pa.RecordBatch] = app.state.manager.timeseries_batch(
-            uri=uri,
-            start=start_dt,
-            end=end_dt,
-            limit=limit,
-            order=order,        # type: ignore[arg-type]
-            batch_size=request.app.state.read_batch_size,
-            value_mode=value_mode,
-        )
-
-        accept = request.headers.get("accept", "")
-
-        def arrow_stream() -> Iterator[bytes]:
-            buf = io.BytesIO()
-            writer: ipc.RecordBatchStreamWriter | None = None
-            try:
-                for batch in batches:
-                    if writer is None:
-                        writer = ipc.new_stream(buf, batch.schema)
-                    writer.write_batch(batch)
-                    data = buf.getvalue()
-                    if data:
-                        yield data
-                        buf.seek(0)
-                        buf.truncate(0)
+    def arrow_stream() -> Iterator[bytes]:
+        # Keep the writer for the whole response so each chunk belongs to
+        # the same Arrow stream. Reuse the buffer after yielding its bytes.
+        buf = io.BytesIO()
+        writer: ipc.RecordBatchStreamWriter | None = None
+        try:
+            for batch in batches:
                 if writer is None:
-                    empty_schema = pa.schema([
-                        ("ts", pa.timestamp("us", tz="UTC")),
-                        ("value", pa.float64()),
-                        ("uri", pa.string()),
-                    ])
-                    writer = ipc.new_stream(buf, empty_schema)
-            finally:
-                if writer is not None:
-                    writer.close()
-            data = buf.getvalue()
-            if data:
-                yield data
+                    writer = ipc.new_stream(buf, batch.schema)
+                writer.write_batch(batch)
+                data = buf.getvalue()
+                if data:
+                    yield data
+                    buf.seek(0)
+                    buf.truncate(0)
+        finally:
+            if writer is not None:
+                writer.close()
+        data = buf.getvalue()
+        if data:
+            yield data
 
-        return StreamingResponse(
-            arrow_stream(),
-            media_type="application/vnd.apache.arrow.stream",
-        )
+    return _ArrowResponse(arrow_stream(), batches.close)
 
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.post("/timeseries_info")
+@_engine_errors
 def timeseries_info(req: TimeseriesInfoRequest) -> dict[str, Any]:
-    try:
-        result = app.state.manager.timeseries_info_batch(req.uris)
-        return {uri: info.model_dump() for uri, info in result.items()}
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    return app.state.manager.timeseries_info_batch(req.uris, view=req.view, epoch=req.epoch)
 
 
 @app.post("/timeseries_exists")
+@_engine_errors
 def timeseries_exists(req: TimeseriesInfoRequest) -> dict[str, Any]:
-    try:
-        return {"uris": app.state.manager.timeseries_exists_batch(req.uris)}
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    return {"uris": app.state.manager.timeseries_exists_batch(req.uris, view=req.view, epoch=req.epoch)}
 
 
 @app.get("/sparql_json")
@@ -1331,6 +1277,14 @@ def resolve_record(req: ResolveRecordRequest) -> dict[str, Any]:
     return {"matches": matches}
 
 
+
+
+
+
+def _parse_dt(value: str | None) -> datetime | None:
+    return to_timestamp(value) if value is not None else None
+
+
 @app.post("/insert_log")
 def insert_log(
         property_uri: Optional[str] = None,
@@ -1341,7 +1295,7 @@ def insert_log(
     ) -> dict[str, Any]:
     try:
         uri = property_uri if property_uri else PLANT_URI
-        log_time = dtparser.isoparse(log_timestamp)
+        log_time = to_timestamp(log_timestamp)
         obs_start = _parse_dt(observation_start)
         obs_end = _parse_dt(observation_end)
         log_entry = LogEntry(

@@ -25,24 +25,114 @@ toml file. URLs and ``urn:`` IRIs are passed through unchanged.
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import logging
 from collections.abc import MutableMapping
 from hashlib import sha256
 import json
 import os
+import sys
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from acquirium.Storage.ledger import is_postgres
+
 _logger = logging.getLogger("acquirium.config")
+
+
+def load_target(spec: str, *, base_dir: Path | None = None, reload_modules: bool = True) -> object:
+    """Load a configured target from a ``module_or_file:target`` spec.
+
+    Transforms, drivers and WaterTAP model functions are all loaded here.
+    A relative file resolves against ``base_dir``, or the working directory.
+
+    A file spec imports by its stem, without shadowing an installed module
+    or reusing a same-named file from another directory, and runs the file
+    again on every call, so a reload sees it as it is now. A module spec
+    that is already imported runs again too, unless ``reload_modules`` is
+    false: drivers name built-in modules whose classes must stay the same
+    objects. The modules a target imports in turn are not reloaded.
+    """
+    if ":" not in spec:
+        raise ValueError(f"spec must be module_or_file:target, got {spec!r}")
+    module_part, target_name = spec.rsplit(":", 1)
+    file_path = Path(module_part)
+    is_file = "/" in module_part or file_path.suffix == ".py" or file_path.exists()
+    if is_file:
+        # Server entries resolve against their config directory; CLI file
+        # specs use the caller's working directory when no base is supplied.
+        if not file_path.is_absolute():
+            file_path = ((base_dir or Path.cwd()) / file_path).resolve()
+        if not file_path.is_file():
+            raise ValueError(f"file not found: {module_part}")
+        module_name = file_path.stem
+        if not module_name.isidentifier():
+            raise ValueError(f"file name must be a Python module name: {file_path.name}")
+        # A file stem must identify this file, without shadowing installed
+        # modules or reusing a same-named file from another directory.
+        importlib.invalidate_caches()
+        try:
+            found = importlib.util.find_spec(module_name)
+        except (ImportError, ValueError):
+            found = False
+        origin = getattr(found, "origin", None)
+        if found is not None and (origin is None or Path(origin).resolve() != file_path):
+            raise ValueError(f"file {file_path} would import as {module_name!r}, which is already "
+                             f"{origin or 'another module'}; rename the file or install it as a package")
+        module_dir = str(file_path.parent)
+        if module_dir not in sys.path:
+            # Appended, so transform directories never shadow installed modules.
+            sys.path.append(module_dir)
+        module = _run_file(module_name, file_path)
+    else:
+        module = sys.modules.get(module_part)
+        try:
+            if module is None:
+                module = importlib.import_module(module_part)
+            elif reload_modules:
+                module = importlib.reload(module)
+        except ModuleNotFoundError as error:
+            raise ValueError(f"could not import module {module_part!r}: {error}") from error
+    try:
+        return getattr(module, target_name)
+    except AttributeError as error:
+        raise ValueError(f"{target_name!r} was not found in {module.__name__!r}") from error
+
+
+def _run_file(name, path):
+    """Run ``path`` from its current source as module ``name``.
+
+    The source is compiled directly rather than through cached bytecode,
+    whose timestamp check can miss an edit made within the same second.
+    """
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    previous = sys.modules.get(name)
+    sys.modules[name] = module
+    try:
+        exec(compile(path.read_bytes(), str(path), "exec"), module.__dict__)
+    except BaseException:
+        if previous is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = previous
+        raise
+    return module
 
 
 _SERVER_ENV_MAP: dict[str, str] = {
     "data_dir": "ACQUIRIUM_DATA_DIR",
-    "pg_dsn": "PG_DSN",
-    "duckdb_path": "ACQUIRIUM_DUCKDB_PATH",
-    "timeseries_backend": "ACQUIRIUM_TIMESERIES_BACKEND",
+    "engine_path": "ACQUIRIUM_ENGINE_PATH",
+    "engine_schema": "ACQUIRIUM_ENGINE_SCHEMA",
+    "experiments_path": "ACQUIRIUM_EXPERIMENTS_PATH",
+    "engine_workers": "ACQUIRIUM_ENGINE_WORKERS",
+    "epoch_requests": "ACQUIRIUM_EPOCH_REQUESTS",
+    "max_pending_requests": "ACQUIRIUM_MAX_PENDING_REQUESTS",
+    "history_epochs": "ACQUIRIUM_HISTORY_EPOCHS",
+    "drain_timeout": "ACQUIRIUM_DRAIN_TIMEOUT",
     "graph_path": "ACQUIRIUM_GRAPH_PATH",
     "embedding_model": "ACQUIRIUM_EMBEDDING_MODEL",
     "exact_only": "ACQUIRIUM_EXACT_ONLY",
@@ -58,7 +148,6 @@ DEFAULT_LOCAL_CONFIG: dict[str, Any] = {
     "server": {
         "enabled": True,
         "data_dir": ".acquirium",
-        "timeseries_backend": "duckdb",
         "host": "127.0.0.1",
         "port": 0,
         "workers": 1,
@@ -91,7 +180,8 @@ class LoadedConfig:
             if key not in server:
                 continue
             value = server[key]
-            if key in {"data_dir", "duckdb_path", "graph_path"}:
+            # A PostgreSQL URL names a database, not a file.
+            if key in {"data_dir", "engine_path", "experiments_path", "graph_path"} and not is_postgres(value):
                 path = Path(value)
                 value = (
                     str((self.directory / path).resolve())
@@ -216,12 +306,13 @@ def _parse_entry(entry: object, base_dir: Path) -> OntologySource | None:
     return None
 
 
-def load_ontology_config() -> OntologyConfig:
+def load_ontology_config(loaded: LoadedConfig | None = None) -> OntologyConfig:
     """Read ontology settings from the acquirium.toml pointed to by
     ``ACQUIRIUM_CONFIG`` (set by the CLI). Returns an empty config when
     no file is reachable — bundled ontology defaults still load."""
     try:
-        loaded = load_active_config()
+        if loaded is None:
+            loaded = load_active_config()
     except Exception as exc:
         _logger.warning("failed to load Acquirium config: %s", exc)
         return OntologyConfig()

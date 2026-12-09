@@ -199,6 +199,7 @@ def main() -> int:
     try:
         from acquirium.cli import _import_driver_class
         from acquirium.Client.acquirium import Acquirium
+        from acquirium.internals.models import MAX_REQUEST_ROWS
 
         config = payload["config"]
         base_dir = config.get("__config_dir", os.getcwd())
@@ -207,7 +208,7 @@ def main() -> int:
             server_url=payload["server_url"],
             server_port=payload["server_port"],
             use_ssl=payload["use_ssl"],
-            insert_batch_rows=config.get("driver", {}).get("insert_batch_rows", 50_000),
+            insert_batch_rows=config.get("driver", {}).get("insert_batch_rows", MAX_REQUEST_ROWS),
         )
         runner = DriverRunner(driver_cls, config, aq, payload["interval"])
         runner.setup()

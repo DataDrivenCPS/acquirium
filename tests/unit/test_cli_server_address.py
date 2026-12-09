@@ -1,4 +1,4 @@
-"""Where the `acquirium driver` and `acquirium app` commands look for the server."""
+"""Where the `acquirium driver` and `acquirium transform` commands look for the server."""
 
 import pytest
 

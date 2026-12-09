@@ -30,6 +30,27 @@ def test_mqtt_driver_uses_standard_source_id_config(tmp_path, monkeypatch):
     assert driver.source_id == "building-mqtt"
 
 
+def test_default_mqtt_client_id_is_stable_within_a_deployment(tmp_path, monkeypatch):
+    monkeypatch.setattr(MQTTIngestDriver, "_sync_subscriptions", lambda self: None)
+
+    def start(data_dir, **settings):
+        """Start a new driver process's instance against the same broker and source."""
+        driver = MQTTIngestDriver(object(), {
+            "server": {"data_dir": str(data_dir)},
+            "driver": {"source_id": "building-mqtt", **settings},
+        })
+        driver.setup()
+        return driver._session_id("broker|1883")
+
+    # A restart must resume this deployment's session, including its queued messages.
+    production_id = start(tmp_path / "production")
+    assert start(tmp_path / "production") == production_id
+
+    # Staging can use the very same source name and broker without taking over.
+    assert start(tmp_path / "staging") != production_id
+    assert start(tmp_path / "staging", mqtt_client_id="manual-session") == "manual-session"
+
+
 # ── decode_mqtt_payload ────────────────────────────────────
 
 

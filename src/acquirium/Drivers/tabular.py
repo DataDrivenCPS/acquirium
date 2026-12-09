@@ -137,14 +137,14 @@ def to_observations(
         observations = df.select(
             pl.col("__ts").alias("ts"),
             pl.col(id_col).cast(pl.Utf8).alias("stream_name"),
-            _as_text(df, value_col).alias("value"),
+            *_values(df, [value_col], ["value"]),
         ).drop_nulls("stream_name")
     else:
         streams = [c for c in df.columns if c not in (*timestamp_columns, "__ts")]
         observations = (
             df.select(
                 pl.col("__ts").alias("ts"),
-                *[_as_text(df, name).alias(name) for name in streams],
+                *_values(df, streams, streams),
             )
             .unpivot(index="ts", variable_name="stream_name", value_name="value")
         )
@@ -218,6 +218,17 @@ def _require_columns(df: pl.DataFrame, *columns: str) -> None:
         raise ValueError(f"timestamp column(s) {missing} not found in {df.columns}")
 
 
+def _values(df: pl.DataFrame, columns: list[str], names: list[str]) -> list[pl.Expr]:
+    """Preserve a common numeric dtype or use text to avoid coercion in unpivot."""
+    dtypes = {df.schema[column] for column in columns}
+    if len(dtypes) == 1 and (dtype := next(iter(dtypes))).is_numeric():
+        return [
+            (pl.col(column).fill_nan(None) if dtype.is_float() else pl.col(column)).alias(name)
+            for column, name in zip(columns, names)
+        ]
+    return [_as_text(df, column).alias(name) for column, name in zip(columns, names)]
+
+
 def _parse_timestamp_text(
     col: pl.Series,
     *,
@@ -283,7 +294,8 @@ def _parse_timestamp_text(
 
 
 def _as_text(df: pl.DataFrame, column: str) -> pl.Expr:
-    """Cast a value column to text, treating float NaN as absent."""
-    if df[column].dtype in (pl.Float32, pl.Float64):
-        return pl.col(column).fill_nan(None).cast(pl.Utf8)
+    """Cast a value column to text, treating non-finite floats as absent."""
+    if df.schema[column].is_float():
+        value = pl.col(column)
+        return pl.when(value.is_finite()).then(value.cast(pl.Utf8))
     return pl.col(column).cast(pl.Utf8, strict=False)

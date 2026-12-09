@@ -12,7 +12,7 @@ import logging
 from collections.abc import Iterable
 from typing import Any
 
-from rdflib.namespace import SKOS
+from rdflib.namespace import RDFS, SKOS
 
 from acquirium.internals.internals_namespaces import *  # noqa: F403
 from acquirium.TextMatch.embedding_matcher import _split_local_name
@@ -136,7 +136,7 @@ class QUDTStore:
             surfaces, exact_surfaces = _build_surfaces(uri, labels, symbol, ucum, is_unit)
             if is_unit:
                 # Currency codes are exact spellings, like unit symbols. They
-                # should resolve through the shared unit index, not app aliases.
+                # should resolve through the shared unit index, not transform aliases.
                 codes = sorted({o for o, _ in by_pred.get(str(QUDT.currencyCode), ())})  # noqa: F405
                 for code in codes:
                     if code not in surfaces and code not in exact_surfaces:

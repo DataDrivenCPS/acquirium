@@ -94,7 +94,7 @@ requests.exceptions.HTTPError: 400 Client Error: Bad Request for url: http://127
 Acquirium.insert_timeseries_batch(source_id, streams)
 ```
 
-Inserts values into several streams of one source. Large inputs are split into several requests of at most `insert_batch_rows` rows each (50,000 unless the client was created with another value).
+Inserts values into several streams of one source. Large inputs are split into several requests of at most `insert_batch_rows` rows each (10,000, the server's limit, unless the client was created with a smaller value).
 
 **Parameters**
 

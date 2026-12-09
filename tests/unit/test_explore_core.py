@@ -12,7 +12,7 @@ import pytest
 from rdflib import URIRef
 from rdflib.plugins.sparql import prepareQuery
 
-from acquirium.Client.explore.core import Query
+from acquirium.Client.explore.core import Query, Unresolved
 from acquirium.Client.streams import Stream
 from acquirium.internals.models import compute_stream_uri
 
@@ -23,7 +23,7 @@ PRED_P = "urn:test#p"
 
 
 def q() -> Query:
-    return Query(client=None)
+    return Query()
 
 
 @pytest.fixture(autouse=True)
@@ -268,7 +268,7 @@ class TestAliasing:
         b = q().entity(CLS_A)
         assert b.query_graph.aliases_reverse[0] == "TypeA"  # no client -> no CURIE
 
-    def test_default_alias_text_and_curie(self):
+    def test_default_alias_text_and_local_name(self):
         from unittest.mock import MagicMock
         client = MagicMock()
         client.resolve.return_value = CLS_A
@@ -276,7 +276,8 @@ class TestAliasing:
         b = Query(client=client).entity("tank")
         assert b.query_graph.aliases_reverse[0] == "tank"      # the text as given
         b2 = Query(client=client).entity(CLS_A)
-        assert b2.query_graph.aliases_reverse[0] == "test:TypeA"  # CURIE
+        # The local name, not the client's CURIE, so a query without a client agrees.
+        assert b2.query_graph.aliases_reverse[0] == "TypeA"
 
     def test_default_alias_uniquified(self):
         b = q().entity(CLS_A).entity(CLS_A)
@@ -544,3 +545,84 @@ class TestDisplay:
         html = Query(client=self._client(["urn:t#a1"])).entity(CLS_A, alias="a")._repr_html_()
         assert html.startswith("<pre>Query\n  a: entity, TypeA\n1 match:</pre>")
         assert "<table" in html and "t:a1" in html
+
+
+class _Resolver:
+    """Answers text resolution the way a client would, and counts the calls."""
+
+    TEXTS = {"pump": "urn:test#Pump", "part of": "urn:test#partOf"}
+    FIELDS = {"power": "urn:test#Power", "W": "urn:test#Watt"}
+
+    def __init__(self):
+        self.calls = []
+
+    def resolve(self, query, kind=None, *, min_score=0.5, **_):
+        self.calls.append(query)
+        if isinstance(query, dict):
+            return {name: self.FIELDS.get(text) for name, (text, _) in query.items()}
+        return self.TEXTS.get(query)
+
+    def expand_uri(self, text):
+        if text == "test:x1":
+            return INST
+        raise ValueError(f"Cannot expand {text!r}")
+
+
+class TestUnresolvedText:
+    """A query built without a client keeps its text until ``bind``."""
+
+    def test_text_is_kept_and_bound_later(self):
+        query = (q().entity("pump", alias="pump").related(CLS_B, alias="b", via=["^part of"])
+                 .measurement(frm="pump", alias="power", quantity_kind="power", unit="W"))
+        assert query.unresolved == ("pump", "part of", "power", "W")
+        assert query.query_graph.aliases["pump"] == 0  # the shape is already there
+
+        resolver = _Resolver()
+        bound = query.bind(resolver)
+        assert bound.unresolved == () and bound.client is resolver
+        sparql = bound.to_sparql()
+        for uri in ("urn:test#Pump", "urn:test#Power", "urn:test#Watt"):
+            assert f"<{uri}>" in sparql
+        assert "^urn:test#partOf" in str(bound.query_graph.edges)
+        # Sibling attribute values resolve in one joint call, as with a client.
+        assert [call for call in resolver.calls if isinstance(call, dict)] == [
+            {"quantity_kind_0": ("power", "quantity_kind"), "unit_0": ("W", "unit")},
+        ]
+        assert query.unresolved  # bind returns a new query
+
+    def test_bind_raises_what_the_builder_would_have(self):
+        with pytest.raises(ValueError, match="Could not resolve 'pmup' as class"):
+            q().entity("pmup").bind(_Resolver())
+        with pytest.raises(ValueError, match="Could not resolve 'watts' as unit for attribute 'unit'"):
+            q().measurement(unit="watts").bind(_Resolver())
+        with pytest.raises(ValueError, match="Invalid URI or CURIE 'nope:x' for parameter 'uri'"):
+            q().entity(uri="nope:x").bind(_Resolver())
+        assert q().entity(uri="test:x1").bind(_Resolver()).query_graph.nodes[0].constraints["instance_uri"] == INST
+
+    def test_an_id_curie_expands_when_bound_and_otherwise_matches_as_given(self):
+        query = q().entity(CLS_B, alias="b").where(id="test:x1")
+        assert query.unresolved == ("test:x1",)
+        (node,) = query.bind(_Resolver()).query_graph.nodes.values()
+        assert node.constraints["attrs"]["id"] == ["test:x1", INST]
+        # A value that only looks like a CURIE is kept as it is.
+        (node,) = q().entity(CLS_B, alias="b").where(id="pump:1").bind(_Resolver()).query_graph.nodes.values()
+        assert node.constraints["attrs"]["id"] == ["pump:1", "pump:1"]
+
+    def test_a_class_uri_names_its_node_by_local_name_with_or_without_a_client(self):
+        assert list(q().entity("urn:test#Pump").query_graph.aliases) == ["Pump"]
+
+    def test_unresolved_text_is_a_typed_value_until_bound(self):
+        query = q().entity(CLS_B, alias="b").related(CLS_A, alias="a", via=["^part of"])
+        terms = [p for edge in query.query_graph.edges for p in edge.predicates or ()
+                 if isinstance(p, Unresolved)]
+        assert [(term.text, term.inverted) for term in terms] == [("part of", True)]
+        # Equal queries are equal before binding, as they are after.
+        assert query.query_graph == q().entity(CLS_B, alias="b").related(
+            CLS_A, alias="a", via=["^part of"]).query_graph
+        with pytest.raises(ValueError, match="names 'part of', which only a client can resolve"):
+            query.to_sparql()
+
+    def test_uris_need_no_binding(self):
+        query = q().entity(CLS_A, alias="a").measurement(alias="m")
+        assert query.unresolved == ()
+        assert query.bind(_Resolver()).to_sparql() == query.to_sparql()
