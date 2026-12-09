@@ -31,8 +31,22 @@ An entity scope must be a URI. Every output point also carries
 `acq:outputScope` (the scope).
 
 ```python
+import acquirium as aq
+
+TURBIDITY = "http://qudt.org/vocab/quantitykind/Turbidity"
+
+
+class Count(aq.Transform):
+    inputs = ("turbidity",)
+    outputs = {"count": aq.Output()}
+    window = aq.FixedBucket("1h")
+
+    def calculate(self, inputs, context):
+        return {"count": inputs["turbidity"].height}
+
+
 analysers = aq.Query().measurement(alias="turbidity", quantity_kind=TURBIDITY)
-counts = Counts(name="counts", for_each=analysers, inputs={"turbidity": analysers})
+counts = Count(name="counts", for_each=analysers, inputs={"turbidity": analysers})
 
 # Each analyser's count, found from the analyser's point.
 found = analysers.measurement(frm="turbidity", alias="count", transform="counts", port="count")
@@ -87,14 +101,29 @@ to Celsius, but not to NTU. Converting streams that arrive in different units
 to one unit lets an `aq.Transform` read them as one input.
 
 A later stage passes the earlier canonical's `output()` as its `measurement`.
-Each stage reads the one before it, and everyone else reads the last:
+Each stage reads the one before it, and everyone else reads the last. Added to
+the same file, this stage subtracts a zero offset from the cleaned series;
+`scope_parameters` can set a different offset for each analyser:
 
 ```python
-calibrated = Calibrate(name="calibrate", measurement=cleaner.output())
+class TurbidityOffset(aq.CanonicalTransform):
+    window = aq.Pointwise()
+
+    def calculate(self, readings, context):
+        offset = context["parameters"]["offset"]
+        return readings.select("time", pl.col("value") - offset)
+
+
+offset = TurbidityOffset(
+    name="turbidity-offset",
+    measurement=cleaner.output(),
+    parameters={"offset": 0.0},
+)
+transforms = [cleaner, offset]
 ```
 
 ```text
-raw ──> turbidity-clean ──> calibrate      (what readers see)
+raw ──> turbidity-clean ──> turbidity-offset      (what readers see)
 ```
 
 A measurement has one chain. A second canonical of the same measurement fails
@@ -108,6 +137,9 @@ last stage; `raw` reads the original readings; and, for a query, `exact`
 reads the stage the query names:
 
 ```python
+client = aq.init()
+measurement = client.query().measurement(quantity_kind=TURBIDITY)
+
 measurement.dataframe()                       # The last stage.
 measurement.view("raw").dataframe()           # The original readings.
 client.stream("turbidity-analysers", "filter-3").dataframe(view="raw")

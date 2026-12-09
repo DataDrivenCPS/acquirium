@@ -194,6 +194,9 @@ a string for a text port, or `None`, which clears that window's result.
 Acquirium stamps the values at `output_time`.
 
 ```python
+import acquirium as aq
+
+
 class Mean(aq.Transform):
     inputs = ("level",)
     outputs = {"mean": aq.Output()}
@@ -232,6 +235,9 @@ returned values are the calculation's state: whatever it carries forward, it
 returns. A repair continues until the state and outputs stop changing.
 
 ```python
+import acquirium as aq
+
+
 class RunningTotal(aq.Transform):
     inputs = ("flow",)
     outputs = {"total": aq.Output()}
