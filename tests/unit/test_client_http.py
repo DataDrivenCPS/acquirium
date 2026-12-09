@@ -367,3 +367,36 @@ def test_replace_keeps_exactly_the_supplied_rows(client):
     assert client.timeseries_df(ref)["value"].to_list() == [20.0]
     client.insert_timeseries(source_id=source, stream_name="s", rows=[], replace=True)
     assert client.timeseries_df(ref).is_empty()
+
+
+def test_one_request_reads_several_streams_as_their_own_reads(client):
+    source, start = f"many-{uuid4().hex[:8]}", datetime(2026, 1, 1, tzinfo=timezone.utc)
+    client.register_streams([
+        {"source_id": source, "stream_name": "flow", "value_kind": "numeric"},
+        {"source_id": source, "stream_name": "mode", "value_kind": "text"},
+    ])
+    at = [start + timedelta(minutes=i) for i in range(3)]
+    client.insert_timeseries(source_id=source, stream_name="flow", rows=list(zip(at, [1.0, 2.0, 3.0])))
+    client.insert_timeseries(source_id=source, stream_name="mode", rows=list(zip(at[:2], ["AUTO", "HAND"])))
+    flow, mode = (str(compute_stream_uri(source, name)) for name in ("flow", "mode"))
+    missing = f"urn:client-test:{uuid4().hex}"
+    epoch = client.engine_snapshot()["epoch"]
+
+    options = dict(start=at[1].isoformat(), limit=1, order="desc", epoch=epoch)
+    frame = client.timeseries_df_many([flow, mode, missing, flow], **options)
+    assert frame.columns == ["ts", "uri", "number", "text"]
+    by_uri = {uri: rows for (uri,), rows in frame.partition_by("uri", as_dict=True).items()}
+    # Each stream reads in its own kind, with the limit and order applied to it alone.
+    assert set(by_uri) == {flow, mode}
+    for uri, column in ((flow, "number"), (mode, "text")):
+        alone = client.timeseries_df(uri, **options)
+        assert by_uri[uri]["ts"].to_list() == alone["ts"].to_list()
+        assert by_uri[uri][column].to_list() == alone["value"].to_list()
+    assert by_uri[flow]["number"].to_list() == [3.0]
+    assert by_uri[mode]["text"].to_list() == ["HAND"]
+    assert client.timeseries_df_many([flow], value_mode="coalesce")["text"].to_list() == ["1.0", "2.0", "3.0"]
+    assert client.timeseries_df_many([missing]).is_empty()
+
+    url = f"{client.base_url}/timeseries"
+    assert requests.post(url, json={"uris": [flow], "order": "up"}).status_code == 400
+    assert requests.post(url, json={"uris": []}).status_code == 422
