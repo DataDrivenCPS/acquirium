@@ -161,7 +161,7 @@ the classes, and list that file in `[[transforms]]`.
 
 | Column | Type | Holds |
 | --- | --- | --- |
-| `time` | `Datetime("us", "UTC")` | The reading's timestamp |
+| `time` | `Datetime("us", "UTC")`, or `Datetime("ns", "UTC")` in a fixed bucket | The reading's timestamp |
 | `value` | `Float64` | Its number, or null |
 | `text` | `String` | Its text, or null |
 | `stream` | `String` | The stream reference it was read from |
@@ -183,7 +183,7 @@ same columns. An alias may not reuse a fixed column name.
 | `parameters` | `parameters` merged with the scope's `scope_parameters` |
 
 Context timestamps are timezone-aware UTC `datetime` values with microsecond
-precision. Fixed-bucket frames preserve nanosecond timestamps. For `Pointwise()`, `output_time` is the readings' timestamp and the
+precision. For `Pointwise()`, `output_time` is the readings' timestamp and the
 window ends one microsecond after it. For `Rolling()`, `output_time` is the
 grid point, and the frames can hold readings before or after it.
 

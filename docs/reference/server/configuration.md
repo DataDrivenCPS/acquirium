@@ -43,6 +43,7 @@ max_pending_requests = 100000
 | `read_batch_size` | 50000 | Arrow response page size |
 | `workers` | 1 | HTTP processes; must remain one |
 | `host`, `port` | `0.0.0.0`, 8000 | Standalone bind address |
+| `enabled` | true | With `false`, `acquirium server` starts no server and sends the config's `[[drivers]]` to the server named in `[driver]` |
 
 `aq.init()` uses loopback, an automatically selected port, persistent storage,
 and exact-only resolution by default. Its first caller owns the server lifetime.
@@ -51,7 +52,7 @@ Environment overrides include `ACQUIRIUM_DATA_DIR`, `ACQUIRIUM_ENGINE_PATH`, `AC
 `ACQUIRIUM_EXPERIMENTS_PATH`,
 `ACQUIRIUM_ENGINE_WORKERS`,
 `ACQUIRIUM_EPOCH_REQUESTS`,
-`ACQUIRIUM_MAX_PENDING_REQUESTS`, `ACQUIRIUM_HISTORY_EPOCHS`, `ACQUIRIUM_ACTOR_STATE_MAX_BYTES`, `ACQUIRIUM_DRAIN_TIMEOUT`, `ACQUIRIUM_GRAPH_PATH`,
+`ACQUIRIUM_MAX_PENDING_REQUESTS`, `ACQUIRIUM_HISTORY_EPOCHS`, `ACQUIRIUM_DRAIN_TIMEOUT`, `ACQUIRIUM_GRAPH_PATH`,
 `ACQUIRIUM_EXACT_ONLY`, `ACQUIRIUM_EMBEDDING_MODEL`, `ACQUIRIUM_RECREATE`, and
 `ACQUIRIUM_WORKERS`.
 
@@ -113,33 +114,6 @@ environment variable.
 
 ## The HTTP API
 
-The Python client covers all of these; the raw endpoints are listed for
-scripting against the server directly.
-This table is the map; each endpoint's parameters and response shape are in
-the [HTTP API reference](http-api.md).
-A running server also serves the generated OpenAPI schema at `/docs` and
-`/openapi.json`.
-
-| area | endpoints |
-|---|---|
-| liveness | `GET /health`, `GET /graph_version`, `GET /embedding_status` |
-| graph | `POST /insert_graph`, `GET /export_graph`, `POST /sparql_update`, `POST /streams/register`, `POST /validate_graph`, `GET /namespace/list` |
-| sparql | `GET /sparql` (standards-compatible), `GET\|POST /sparql_json` (legacy `{columns, rows}`) |
-| timeseries | `POST /insert_timeseries`, `POST /insert_timeseries_arrow`, `GET /timeseries`, `POST /timeseries_info` |
-| resolution | `GET /resolve_text`, `POST /resolve_record`, `POST /resolve_unit`, `POST /resolve_conversion`, `POST /conversion_factors` |
-| drivers | `POST /drivers/start`, `POST /drivers/stop`, `GET /drivers/list` |
-| transforms | `GET /transforms`, `GET /transforms/{name}`, `POST /transforms/preview`, `POST /reload` |
-| logbook | `POST /insert_log`, `GET /query_logs`, `DELETE /delete_logs` |
-
-The conventions across all of them:
-
-- Almost every failure is an HTTP 400 with the reason in `detail`.
-  404 is reserved for an unknown driver or transform.
-- `GET /timeseries` streams Arrow record batches, not JSON.
-- `/sparql_json` accepts POST with a JSON body because resolved traversal
-  queries exceed URL length limits; the client always POSTs.
-- `GET /sparql` is the SPARQL 1.1 endpoint for outside tools, with content
-  negotiation on `Accept`. `/sparql_json` stays for the Python client's
-  `{columns, rows}` contract.
-- Graph reads take `include_dependencies` (default true) and `wait_for_fresh`
-  (default false).
+Each endpoint's parameters, response and error codes are in the
+[HTTP API reference](http-api.md). A running server also serves its generated
+OpenAPI schema at `/docs` and `/openapi.json`.

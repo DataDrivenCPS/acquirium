@@ -55,6 +55,13 @@ whose queries match it, then see the canonical values, whenever they were
 installed.
 
 ```python
+import polars as pl
+
+import acquirium as aq
+
+TURBIDITY = "http://qudt.org/vocab/quantitykind/Turbidity"
+
+
 class TurbidityClean(aq.CanonicalTransform):
     window = aq.Rolling(lookback="5m", step="1m", lookahead="5m")
 

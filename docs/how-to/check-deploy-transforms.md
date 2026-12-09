@@ -144,8 +144,8 @@ ZeroDivisionError: float division by zero
 The reload installs the transform, and the calculation fails on a zero reading.
 Acquirium keeps this transform's last successful results and marks it `failed`,
 with `stale=True`. Transforms that read its outputs keep their results and become
-`blocked`. Their `failures` entries identify the failed upstream instances in
-`blocked_by`. A first calculation that fails has no earlier results to retain.
+`stale`. Their `failures` entries have the reason `held`, and `by` names the
+failed upstream instances. A first calculation that fails has no earlier results to retain.
 
 Raw readings and unrelated transforms continue updating. A published receipt confirms
 that the write was committed; check transform status to see whether a calculation is
@@ -175,7 +175,7 @@ client.inspect_transform("wave-ratio")["transform"]["status"]
 ```
 
 Acquirium recomputes the failed branch from current inputs, including corrections
-and deletions received while it was blocked. Recovered results and downstream
+and deletions received while it was held. Recovered results and downstream
 updates become visible together. Their failure status clears.
 
 When the cause is outside the code, such as a missing package, fix that and call

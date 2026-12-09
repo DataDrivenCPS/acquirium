@@ -76,7 +76,7 @@ rebuilds that projection from the active plan. Each activation has its own
 retry identity, so returning to an earlier plan activates it again.
 
 A failed calculation retains its last successful outputs. Downstream instances of
-a failed synchronous transform are blocked, while source data and independent
+a failed synchronous transform are held, while source data and independent
 branches continue publishing. Readers of an asynchronous transform continue
 using its published outputs.
 Failure status is committed with the values and survives restart.

@@ -73,9 +73,12 @@ recovery, see [install and inspect transforms](../../how-to/check-deploy-transfo
 
 | Status | Means |
 | --- | --- |
-| `ready` / `active` | Every input is bound; the instance calculates |
+| `ready` | Every input is bound |
 | `waiting` | An input has no match yet, or a collection input has none |
 | `ambiguous` | An input matches more than one stream. A reload with it fails |
+
+Once installed, an instance reports the runtime status described under
+[Transform status](#transform-status) instead.
 
 ### What installing captures
 
@@ -110,11 +113,19 @@ the first results from an asynchronous transform.
 
 ### Transform status
 
-`inspect_transform(name)["transform"]` includes `freshness` and `status`. The status can
-be `active`, `refreshing` while a background refresh is due or in progress,
-`failed` for an evaluation error or a rejected refresh, or `blocked` by an
-upstream failure. `pending` describes a plan publication in progress. The
-inspection describes the currently published plan.
+`inspect_transform(name)["transform"]` includes `freshness` and `status`, and
+each of its instances has a status of its own:
+
+| Status | Means |
+| --- | --- |
+| `active` | Current |
+| `pending` | A plan publication is in progress |
+| `refreshing` | A background refresh is due or in progress |
+| `backfilling` | A large activation is catching up across background epochs |
+| `failed` | An evaluation error or a rejected refresh |
+| `stale` | Held behind an upstream failure; its failure reason is `held` |
+
+The inspection describes the currently published plan.
 
 `stale` indicates that at least one instance is behind. `failures` maps those
 instances to the epoch their output reflects and the reason they are behind.

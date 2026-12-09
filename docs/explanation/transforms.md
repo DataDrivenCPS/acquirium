@@ -2,7 +2,7 @@
 title: Derived stream updates
 ---
 
-For an illustrated introduction to scopes, time windows, and the frames an
+For an illustrated introduction to scopes, time windows, and the frames a
 transform's `calculate` receives, see [Soft sensor inputs](soft-sensor-inputs.md).
 
 Most derived data in a treatment plant is computed once and then quietly goes
@@ -108,7 +108,7 @@ without running `__init__`, so nothing set on `self` carries from one window
 to the next. Everything a calculation needs arrives in its frames and its
 context.
 
-The same reasoning applies to the code itself. When the server installs an
+The same reasoning applies to the code itself. When the server installs a
 transform, Acquirium captures the class's whole file, the local modules it imports,
 and the versions of the libraries it uses. Editing the original file leaves
 the running calculation unchanged. Reloading after an edit recomputes the
@@ -142,13 +142,14 @@ If a calculation fails, Acquirium retains its last successful outputs. A
 failed synchronous transform also holds its downstream consumers until recovery. Raw
 readings and independent branches continue updating.
 
-Transform inspection reports `failed` for a calculation error, `blocked` for
-consumers held by an upstream failure, and `refreshing` for normal background
-lag. Each sets `stale=True` and reports the reason by instance.
+Transform inspection reports `failed` for a calculation error, `refreshing`
+for normal background lag, and `stale` for consumers held by an upstream
+failure, with the reason `held`. Each sets `stale=True` and reports the reason
+by instance.
 
 After a corrected reload or an explicit retry, Acquirium recomputes the
 affected branch from current inputs. It includes changes received while the
-branch was blocked and clears the failure status on success. The retained
+branch was held and clears the failure status on success. The retained
 values and failure status survive restart. See
 [recovering from a failed calculation](../how-to/check-deploy-transforms.md#recover-from-a-failed-calculation).
 
