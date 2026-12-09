@@ -9,7 +9,7 @@ and the server: the client raises early, the server is authoritative.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time
 import math
 import numbers
 import io
@@ -18,6 +18,8 @@ import polars as pl
 from typing import Any
 
 import numpy as np
+
+from acquirium.internals.timestamps import to_timestamp as timestamp
 
 # A handler returns something closer to JSON; its result is converted again,
 # so it may return containers that still hold numpy or date values.
@@ -72,15 +74,9 @@ def to_json(value: Any, *, path: str = "value") -> Any:
     return to_json(handler(value), path=path)
 
 
-def _datetime(value: datetime) -> str:
-    # Match the experiment API: a naive datetime is UTC.
-    zone = value.tzinfo or timezone.utc
-    return value.replace(tzinfo=zone).astimezone(timezone.utc).isoformat()
-
-
 register_value_handler(np.generic, lambda value: value.item())
 register_value_handler(np.ndarray, lambda value: value.tolist())
-register_value_handler(datetime, _datetime)
+register_value_handler(datetime, lambda value: timestamp(value).isoformat())
 register_value_handler(date, date.isoformat)
 register_value_handler(time, time.isoformat)
 
@@ -95,13 +91,6 @@ def check_kind(kind: str, value: Any, *, label: str = "variable") -> None:
             raise TypeError(f"{label} is text and records a string, not {type(value).__name__}")
     elif kind not in VALUE_KINDS:
         raise TypeError(f"{label} is a {kind} variable; record it with record(), not a JSON value")
-
-
-def timestamp(value: datetime | str) -> datetime:
-    """Parse an ISO timestamp, treating a timezone-less value as UTC."""
-    from dateutil import parser
-    parsed = parser.isoparse(value) if isinstance(value, str) else value
-    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
 
 
 def parquet(value: Any) -> bytes:

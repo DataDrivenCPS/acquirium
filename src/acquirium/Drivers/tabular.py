@@ -62,6 +62,7 @@ def to_timestamp(
         if non_null.is_empty():
             col = col.cast(pl.Datetime("us"))
         else:
+            # Use the median to limit the effect of outliers on the epoch unit.
             magnitude = abs(int(non_null.median()))
             unit = "s" if magnitude < 100_000_000_000 else "ms"
             if magnitude >= 100_000_000_000_000:
@@ -223,12 +224,14 @@ def _parse_timestamp_text(
     date_format: str | None,
     day_first: bool,
 ) -> pl.Series:
+    """Parse a text column using one date format."""
     if date_format is not None:
         return col.str.to_datetime(format=date_format, strict=False)
 
-    # Polars' automatic parser is fast and handles ISO/RFC3339, including
-    # offsets. It raises when it cannot infer a format, at which point we try
-    # common export formats below.
+    # Treat a trailing UTC as an explicit offset.
+    col = col.str.strip_chars().str.replace(r"(?i)\s+UTC$", "Z")
+
+    # Try Polars inference before the export formats.
     try:
         parsed = col.str.to_datetime(strict=False)
         if parsed.drop_nulls().len():
@@ -268,6 +271,7 @@ def _parse_timestamp_text(
     )
     best: pl.Series | None = None
     best_count = 0
+    # Pick the format that parses the most rows. The first wins ties.
     for date_format_candidate in formats:
         candidate = col.str.to_datetime(format=date_format_candidate, strict=False)
         count = candidate.drop_nulls().len()

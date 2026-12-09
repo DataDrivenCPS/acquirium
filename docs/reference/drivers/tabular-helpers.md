@@ -7,7 +7,7 @@ Two plain functions turn a table read from a file into the rows a driver inserts
 | Item | Purpose |
 |---|---|
 | [`to_observations`](#to_observations) | Reshape a wide or narrow table into `ts`, `stream_name`, `value` rows |
-| [`to_timestamp`](#to_timestamp) | Convert a timestamp column to UTC |
+| [`to_timestamp`](#to_timestamp) | Convert a timestamp or timestamp column to UTC |
 
 ```python
 import polars as pl
@@ -108,19 +108,21 @@ shape: (2, 3)
 
 ## `to_timestamp`
 
+Converts a single timestamp or a column to UTC. An invalid single timestamp
+raises `ValueError`. Invalid column entries become null so `to_observations`
+can skip those rows.
+
 ```python
 to_timestamp(date_or_timestamp, time=None, *, date_format=None,
              timezone='UTC', day_first=False)
 ```
 
-Converts a column of timestamps to UTC. The column may hold dates, datetimes, text, or whole numbers of seconds since 1970.
-
 **Parameters**
 
-- `date_or_timestamp` (`polars.Series`): the timestamp column, or the date column when `time` is given.
+- `date_or_timestamp` accepts a string, a datetime, or a Polars Series.
 - `time` (`polars.Series`, optional): a time-of-day column. It is joined to the date with a space before parsing.
 - `date_format` (`str`, optional): `strptime` format for text values, for example `"%d/%m/%Y %H:%M"`. When given, no other format is tried.
-- `timezone` (`str`): time zone of values that carry none, for example `"America/Los_Angeles"`. Values that carry a time zone or an offset keep it.
+- `timezone` sets the source time zone for values without one, such as `"America/Los_Angeles"`.
 - `day_first` (`bool`): prefer day before month when the fallback formats are tried. See the note below.
 
 How each column type is read:
@@ -143,10 +145,19 @@ Note that one format is used for the whole column. Values in a different format 
 
 Note that dates written with slashes, such as `01/02/2026 09:30`, are ambiguous. With Polars 1.44 the automatic parser accepts them and reads the day first, so this value becomes 1 February, with or without `day_first`. A column that also holds `12/25/2026 09:30` then loses that row. `day_first` only takes effect for forms the automatic parser does not read, such as `01/02/2026 09:30 AM`. Set `date_format` for any source that writes dates with slashes.
 
-**Example**
+**Examples**
+
+Convert one timestamp with an explicit offset.
 
 ```python
-aq.to_timestamp(pl.Series("t", [1767225600, 1767225660])).to_list()
+aq.to_timestamp("2026-01-01T03:00:00-07:00").isoformat()
+# '2026-01-01T10:00:00+00:00'
+```
+
+Read Unix timestamps in milliseconds.
+
+```python
+aq.to_timestamp(pl.Series("t", [1767225600000, 1767225660000])).to_list()
 ```
 
 ```text

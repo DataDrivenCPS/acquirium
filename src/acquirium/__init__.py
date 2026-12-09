@@ -3,7 +3,6 @@ from acquirium.runtime import init, shutdown
 from acquirium.Materialization import App, OutputSpec, align, output
 from acquirium.debug import console
 from acquirium.Client.streams import Stream, StreamInterval
-from acquirium.Experiments import timestamp
 from acquirium.ExperimentValues import register_value_handler
 from acquirium.ModelAdapters import AdapterDefinition, Component, ModelAdapter
 from acquirium.ObjectCodecs import BytesCodec, CloudpickleCodec, Codec, JsonCodec, PickleCodec
@@ -22,4 +21,5 @@ from acquirium.Drivers.Driver import (
     UndeclaredStreamError,
 )
 from acquirium.Drivers.BuiltInDrivers.csv_ingest import CSVIngestDriver
-from acquirium.Drivers.tabular import to_observations, to_timestamp
+from acquirium.Drivers.tabular import to_observations
+from acquirium.internals.timestamps import to_timestamp
