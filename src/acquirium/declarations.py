@@ -432,4 +432,3 @@ class CanonicalTransform:
             function=capture(cls), window=cls.window,
             parameters=self.parameters, scope_parameters=self.scope_parameters,
         )
-

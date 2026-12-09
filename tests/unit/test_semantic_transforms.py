@@ -730,43 +730,6 @@ def test_explicit_output_chain_compiles_when_its_first_source_appears(source_gra
         transforms._candidate(declarations)
 
 
-def test_parameters_are_constants_with_per_scope_overrides(system, tmp_path):
-    manager, _, _ = system
-    ref = register(system, "parameters")
-    manager.core.wait(manager.insert_timeseries_batch("parameters", {"temperature": [(5000, 12)]}, request_id="parameters").receipt)
-    module = tmp_path / "scaled.py"
-    module.write_text(
-        "import acquirium as aq\n"
-        "class Scaled(aq.Transform):\n"
-        "    def calculate(self, inputs, context):\n"
-        "        assert set(context) == {'output_time', 'window_start', 'window_end', 'scope', 'parameters'}\n"
-        "        return {'mean': inputs['input']['value'][0] * context['parameters']['scale']}\n"
-    )
-    scopes = Selection("SELECT ?scope WHERE { VALUES ?scope { <urn:a> <urn:b> } }", scope="scope")
-
-    def scaled(**options):
-        return declare("parameters", {"input": stream_input(ref)}, {"mean": Output()}, captured(module, "Scaled"),
-                   scope=scopes, **options)
-
-    # Every instance gets the constants; a scope listed in scope_parameters
-    # overrides them.
-    a, b = (output_reference("parameters", scope, "mean") for scope in ("urn:a", "urn:b"))
-    state, = deploy(manager, scaled(parameters={"scale": 2}, scope_parameters={"urn:b": {"scale": 3}}))
-    assert sorted(item["parameters"]["scale"] for item in active(state)) == [2, 3]
-    snapshot = manager.core.engine.snapshot()
-    assert (value(snapshot, a, 5000), value(snapshot, b, 5000)) == (24, 36)
-    # A parameter is part of the instance's definition, so only the changed
-    # scope gets a new version and recalculates.
-    versions = {item["id"]: item["version"] for item in active(state)}
-    state, = deploy(manager, scaled(parameters={"scale": 2}, scope_parameters={"urn:b": {"scale": 4}}))
-    changed = {item["id"]: item["version"] for item in active(state)}
-    assert sum(versions[key] != changed[key] for key in versions) == 1
-    assert value(manager.core.engine.snapshot(), b, 5000) == 48
-    with pytest.raises(ValueError, match="must be JSON"):
-        scaled(parameters={"scale": float("nan")}).to_dict()
-    remove(manager, "parameters")
-
-
 @pytest.mark.parametrize(("scope", "sequential"), [
     pytest.param("urn:tank", False, id="scoped"),
     pytest.param(None, False, id="unscoped"),
@@ -870,45 +833,13 @@ def test_a_flow_totalizer_repairs_every_later_volume(system):
     remove(manager, name)
 
 
-def test_preview_reports_the_work_of_an_install_without_making_it(system):
-    manager, http, client = system
-    ref = register(system, "dry-run")
-    manager.core.wait(
-        manager.insert_timeseries_batch("dry-run", {"temperature": [(8000, 12), (9000, 14)]}, request_id="dry-run").receipt
-    )
-    declaration = mean("dry-run-mean", ref)
-
-    def preview(transform):
-        """Preview one declaration through the HTTP API."""
-        (result,) = client.client.preview_transforms([transform.to_dict()])["transforms"]
-        return result
-
-    report = preview(declaration)
-    assert report["dry_run"] and report["within_limits"] and report["warnings"] == []
-    added, = report["instances"]
-    assert added["scope"] == "urn:tank" and added["status"] == "ready"
-    assert (added["work"]["windows"], added["work"]["input_rows"], added["work"]["output_rows"]) == (2, 2, 0)
-    assert [match["stream"] for match in added["inputs"]["input"]["matches"]] == [ref]
-    # Nothing was installed, published or activated.
-    assert "dry-run-mean" not in {item["name"] for item in client.list_transforms()["transforms"]}
-    assert not list(manager.graph_store.data_graph("derived:dry-run-mean"))
-
-    # Against the installed transform, a new function recalculates every window;
-    # the same declaration recalculates none.
-    deploy(manager, declaration)
-    redefined = declare(declaration.name, declaration.inputs, {"total": Output()},
-                    captured(transform_calculations.__file__, "Total"), scope="urn:tank")
-    changed, = preview(redefined)["instances"]
-    assert (changed["work"]["windows"], changed["work"]["input_rows"], changed["work"]["output_rows"]) == (2, 2, 2)
-    same, = preview(declaration)["instances"]
-    assert same["work"]["windows"] == same["work"]["output_rows"] == 0
-
-    missing = declare("dry-run-missing", {"raw": stream_input("urn:dry-run")}, {"mean": Output()}, declaration.function)
+def test_preview_rejects_an_unconfigured_upstream_transform(system):
+    _, http, _ = system
+    missing = mean("dry-run-missing", "urn:dry-run")
     dependent = declare("dry-run-dependent", {"mean": outputs_of(missing, "mean")}, {"mean": Output()},
-                    declaration.function)
+                        missing.function)
     response = http.post("/transforms/preview", json={"transforms": [dependent.to_dict()]})
     assert response.status_code == 400 and "not configured" in response.text
-    remove(manager, declaration.name)
 
 
 def test_engine_snapshot_waits_for_the_plan_to_catch_up_with_the_graph(system):

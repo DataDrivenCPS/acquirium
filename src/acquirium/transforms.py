@@ -579,6 +579,16 @@ def _warnings(report):
     return lines
 
 
+def _failure_status(failure):
+    """Map an engine failure record to a transform status."""
+    if failure is None:
+        return "active"
+    if "message" in failure:
+        return "failed"
+    reason = failure["reason"]
+    return reason if reason in {"backfilling", "refreshing"} else "stale"
+
+
 class AmbiguousInputs(ValueError):
     """Installing would leave instances whose ordinary inputs match several streams."""
 
@@ -1345,14 +1355,7 @@ class Transforms:
                 entry = {"scope": scope, "status": item["status"], "inputs": item["inputs"]}
                 if instance is not None:
                     failure = failures.get(scope)
-                    entry["status"] = (
-                        "pending" if pending
-                        else "active" if failure is None
-                        else "failed" if "message" in failure
-                        else "backfilling" if failure["reason"] == "backfilling"
-                        else "refreshing" if failure["reason"] == "refreshing"
-                        else "stale"
-                    )
+                    entry["status"] = "pending" if pending else _failure_status(failure)
                     entry.update(
                         id=_operator_id(name, scope), outputs=instance["outputs"],
                         parameters=instance["parameters"],
@@ -1368,11 +1371,8 @@ class Transforms:
             elif pending:
                 status = "pending"
             elif failures:
-                status = (
-                    "backfilling" if all(item["reason"] == "backfilling" for item in failures.values())
-                    else "refreshing" if all(item["reason"] == "refreshing" for item in failures.values())
-                    else "stale"
-                )
+                statuses = {_failure_status(failure) for failure in failures.values()}
+                status = next(iter(statuses)) if len(statuses) == 1 else "stale"
             else:
                 status = "active"
             result.append({
