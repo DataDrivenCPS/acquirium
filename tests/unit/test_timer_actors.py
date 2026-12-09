@@ -11,7 +11,6 @@ from threading import Event
 from time import monotonic, sleep
 
 import pandas as pd
-import polars as pl
 import pytest
 
 import acquirium as aq
@@ -151,19 +150,18 @@ def test_timer_queries_keep_the_initial_graph_bindings_metadata_and_readings(tmp
             return None
 
         def on_timer(self, tick):
-            # Build a lazy query now and collect its rows after the test edits the inputs.
-            query = tick.snapshot.query()
+            # Read only after the test edits the inputs; the snapshot keeps the tick's view.
             started.set()
             assert release.wait(15)
             direct = tick.snapshot.read("tank_probes", start=1000, end=2000)
-            assert tick.snapshot.read("missing").schema == direct.schema
-            assert tick.snapshot.query("missing").dataframe().is_empty()
+            missing = tick.snapshot.read("missing")
+            assert missing.is_empty() and missing.schema == direct.schema
             observed.put((
                 tick.snapshot.graph_revision,
                 tick.snapshot.epoch,
                 tick.snapshot.metadata("tank_probes"),
                 direct,
-                query.dataframe(start=1000, end=2000),
+                tick.snapshot.read("reference", start=1000, end=2000),
             ))
             return aq.Transition(None)
 
@@ -221,10 +219,10 @@ def test_timer_queries_keep_the_initial_graph_bindings_metadata_and_readings(tmp
         finally:
             release.set()
 
-        # Both read paths keep the first tick's view and see the edits on the
-        # next tick. The deleted optional attribute is still a readable column.
-        first_revision, first_epoch, first_meta, first_read, first_query = first
-        second_revision, second_epoch, second_meta, second_read, second_query = second
+        # Reads keep the first tick's view and see the edits on the next tick.
+        # The deleted optional attribute is still a readable column.
+        first_revision, first_epoch, first_meta, first_read, first_reference = first
+        second_revision, second_epoch, second_meta, second_read, second_reference = second
         assert second_revision > first_revision
         assert second_epoch > first_epoch
         assert first_meta.height == 3
@@ -233,9 +231,8 @@ def test_timer_queries_keep_the_initial_graph_bindings_metadata_and_readings(tmp
         assert second_meta["probe.calibration_version"].is_null().all()
         assert dict(first_read.select("stream_uri", "value").iter_rows()) == {moving: 10, stable: 20}
         assert dict(second_read.select("stream_uri", "value").iter_rows()) == {stable: 21}
-        for direct, frame, reference_value in [(first_read, first_query, 20), (second_read, second_query, 21)]:
-            assert frame.filter(pl.col("input") == "tank_probes").drop("input").equals(direct)
-            assert frame.filter(pl.col("input") == "reference")["value"].to_list() == [reference_value]
+        assert first_reference["value"].to_list() == [20]
+        assert second_reference["value"].to_list() == [21]
 
 
 def test_actor_handles_relevant_graph_changes_before_using_new_bindings(tmp_path, monkeypatch):

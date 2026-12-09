@@ -24,7 +24,7 @@ import uuid
 
 from acquirium.Server import deployment
 from acquirium.Server.config import load_active_config
-from acquirium.Server.actors import DEFAULT_MAX_STATE_BYTES, ActorSupervisor, commit_transition, load_checkpoint
+from acquirium.Server.actors import ActorSupervisor, commit_transition, load_checkpoint
 from acquirium.Server.manager import Manager
 from acquirium.Storage.graph_store import sparql_results_to_rows as _sparql_results_to_rows
 from escapement import Capacity, Closed, Fault, NotFound, Refused, Timeout
@@ -568,10 +568,7 @@ async def lifespan(app: FastAPI):
     # Actors run as child processes too. Encoded actor states live beside
     # the engine's data; an actor's directory there also records that it
     # has run (see reconcile).
-    actors = ActorSupervisor(
-        m.core, supervisor, directory=m.data_dir,
-        max_state_bytes=int(os.getenv("ACQUIRIUM_ACTOR_STATE_MAX_BYTES", DEFAULT_MAX_STATE_BYTES)),
-    )
+    actors = ActorSupervisor(m.core, supervisor, directory=m.data_dir)
     app.state.actors = actors
 
     # Once the server answers /health, start configured drivers, then install

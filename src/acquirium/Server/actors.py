@@ -36,7 +36,6 @@ from acquirium.internals.models import compute_stream_uri
 
 log = logging.getLogger(__name__)
 STATE_DIRECTORY = "actor-state"
-DEFAULT_MAX_STATE_BYTES = 64 * 1024 * 1024
 # Setup waits for every accepted request to publish before restoring the
 # checkpoint, so it can take longer than a driver's.
 SETUP_TIMEOUT = 120.0
@@ -55,12 +54,10 @@ class ActorSupervisor:
     configuration while the server was down still has its checkpoint deleted.
     """
 
-    def __init__(self, core, children, *, directory: Path,
-                 max_state_bytes: int = DEFAULT_MAX_STATE_BYTES):
+    def __init__(self, core, children, *, directory: Path):
         self.core = core
         self.children = children
         self.directory = Path(directory) / STATE_DIRECTORY
-        self.max_state_bytes = int(max_state_bytes)
         # The identity each started actor was installed with, and the error
         # of each configured actor whose last start failed, by name.
         # Deployment's reload lock keeps two reconciles from interleaving.
@@ -163,8 +160,7 @@ class ActorSupervisor:
         self.children.start_child(
             actor.source_id, "acquirium.actor_runner",
             {"file": str(path), "class": type(actor).__name__, "name": actor.name, "inputs": inputs,
-             "function": identity["function"], "directory": str(self.directory / actor.name),
-             "max_state_bytes": self.max_state_bytes},
+             "function": identity["function"], "directory": str(self.directory / actor.name)},
             setup_timeout=SETUP_TIMEOUT,
             details={"kind": "actor", "spec": f"{path}:{type(actor).__name__}"},
         )
@@ -187,17 +183,31 @@ def commit_transition(manager, name: str, request_id: str, checkpoint: str, rows
     """Submit an actor's output rows and its checkpoint as one engine request.
 
     ``rows`` holds ``stream_name`` (an output port), ``ts`` (UTC
-    nanoseconds), ``number`` and ``text`` columns, already checked by the
-    actor's process against each port's value kind. Each port must be a
-    registered output of ``actor:<name>``. Returns the engine receipt; the
-    same ``request_id`` resubmitted after a restart is accepted once.
+    nanoseconds), ``number`` and ``text`` columns. Each port must be a
+    registered output of ``actor:<name>``, and each row must fill exactly the
+    column of that output's value kind, with a finite number for a numeric
+    one. Raises ``ValueError`` otherwise, which the route reports as 400.
+    Returns the engine receipt; the same ``request_id`` resubmitted after a
+    restart is accepted once.
     """
     source = f"actor:{name}"
     outputs = pl.DataFrame(rows, schema={"stream_name": pl.String, "ts": pl.Int64,
                                          "number": pl.Float64, "text": pl.String})
     refs = {port: str(compute_stream_uri(source, port)) for port in outputs["stream_name"].unique()}
     # Only the actor's own registered outputs; the checkpoint is not a graph stream.
-    manager._validate_refs(source, set(refs.values()))
+    kinds = manager._validate_refs(source, set(refs.values()))
+    # The actor's process is user code, so the server checks each value
+    # against its output's registered kind rather than trusting the child.
+    numeric = pl.col("stream_name").is_in([port for port, ref in refs.items() if kinds[ref] == "numeric"])
+    invalid = outputs.filter(
+        pl.when(numeric)
+        .then(pl.col("number").is_null() | ~pl.col("number").is_finite() | pl.col("text").is_not_null())
+        .otherwise(pl.col("text").is_null() | pl.col("number").is_not_null())
+    )
+    if invalid.height:
+        port = invalid["stream_name"][0]
+        raise ValueError(f"actor output {port!r} requires "
+                         f"{'a finite number' if kinds[refs[port]] == 'numeric' else 'text'}")
     frame = pl.concat([
         pl.DataFrame({"stream_uri": [checkpoint_stream(name)], "ts": [0], "number": [None], "text": [checkpoint]},
                      schema={"stream_uri": pl.String, "ts": pl.Int64, "number": pl.Float64, "text": pl.String}),

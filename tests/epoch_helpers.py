@@ -136,7 +136,7 @@ def all_readings(core):
 
 
 @contextmanager
-def run_actor(actor, client, directory, *, max_state_bytes=None):
+def run_actor(actor, client, directory):
     """Run ``actor`` on a thread against ``client``'s server, as its process would.
 
     Registers the actor's outputs, as a reload does, and restores its state
@@ -145,7 +145,7 @@ def run_actor(actor, client, directory, *, max_state_bytes=None):
     from threading import Thread
 
     from acquirium.actor_runner import ActorRunner
-    from acquirium.Server.actors import DEFAULT_MAX_STATE_BYTES, STATE_DIRECTORY
+    from acquirium.Server.actors import STATE_DIRECTORY
 
     outputs = [dict(source_id=actor.source_id, stream_name=port, value_kind=spec.value_kind)
                for port, spec in type(actor).outputs.items()]
@@ -154,8 +154,7 @@ def run_actor(actor, client, directory, *, max_state_bytes=None):
     # ActorSupervisor creates the state directory before each start.
     state = directory / STATE_DIRECTORY / actor.name
     state.mkdir(parents=True, exist_ok=True)
-    runner = ActorRunner(actor, client.client, state,
-                         DEFAULT_MAX_STATE_BYTES if max_state_bytes is None else max_state_bytes)
+    runner = ActorRunner(actor, client.client, state)
     runner.setup()
     thread = Thread(target=runner.run, name=actor.source_id, daemon=True)
     thread.start()

@@ -133,7 +133,6 @@ _SERVER_ENV_MAP: dict[str, str] = {
     "max_pending_requests": "ACQUIRIUM_MAX_PENDING_REQUESTS",
     "history_epochs": "ACQUIRIUM_HISTORY_EPOCHS",
     "drain_timeout": "ACQUIRIUM_DRAIN_TIMEOUT",
-    "actor_state_max_bytes": "ACQUIRIUM_ACTOR_STATE_MAX_BYTES",
     "graph_path": "ACQUIRIUM_GRAPH_PATH",
     "embedding_model": "ACQUIRIUM_EMBEDDING_MODEL",
     "exact_only": "ACQUIRIUM_EXACT_ONLY",

@@ -33,9 +33,9 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
+from hashlib import sha256
 import json
 import logging
-from math import isfinite
 from pathlib import Path
 import sys
 from threading import Event
@@ -50,7 +50,7 @@ from acquirium.Client.explore.attributes import Attr, Registry
 from acquirium.Client.explore.core import Query
 from acquirium.Client.explore.typed import result_datatypes
 from acquirium.Client.streams import Stream
-from acquirium.internals.atomic_file import ContentStore
+from acquirium.internals.atomic_file import is_sha256, sync_directory, write_atomic
 from acquirium.internals.child_process import serve
 from acquirium.internals.timestamps import datetime_from_ns, time_ns
 from acquirium.replacements import input_view
@@ -59,6 +59,9 @@ from acquirium.transform_spec import duration
 log = logging.getLogger(__name__)
 SECOND = 1_000_000_000
 GRAPH_POLL_INTERVAL = 5.0
+# The largest encoded state an actor may commit. A bigger one fails its
+# callback, so a runaway state never reaches the disk or the checkpoint.
+MAX_STATE_BYTES = 64 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -88,19 +91,27 @@ class _Checkpoints:
     Without a codec the checkpoint text is ``{"state", "timers"}``. With a
     codec, ``encode`` stores the state's bytes durably before returning the
     checkpoint text that names them, so the bytes exist whenever a published
-    checkpoint refers to them. ``restore`` refuses a checkpoint written by
-    another codec or other library versions rather than guessing.
+    checkpoint refers to them. Each state is ``<sha256>.state`` in the
+    actor's directory. ``restore`` refuses a checkpoint written by another
+    codec or other library versions rather than guessing.
     """
 
-    def __init__(self, actor: Actor, directory: Path, max_bytes: int):
+    def __init__(self, actor: Actor, directory: Path):
         from acquirium.ObjectCodecs import codec_path
 
         codec = type(actor).state_codec
-        self.actor, self.max_bytes = actor, max_bytes
+        self.actor, self.directory = actor, directory
         self.codec = None if codec is None else codec()
         self.codec_path = None if codec is None else codec_path(codec)
-        self.store = None if codec is None else ContentStore(directory, ".state")
         self.runtime = None if codec is None else _state_runtime(actor)
+        if codec is not None:
+            # A state file is durable only once the directory entry naming
+            # its directory is durable too.
+            directory.mkdir(parents=True, exist_ok=True)
+            sync_directory(directory.parent)
+
+    def _path(self, digest: str) -> Path:
+        return self.directory / f"{digest}.state"
 
     def encode(self, state, timers) -> str:
         if self.codec is None:
@@ -108,12 +119,16 @@ class _Checkpoints:
         from acquirium.ObjectCodecs import encode
 
         data = encode(self.codec, state, label=f"{self.actor.name} state")
-        if len(data) > self.max_bytes:
+        if len(data) > MAX_STATE_BYTES:
             raise ValueError(
                 f"actor {self.actor.name!r} state encodes to {len(data)} bytes, over the "
-                f"{self.max_bytes}-byte actor_state_max_bytes limit"
+                f"{MAX_STATE_BYTES}-byte limit for actor state"
             )
-        digest = self.store.put(data)
+        digest = sha256(data).hexdigest()
+        path = self._path(digest)
+        # An existing file with other bytes, from an interrupted write, is replaced.
+        if not path.exists() or path.read_bytes() != data:
+            write_atomic(path, data)
         return json.dumps({"codec": self.codec_path, "sha256": digest, "size": len(data),
                            "runtime": self.runtime, "timers": timers}, allow_nan=False)
 
@@ -138,18 +153,24 @@ class _Checkpoints:
                 f"{' and '.join(changed)} ({data['codec']}, {data['runtime']}; now {self.codec_path}, "
                 f"{self.runtime}); restore those versions, or remove the actor and reload to start over"
             )
-        stored = self.store.get(data["sha256"])
-        if stored is None:
-            raise ValueError(f"actor {self.actor.name!r} checkpoint {data['sha256']} is missing its state bytes")
+        digest = data["sha256"]
+        if not is_sha256(digest):
+            raise ValueError(f"actor {self.actor.name!r} checkpoint names an invalid digest {digest!r}")
+        try:
+            stored = self._path(digest).read_bytes()
+        except FileNotFoundError:
+            raise ValueError(f"actor {self.actor.name!r} checkpoint {digest} is missing its state bytes") from None
+        if sha256(stored).hexdigest() != digest:
+            raise ValueError(f"actor {self.actor.name!r} state bytes no longer match checkpoint {digest}")
         return self.codec.loads(stored), data["timers"]
 
     def retain(self, text: str) -> None:
         """Delete every stored state but the one ``text`` refers to."""
-        if self.store is None or not self.store.directory.is_dir():
+        if self.codec is None:
             return
-        keep = json.loads(text).get("sha256")
-        for path in self.store.directory.glob(f"*{self.store.suffix}"):
-            if path.name != f"{keep}{self.store.suffix}":
+        keep = json.loads(text)["sha256"]
+        for path in self.directory.glob("*.state"):
+            if path != self._path(keep):
                 path.unlink(missing_ok=True)
 
 
@@ -171,7 +192,7 @@ class ActorRunner:
 
     Lifecycle::
 
-        runner = ActorRunner(actor, client, directory, max_state_bytes)
+        runner = ActorRunner(actor, client, directory)
         runner.setup()    # restore the committed state
         runner.run()      # blocks until stop() is called from another thread
 
@@ -184,9 +205,9 @@ class ActorRunner:
 
     graph_poll_interval = GRAPH_POLL_INTERVAL
 
-    def __init__(self, actor: Actor, client, directory: Path, max_state_bytes: int):
+    def __init__(self, actor: Actor, client, directory: Path):
         self.actor, self.client = actor, client
-        self.checkpoints = _Checkpoints(actor, directory, max_state_bytes)
+        self.checkpoints = _Checkpoints(actor, directory)
         self.queries = any(isinstance(value, Query) for value in actor.bindings.values())
         self.graph_handler = getattr(actor, "on_graph_change", None) if self.queries else None
         self.halt = Event()
@@ -318,7 +339,7 @@ class ActorRunner:
             if not isinstance(transition, Transition):
                 raise TypeError("actor callbacks must return a Transition")
             saved = self.checkpoints.encode(transition.state, timers)
-            rows = _prepare(self.actor, transition)
+            rows = _prepare(transition)
         except Exception:
             log.exception("%s failed on %s", self.actor.source_id, description)
             return
@@ -382,33 +403,30 @@ def _affected_inputs(previous: _ActorBindings | None, current: _ActorBindings) -
     return affected
 
 
-def _prepare(actor: Actor, transition: Transition) -> dict:
-    """Validate an actor's output readings as ``stream_name``/``ts``/``number``/``text`` columns."""
-    kinds_by_port = actor.value_kinds()
+def _prepare(transition: Transition) -> dict:
+    """Lay out a transition's readings as ``stream_name``/``ts``/``number``/``text`` columns.
+
+    Numbers go in ``number`` and strings in ``text``. The server checks each
+    port and value against the output's registered kind when it commits.
+    """
     rows = {"stream_name": [], "ts": [], "number": [], "text": []}
     for port, readings in transition.writes.items():
-        if port not in kinds_by_port:
-            raise ValueError(f"actor {actor.name!r} has no output {port!r}")
-        numeric = kinds_by_port[port] == "numeric"
         for timestamp, value in readings:
             ts = time_ns(timestamp)
             if ts is None:
                 raise ValueError("actor outputs require a timestamp")
-            if numeric:
-                if type(value) not in (int, float) or not isfinite(value):
-                    raise ValueError(f"actor output {port!r} requires a finite number")
-                number = float(value)
+            if isinstance(value, str):
+                number, text = None, value
+            elif type(value) in (int, float):
+                number, text = float(value), None
                 if type(value) is int and number != value:
                     raise ValueError("integer reading cannot be represented exactly as Float64")
-                rows["number"].append(number)
-                rows["text"].append(None)
             else:
-                if not isinstance(value, str):
-                    raise ValueError(f"actor output {port!r} requires text")
-                rows["number"].append(None)
-                rows["text"].append(value)
+                raise ValueError(f"actor output {port!r} takes numbers or text, not {type(value).__name__}")
             rows["stream_name"].append(port)
             rows["ts"].append(ts)
+            rows["number"].append(number)
+            rows["text"].append(text)
     return rows
 
 
@@ -418,7 +436,7 @@ def _start(payload: dict) -> ActorRunner:
     The payload holds the class's ``file`` and ``class`` name, the actor's
     ``name``, its bound ``inputs`` (a stream URI, or a query graph and view,
     per label), the ``function`` identity the server installed, its state
-    ``directory`` and ``max_state_bytes``, and the server address.
+    ``directory``, and the server address.
     """
     from acquirium.capture import capture
     from acquirium.Client.client import AcquiriumClient
@@ -434,7 +452,7 @@ def _start(payload: dict) -> ActorRunner:
         for label, value in payload["inputs"].items()
     }
     runner = ActorRunner(cls(name=payload["name"], inputs=inputs), client,
-                         Path(payload["directory"]), payload["max_state_bytes"])
+                         Path(payload["directory"]))
     runner.setup()
     return runner
 

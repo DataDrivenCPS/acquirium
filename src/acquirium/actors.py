@@ -20,7 +20,6 @@ Value = int | float | str
 
 _READING_SCHEMA = {"time": pl.Datetime("ns", "UTC"), "value": pl.Float64, "text": pl.String}
 _STREAM_SCHEMA = {"stream_uri": pl.String, **_READING_SCHEMA}
-_QUERY_SCHEMA = {"input": pl.String, **_STREAM_SCHEMA}
 
 
 @dataclass(frozen=True)
@@ -61,14 +60,6 @@ class InputSnapshot:
             return pl.DataFrame({"stream_uri": binding.streams})
         return binding.metadata.clone()
 
-    def query(self, *names: str) -> SnapshotQuery:
-        """Build a deferred read over the named inputs, or all inputs by default."""
-        selected = tuple(dict.fromkeys(names)) if names else tuple(self._inputs)
-        for name in selected:
-            if name not in self._inputs:
-                raise KeyError(name)
-        return SnapshotQuery(self, selected)
-
     def _read_streams(self, binding: _BoundInput, start: int | None,
                       end: int | None) -> pl.DataFrame:
         # The server resolves each stream's stage in the binding's view at
@@ -79,25 +70,6 @@ class InputSnapshot:
         return self._client.actor_read(
             list(binding.streams), view=binding.view, epoch=self.epoch, start=start, end=end,
         )
-
-
-@dataclass(frozen=True)
-class SnapshotQuery:
-    """A read-only dataframe query over inputs already bound for one tick."""
-
-    _snapshot: InputSnapshot
-    _names: tuple[str, ...]
-
-    def dataframe(self, *, start: Timestamp | None = None,
-                  end: Timestamp | None = None) -> pl.DataFrame:
-        """Collect rows over [start, end), labeled by input name and stream URI."""
-        start_ns, end_ns = time_ns(start), time_ns(end)
-        frames = [
-            self._snapshot._read_streams(self._snapshot._inputs[name], start_ns, end_ns)
-            .select(pl.lit(name).alias("input"), *_STREAM_SCHEMA)
-            for name in self._names
-        ]
-        return pl.concat(frames) if frames else pl.DataFrame(schema=_QUERY_SCHEMA)
 
 
 @dataclass(frozen=True)
@@ -232,10 +204,6 @@ class Actor:
     def source_id(self) -> str:
         """Source under which Acquirium registers and publishes the outputs."""
         return f"actor:{self.name}"
-
-    def value_kinds(self) -> dict[str, str]:
-        """Each output port's value kind, ``"numeric"`` or ``"text"``."""
-        return {port: spec.value_kind for port, spec in type(self).outputs.items()}
 
     def identity(self) -> dict:
         """What makes a reload restart this actor: its captured file, bindings,

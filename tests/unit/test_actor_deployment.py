@@ -16,7 +16,7 @@ import pytest
 
 from acquirium.internals.models import compute_stream_uri
 from acquirium.Server import deployment
-from acquirium.Server.actors import checkpoint_stream
+from acquirium.Server.actors import checkpoint_stream, commit_transition
 from acquirium.Server.config import load_target
 from tests.epoch_helpers import epoch_server, readings, run_actor
 
@@ -125,18 +125,50 @@ def test_a_checkpoint_from_other_library_versions_fails_the_start(tmp_path, monk
         assert checkpoint(manager, "bag") == committed
 
 
-def test_a_state_over_the_size_limit_is_not_committed(tmp_path, caplog):
+def test_a_state_over_the_size_limit_is_not_committed(tmp_path, caplog, monkeypatch):
     Bag = load_target(f"{actor_file(tmp_path)}:Bag")
     # An empty frozenset pickles under the limit; one member does not fit.
-    limit = len(pickle.dumps(frozenset(), protocol=5))
+    monkeypatch.setattr("acquirium.actor_runner.MAX_STATE_BYTES", len(pickle.dumps(frozenset(), protocol=5)))
     with epoch_server(tmp_path) as (manager, _, client):
         with caplog.at_level(logging.ERROR, logger="acquirium.actor_runner"):
-            with run_actor(Bag(name="bag"), client, tmp_path, max_state_bytes=limit):
+            with run_actor(Bag(name="bag"), client, tmp_path):
                 deadline = monotonic() + 15
-                while "actor_state_max_bytes" not in caplog.text:
+                while "limit for actor state" not in caplog.text:
                     assert monotonic() < deadline
                     sleep(0.02)
         assert output(manager, "bag", "size") == []
+
+
+def test_the_server_rejects_outputs_that_do_not_match_their_value_kind(tmp_path):
+    import requests
+
+    source = "actor:probe"
+    with epoch_server(tmp_path) as (manager, _, client):
+        client.register_streams([dict(source_id=source, stream_name="level", value_kind="numeric"),
+                                 dict(source_id=source, stream_name="note", value_kind="text")])
+
+        def commit(request_id, port, number, text):
+            rows = {"stream_name": [port], "ts": [1], "number": [number], "text": [text]}
+            return client.client.actor_commit("probe", request_id, '{"state": 1, "timers": {}}', rows)
+
+        # Each mismatch is a 400 and commits neither the reading nor the checkpoint.
+        for request_id, port, number, text, expected in [
+            ("text-for-number", "level", None, "high", "'level' requires a finite number"),
+            ("number-for-text", "note", 1.0, None, "'note' requires text"),
+            ("unknown-port", "missing", 1.0, None, "is not registered"),
+        ]:
+            with pytest.raises(requests.HTTPError, match=expected) as raised:
+                commit(request_id, port, number, text)
+            assert raised.value.response.status_code == 400
+        # The client cannot send NaN as JSON, but another HTTP client can.
+        with pytest.raises(ValueError, match="'level' requires a finite number"):
+            commit_transition(manager, "probe", "nan", "{}",
+                              {"stream_name": ["level"], "ts": [1], "number": [float("nan")], "text": [None]})
+        assert checkpoint(manager, "probe") is None
+
+        commit("valid", "level", 2.5, None)
+        assert output(manager, "probe", "level") == [2.5]
+        assert checkpoint(manager, "probe")["state"] == 1
 
 
 def test_reload_installs_nothing_when_an_entry_fails(tmp_path):
