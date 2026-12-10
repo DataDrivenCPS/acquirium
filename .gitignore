@@ -3,7 +3,6 @@
 
 # default data location
 .acquirium
-.streaming-workload/
 examples/transformation/.data/
 examples/flexpse/.data/
 examples/flexpse-codec/.data/

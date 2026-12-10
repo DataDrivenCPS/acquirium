@@ -148,8 +148,12 @@ def test_configured_retention_advances_and_drops_expired_history(tmp_path):
         with pytest.raises(Refused, match="retention"):
             core.engine.snapshot(first)
         with pytest.raises(Refused, match="retention"):
-            core.changes(after=first)
-        assert core.changes(after=latest)["changes"] == []
+            core.engine.snapshot().versions(after=first)
+        # The retention epoch itself stays readable, and no version was
+        # replaced after it.
+        assert core.engine.snapshot(latest).epoch == latest
+        with pa.RecordBatchReader.from_stream(core.engine.snapshot().versions(after=latest)) as reader:
+            assert reader.read_all().num_rows == 0
     finally:
         core.close()
 

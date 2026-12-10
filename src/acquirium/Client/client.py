@@ -1161,14 +1161,6 @@ class AcquiriumClient(GraphReads):
         _raise_for_status(response)
         return response.json()
 
-    def changes(self, *, after=0, skip=0, limit=1000, timeout=30):
-        """Read a bounded page of committed changes after epoch ``after``."""
-        response = self._http.get(f"{self.base_url}/engine/changes",
-                                 params={"after": after, "skip": skip, "limit": limit},
-                                 timeout=timeout)
-        _raise_for_status(response)
-        return response.json()
-
     def delete_timeseries(self, source_id, stream_name, timestamps, *, request_id=None, wait=30, timeout=60,
                           retry_for=CAPACITY_RETRY_S):
         """Delete the specified timestamp keys from a stream and return the write receipt."""
