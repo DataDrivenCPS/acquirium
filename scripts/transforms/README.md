@@ -30,6 +30,18 @@ installing if only some signals should be cleaned.
 spec = "scripts/transforms/hourly_outliers.py:hourly_outliers"
 ```
 
+For a six-hour alternative, [InterpolatedOutliers](interpolated_outliers.py)
+flags deviations from the median using a scaled median absolute deviation
+with a floor of 0.1% of the absolute median. The default threshold is 3.5.
+It interpolates by timestamp between good numeric neighbors in the same
+bucket and drops unbracketed outliers. Text readings pass through unchanged.
+Choose one cleaner for each measurement. Both examples select all measurements.
+
+```toml
+[[transforms]]
+spec = "scripts/transforms/interpolated_outliers.py:interpolated_outliers"
+```
+
 Keep `calculate` as the reference implementation. To process many independent
 buckets in one worker call, define a second method on the concrete class.
 
@@ -62,7 +74,7 @@ Install the updated adapter on the workers and reload the transform.
 The adapter is part of the recorded runtime identity. Reloading can
 trigger historical recomputation.
 
-The example keeps the scalar Series reductions on slices in input order,
+The hourly example keeps the scalar Series reductions on slices in input order,
 then filters the whole batch at once. A grouped reduction can round a
 constant signal differently and change which rows pass the threshold.
 Compare both methods on your own data before deploying a new calculation.

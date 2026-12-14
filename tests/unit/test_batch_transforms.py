@@ -13,6 +13,7 @@ import acquirium as aq
 from acquirium import functions as f
 from acquirium.transforms import Transforms
 from scripts.transforms.hourly_outliers import hourly_outliers
+from scripts.transforms.interpolated_outliers import interpolated_outliers
 from tests.epoch_helpers import plan, readings
 
 HOUR = 3_600_000_000_000
@@ -21,11 +22,11 @@ FIXED = aq.FixedBucket("1h").to_dict()
 ROLES = {"measurement": {"collection": False, "aliases": ["data"]}}
 
 
-def run_inputs(groups):
+def run_inputs(groups, width=HOUR):
     """Build the three Polars frames of a worker call, including shared streams."""
     win, inputs, rows = [], [], []
     for i, (scope, anchor, context, points) in enumerate(groups):
-        win.append((i, scope, anchor, anchor, anchor, anchor + HOUR))
+        win.append((i, scope, anchor, anchor, anchor, anchor + width))
         inputs.append((i, "measurement", "raw", json.dumps(context)))
         for index, value in enumerate(points):
             number, text = (None, value) if isinstance(value, str) else (value, None)
@@ -67,6 +68,40 @@ def test_packaged_hourly_cleaner_matches_scalar_windows():
     assert output["time"].dtype == TIME
     assert 1000. not in output["value"].to_list()
     assert output["text"].drop_nulls().to_list() == ["FAULT", "OFF", "FAULT"]
+
+
+def test_six_hour_interpolation_respects_timestamps_boundaries_and_scope():
+    """A fault between neighbors stays text and edge outliers have no extrapolation."""
+    declaration = interpolated_outliers.declaration()
+    fn, modules, _ = Transforms(None, None, None)._function(declaration, None, None)
+    namespace = {"__name__": fn["module"]}
+    exec(modules[0][-1], namespace)
+    calc = namespace[fn["name"]]
+    width = 6 * HOUR
+    points = [10., 1000., "FAULT", 12., 11., 10., 12.]
+    groups = [
+        ("a", -width, {}, [10., 10., 1000.]),
+        ("a", 0, {}, points), ("b", 0, {}, points),
+        ("a", width, {}, [1000., 12., 12.]),
+        ("a", 2 * width, {}, [0., 0., 1000.]),
+        ("a", 3 * width, {}, ["OFF", 1., 1000.]),
+        ("a", 4 * width, {}, ["FAULT"]),
+    ]
+    rows, windows, bindings = run_inputs(groups, width)
+    # Numeric neighbors at 1 and 5 ns bracket the spike at 2 ns.
+    time = pl.col("time").cast(pl.Int64)
+    rows = rows.with_columns((time + (time >= 4).cast(pl.Int64)).cast(TIME).alias("time"))
+    params = {"a": {"threshold": 3.5}, "b": {"threshold": 1000.}}
+    result = calc.__escapement_batch__(rows, windows, bindings, {"parameters": params})["canonical"]
+    for i, (scope, start, _, _) in enumerate(groups):
+        context = dict(instance=scope, parameters=params[scope], anchor_ns=start,
+                       body_ns=(start, start + width), inputs=[bindings.row(i, named=True)])
+        single = calc(rows.filter(pl.col("window") == i).drop("window"), context)
+        actual = result.filter(pl.col("window") == i).drop("window")
+        assert actual.equals(single["canonical"])
+    assert result.filter(pl.col("window") == 1)["value"][1] == 10.5
+    assert result.filter(pl.col("window") == 2)["value"][1] == 1000.
+    assert result.filter(pl.col("window").is_in([0, 3])).height == 4
 
 
 def test_binding_context_is_local_to_each_window():
