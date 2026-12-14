@@ -34,6 +34,18 @@ from acquirium.capture import capture, positional_parameters
 _WINDOWS = (Pointwise, FixedBucket, Rolling)
 
 
+def _check_batch(cls):
+    """Require an explicit batch implementation on the concrete transform.
+
+    A subclass can change calculate without updating its parent's batch
+    method. Only the class that opts in asserts the two are equivalent.
+    """
+    if "calculate_batch" in vars(cls):
+        method = f"{cls.__name__}.calculate_batch"
+        if len(positional_parameters(cls.calculate_batch, method)) != 4:
+            raise ValueError(f"{method} takes self, data, windows and parameters")
+
+
 def _query_type():
     from acquirium.Client.explore.core import Query
     return Query
@@ -242,6 +254,10 @@ class Transform:
     ``acquirium.functions``). The worker builds the class without calling
     ``__init__``, so ``calculate`` can use class attributes and helper
     methods, and an instance's values reach it only through ``context``.
+    Independent fixed buckets can also define
+    ``calculate_batch(self, inputs, windows, parameters)``. Each input
+    frame carries a ``window`` key. Return a frame per port keyed by
+    ``window`` and ``time``, or NotImplemented to run ordinary calls.
 
     An instance takes ``name``, ``inputs`` (``{label: query, stream, or
     upstream.output(port)}``), and optionally ``for_each``, a query whose
@@ -306,6 +322,10 @@ class Transform:
             return self.calculate(inputs, context)
         return self.calculate(inputs, context, previous)
 
+    def _batch_results(self, inputs, windows, parameters):
+        """Pass every labelled frame to the batch implementation together."""
+        return self.calculate_batch(inputs, windows, parameters)
+
     def output(self, port: str) -> OutputRef:
         """This transform's ``port``, read exactly by another transform."""
         if port not in type(self).outputs:
@@ -319,6 +339,7 @@ class Transform:
     def declaration(self) -> Declaration:
         """Compile to the server's declaration form."""
         cls = type(self)
+        _check_batch(cls)
         parameters = positional_parameters(getattr(cls, "calculate", None), f"{cls.__name__}.calculate")
         if len(parameters) not in (3, 4) or (len(parameters) == 4 and parameters[3] != "previous"):
             raise ValueError(
@@ -357,6 +378,10 @@ class CanonicalTransform:
     within its bounds. It also accepts a scalar or an untimestamped single
     row, which it stamps at the bucket start. Pointwise and rolling windows
     keep the frame's row at the output time.
+
+    A fixed bucket can also define ``calculate_batch(self, readings,
+    windows, parameters)``. Return one frame with ``window``, ``time`` and
+    the cleaned values, or NotImplemented to run ordinary calls.
 
     An instance takes ``name`` and ``measurement``: a query with one
     measurement, each of whose matches gets its own instance, or an
@@ -402,6 +427,12 @@ class CanonicalTransform:
         (readings,) = inputs.values()
         return {CANONICAL_PORT: self.calculate(readings, context)}
 
+    def _batch_results(self, inputs, windows, parameters):
+        """Wrap the cleaned frame on the same replacement port as calculate."""
+        (readings,) = inputs.values()
+        result = self.calculate_batch(readings, windows, parameters)
+        return NotImplemented if result is NotImplemented else {CANONICAL_PORT: result}
+
     def to_dict(self) -> dict:
         """The declaration's JSON form, as a client sends it."""
         return self.declaration().to_dict()
@@ -411,6 +442,7 @@ class CanonicalTransform:
         replaces its one input, with one instance per measurement matched or
         per upstream instance."""
         cls = type(self)
+        _check_batch(cls)
         parameters = positional_parameters(getattr(cls, "calculate", None), f"{cls.__name__}.calculate")
         if len(parameters) != 3:
             raise ValueError(f"{cls.__name__}.calculate must take (self, readings, context)")

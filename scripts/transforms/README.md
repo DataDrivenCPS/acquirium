@@ -16,3 +16,53 @@ spec = "scripts/transforms/temperature_normalization.py:temperature_normalizatio
 
 For a rolling gap-fill calculation, see the
 [turbidity tutorial](../../docs/tutorials/turbidity.md).
+
+## Batch independent fixed buckets
+
+[HourlyOutliers](hourly_outliers.py) computes a separate mean and population
+standard deviation for each measurement and UTC hour. It preserves text
+and drops numeric readings farther than two standard deviations from the
+mean. Its example query selects **all measurements**. Narrow it before
+installing if only some signals should be cleaned.
+
+```toml
+[[transforms]]
+spec = "scripts/transforms/hourly_outliers.py:hourly_outliers"
+```
+
+Keep `calculate` as the reference implementation. To process many independent
+buckets in one worker call, define a second method on the concrete class.
+
+- On `aq.CanonicalTransform`, use
+  `calculate_batch(self, readings, windows, parameters)` and return one
+  Polars DataFrame.
+- On `aq.Transform`, use `calculate_batch(self, inputs, windows, parameters)`.
+  Both inputs and results are dictionaries of frames keyed by input label
+  or output port. Return every declared port, including empty frames.
+
+The input frames have their usual columns plus the integer `window` key.
+The `windows` frame maps it to `scope`, `output_time`, `window_start` and
+`window_end`. Use `parameters.get(scope, {})` for that scope's merged
+parameters. A call may contain several measurements for the same hour.
+Group by `window` to keep them apart. Keys are local to one call.
+
+Return explicit `window` and timezone-aware `time` columns and at least one
+of `value` and `text`. An omitted window contributes no output rows. A
+correction can therefore remove the previous output for that window.
+Escapement checks timestamps against the half-open bucket bounds and rejects
+duplicates. Return `NotImplemented` to decline a batch. The worker retries
+ordinary calls on a decline, an exception or an invalid batch result.
+Keep both methods free of side effects.
+
+Only independent `FixedBucket` transforms use this path. Sequential,
+pointwise and rolling calculations, classes that inherit a batch method
+without defining their own, and collections with a query alias called
+`window` use the original interface. Captured helpers work in both methods.
+Install the updated adapter on the workers and reload the transform.
+The adapter is part of the recorded runtime identity. Reloading can
+trigger historical recomputation.
+
+The example keeps the scalar Series reductions on slices in input order,
+then filters the whole batch at once. A grouped reduction can round a
+constant signal differently and change which rows pass the threshold.
+Compare both methods on your own data before deploying a new calculation.

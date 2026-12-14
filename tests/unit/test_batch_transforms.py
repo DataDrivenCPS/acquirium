@@ -1,0 +1,211 @@
+"""Batch equivalence, dispatch through captured modules, and scalar retry."""
+
+import importlib.util
+import json
+from time import monotonic, sleep
+
+import polars as pl
+import pyarrow as pa
+import pytest
+from escapement import Engine
+
+import acquirium as aq
+from acquirium import functions as f
+from acquirium.transforms import Transforms
+from scripts.transforms.hourly_outliers import hourly_outliers
+from tests.epoch_helpers import plan, readings
+
+HOUR = 3_600_000_000_000
+TIME = pl.Datetime("ns", "UTC")
+FIXED = aq.FixedBucket("1h").to_dict()
+ROLES = {"measurement": {"collection": False, "aliases": ["data"]}}
+
+
+def run_inputs(groups):
+    """Build the three Polars frames of a worker call, including shared streams."""
+    win, inputs, rows = [], [], []
+    for i, (scope, anchor, context, points) in enumerate(groups):
+        win.append((i, scope, anchor, anchor, anchor, anchor + HOUR))
+        inputs.append((i, "measurement", "raw", json.dumps(context)))
+        for index, value in enumerate(points):
+            number, text = (None, value) if isinstance(value, str) else (value, None)
+            rows.append((i, "measurement", "raw", anchor + index + 1, number, text))
+    return (
+        pl.DataFrame(rows, orient="row", schema={
+            "window": pl.UInt32, "role": pl.String, "stream": pl.String, "time": TIME,
+            "value": pl.Float64, "text": pl.String,
+        }),
+        pl.DataFrame(win, orient="row", schema={
+            "window": pl.UInt32, "instance": pl.String, "anchor_ns": pl.Int64,
+            "anchor": TIME, "body_start": TIME, "body_end": TIME,
+        }),
+        pl.DataFrame(inputs, orient="row", schema={
+            "window": pl.UInt32, "role": pl.String, "stream": pl.String, "context": pl.String,
+        }),
+    )
+
+
+def test_packaged_hourly_cleaner_matches_scalar_windows():
+    """The captured calculation must keep scalar rounding even on constant signals."""
+    function, modules, _ = Transforms(None, None, None)._function(hourly_outliers.declaration(), None, None)
+    namespace = {"__name__": function["module"]}
+    exec(modules[0][-1], namespace)
+    calc = namespace[function["name"]]
+    groups = [
+        ("a", -HOUR, {}, [0.1] * 12), ("a", 0, {}, ["FAULT", "OFF"]),
+        ("a", HOUR, {}, [1.] * 10 + [1000., "FAULT"]), ("b", 0, {}, [1.]),
+        ("b", HOUR, {}, [2., 2., 2., 2., 3.]), ("c", 0, {}, [0.3] * 12),
+    ]
+    rows, windows, bindings = run_inputs(groups)
+    output = calc.__escapement_batch__(rows, windows, bindings, {"parameters": {}})["canonical"]
+    for i, (scope, start, _, _) in enumerate(groups):
+        context = dict(instance=scope, parameters={}, anchor_ns=start, body_ns=(start, start + HOUR),
+                       inputs=[bindings.row(i, named=True)])
+        single = calc(rows.filter(pl.col("window") == i).drop("window"), context)
+        actual = output.filter(pl.col("window") == i).drop("window")
+        assert actual.equals(single["canonical"])
+    assert output["time"].dtype == TIME
+    assert 1000. not in output["value"].to_list()
+    assert output["text"].drop_nulls().to_list() == ["FAULT", "OFF", "FAULT"]
+
+
+def test_binding_context_is_local_to_each_window():
+    """The same input stream can carry distinct metadata in two scopes."""
+    class Batch(aq.Transform):
+        def calculate_batch(self, inputs, windows, parameters):
+            assert windows["scope"].to_list() == ["a", "b"]
+            assert parameters["b"] == {"offset": 1}
+            assert inputs["quiet"].is_empty()
+            assert inputs["measurement"]["tank"].to_list() == ["A", "B"]
+            return {"out": inputs["measurement"].select("window", "time", "value")}
+
+    units = dict(from_multiplier="2", to_multiplier="1", from_offset="1", to_offset="0")
+    frames = run_inputs([
+        ("a", 0, {"aliases": {"tank": "A"}}, [3.]),
+        ("b", 0, {"aliases": {"tank": "B"}, "conversion": units}, [3.]),
+    ])
+    roles = {"measurement": {"collection": True, "aliases": ["tank"]},
+             "quiet": {"collection": False, "aliases": []}}
+    calc = f.calculation(Batch, FIXED, {"out": "numeric"}, roles)
+    result = calc.__escapement_batch__(*frames, {"parameters": {"b": {"offset": 1}}})
+    assert result["out"]["value"].to_list() == [3., 8.]
+
+
+def test_unsupported_calls_stay_scalar():
+    """Sequential work, incompatible schemas and subclasses must not inherit a fast path."""
+    class Child(type(hourly_outliers)):
+        def calculate(self, readings, context):
+            return readings.select("time", "value")
+
+    def enabled(cls=type(hourly_outliers), window=FIXED, roles=ROLES, **kw):
+        calc = f.calculation(cls, window, {"canonical": None}, roles, **kw)
+        return hasattr(calc, "__escapement_batch__")
+
+    assert enabled()
+    assert not enabled(Child)
+    assert not enabled(sequential=True)
+    assert not enabled(window={"kind": "pointwise"})
+    assert not enabled(roles={"measurement": {"collection": True, "aliases": ["window"]}})
+
+
+def test_captured_helper_batch_and_scalar_retry(tmp_path):
+    """Prove the real worker can dispatch a batch and retry an invalid one."""
+    helper = tmp_path / "local_batch_helper.py"
+    helper.write_text("def twice(rows): return rows.select('window', 'time', rows['value'] * 2)\n")
+    marker = tmp_path / "batch"
+    source = tmp_path / "calculation.py"
+    source.write_text(f'''from pathlib import Path
+import acquirium as aq
+import polars as pl
+
+class Twice(aq.Transform):
+    inputs = ("x",)
+    outputs = {{"out": aq.Output()}}
+    window = aq.FixedBucket("1h")
+
+    def calculate(self, inputs, context):
+        if context["output_time"].hour == 0:
+            raise AssertionError("the valid batch unexpectedly fell back")
+        return {{"out": inputs["x"].select("time", pl.col("value") * 2)}}
+
+    def calculate_batch(self, inputs, windows, parameters):
+        import local_batch_helper
+        Path({str(marker)!r}).write_text(str(windows.height))
+        rows = local_batch_helper.twice(inputs["x"])
+        if windows["output_time"].dt.hour().min() == 1:
+            return NotImplemented
+        if windows["output_time"].dt.hour().min() == 2:
+            rows = rows.with_columns(pl.lit(9999).alias("window"))
+        return {{"out": rows}}
+''')
+    spec = importlib.util.spec_from_file_location("calculation", source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    cls = module.Twice
+    declaration = cls(name="twice", inputs={"x": aq.Query().measurement()}).declaration()
+    fn, modules, _ = Transforms(None, None, None)._function(declaration, None, None)
+    spec = plan(source, name="twice", width=HOUR)
+    spec["templates"][0]["definition"]["function"] = fn
+    spec["bindings"][0]["context"] = "{}"
+    helper.unlink()
+    with Engine.open(tmp_path / "batch.duckdb", workers=1) as engine:
+        engine.snapshot(after=engine.activate("install", spec, modules=modules))
+        for hour in range(3):
+            data = pa.table({"stream": ["urn:sensor"], "time": [hour * HOUR + 1],
+                             "number": [hour + 1.], "text": pa.nulls(1, pa.string())})
+            snapshot = engine.snapshot(after=engine.write("sensor", str(hour), data))
+            assert readings(snapshot, "urn:derived") == [2. * (i + 1) for i in range(hour + 1)]
+            assert marker.read_text() == "1"
+            marker.unlink()
+
+
+def test_hourly_history_and_correction_survive_reopen(tmp_path):
+    """Build two hours, change one reading, and check the result after restart."""
+    from acquirium.transforms import _window_and_roles
+
+    declaration = hourly_outliers.declaration()
+    fn, modules, _ = Transforms(None, None, None)._function(declaration, None, None)
+    window, roles = _window_and_roles(declaration)
+    name = declaration.name
+    spec = {
+        "templates": [{"id": name, "annotations": None, "definition": {
+            "function": fn, "window": window, "roles": roles, "ports": ["canonical"],
+            "freshness": "synchronous",
+        }}],
+        "instances": [{"template": name, "key": "a", "parameters": {}, "annotations": None,
+                       "outputs": {"canonical": "clean"}}],
+        "bindings": [{"template": name, "instance": "a", "role": "measurement", "stream": "raw",
+                      "valid_from": None, "valid_to": None, "context": '{"aliases":{"data":"a"}}'}],
+    }
+    path = tmp_path / "hourly.duckdb"
+    seed = pa.table({
+        "stream": ["raw"] * 13, "time": [*range(1, 13), HOUR + 7],
+        "number": [1.] * 11 + [100., None], "text": [None] * 12 + ["FAULT"],
+    })
+    with Engine.open(path, workers=1) as engine:
+        engine.snapshot(after=engine.write("sensor", "seed", seed))
+        engine.snapshot(after=engine.activate("hourly", spec, modules=modules))
+        # Activation can publish before the existing history has been built.
+        deadline = monotonic() + 20
+        while engine.status()["backfilling"]:
+            assert monotonic() < deadline, engine.status()
+            sleep(0.01)
+        assert readings(engine.snapshot(), "clean") == [1.] * 11 + ["FAULT"]
+        patch = seed.slice(11, 1).set_column(2, "number", pa.array([1.]))
+        engine.snapshot(after=engine.write("sensor", "fix", patch))
+    with Engine.open(path, workers=1) as engine:
+        assert readings(engine.snapshot(), "clean") == [1.] * 12 + ["FAULT"]
+
+
+def test_invalid_batch_signature_fails_when_the_class_is_declared():
+    class Invalid(aq.CanonicalTransform):
+        window = aq.FixedBucket("1h")
+
+        def calculate(self, readings, context):
+            return readings.select("time", "value")
+
+        def calculate_batch(self, readings):
+            return readings
+
+    with pytest.raises(ValueError, match="calculate_batch"):
+        Invalid(name="bad", measurement=aq.Query().measurement()).declaration()
