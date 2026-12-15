@@ -214,8 +214,12 @@ def test_experiment_metadata_retries_app_refresh_after_delivery(system, monkeypa
     with manager.ledger._own_conn() as conn:
         assert conn.execute("SELECT count(*) FROM experiment_metadata_outbox").fetchone()[0] == 0
     calls = []
-    monkeypatch.setattr(manager.transforms, "_install",
-                        lambda *args, **options: (calls.append(True), install(*args, **options)))
+    def record_install(*args, **options):
+        """Count retries while preserving the install receipt."""
+        calls.append(True)
+        return install(*args, **options)
+
+    monkeypatch.setattr(manager.transforms, "_install", record_install)
     experiments.sync_metadata_graph()
     assert calls == [True]
     remove(manager, "retry-experiment-transform")

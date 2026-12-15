@@ -445,8 +445,13 @@ def test_failed_new_head_stale_values_and_successful_empty_result(system):
     assert values(client, ref) == [2.]
     # After a successful calculation, a later failure leaves the last completed value visible.
     assert deploy(manager, broken)["stale"] is True
-    put(system, [(0, 3.)], "new-raw")
-    assert values(client, ref) == [2.]
+    retry = put(system, [(0, 3.)], "new-raw")
+    # A correction at the failed window schedules a new build. The live
+    # snapshot falls back to raw until that build records its own failure.
+    assert values(client, ref, epoch=retry.epoch) == [3.]
+    failed = manager.core.wait_for(retry.applied, built=True)
+    assert manager.transforms.inspect("clean")["status"] == "failed"
+    assert values(client, ref, epoch=failed.epoch) == [2.]
     assert values(client, ref, view="raw") == [3.]
     # A successful empty calculation retracts the stale output.
     empty = replace(transform, function=captured(module, "Empty"))
