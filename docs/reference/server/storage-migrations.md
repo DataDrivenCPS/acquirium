@@ -2,7 +2,17 @@
 title: Storage migrations
 ---
 
-Schema upgrades run automatically when a store opens with `recreate=False`.
+## Escapement readings
+
+Layout 10 requires a new readings directory. Follow the
+[directory migration rehearsal](layout10-rehearsal.md) to copy published
+values through the API and verify the result. Preserve the old store
+with its matching binary for rollback and access to prior epochs.
+
+## Historical SQL migrations
+
+The following describes the older SQL tables. It does not upgrade an
+Escapement file to the directory layout.
 The shared runner in `src/acquirium/Storage/migrations.py` records each applied
 migration in `schema_migrations`, keyed by component and version. Timeseries
 and experiment schemas have independent version sequences.
