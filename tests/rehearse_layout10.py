@@ -78,7 +78,7 @@ def _check(client, first, *, epoch=None):
     assert _rows(client, REMOVED, epoch=epoch) == []
 
 
-def _seed(manager, client):
+def _seed(manager, client, *, wait_for_build=_built):
     """Produce duplicate keys, an obsolete version and a retired derived name."""
     client.register_streams([
         dict(source_id="pump", stream_name="flow", value_kind="numeric", property_uri="urn:pump:flow"),
@@ -90,10 +90,10 @@ def _seed(manager, client):
         "state": [(FIRST + 1, "007"), (LAST, "off")],
     })
     manager.apply_transforms([_declaration("removed")])
-    _built(manager)
+    wait_for_build(manager)
     assert _rows(client, REMOVED) == [(0, 12.0)]
     manager.apply_transforms([_declaration("total")])
-    _built(manager)
+    wait_for_build(manager)
     _check(client, 5.0)
 
 

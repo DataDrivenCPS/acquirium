@@ -77,3 +77,31 @@ build completion and derived results before switching. This fixture replays
 one correction by request ID through the fallback's ingest API. If the
 full delta set cannot be replayed and verified, keep writes paused and
 recover the new store. A stale backup cannot serve as a safe fallback.
+
+## Exercise an older source
+
+For a cross-version check on Linux, set `LEGACY_DEPS` to the absolute
+path of a read-only Python 3.12 site-packages directory containing a
+layout 8 engine and its compatible dependencies. Keep the candidate
+environment above for the destination. The following commands stage
+only archived source and test helpers in another disposable environment.
+
+```sh
+legacy="$(mktemp -d)/legacy"
+uv venv --offline --python 3.12.14 "$legacy"
+git archive 2fd4e65143742a3b15527e493b62411ebb911585 \
+  src/acquirium tests/epoch_helpers.py tests/transform_helpers.py tests/transform_calculations.py \
+  | tar -xf - -C "$legacy"
+printf '%s\n' "$legacy/src" "$legacy" "$LEGACY_DEPS" > \
+  "$legacy/lib/python3.12/site-packages/fixture.pth"
+export LEGACY_PYTHON="$legacy/bin/python"
+uv run --offline --no-sync python -B -m pytest -q tests/rehearse_layout8.py
+```
+
+The child creates a new synthetic file, shuts down and checks that the
+stored layout is 8 by opening the file read-only. It then serves the old
+FastAPI routes over pipes. The candidate client copies the four readings
+via the pinned tool and checks the rebuilt sum. After a restart and a
+sealed correction, the destination closes. The test submits its one
+acknowledged delta through the older server and verifies the same result.
+This exercises the old engine with synthetic data only.
