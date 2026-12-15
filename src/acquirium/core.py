@@ -144,10 +144,11 @@ def _read_range(start, end, limit, order, batch_size, mode):
 class Core:
     """Acquirium's Arrow transport for Escapement."""
 
-    def __init__(self, path: str | Path, *, history_epochs: int | None = None, **settings):
-        # Escapement prunes to the last ``history_epochs`` published epochs
-        # after each publication, never past a pinned snapshot or open read.
-        self.engine = Engine.open(path, history_epochs=history_epochs, **settings)
+    def __init__(self, path: str | Path, **settings):
+        """Open an Escapement directory. Durations are seconds, including retention."""
+        if "history_epochs" in settings:
+            raise ValueError("Replace history_epochs with retention in seconds")
+        self.engine = Engine.open(path, **settings)
 
     def ingest(self, source: str, request_id: str, frame: pl.DataFrame, *, replace=()) -> IngestResult:
         """Submit ``stream_uri``, timezone-aware ``ts`` and ``value`` rows, or rows
@@ -205,16 +206,19 @@ class Core:
             raise ValueError("clear needs at least one stream")
         return self.engine.write(source, request_id, deletes=deletes)
 
-    def wait(self, receipt, timeout: float = 30):
-        """Return the snapshot that publishes the accepted request."""
-        return self.engine.snapshot(after=receipt, timeout=timeout)
+    def wait(self, receipt, timeout: float = 30, *, derived=True, built=False):
+        """Wait for live evaluation by default. Use derived=False for the source
+        publication epoch, or built=True to also wait for outstanding builds.
+        Inspect failures on the returned snapshot before trusting a derived value.
+        """
+        return self.engine.snapshot(after=receipt, timeout=timeout, derived=derived, built=built)
 
-    def wait_for(self, sequence: int, timeout: float = 30):
-        """Wait until request ``sequence`` is published. Sequence 0 names the
+    def wait_for(self, sequence: int, timeout: float = 30, *, built=False):
+        """Wait until request ``sequence`` is evaluated. Sequence 0 names the
         empty store, which epoch 0 already holds."""
         if sequence == 0:
             return self.engine.snapshot()
-        return self.wait(Receipt(sequence), timeout=timeout)
+        return self.wait(Receipt(sequence), timeout=timeout, built=built)
 
     def epochs_of(self, sequences):
         """The epoch that published each sequence; 0 for sequence 0."""

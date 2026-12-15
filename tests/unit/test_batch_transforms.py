@@ -205,7 +205,6 @@ def test_hourly_history_and_correction_survive_reopen(tmp_path):
     spec = {
         "templates": [{"id": name, "annotations": None, "definition": {
             "function": fn, "window": window, "roles": roles, "ports": ["canonical"],
-            "freshness": "synchronous",
         }}],
         "instances": [{"template": name, "key": "a", "parameters": {}, "annotations": None,
                        "outputs": {"canonical": "clean"}}],

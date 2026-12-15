@@ -443,8 +443,9 @@ class Acquirium:
         """
         return self.client.reload(dry_run=dry_run)
 
-    def wait(self, receipt, *, timeout=30):
-        return self.client.wait(receipt, timeout=timeout)
+    def wait(self, receipt, *, timeout=30, built=False):
+        """Wait for live evaluation, including outstanding builds when built=True."""
+        return self.client.wait(receipt, timeout=timeout, built=built)
 
     def engine_status(self):
         return self.client.engine_status()

@@ -30,7 +30,7 @@ def frame(times, values, stream="urn:sensor"):
 
 @pytest.fixture
 def core(tmp_path):
-    owner = Core(tmp_path / "core.duckdb")
+    owner = Core(tmp_path / "core")
     try:
         yield owner
     finally:
@@ -39,7 +39,7 @@ def core(tmp_path):
 
 @pytest.fixture
 def epoch_core(tmp_path):
-    owner = Core(tmp_path / "epoch.duckdb", module_paths=[str(tmp_path)], batch_rows=2)
+    owner = Core(tmp_path / "epoch", module_paths=[str(tmp_path)], batch_rows=2)
     try:
         yield owner
     finally:
@@ -114,12 +114,15 @@ def test_epoch_arrow_transport_repairs_and_follows_versions(epoch_core, tmp_path
 
 
 def test_restart_preserves_retry_identity_and_enforces_retention(tmp_path):
-    path = tmp_path / "epoch.duckdb"
+    path = tmp_path / "epoch"
     original = frame([1001], [1])
     with closing(Core(path)) as core:
         receipt = core.ingest("gateway", "one", original).receipt
-        before = core.wait(receipt).epoch
-        latest = core.wait(core.ingest("gateway", "two", frame([1001], [2])).receipt).epoch
+        before = core.wait(receipt, derived=False).epoch
+        assert core.wait(receipt).epoch > before
+        second = core.ingest("gateway", "two", frame([1001], [2])).receipt
+        core.wait(second)
+        latest = core.wait(second, derived=False).epoch
         assert core.engine.prune(latest) == latest
 
     with closing(Core(path)) as core:
@@ -135,15 +138,15 @@ def test_restart_preserves_retry_identity_and_enforces_retention(tmp_path):
 
 
 def test_configured_retention_advances_and_drops_expired_history(tmp_path):
-    core = Core(tmp_path / "retention.duckdb", history_epochs=1)
+    core = Core(tmp_path / "retention", retention=0)
     try:
         first = core.wait(core.ingest("gateway", "first", frame([1001], [1])).receipt).epoch
-        latest = core.wait(core.ingest("gateway", "latest", frame([1001], [2])).receipt).epoch
-        # Wait for background pruning to make the corrected epoch the oldest readable one.
-        deadline = time.monotonic() + 5
-        while core.engine.status()["retention"] < latest:
-            assert time.monotonic() < deadline
-            time.sleep(0.02)
+        second = core.ingest("gateway", "latest", frame([1001], [2])).receipt
+        core.wait(second)
+        latest, = core.epochs_of([second.sequence])
+        # The evaluator still needs its source cursor after the pass publishes.
+        core.engine.flush()
+        assert core.engine.status()["retention"] == latest
         assert value(core.engine.snapshot(), "urn:sensor", 1001) == 2
         with pytest.raises(Refused, match="retention"):
             core.engine.snapshot(first)
@@ -174,7 +177,7 @@ def test_concurrent_ingests_share_admission_commits(core):
 
 
 def test_close_lets_running_submissions_finish_and_refuses_later_ones(tmp_path):
-    path = tmp_path / "core.duckdb"
+    path = tmp_path / "core"
     owner = Core(path)
     receipts = []
 
@@ -226,7 +229,7 @@ def test_close_gives_up_on_a_stuck_function_and_keeps_its_work(tmp_path):
     import subprocess
     import sys
 
-    path, module, flag = tmp_path / "core.duckdb", tmp_path / "calculation.py", tmp_path / "stuck"
+    path, module, flag = tmp_path / "core", tmp_path / "calculation.py", tmp_path / "stuck"
     module.write_text(
         "import pathlib, time\n"
         "def calculate(frame, context):\n"

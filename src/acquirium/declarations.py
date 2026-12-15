@@ -1,7 +1,7 @@
 """Transform and canonical transform classes: a class defines a calculation, an instance installs it.
 
 A subclass of ``aq.Transform`` names the input labels it consumes, the outputs
-it publishes, its window and freshness, and defines ``calculate``. An instance
+it publishes, its window, and defines ``calculate``. An instance
 binds each label to a query, a named stream, or another transform's output, and
 optionally names a ``for_each`` scope query. ``aq.CanonicalTransform`` is the
 same for a cleaned measurement that replaces the one it reads.
@@ -246,8 +246,6 @@ class Transform:
         ``{port: aq.Output()}``.
     ``window``
         ``aq.Pointwise()``, ``aq.FixedBucket(...)`` or ``aq.Rolling(...)``.
-    ``freshness``
-        ``"synchronous"`` (the default) or ``"asynchronous"``.
 
     ``calculate(self, inputs, context)`` returns ``{port: value}``; adding a
     fourth parameter named ``previous`` makes the transform sequential (see
@@ -271,7 +269,6 @@ class Transform:
     collection_inputs: tuple[str, ...] = ()
     outputs: Mapping[str, Output] = {}
     window = None
-    freshness = "synchronous"
 
     def __init__(self, *, name, inputs, for_each=None, parameters=None, scope_parameters=None):
         cls = type(self)
@@ -291,8 +288,8 @@ class Transform:
             raise TypeError(f"{cls.__name__}.outputs maps port names to aq.Output()")
         if not isinstance(cls.window, _WINDOWS):
             raise TypeError(f"{cls.__name__}.window is aq.Pointwise(), aq.FixedBucket(...) or aq.Rolling(...)")
-        if cls.freshness not in ("synchronous", "asynchronous"):
-            raise ValueError(f"{cls.__name__}.freshness is 'synchronous' or 'asynchronous'")
+        if hasattr(cls, "freshness"):
+            raise ValueError(f"Remove {cls.__name__}.freshness. All transforms follow input publication.")
         parameters = {} if parameters is None else parameters
         scope_parameters = {} if scope_parameters is None else scope_parameters
         _check_parameters(cls.__name__, parameters, scope_parameters)
@@ -364,7 +361,7 @@ class Transform:
         return Declaration(
             name=self.name, inputs=selections, outputs=dict(cls.outputs),
             function=capture(cls, sequential=len(parameters) == 4), window=cls.window,
-            scope=scope, collections=tuple(cls.collection_inputs), freshness=cls.freshness,
+            scope=scope, collections=tuple(cls.collection_inputs),
             parameters=self.parameters, scope_parameters=self.scope_parameters, attach=attach,
         )
 

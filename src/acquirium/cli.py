@@ -376,7 +376,9 @@ def reload_command(
         lines += [f"{item['name']}: {warning}" for warning in item.get("warnings", [])]
     for line in lines:
         typer.echo(line)
-    if not dry_run:
+    if "receipt" in result:
+        typer.echo(f"Accepted. Waiting for evaluation of receipt {result['receipt']['sequence']}.")
+    elif not dry_run:
         typer.echo("Installed.")
     elif not lines:
         typer.echo("Nothing would change.")
@@ -611,7 +613,7 @@ def config_init(
 
 # What an Acquirium data folder holds. ``clear`` refuses a folder with none of
 # these, so a mistyped path cannot erase unrelated files.
-_DATA_DIR_MARKERS = (".oxigraph", "escapement-epoch.duckdb", "experiments.duckdb", ".runtime",
+_DATA_DIR_MARKERS = (".oxigraph", "escapement/catalog.duckdb", "escapement-epoch.duckdb", "experiments.duckdb", ".runtime",
                      ".ontoenv", "embedding_cache", "stream-catalogs")
 _EMBEDDING_CACHE = "embedding_cache"
 

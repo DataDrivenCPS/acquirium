@@ -65,7 +65,7 @@ def test_declaration_roundtrip():
         replace(transform, inputs={"missing": selection("urn:raw")}).to_dict()
     with pytest.raises(ValueError, match="replaces its transform's one input"):
         replace(transform, outputs={"canonical": Replacement(of=CANONICAL_INPUT), "count": Output()}).to_dict()
-    with pytest.raises(ValueError, match="not sequential"):
+    with pytest.raises(ValueError, match="cannot use sequential"):
         replace(transform, function=replace(FUNCTION, sequential=True)).to_dict()
 
 
@@ -217,8 +217,12 @@ def test_replacement_views_and_consumers_follow_plan_changes(system):
     # Historical reads use the stage that was active at the requested epoch.
     assert values(client, ref, epoch=initial) == [1., 2.]
     assert values(client, ref, epoch=initial, after=manager.core.engine.snapshot(initial).applied) == [1., 2.]
+    # The write published before the evaluator committed the snapshot.
+    sequence = manager.core.engine.snapshot(initial).applied
+    source_epoch, = manager.core.epochs_of([sequence])
+    assert source_epoch < initial
     with pytest.raises(ValueError, match="precedes"):
-        manager.timeseries_batch(ref, epoch=initial - 1, after=manager.core.engine.snapshot(initial).applied)
+        manager.timeseries_batch(ref, epoch=source_epoch - 1, after=sequence)
     assert values(client, ref, epoch=first_epoch) == [2., 4.]
     assert client.client.resolve_storage_keys([point, ref]) == {point: head, ref: head}
     assert client.client.resolve_storage_keys([head], view="raw") == {head: ref}
@@ -513,6 +517,10 @@ def test_ready_canonical_falls_back_while_backfilling_without_hiding_failures():
     resolved = ready_canonical(snap, stages)
     # s2 is backfilling -> falls back to ready intermediate s1; s_bad stays s_bad; s_ok stays s_ok.
     assert resolved == {"raw1": "s1", "raw_bad": "s_bad", "raw_ok": "s_ok", "plain": "plain"}
+
+    behind_map["s2"] = {"reflects": 1, "reason": "activating"}
+    assert ready_canonical(snap, stages)["raw1"] == "s1"
+    behind_map["s2"] = {"reflects": 1, "reason": "backfilling"}
 
     # When both s2 and s1 are backfilling, falls all the way back to raw1.
     behind_map["s1"] = {"reflects": 1, "reason": "backfilling"}

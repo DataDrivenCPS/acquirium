@@ -200,6 +200,12 @@ class AcquiriumClient(GraphReads):
         """The HTTP(S) address of the server this client uses."""
         return self.base_url
 
+    def _new_connection(self) -> "AcquiriumClient":
+        """Give a migration worker a private session with the same address and headers."""
+        client = AcquiriumClient(self.address)
+        client._http.headers.update(self._http.headers)
+        return client
+
     # These intentionally thin methods are transport only. The public client
     # turns them into Study/Experiment/Variable objects in Experiments.py.
     def define_experiment(self, name: str) -> dict: return self._experiment_post("/experiments/templates", {"name": name})
@@ -1122,26 +1128,23 @@ class AcquiriumClient(GraphReads):
                                        params={"wait": wait}, timeout=timeout).json()
         return _send_in_order(chunks, request_id or str(uuid.uuid4()), wait, send)
 
-    def wait(self, receipt, *, timeout=30):
-        """Return the current engine snapshot once the receipt's sequence has applied.
-
-        Raise if a publication fault blocks the request or the wait expires.
-        """
+    def wait(self, receipt, *, timeout=30, built=False):
+        """Wait for live evaluation, optionally including builds, then read the latest snapshot."""
         import math
         if not math.isfinite(timeout) or timeout < 0:
             raise ValueError("timeout must be finite and nonnegative")
         sequence = receipt["sequence"]
-        deadline = time.monotonic() + timeout
-        while True:
-            status = self.engine_status()
-            # A fault after this receipt applied still leaves its write visible.
-            if status["applied"] >= sequence:
-                return self.engine_snapshot()
-            if status["fault"]:
-                raise RuntimeError(f"accepted request {sequence} is blocked: {status['fault']}")
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"accepted request {sequence} remains pending")
-            time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+        response = self._http.get(
+            f"{self.base_url}/engine/snapshot",
+            params={"after": sequence, "timeout": timeout, "built": built},
+            timeout=timeout + 5,
+        )
+        if response.status_code == 408:
+            raise TimeoutError(f"accepted request {sequence} remains pending")
+        if response.status_code == 503:
+            raise RuntimeError(f"accepted request {sequence} is blocked: {response.json()['detail']}")
+        _raise_for_status(response)
+        return response.json()
 
     def engine_status(self):
         """Read the accepted and applied sequence counters and any engine fault."""
