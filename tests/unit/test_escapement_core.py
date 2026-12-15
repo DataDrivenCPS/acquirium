@@ -89,7 +89,8 @@ def test_epoch_arrow_transport_repairs_and_follows_versions(epoch_core, tmp_path
         '    return {"out": frame.select("time", "value", "text")}\n',
         encoding="utf-8",
     )
-    core.wait(core.engine.activate("application", plan(module)))
+    # Finish the initial build so the next live pass can publish derived versions.
+    core.wait(core.engine.activate("application", plan(module)), built=True)
     old = core.wait(core.ingest("gateway", "initial", frame([1001, 2002], [10, 20])).receipt)
     assert next(core.batches("urn:derived"))["value"].to_pylist() == [10, 20]
 
@@ -393,7 +394,9 @@ def test_fixed_buckets_repair_complete_groups_and_clear_downstream(epoch_core, t
     )
     first = plan(module, name="bucket", output="urn:bucket", width=1000)
     second = plan(module, name="child", source="urn:bucket", output="urn:child")
-    core.wait(core.engine.activate("deploy-buckets", {key: first[key] + second[key] for key in first}))
+    # Both operators must finish building before we test live bucket repairs.
+    activation = core.engine.activate("deploy-buckets", {key: first[key] + second[key] for key in first})
+    core.wait(activation, built=True)
     snapshot = core.wait(
         core.ingest(
             "gateway",
