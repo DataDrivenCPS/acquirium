@@ -10,6 +10,20 @@ change in any release.
 
 ## [Unreleased]
 
+## [0.4.3b4] - 2026-12-16
+
+- This beta uses Escapement's layout 10 DuckDB and Parquet directory.
+  Preserve the old store and WAL and migrate into a fresh directory.
+  Keep writes fenced until you verify the copied sources and rebuilt outputs.
+- Source publication and evaluation progress independently. Use
+  `client.wait(receipt, built=True)` when the result needs completed builds.
+  Retry a pending reload after evaluation to install its actors.
+- Event drivers batch observations by elapsed time, idle time and row count
+  while retaining sample timestamps. Fixed-bucket transforms can use batched
+  Polars calculations. The hourly cleaner preserves constant signals.
+- The signed change feed is no longer available. Existing cursors cannot
+  be reused after migration.
+
 - Use `acquirium.to_timestamp()` for scalar timestamps and timestamp columns.
   It replaces `acquirium.timestamp()`.
 
@@ -94,14 +108,15 @@ change in any release.
 - `list_transforms()` / `inspect_transform(name)` (`GET /transforms`,
   `GET /transforms/{name}`, `acquirium transform list/inspect`). Queries
   select transform outputs with `.measurement(transform=..., port=...)`.
-- `[server] engine_path` accepts a `postgres://` URL to keep the engine store
-  in PostgreSQL; `[server] drain_timeout` (default 10s) bounds shutdown drain.
+- `[server] engine_path` selects the readings directory. The separate
+  experiment ledger can still use PostgreSQL. `[server] drain_timeout`
+  (default 10s) bounds shutdown drain.
 - Text values on Escapement: each reading is a number or text stored by the
   stream's `value_kind`, keeping non-numeric values (such as fault codes) on
   numeric streams as text.
 
 ### Changed
-- Acquirium requires `escapement-db~=0.4.3` (layout 8 storage). Stream catalogs
+- Acquirium requires `escapement-db==0.5.0a4`. Stream catalogs
   and compiled transform modules are stored durably inside Escapement (no
   sidecar `stream-catalogs/` or `app-functions/` directories), and every
   Escapement `Snapshot` pins its epoch until dropped.

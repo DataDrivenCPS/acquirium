@@ -1,6 +1,6 @@
 [project]
 name = "acquirium"
-version = "0.4.3b3"
+version = "0.4.3b4"
 description = "Acquirium: A data-metadata management platform for water treatment systems"
 readme = "README.md"
 authors = [
@@ -37,7 +37,7 @@ dependencies = [
     # The experiment ledger runs on DuckDB or PostgreSQL.
     "duckdb>=2.0.0",
     "psycopg[binary]>=3.3.1",
-    "escapement-db~=0.4.3",
+    "escapement-db==0.5.0a4",
     "typer>=0.12.0",
     "fastembed>=0.4.0",
     "filelock>=3.15",
