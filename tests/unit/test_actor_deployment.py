@@ -88,6 +88,9 @@ def test_codec_state_is_stored_beside_its_checkpoint_and_resumes(tmp_path):
             wait_for(core, "bag", "size", 3)
         finally:
             actors.close(10)
+        # Shutdown can interrupt the wait after a tick has been accepted.
+        # Read its checkpoint and output only after that last tick publishes.
+        core.wait_for(core.engine.status()["accepted"])
         # The checkpoint names the bytes; only the latest published bytes remain.
         saved = checkpoint(core, "bag")
         last = output(core, "bag", "size")[-1]
@@ -125,6 +128,9 @@ def test_a_checkpoint_from_other_library_versions_stops_the_actor(tmp_path, monk
             wait_for(core, "bag", "size", 1)
         finally:
             actors.close(10)
+        # Match the restart barrier. A pending tick from the old worker can
+        # otherwise look like an update by the rejected worker.
+        core.wait_for(core.engine.status()["accepted"])
         committed = checkpoint(core, "bag")
 
         # Decoding with other versions could build the wrong objects, so the actor refuses.
