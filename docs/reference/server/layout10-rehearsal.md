@@ -98,10 +98,37 @@ export LEGACY_PYTHON="$legacy/bin/python"
 uv run --offline --no-sync python -B -m pytest -q tests/rehearse_layout8.py
 ```
 
-The child creates a new synthetic file, shuts down and checks that the
-stored layout is 8 by opening the file read-only. It then serves the old
-FastAPI routes over pipes. The candidate client copies the four readings
-via the pinned tool and checks the rebuilt sum. After a restart and a
-sealed correction, the destination closes. The test submits its one
-acknowledged delta through the older server and verifies the same result.
-This exercises the old engine with synthetic data only.
+The child creates a closed layout 8 backup including the graph and ledger.
+The fixture blocks writes to the old HTTP endpoints during the copy and
+probes the fence. It loses the reply for a bulk write, restarts the
+destination, resumes the copy and checks all 20,035 current readings
+across three streams. It rebuilds the sum and opens a separate copy of
+the backup before simulating the first write on layout 10.
+
+The sole writer records five operations with stable request IDs, including
+a delete and a full stream replacement. After restarting layout 10 the
+test retrieves the original sequences by retrying identical requests.
+It rejects missing, repeated and reordered sequences and changed payloads.
+It interrupts recovery after two operations, restarts the fallback,
+replays all five and checks every value and the sum after another restart.
+
+## Applying the boundary to a deployment
+
+- If a backup has more accepted than applied requests, stop. A copy of
+  the published rows omits those outstanding requests. Use a drained,
+  verified backup and preserve the original log for reconciliation.
+- For the simplest cutover, keep all producers paused through validation.
+  Keep the legacy service fenced and available for a read-only rollback.
+  Once any new write could have been admitted, including a timed-out
+  request, treat the old service as stale.
+- Reconcile from an independent durable record of every write, with
+  the source, request ID, exact payload, operation and original order
+  for each chunk. Account for every sequence, including any non-write
+  operations. A fresh forward migration can preserve destination-only
+  rows and cannot reverse a delete. Never infer completeness from a
+  count or from equal receipt numbers across the two stores.
+- The fixture uses local JSON files, one writer and recent receipts.
+  It does not provide a production journal, enforce a deployment-wide
+  fence or handle expired request identities. If complete replay cannot
+  be established, keep writes paused and recover layout 10. Preserve
+  all accepted work beyond the restore point.
