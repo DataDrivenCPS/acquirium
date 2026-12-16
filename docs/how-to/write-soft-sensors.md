@@ -147,8 +147,7 @@ query follows the output's canonical stage, while `output()` reads the transform
 own stage.
 
 The alarm stores the mean only where it exceeds the limit. When a correction
-takes the mean below it, Acquirium retracts that alarm row. To act on those
-changes, use the [streaming change feed](consume-streaming-changes.md).
+takes the mean below it, Acquirium retracts that alarm row.
 
 For a cleaning stage that becomes the default value for an existing
 measurement, use [`aq.CanonicalTransform`](../reference/transforms/outputs.md#canonical-measurements).

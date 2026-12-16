@@ -27,6 +27,11 @@ def test_register_streams_validates_the_batch_and_serializes_competing_calls(tmp
                 {"source_id": source, "stream_name": "partial"},
                 {"stream_name": "invalid"},
             ])
+        with pytest.raises(ValueError, match="invalid metadata key"):
+            client.register_streams([
+                {"source_id": source, "stream_name": "partial"},
+                {"source_id": source, "stream_name": "invalid", "metadata": {"bad key": 1}},
+            ])
         assert client.graph_version() == before
 
         def register(stream_name, unit):

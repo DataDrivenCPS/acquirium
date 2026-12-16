@@ -3,15 +3,13 @@ title: Escapement core
 ---
 
 Escapement is Acquirium's time-series store and execution engine. The
-server owns one engine with background epoch and refresh workers. The default
-store is `escapement-epoch.duckdb` under the data directory. Set `engine_path`
-to use another file or a PostgreSQL URL.
+server owns one engine. The default `escapement` directory under the data
+directory contains a DuckDB catalog and immutable Parquet files.
+Point `engine_path` at another directory to change its location.
 
-The engine keeps a durable inbox of accepted writes and plan activations. Each
-epoch applies the next run of accepted requests, evaluates the affected
-synchronous transform instances in dependency order, and commits source values, derived
-values, version history and progress together. While an epoch runs, readers see
-the last published one.
+Source publication and derived evaluation run separately. A durable receipt
+identifies an accepted request. Wait for evaluation with `client.wait(receipt)`
+or include outstanding builds with `client.wait(receipt, built=True)`.
 
 Acquirium owns everything semantic: the graph and its ontology inference,
 stream registrations, transform compilation, unit resolution, and the HTTP and Python
@@ -76,9 +74,8 @@ rebuilds that projection from the active plan. Each activation has its own
 retry identity, so returning to an earlier plan activates it again.
 
 A failed calculation retains its last successful outputs. Downstream instances of
-a failed synchronous transform are blocked, while source data and independent
-branches continue publishing. Readers of an asynchronous transform continue
-using its published outputs.
+a failed transform are held while source data and independent branches
+continue publishing.
 Failure status is committed with the values and survives restart.
 [How derived streams stay current](transforms.md#published-snapshots-and-failure-recovery)
 describes freshness and recovery; [transform installation and recovery](../how-to/check-deploy-transforms.md#recover-from-a-failed-calculation)
@@ -95,14 +92,8 @@ reconciliation fails, the graph edit still stands and transform inspection repor
 the error. `GET /engine/snapshot` reports whether the published plan has caught
 up to the graph with `plan_current`.
 
-## Change feed
+## Retention
 
-`GET /engine/changes` derives signed changes from Escapement's stored versions, so a consumer
-can follow every committed source and derived change and resume after a
-restart. [Consume streaming changes](../how-to/consume-streaming-changes.md)
-describes how to use it.
-
-## Limits
-
-Escapement stores current values and reading history in DuckDB or PostgreSQL.
-Acquirium keeps history by default.
+The default history window is 30 days of commit time. Current readings
+remain available. See [server settings](../reference/server/configuration.md)
+for retention and sealing options.

@@ -96,4 +96,14 @@ def load_calculation(namespace, source, path, entrypoint, window, ports, roles, 
         with loader.installed():
             return calculate(frame, context)
 
+    # Batch methods can use the same locally captured imports as calculate,
+    # including imports inside the method body. Release them before a retry.
+    if hasattr(calculate, "__escapement_batch__"):
+        def batch(rows, windows, inputs, context):
+            """Keep the captured helpers installed for the entire batch."""
+            with loader.installed():
+                return calculate.__escapement_batch__(rows, windows, inputs, context)
+
+        call.__escapement_batch__ = batch
+
     return call

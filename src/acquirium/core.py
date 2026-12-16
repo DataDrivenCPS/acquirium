@@ -11,6 +11,7 @@ from pathlib import Path
 
 import polars as pl
 import pyarrow as pa
+import pyarrow.compute as pc
 from escapement import Engine, Receipt
 
 from acquirium.internals.models import MAX_REQUEST_ROWS
@@ -26,6 +27,17 @@ SCHEMA = pa.schema(
 )
 # Text and coalesced reads return the value column as strings.
 TEXT_SCHEMA = SCHEMA.set(1, pa.field("value", pa.string()))
+# A read of several streams keeps both value columns, so streams of different
+# kinds share one Arrow stream: each row sets ``number`` or ``text``. ``uri``
+# is the URI the caller asked for, not the stage it resolved to.
+LABELLED_SCHEMA = pa.schema(
+    [
+        ("ts", pa.timestamp("ns", tz="UTC")),
+        ("uri", pa.string()),
+        ("number", pa.float64()),
+        ("text", pa.string()),
+    ]
+)
 
 
 @dataclass(frozen=True)
@@ -38,16 +50,21 @@ def schema(mode: str) -> pa.Schema:
     return SCHEMA if mode == "numeric" else TEXT_SCHEMA
 
 
+def _coalesced(numbers, texts) -> pa.Array:
+    """Every reading as text. Python's str() keeps numbers as they read
+    elsewhere ("20.0", not "20")."""
+    return pa.array(
+        [str(n) if s is None else s for n, s in zip(numbers.to_pylist(), texts.to_pylist())],
+        type=pa.string(),
+    )
+
+
 def _selected(times, values, texts, mode: str, stream: str) -> pa.RecordBatch:
     """Reshape an Escapement batch into a read in ``mode``. The engine has
     already kept only numbers or only text (see ``_VALUES``); "coalesce"
     returns every reading as text."""
     if mode == "coalesce":
-        # Python's str() keeps numbers as they read elsewhere ("20.0", not "20").
-        values = pa.array(
-            [str(n) if s is None else s for n, s in zip(values.to_pylist(), texts.to_pylist())],
-            type=pa.string(),
-        )
+        values = _coalesced(values, texts)
     elif mode == "text":
         values = texts
     return pa.RecordBatch.from_arrays(
@@ -58,6 +75,32 @@ def _selected(times, values, texts, mode: str, stream: str) -> pa.RecordBatch:
         ],
         schema=schema(mode),
     )
+
+
+def _labelled(rows: pa.RecordBatch, labels: dict[str, list[str]], mode: str):
+    """Yield an Escapement batch as ``LABELLED_SCHEMA`` batches, its rows
+    under each label of their stream.
+
+    ``labels`` maps each stream of the read to the labels that resolved to
+    it. A stream with several labels repeats its rows under each, so every
+    label gets the rows it would get read alone.
+    """
+    streams = rows["stream"].cast(pa.string())
+    numbers, texts = rows["number"], rows["text"]
+    if mode == "coalesce":
+        numbers, texts = pa.nulls(rows.num_rows, pa.float64()), _coalesced(numbers, texts)
+    times = rows["time"].cast(LABELLED_SCHEMA.field("ts").type)
+    # Pass k gives each stream its k-th label; most reads need one pass.
+    for k in range(max(len(names) for names in labels.values())):
+        names = {stream: own[k] for stream, own in labels.items() if len(own) > k}
+        index = pc.index_in(streams, value_set=pa.array(list(names), pa.string()))
+        uris = pc.take(pa.array(list(names.values()), pa.string()), index)
+        batch = pa.RecordBatch.from_arrays([times, uris, numbers, texts], schema=LABELLED_SCHEMA)
+        if index.null_count:
+            # Rows of streams with fewer than k + 1 labels.
+            batch = batch.filter(pc.is_valid(index))
+        if batch.num_rows:
+            yield batch
 
 
 def latest_per_key(rows: pl.DataFrame) -> pl.DataFrame:
@@ -101,10 +144,11 @@ def _read_range(start, end, limit, order, batch_size, mode):
 class Core:
     """Acquirium's Arrow transport for Escapement."""
 
-    def __init__(self, path: str | Path, *, history_epochs: int | None = None, **settings):
-        # Escapement prunes to the last ``history_epochs`` published epochs
-        # after each publication, never past a pinned snapshot or open read.
-        self.engine = Engine.open(path, history_epochs=history_epochs, **settings)
+    def __init__(self, path: str | Path, **settings):
+        """Open an Escapement directory. Durations are seconds, including retention."""
+        if "history_epochs" in settings:
+            raise ValueError("Replace history_epochs with retention in seconds")
+        self.engine = Engine.open(path, **settings)
 
     def ingest(self, source: str, request_id: str, frame: pl.DataFrame, *, replace=()) -> IngestResult:
         """Submit ``stream_uri``, timezone-aware ``ts`` and ``value`` rows, or rows
@@ -162,16 +206,19 @@ class Core:
             raise ValueError("clear needs at least one stream")
         return self.engine.write(source, request_id, deletes=deletes)
 
-    def wait(self, receipt, timeout: float = 30):
-        """Return the snapshot that publishes the accepted request."""
-        return self.engine.snapshot(after=receipt, timeout=timeout)
+    def wait(self, receipt, timeout: float = 30, *, derived=True, built=False):
+        """Wait for live evaluation by default. Use derived=False for the source
+        publication epoch, or built=True to also wait for outstanding builds.
+        Inspect failures on the returned snapshot before trusting a derived value.
+        """
+        return self.engine.snapshot(after=receipt, timeout=timeout, derived=derived, built=built)
 
-    def wait_for(self, sequence: int, timeout: float = 30):
-        """Wait until request ``sequence`` is published. Sequence 0 names the
+    def wait_for(self, sequence: int, timeout: float = 30, *, built=False):
+        """Wait until request ``sequence`` is evaluated. Sequence 0 names the
         empty store, which epoch 0 already holds."""
         if sequence == 0:
             return self.engine.snapshot()
-        return self.wait(Receipt(sequence), timeout=timeout)
+        return self.wait(Receipt(sequence), timeout=timeout, built=built)
 
     def epochs_of(self, sequences):
         """The epoch that published each sequence; 0 for sequence 0."""
@@ -222,6 +269,54 @@ class Core:
 
         return pages()
 
+    def labelled_batches(
+        self,
+        reads,
+        *,
+        start=None,
+        end=None,
+        limit=None,
+        order="asc",
+        batch_size=10_000,
+        snapshot=None,
+    ):
+        """Stream one half-open time range of several streams from
+        ``snapshot``, or the latest one, as ``LABELLED_SCHEMA`` batches.
+
+        ``reads`` maps each label, the URI a caller asked for, to the
+        ``(stream, mode)`` it reads. ``limit`` and ``order`` apply to each
+        label on its own, so a label gets the rows ``batches`` would give it.
+        A label's rows arrive in that order, though the batches of different
+        labels may interleave. Even an empty result yields a batch.
+        """
+        lo, hi = _read_range(start, end, limit, order, batch_size, "numeric")
+        groups: dict[str, dict[str, list[str]]] = {}
+        for label, (stream, mode) in reads.items():
+            if mode not in _VALUES:
+                raise ValueError("mode must be numeric, text or coalesce")
+            groups.setdefault(mode, {}).setdefault(stream, []).append(label)
+        if snapshot is None:
+            snapshot = self.engine.snapshot()
+
+        def pages():
+            found = False
+            # One scan per value mode, at most three: Escapement filters by
+            # kind before the limit, so each stream gives exactly the rows its
+            # mode selects.
+            for mode, labels in groups.items():
+                data = snapshot.read(list(labels), start=lo, end=hi, limit=limit,
+                                     newest_first=order == "desc", values=_VALUES[mode])
+                with pa.RecordBatchReader.from_stream(data) as reader:
+                    for rows in reader:
+                        for batch in _labelled(rows, labels, mode):
+                            for offset in range(0, batch.num_rows, batch_size):
+                                found = True
+                                yield batch.slice(offset, batch_size)
+            if not found:
+                yield pa.RecordBatch.from_pylist([], schema=LABELLED_SCHEMA)
+
+        return pages()
+
     def info(self, streams, *, snapshot=None):
         """Read the count and time bounds at one epoch."""
         snapshot = self.engine.snapshot() if snapshot is None else snapshot
@@ -237,51 +332,6 @@ class Core:
                 latest=iso_from_ns(row.get("last")),
             )
         return result
-
-    def changes(self, *, after=0, skip=0, limit=1000):
-        """Page signed changes published after epoch ``after``, skipping the
-        first ``skip`` changes of epoch ``after + 1``."""
-        if any(type(value) is not int or not 0 <= value < 2**64 for value in (after, skip)):
-            raise ValueError("after and skip must be unsigned 64-bit integers")
-        if type(limit) is not int or not 1 <= limit <= 10_000:
-            raise ValueError("limit must be between 1 and 10,000")
-        snapshot = self.engine.snapshot()
-        frontier = snapshot.epoch
-        if after > frontier:
-            raise ValueError("cursor must refer to published history")
-        feed = snapshot.changes(after, skip=skip, limit=limit + 1)
-        with pa.RecordBatchReader.from_stream(feed) as reader:
-            table = reader.read_all()
-        columns = {name: table[name].to_pylist() for name in
-                   ("stream", "number", "text", "since", "epoch", "ordinal", "weight")}
-        columns["time"] = table["time"].cast(pa.int64()).to_pylist()
-        page = [
-            {
-                "epoch": row["epoch"], "ordinal": row["ordinal"], "weight": row["weight"],
-                "row": {
-                    "key": {"stream": row["stream"], "time": row["time"]},
-                    "data": {"value": row["text"] if row["number"] is None else row["number"]},
-                    "revision": row["since"],
-                },
-            }
-            for row in (dict(zip(columns, values)) for values in zip(*columns.values()))
-        ]
-        # One change past the page tells whether the last epoch on the page is complete.
-        if len(page) <= limit:
-            complete = frontier
-            cursor = {"after": frontier, "skip": 0}
-        else:
-            overflow = page.pop()
-            complete = overflow["epoch"] - 1
-            cursor = (
-                {"after": complete, "skip": 0}
-                if overflow["epoch"] > page[-1]["epoch"]
-                else {"after": complete, "skip": page[-1]["ordinal"] + 1}
-            )
-        return {
-            "changes": page, "cursor": cursor,
-            "published_epoch": frontier, "complete_through": complete, "has_more": complete != frontier,
-        }
 
     def close(self, *, drain=True, timeout: float | None = None) -> bool:
         """Stop the engine, draining pending requests unless ``drain`` is false.

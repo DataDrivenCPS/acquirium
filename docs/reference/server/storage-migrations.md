@@ -5,10 +5,10 @@ title: Storage upgrades and backups
 (move-to-escapement)=
 ## Start with fresh storage
 
-Escapement 0.4 uses layout 8. Use fresh storage when moving from an earlier
-Escapement release (layouts 4 through 7) or a pre-Escapement backend.
-Keep the old installation and stores for access to historical epochs and
-experiment runs.
+The Escapement 0.5 alpha uses layout 10. Legacy stores, including
+layout 8, require a fresh directory. Follow the [migration and rollback
+rehearsal](layout10-rehearsal.md). Preserve the old installation, store
+and WAL for access to historical epochs.
 
 For a new installation, begin at step 2.
 
@@ -17,8 +17,7 @@ For a new installation, begin at step 2.
 2. In the new configuration, set `data_dir` to an unused path, such as
    `.acquirium-escapement`, and leave `recreate = false`. If you set
    `graph_path`, `engine_path`, or
-   `experiments_path` explicitly, give them new locations too. A fresh
-   PostgreSQL deployment should use a new database.
+   `experiments_path` explicitly, give them new locations too.
 3. Remove the old `timeseries_backend`, `duckdb_path`, and `pg_dsn` settings
    if present. If you set them through the server's environment, remove
    `ACQUIRIUM_TIMESERIES_BACKEND`, `ACQUIRIUM_DUCKDB_PATH`, or `PG_DSN` there.
@@ -64,19 +63,19 @@ backup_dir=$(mktemp -d "$backup_root/acquirium-backup.XXXXXX") &&
 
 This copies the default graph and DuckDB databases along with driver
 state. Transform modules and stream catalogs live inside the Escapement engine
-database, so external or PostgreSQL engine backups already include them. The
+directory. Copy the whole directory, including its catalog and Parquet files. The
 `-L` option copies the targets
 of symbolic links. For any of the following paths configured outside
 `data_dir`, run the matching lines with your actual paths.
 
 ```bash
 cp -aL /srv/acquirium/graph "$backup_dir/graph"
-cp -aL /srv/acquirium/readings.duckdb "$backup_dir/readings.duckdb"
+cp -aL /srv/acquirium/readings "$backup_dir/readings"
 cp -aL /srv/acquirium/experiments.duckdb "$backup_dir/experiments.duckdb"
 ```
 
 Those paths correspond to `graph_path`, `engine_path`, and `experiments_path`.
-Use the next step for any database setting that is a PostgreSQL URL. If all
+Use the next step if the experiment ledger uses PostgreSQL. If all
 your stores are local files, skip that step. Keep the backup directory together
 and copy it to separate storage before relying on it for recovery.
 
@@ -120,7 +119,7 @@ For each external file or directory you backed up, run its matching command.
 
 ```bash
 cp -a "$backup_dir/graph" "$restore_dir/graph"
-cp -a "$backup_dir/readings.duckdb" "$restore_dir/readings.duckdb"
+cp -a "$backup_dir/readings" "$restore_dir/readings"
 cp -a "$backup_dir/experiments.duckdb" "$restore_dir/experiments.duckdb"
 ```
 
@@ -129,7 +128,7 @@ in `restore.toml`.
 
 ```toml
 graph_path = "graph"
-engine_path = "readings.duckdb"
+engine_path = "readings"
 experiments_path = "experiments.duckdb"
 ```
 
@@ -146,10 +145,8 @@ createdb --maintenance-db="$maintenance_db" acquirium_restore &&
     --dbname="$restored_db" "$backup_dir/acquirium.dump"
 ```
 
-In `restore.toml`, set `engine_path` and/or `experiments_path` to the restored
-database URLs. Restore separate dumps into separate databases. If you set
-`engine_schema` or a PostgreSQL `search_path` before, keep it the same for
-the restored database. [PostgreSQL restore command reference](https://www.postgresql.org/docs/current/app-pgrestore.html)
+In `restore.toml`, set `experiments_path` to the restored database URL.
+[PostgreSQL restore command reference](https://www.postgresql.org/docs/current/app-pgrestore.html)
 
 Start the restore server. The `env` options below keep storage overrides
 from the original server out of this check. If you run Acquirium through uv,

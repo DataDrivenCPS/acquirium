@@ -213,8 +213,12 @@ def test_experiment_metadata_retries_app_refresh_after_delivery(system, monkeypa
     with manager.ledger._own_conn() as conn:
         assert conn.execute("SELECT count(*) FROM experiment_metadata_outbox").fetchone()[0] == 0
     calls = []
-    monkeypatch.setattr(manager.transforms, "_install",
-                        lambda *args, **options: (calls.append(True), install(*args, **options)))
+    def record_install(*args, **options):
+        """Count retries while preserving the install receipt."""
+        calls.append(True)
+        return install(*args, **options)
+
+    monkeypatch.setattr(manager.transforms, "_install", record_install)
     experiments.sync_metadata_graph()
     assert calls == [True]
     remove(manager, "retry-experiment-transform")
@@ -227,7 +231,7 @@ def test_app_declaration_rejects_unknown_fields():
         Declaration.from_dict(definition)
 
 
-def test_asynchronous_app_publishes_with_its_readers_without_delaying_writes(tmp_path):
+def test_blocked_evaluator_still_allows_sources_to_publish(tmp_path):
     import time
 
     started = tmp_path / "refresh-started"
@@ -262,10 +266,10 @@ def test_asynchronous_app_publishes_with_its_readers_without_delaying_writes(tmp
     directory = tmp_path / "data"
     with epoch_server(directory) as system:
         manager, http, client = system
-        # Train an asynchronous fit. A synchronous scorer adds the fit within
+        # Train a fit. A downstream scorer adds the fit within
         # its one-second lookback to each half-second's measurement.
         fit = declare("fit", mean("fit", register(system, "train")).inputs, {"mean": Output()},
-                  captured(module, "Fit"), scope="urn:tank", freshness="asynchronous")
+                  captured(module, "Fit"), scope="urn:tank")
         scorer = declare(
             "score",
             {**mean("score", register(system, "measure")).inputs, "fit": outputs_of(fit, "mean")},
@@ -278,42 +282,39 @@ def test_asynchronous_app_publishes_with_its_readers_without_delaying_writes(tmp
         score_ref = output_reference(scorer.name, "urn:tank", "total")
 
         invalid = http.post("/transforms/preview", json={"transforms": [{**fit.to_dict(), "freshness": "background"}]})
-        assert invalid.status_code == 400 and "transform freshness" in invalid.text
-        assert manager.transforms.preview([fit])[0]["freshness"] == "asynchronous"
-        assert deploy(manager, fit)[0]["freshness"] == "asynchronous"
-        assert deploy(manager, scorer)[0]["freshness"] == "synchronous"
+        assert invalid.status_code == 400 and "transform fields" in invalid.text
+        assert "freshness" not in manager.transforms.preview([fit])[0]
+        assert "freshness" not in deploy(manager, fit)[0]
+        deploy(manager, scorer)
 
         client.insert_timeseries("train", "temperature", [(timestamp, 2)])
         wait_until(lambda: value(manager.core.engine.snapshot(), fit_ref, timestamp) == 2)
 
         try:
-            # Block the second fit in its worker. The correction and a new
-            # measurement can still publish while the scorer reads the old fit.
-            receipt, = client.insert_timeseries("train", "temperature", [(timestamp, 4)], wait=5)["receipts"]
-            assert receipt["published"]
+            # A blocked live pass holds derived results at their prior epoch.
+            # Both writes must still reach source publication independently.
+            receipt, = client.insert_timeseries("train", "temperature", [(timestamp, 4)], wait=0)["receipts"]
             wait_until(started.exists)
-            status = client.inspect_transform(fit.name)["transform"]
-            assert status["status"] == "refreshing" and status["stale"] and status["error"] is None
-            assert {item["reason"] for item in status["failures"].values()} == {"refreshing"}
-
-            receipt, = client.insert_timeseries("measure", "temperature", [(score_time, 5)], wait=5)["receipts"]
-            assert receipt["published"]
-            during_refresh = manager.core.engine.snapshot(client.wait(receipt)["epoch"])
+            assert manager.core.engine.status()["applied"] >= receipt["sequence"]
+            receipt, = client.insert_timeseries("measure", "temperature", [(score_time, 5)], wait=0)["receipts"]
+            wait_until(lambda: manager.core.engine.status()["applied"] >= receipt["sequence"])
+            during_refresh = manager.core.engine.snapshot()
             assert value(during_refresh, fit_ref, timestamp) == 2
-            assert value(during_refresh, score_ref, score_time) == 7
+            assert value(during_refresh, score_ref, score_time) == 2
+            with pytest.raises(TimeoutError):
+                client.wait(receipt, timeout=0)
         finally:
             released.touch()
 
-        # The completed fit and the repaired score are visible at the same epoch.
-        wait_until(lambda: client.inspect_transform(fit.name)["transform"]["status"] == "active")
-        refreshed = manager.core.engine.snapshot()
+        # Wait for the pass that incorporates the second source publication.
+        refreshed = manager.core.engine.snapshot(client.wait(receipt)["epoch"])
         assert value(refreshed, fit_ref, timestamp) == 4
         assert value(refreshed, score_ref, score_time) == 9
         del during_refresh, refreshed  # Release the store before reopening it.
 
     with epoch_server(directory) as (manager, _, client):
-        # After restart the fit remains asynchronous and still repairs the scorer.
-        assert client.inspect_transform(fit.name)["transform"]["freshness"] == "asynchronous"
+        # The stored declarations survive restart and still repair the scorer.
+        assert "freshness" not in client.inspect_transform(fit.name)["transform"]
         client.insert_timeseries("train", "temperature", [(timestamp, 6)])
         wait_until(lambda: value(manager.core.engine.snapshot(), score_ref, score_time) == 11)
 
@@ -729,43 +730,6 @@ def test_explicit_output_chain_compiles_when_its_first_source_appears(source_gra
         transforms._candidate(declarations)
 
 
-def test_parameters_are_constants_with_per_scope_overrides(system, tmp_path):
-    manager, _, _ = system
-    ref = register(system, "parameters")
-    manager.core.wait(manager.insert_timeseries_batch("parameters", {"temperature": [(5000, 12)]}, request_id="parameters").receipt)
-    module = tmp_path / "scaled.py"
-    module.write_text(
-        "import acquirium as aq\n"
-        "class Scaled(aq.Transform):\n"
-        "    def calculate(self, inputs, context):\n"
-        "        assert set(context) == {'output_time', 'window_start', 'window_end', 'scope', 'parameters'}\n"
-        "        return {'mean': inputs['input']['value'][0] * context['parameters']['scale']}\n"
-    )
-    scopes = Selection("SELECT ?scope WHERE { VALUES ?scope { <urn:a> <urn:b> } }", scope="scope")
-
-    def scaled(**options):
-        return declare("parameters", {"input": stream_input(ref)}, {"mean": Output()}, captured(module, "Scaled"),
-                   scope=scopes, **options)
-
-    # Every instance gets the constants; a scope listed in scope_parameters
-    # overrides them.
-    a, b = (output_reference("parameters", scope, "mean") for scope in ("urn:a", "urn:b"))
-    state, = deploy(manager, scaled(parameters={"scale": 2}, scope_parameters={"urn:b": {"scale": 3}}))
-    assert sorted(item["parameters"]["scale"] for item in active(state)) == [2, 3]
-    snapshot = manager.core.engine.snapshot()
-    assert (value(snapshot, a, 5000), value(snapshot, b, 5000)) == (24, 36)
-    # A parameter is part of the instance's definition, so only the changed
-    # scope gets a new version and recalculates.
-    versions = {item["id"]: item["version"] for item in active(state)}
-    state, = deploy(manager, scaled(parameters={"scale": 2}, scope_parameters={"urn:b": {"scale": 4}}))
-    changed = {item["id"]: item["version"] for item in active(state)}
-    assert sum(versions[key] != changed[key] for key in versions) == 1
-    assert value(manager.core.engine.snapshot(), b, 5000) == 48
-    with pytest.raises(ValueError, match="must be JSON"):
-        scaled(parameters={"scale": float("nan")}).to_dict()
-    remove(manager, "parameters")
-
-
 @pytest.mark.parametrize(("scope", "sequential"), [
     pytest.param("urn:tank", False, id="scoped"),
     pytest.param(None, False, id="unscoped"),
@@ -869,45 +833,13 @@ def test_a_flow_totalizer_repairs_every_later_volume(system):
     remove(manager, name)
 
 
-def test_preview_reports_the_work_of_an_install_without_making_it(system):
-    manager, http, client = system
-    ref = register(system, "dry-run")
-    manager.core.wait(
-        manager.insert_timeseries_batch("dry-run", {"temperature": [(8000, 12), (9000, 14)]}, request_id="dry-run").receipt
-    )
-    declaration = mean("dry-run-mean", ref)
-
-    def preview(transform):
-        """Preview one declaration through the HTTP API."""
-        (result,) = client.client.preview_transforms([transform.to_dict()])["transforms"]
-        return result
-
-    report = preview(declaration)
-    assert report["dry_run"] and report["within_limits"] and report["warnings"] == []
-    added, = report["instances"]
-    assert added["scope"] == "urn:tank" and added["status"] == "ready"
-    assert (added["work"]["windows"], added["work"]["input_rows"], added["work"]["output_rows"]) == (2, 2, 0)
-    assert [match["stream"] for match in added["inputs"]["input"]["matches"]] == [ref]
-    # Nothing was installed, published or activated.
-    assert "dry-run-mean" not in {item["name"] for item in client.list_transforms()["transforms"]}
-    assert not list(manager.graph_store.data_graph("derived:dry-run-mean"))
-
-    # Against the installed transform, a new function recalculates every window;
-    # the same declaration recalculates none.
-    deploy(manager, declaration)
-    redefined = declare(declaration.name, declaration.inputs, {"total": Output()},
-                    captured(transform_calculations.__file__, "Total"), scope="urn:tank")
-    changed, = preview(redefined)["instances"]
-    assert (changed["work"]["windows"], changed["work"]["input_rows"], changed["work"]["output_rows"]) == (2, 2, 2)
-    same, = preview(declaration)["instances"]
-    assert same["work"]["windows"] == same["work"]["output_rows"] == 0
-
-    missing = declare("dry-run-missing", {"raw": stream_input("urn:dry-run")}, {"mean": Output()}, declaration.function)
+def test_preview_rejects_an_unconfigured_upstream_transform(system):
+    _, http, _ = system
+    missing = mean("dry-run-missing", "urn:dry-run")
     dependent = declare("dry-run-dependent", {"mean": outputs_of(missing, "mean")}, {"mean": Output()},
-                    declaration.function)
+                        missing.function)
     response = http.post("/transforms/preview", json={"transforms": [dependent.to_dict()]})
     assert response.status_code == 400 and "not configured" in response.text
-    remove(manager, declaration.name)
 
 
 def test_engine_snapshot_waits_for_the_plan_to_catch_up_with_the_graph(system):
@@ -1015,3 +947,73 @@ def test_text_in_a_declared_query_is_resolved_with_the_installing_client(tmp_pat
     assert "<urn:test#Tank>" in compiled["scope"]["query"]
     assert all("<urn:test#Tank>" in item["query"] for item in compiled["inputs"])
     assert module.copy.for_each.unresolved == ("tank",)
+
+
+def test_reload_returns_pending_receipt_and_adopts_on_retry(system, monkeypatch):
+    from escapement import Timeout
+    from acquirium.Server import deployment
+
+    manager, http, client = system
+    transform = mean("pending-reload", register(system, "pending-reload"))
+    from acquirium.Server.app import app
+
+    actors = Mock()
+    actors.reconcile.return_value = {}
+    monkeypatch.setattr(app.state, "actors", actors, raising=False)
+    monkeypatch.setattr(deployment, "load", lambda cfg, reads, section, kinds:
+                        [transform] if section == "transforms" else [])
+    with monkeypatch.context() as patch:
+        # Time out only the wait after durable submission. Keep the real queue
+        # and let the next snapshot settle the accepted plan.
+        patch.setattr(manager.core, "wait", Mock(side_effect=Timeout("still evaluating")))
+        response = http.post("/reload", json={})
+    assert response.status_code == 202, response.text
+    assert response.json()["actors"] == {"pending": True}
+    actors.reconcile.assert_called_once_with([], dry_run=True)
+    receipt = response.json()["receipt"]
+    assert receipt["sequence"] == manager.core.engine.status()["accepted"]
+    assert client.wait(receipt, built=True)["plan_current"]
+    response = http.post("/reload", json={})
+    assert response.status_code == 200, response.text
+    assert response.json()["transforms"]["kept"] == [transform.name]
+    actors.reconcile.assert_called_with([])
+    assert manager.core.engine.status()["accepted"] == receipt["sequence"]
+    remove(manager, transform.name)
+
+
+def test_compile_releases_semantic_lock_and_refuses_stale_revision(system, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from acquirium.transforms import RevisionConflict
+
+    manager, _, _ = system
+    transform = mean("revision-conflict", register(system, "revision-conflict"))
+    compiling, resume = Event(), Event()
+    compile_plan = manager.transforms._compile
+    accepted = manager.core.engine.status()["accepted"]
+
+    def paused(*args, **kwargs):
+        """Hold the candidate open while another thread edits graph inputs."""
+        compiling.set()
+        assert resume.wait(10)
+        return compile_plan(*args, **kwargs)
+
+    with ThreadPoolExecutor(1) as pool, monkeypatch.context() as patch:
+        patch.setattr(manager.transforms, "_compile", paused)
+        result = pool.submit(manager.apply_transforms, [transform])
+        try:
+            assert compiling.wait(10)
+            assert manager.transforms.lock.acquire(timeout=2)
+            try:
+                manager.graph_store.insert_graph(
+                    "<urn:x> <urn:y> <urn:z> .",
+                    graph_uri=manager.graph_store.source_graph_uri("concurrent"),
+                )
+            finally:
+                manager.transforms.lock.release()
+        finally:
+            resume.set()
+        with pytest.raises(RevisionConflict, match="changed during compilation"):
+            result.result(timeout=20)
+    assert manager.core.engine.status()["accepted"] == accepted
+    assert not manager.transforms.reconcile()

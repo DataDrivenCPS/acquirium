@@ -26,6 +26,7 @@ from acquirium.Server import deployment
 from acquirium.Server.config import load_active_config
 from acquirium.Server.actors import DEFAULT_MAX_STATE_BYTES, ActorSupervisor
 from acquirium.Server.manager import Manager
+from acquirium.transforms import RevisionConflict
 from acquirium.Storage.graph_store import sparql_results_to_rows as _sparql_results_to_rows
 from escapement import Capacity, Closed, Fault, NotFound, Refused, Timeout
 
@@ -42,7 +43,7 @@ from acquirium.internals.timestamps import to_timestamp
 from acquirium.internals.internals_namespaces import PLANT_URI
 from acquirium.Storage.values import normalize_value_mode
 from acquirium.Server.insert_stats import insert_stats, start_insert_summary_thread
-from acquirium.Drivers.supervisor import DriverSupervisor
+from acquirium.Drivers.supervisor import DriverStartsUnavailable, DriverSupervisor
 
 
 
@@ -57,6 +58,8 @@ def _engine_http_error(error: Exception) -> HTTPException:
     ``TypeError`` or ``LookupError``. A full inbox, or an engine or database
     failure, may clear, so clients retry it (503). Anything else is a server
     bug (500)."""
+    if isinstance(error, RevisionConflict):
+        return HTTPException(status_code=409, detail=str(error))
     if isinstance(error, (Capacity, Closed, Fault, Timeout, OSError)):
         return HTTPException(status_code=503, detail=str(error), headers={"Retry-After": "1"})
     if isinstance(error, (ValueError, TypeError, LookupError, NotFound, Refused)):
@@ -442,8 +445,7 @@ async def _start_config_drivers(supervisor: DriverSupervisor, cfg: dict) -> None
     """Start every [[drivers]] entry from the config as a driver process.
 
     The caller must wait for /health first (_wait_until_healthy) — driver
-    processes talk to this server over HTTP. Setup ordering stays serial because
-    DriverSupervisor.start_driver holds its lock across setup.
+    processes talk to this server over HTTP. The supervisor runs setup serially.
     """
     entries = cfg.get("drivers", [])
     if not entries:
@@ -559,7 +561,11 @@ async def lifespan(app: FastAPI):
 
     # Drivers run as child processes that connect back over HTTP.
     _host, _port, _use_ssl = _self_connect_cfg(_cfg)
-    supervisor = DriverSupervisor(server_url=_host, server_port=_port, use_ssl=_use_ssl)
+    reload_mode = os.environ.get("ACQUIRIUM_SERVER_RELOAD") == "1"
+    supervisor = DriverSupervisor(
+        server_url=_host, server_port=_port, use_ssl=_use_ssl,
+        start_disabled="Managed drivers are unavailable with --reload" if reload_mode else None,
+    )
     app.state.drivers = supervisor
     # Encoded actor states live beside the engine's data; an actor's
     # directory there also records that it has run (see reconcile).
@@ -581,7 +587,8 @@ async def lifespan(app: FastAPI):
                 log.error("Server never became healthy at %s; skipping configured drivers", supervisor.base_url)
                 app.state.startup["error"] = "the server never became healthy"
                 return
-            await _start_config_drivers(supervisor, _cfg)
+            if not reload_mode:
+                await _start_config_drivers(supervisor, _cfg)
             try:
                 await asyncio.to_thread(_reload_config, _cfg, actors)
             except Exception as error:
@@ -591,6 +598,7 @@ async def lifespan(app: FastAPI):
             app.state.startup["installed"] = True
 
     startup_task = asyncio.create_task(_startup_drivers())
+    app.state.deployment_startup_task = startup_task
 
     try:
         yield
@@ -806,14 +814,19 @@ def preview_transforms(request: TransformPreview) -> dict[str, Any]:
 
 @app.post("/reload")
 @_engine_errors
-def reload_config(request: Reload) -> dict[str, Any]:
+def reload_config(request: Reload, response: Response) -> dict[str, Any]:
     """Install the configuration's transforms and actors as the file now lists them.
 
     Invalid declarations fail before submitting the plan. A publication
     timeout leaves accepted engine work pending.
     """
     cfg = load_active_config().data
-    return {"ok": True, **_reload_config(cfg, app.state.actors, dry_run=request.dry_run)}
+    result = _reload_config(cfg, app.state.actors, dry_run=request.dry_run)
+    receipt = result["transforms"].get("receipt")
+    if receipt is not None:
+        response.status_code = 202
+        return {"ok": True, "receipt": receipt, **result}
+    return {"ok": True, **result}
 
 
 @app.get("/engine/status")
@@ -830,9 +843,16 @@ def engine_status():
 
 
 @app.get("/engine/snapshot")
-def engine_snapshot():
-    # plan_current: the plan reflects the metadata graph as of this request.
-    snapshot, current = app.state.manager.engine_snapshot()
+@_engine_errors
+def engine_snapshot(after: int | None = Query(None, ge=0), timeout: float = Query(30, ge=0),
+                    built: bool = False):
+    """Optionally wait for evaluation of a receipt before capturing the latest epoch."""
+    if after:
+        try:
+            app.state.manager.core.wait_for(after, timeout=timeout, built=built)
+        except Timeout as error:
+            raise HTTPException(status_code=408, detail=str(error)) from error
+    snapshot, current = app.state.manager.engine_snapshot(timeout=timeout)
     core = app.state.manager.core
     failures = {item["stream"]: item["behind"] for item in core.failures(snapshot)}
     return {
@@ -846,16 +866,6 @@ def engine_snapshot():
 def engine_retry():
     app.state.manager.core.engine.retry(uuid.uuid4().hex)
     return engine_status()
-
-
-@app.get("/engine/changes")
-@_engine_errors
-def engine_changes(
-    after: int = Query(0, ge=0, lt=2**64),
-    skip: int = Query(0, ge=0, lt=2**64),
-    limit: int = Query(1000, ge=1, le=10_000),
-):
-    return app.state.manager.core.changes(after=after, skip=skip, limit=limit)
 
 
 #### DRIVERS API ENDPOINTS ####
@@ -888,6 +898,8 @@ def start_driver(req: DriverStartRequest) -> dict[str, Any]:
             name=req.name,
         )
         return {"ok": True, "driver": info}
+    except DriverStartsUnavailable as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
     except Exception as e:
         log.exception("start_driver failed")
         raise HTTPException(status_code=400, detail=str(e))
@@ -1076,6 +1088,33 @@ class _ArrowResponse(StreamingResponse):
             self._close_batches()
 
 
+def _arrow_response(batches) -> _ArrowResponse:
+    """Send a pinned batch generator as one Arrow IPC stream."""
+    def arrow_stream() -> Iterator[bytes]:
+        # Keep the writer for the whole response so each chunk belongs to
+        # the same Arrow stream. Reuse the buffer after yielding its bytes.
+        buf = io.BytesIO()
+        writer: ipc.RecordBatchStreamWriter | None = None
+        try:
+            for batch in batches:
+                if writer is None:
+                    writer = ipc.new_stream(buf, batch.schema)
+                writer.write_batch(batch)
+                data = buf.getvalue()
+                if data:
+                    yield data
+                    buf.seek(0)
+                    buf.truncate(0)
+        finally:
+            if writer is not None:
+                writer.close()
+        data = buf.getvalue()
+        if data:
+            yield data
+
+    return _ArrowResponse(arrow_stream(), batches.close)
+
+
 @app.get("/timeseries")
 @_engine_errors
 def get_timeseries(
@@ -1108,30 +1147,53 @@ def get_timeseries(
         batch_size=request.app.state.read_batch_size,
         value_mode=value_mode,
     )
+    return _arrow_response(batches)
 
-    def arrow_stream() -> Iterator[bytes]:
-        # Keep the writer for the whole response so each chunk belongs to
-        # the same Arrow stream. Reuse the buffer after yielding its bytes.
-        buf = io.BytesIO()
-        writer: ipc.RecordBatchStreamWriter | None = None
-        try:
-            for batch in batches:
-                if writer is None:
-                    writer = ipc.new_stream(buf, batch.schema)
-                writer.write_batch(batch)
-                data = buf.getvalue()
-                if data:
-                    yield data
-                    buf.seek(0)
-                    buf.truncate(0)
-        finally:
-            if writer is not None:
-                writer.close()
-        data = buf.getvalue()
-        if data:
-            yield data
 
-    return _ArrowResponse(arrow_stream(), batches.close)
+class TimeseriesRead(BaseModel):
+    """The body of ``POST /timeseries``: the query parameters of
+    ``GET /timeseries``, with ``uris`` in place of ``uri``."""
+    uris: list[str] = Field(min_length=1)
+    start: str | None = None
+    end: str | None = None
+    start_ns: int | None = None
+    end_ns: int | None = None
+    limit: int | None = None
+    order: str = "asc"
+    value_mode: str = "default"
+    epoch: int | None = None
+    after: int | None = None
+    view: View = "canonical"
+
+
+@app.post("/timeseries")
+@_engine_errors
+def read_timeseries(request: Request, req: TimeseriesRead):
+    """Read several streams at one epoch as one Arrow stream of ``ts``,
+    ``uri``, ``number`` and ``text``.
+
+    Each row's ``uri`` is the requested URI it belongs to, and sets
+    ``number`` or ``text`` as its stream's value mode selects. ``limit`` and
+    ``order`` apply to each URI, so a URI gets the rows ``GET /timeseries``
+    returns for it at that epoch. The URIs travel in the body because a
+    query's worth of stream URIs can exceed what a request line holds.
+    """
+    if req.order not in ("asc", "desc"):
+        raise ValueError("order must be 'asc' or 'desc'")
+    normalize_value_mode(req.value_mode)
+    batches = app.state.manager.timeseries_batches_many(
+        req.uris,
+        start=req.start_ns if req.start_ns is not None else req.start,
+        end=req.end_ns if req.end_ns is not None else req.end,
+        epoch=req.epoch,
+        after=req.after,
+        view=req.view,
+        limit=req.limit,
+        order=req.order,
+        batch_size=request.app.state.read_batch_size,
+        value_mode=req.value_mode,
+    )
+    return _arrow_response(batches)
 
 
 

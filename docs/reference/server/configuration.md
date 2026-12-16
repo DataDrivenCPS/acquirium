@@ -16,44 +16,109 @@ Paths resolve relative to the configuration file.
 
 ```toml
 [server]
-host = "127.0.0.1"
-port = 8000
-data_dir = ".acquirium"
-exact_only = true
-recreate = false
-engine_workers = 2
-epoch_requests = 128
-max_pending_requests = 100000
+host               = "0.0.0.0"
+port               = 8000
+data_dir           = ".acquirium"
+memory_limit       = "4GB"
+partition_interval = 4838400
 ```
 
-| Setting | Default | Meaning |
-| --- | --- | --- |
-| `data_dir` | `.acquirium` | Graph, indexes, cached calculation artifacts, and default engine database |
-| `engine_path` | `data_dir/escapement-epoch.duckdb` | Escapement store, either a DuckDB file or a PostgreSQL URL |
-| `engine_schema` | URL `search_path` when provided, otherwise `acquirium_epoch` | PostgreSQL schema for Escapement |
-| `experiments_path` | `engine_path` if it is a `postgres://` URL, else `data_dir/experiments.duckdb` | Experiment ledger: a DuckDB file or a `postgres://` URL. Holds Studies, runs, observations, artifact bytes, and logbook entries; their samples are Escapement streams |
-| `engine_workers` | 2 | Python workers available to synchronous transform calculations |
-| `epoch_requests` | 128 | Maximum accepted requests processed per epoch |
-| `max_pending_requests` | 100000 | Maximum accepted requests awaiting publication. A full queue returns HTTP 503 for new requests |
-| `history_epochs` | unlimited | Optional number of recent epochs to retain. Escapement prunes as each epoch publishes, never past a live snapshot or an unfinished read. Older snapshots and feed cursors can expire, including epochs referenced by experiments |
-| `drain_timeout` | 10 | Seconds shutdown waits for pending writes to publish; what's left is processed at the next start |
-| `graph_path` | `data_dir/.oxigraph` | Embedded RDF storage |
-| `exact_only` | false | Resolve exact ontology surfaces without downloading an embedding model |
-| `recreate` | false | Explicitly erase the configured data directory and the experiment ledger at startup |
-| `read_batch_size` | 50000 | Arrow response page size |
-| `workers` | 1 | HTTP processes; must remain one |
-| `host`, `port` | `0.0.0.0`, 8000 | Standalone bind address |
+| key | default | meaning |
+|---|---|---|
+| `host` | `"0.0.0.0"` | bind host |
+| `port` | `8000` | bind port |
+| `data_dir` | `".acquirium"` | root directory for local graph, embedding, and default DuckDB files |
+| `engine_path` | `data_dir/escapement` | Escapement directory, including the DuckDB catalog and sealed Parquet files |
+| `experiments_path` | `data_dir/experiments.duckdb` | experiment ledger |
+| `engine_workers` | `2` | Python evaluation workers |
+| `epoch_requests` | `128` | maximum requests per source publication |
+| `max_pending_requests` | `100000` | bound on accepted requests awaiting publication |
+| `memory_limit` | engine default | DuckDB buffer manager limit, for example `"4GB"` |
+| `partition_interval` | `4838400` | span width in seconds (56 days), fixed when creating the store |
+| `stream_groups` | `8` | target contiguous stream ID groups per span, separately for sources and derived readings |
+| `seal_after` | `4838400` | seconds after a span ends before sealing it to Parquet |
+| `retention` | `2592000` | seconds of prior commit history to retain (30 days) |
+| `change_log_rows` | `1000000` | wake maintenance at this many changes, with an idle timer for smaller batches |
+| `settlement_rows` | `1000000` | target changes per transaction, with larger single epochs kept whole |
+| `drain_timeout` | `10` | seconds to wait for pending work at shutdown |
+| `graph_path` | `data_dir/.oxigraph` | graph store location |
+| `embedding_model` | `"BAAI/bge-small-en-v1.5-fp32"` | model for the text matcher index |
+| `exact_only` | `false` | index concepts without embedding them; see below |
+| `recreate` | `false` | wipe the data directory and start fresh; see below |
+| `read_batch_size` | `50000` | rows per Arrow batch on timeseries reads |
+| `workers` | `1` | must stay 1 |
+| `enabled` | `true` | `false` skips the HTTP server and pushes `[[drivers]]` to a remote server |
 
 `aq.init()` uses loopback, an automatically selected port, persistent storage,
 and exact-only resolution by default. Its first caller owns the server lifetime.
 
-Environment overrides include `ACQUIRIUM_DATA_DIR`, `ACQUIRIUM_ENGINE_PATH`, `ACQUIRIUM_ENGINE_SCHEMA`,
-`ACQUIRIUM_EXPERIMENTS_PATH`,
-`ACQUIRIUM_ENGINE_WORKERS`,
-`ACQUIRIUM_EPOCH_REQUESTS`,
-`ACQUIRIUM_MAX_PENDING_REQUESTS`, `ACQUIRIUM_HISTORY_EPOCHS`, `ACQUIRIUM_ACTOR_STATE_MAX_BYTES`, `ACQUIRIUM_DRAIN_TIMEOUT`, `ACQUIRIUM_GRAPH_PATH`,
-`ACQUIRIUM_EXACT_ONLY`, `ACQUIRIUM_EMBEDDING_MODEL`, `ACQUIRIUM_RECREATE`, and
-`ACQUIRIUM_WORKERS`.
+These are the standalone `acquirium server` defaults. The managed local
+runtime started by `aq.init()` uses `host="127.0.0.1"`, `port=0`, one worker,
+and `exact_only=true`. A supplied config can override supported settings such
+as the port, storage paths and matching mode. The managed runtime
+still enforces loopback, persistence, and a single worker.
+
+`recreate = true` clears the local data directory at startup. Back up the
+whole store before using it. Legacy readings require a
+[migration to a fresh directory](layout10-rehearsal.md). This build
+requires a DuckDB directory for readings. The separate experiment ledger can use PostgreSQL.
+
+Reopen with the same span width. Use `seal_after = "none"` for native
+storage or zero to allow an explicit flush to seal the current span.
+Use `retention = "none"` to disable age-based pruning. Retention applies
+to prior versions, so a current reading stays available even if its
+timestamp is older than the history window. Replace `history_epochs` with
+a duration in seconds chosen for the required history.
+
+### Exact-only matching
+
+    [server]
+    exact_only = true
+
+The two concept indexes are built as usual, but their surfaces are never
+embedded. No model is downloaded or loaded, nothing is written under
+`data_dir/embedding_cache`, and the first-start index build takes seconds
+instead of several minutes. This is useful for a small deployment, a host
+without internet access, or CI.
+
+Close matches are not found in this mode. The text matcher still answers
+exact names, labels and unit symbols (`"aeration basin"`, `"mg/L"`), and
+returns the same URIs and kinds it would with embeddings on. A text that is
+only close (`"basin for aeration"`) matches nothing instead of the closest
+concept.
+`GET /embedding_status` reports `"semantic": false`.
+
+The flag is a start-time choice, not a property of the data directory. A later
+standalone server start without it builds the embeddings normally; zero-config
+`aq.init()` continues to default to exact-only matching.
+
+### Environment variables
+
+| variable | replaces |
+|---|---|
+| `ACQUIRIUM_DATA_DIR` | `[server] data_dir` |
+| `ACQUIRIUM_ENGINE_PATH` | `[server] engine_path` |
+| `ACQUIRIUM_EXPERIMENTS_PATH` | `[server] experiments_path` |
+| `ACQUIRIUM_ENGINE_WORKERS` | `[server] engine_workers` |
+| `ACQUIRIUM_EPOCH_REQUESTS` | `[server] epoch_requests` |
+| `ACQUIRIUM_MAX_PENDING_REQUESTS` | `[server] max_pending_requests` |
+| `ACQUIRIUM_MEMORY_LIMIT` | `[server] memory_limit` |
+| `ACQUIRIUM_PARTITION_INTERVAL` | `[server] partition_interval` |
+| `ACQUIRIUM_STREAM_GROUPS` | `[server] stream_groups` |
+| `ACQUIRIUM_SEAL_AFTER` | `[server] seal_after` |
+| `ACQUIRIUM_RETENTION` | `[server] retention` |
+| `ACQUIRIUM_CHANGE_LOG_ROWS` | `[server] change_log_rows` |
+| `ACQUIRIUM_SETTLEMENT_ROWS` | `[server] settlement_rows` |
+| `ACQUIRIUM_ACTOR_STATE_MAX_BYTES` | `[server] actor_state_max_bytes` |
+| `ACQUIRIUM_DRAIN_TIMEOUT` | `[server] drain_timeout` |
+| `ACQUIRIUM_GRAPH_PATH` | `[server] graph_path` |
+| `ACQUIRIUM_EMBEDDING_MODEL` | `[server] embedding_model` |
+| `ACQUIRIUM_EXACT_ONLY` | `[server] exact_only` |
+| `ACQUIRIUM_RECREATE` | `[server] recreate` |
+| `ACQUIRIUM_WORKERS` | `[server] workers` |
+
+An environment variable has higher precedence compared to the toml variables.
+Check the environment when a config edit appears to have no effect.
 
 ## The [driver] and [[drivers]] sections
 

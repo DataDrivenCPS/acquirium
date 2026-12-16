@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 import os
 import logging
+import math
 from threading import Lock, RLock
 import pyoxigraph as ox
 from time import perf_counter
@@ -22,19 +23,18 @@ from acquirium.core import Core, IngestResult
 from acquirium.transforms import Transforms, output_point
 from acquirium.Storage.graph_store import select_values
 from acquirium.Storage.graph_registry import DERIVED_SOURCE_PREFIX, EXPERIMENT_SOURCE_PREFIX, METADATA_SOURCE_ID
-from acquirium.Storage.ledger import is_postgres, open_ledger
+from acquirium.Storage.ledger import open_ledger
 from acquirium.Storage.logbook import Logbook
 from acquirium.Storage.values import normalize_value_kind, normalize_value_mode, typed_value_series
 from acquirium.Experiments import ExperimentStore
 from acquirium.ExperimentSamples import EscapementSamples
 from acquirium.internals.atomic_file import canonical_json
 from acquirium.internals.qudt_units import QUDTUnitConverter
-from acquirium.Server.config import OntologySource
+from acquirium.Server.config import OntologySource, check_storage_paths, engine_duration
 from acquirium.internals.models import LogEntry, TimeIntervalModel, compute_stream_uri
 from acquirium.internals.internals_namespaces import *
 
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
 import shutil
 from acquirium.TextMatch.embedding_matcher import DEFAULT_MODEL, EmbeddingMatcher
 from acquirium.TextMatch.graph_concepts import GraphConcepts
@@ -80,12 +80,14 @@ def _wipe_dir_contents(base: Path) -> None:
 
 
 
-def semantic_operation(method):
+def semantic_update(method):
+    """Serialize graph edits, then compile the committed graph outside the edit lock."""
     @wraps(method)
-    def locked(self, *args, **kwargs):
+    def update(self, *args, **kwargs):
         with self.transforms.lock:
-            return method(self, *args, **kwargs)
-    return locked
+            result = method(self, *args, **kwargs)
+        return {**result, **self.transforms.reconcile()}
+    return update
 
 
 class Manager:
@@ -101,7 +103,13 @@ class Manager:
         engine_workers: int = 2,
         epoch_requests: int = 128,
         max_pending_requests: int = 100_000,
-        history_epochs: int | None = None,
+        memory_limit: str | int | None = None,
+        partition_interval: float = 56 * 86400,
+        stream_groups: int = 8,
+        seal_after: float | None = 56 * 86400,
+        retention: float | None = 30 * 86400,
+        change_log_rows: int = 1_000_000,
+        settlement_rows: int = 1_000_000,
         drain_timeout: float | None = 10,
         graph_path: str | Path | None = None,
         ontoenv_root: str | Path | None = None,
@@ -118,13 +126,20 @@ class Manager:
         phase = startup.phase if startup is not None else partial(timed_debug, logger)
 
         base = Path(data_dir) if data_dir is not None else DEFAULT_DATA_DIR
-        if not recreate:
-            for name in ("timeseries.duckdb", "timeseries.duckdb.wal"):
-                if (legacy := base / name).exists():
-                    raise ValueError(
-                        f"Legacy Acquirium storage at {legacy} cannot be opened by Escapement. "
-                        "Choose a fresh data directory and keep the original store for export."
-                    )
+        target = engine_path or base / "escapement"
+        check_storage_paths(base, target)
+        for name, seconds in (("partition_interval", partition_interval),
+                              ("seal_after", seal_after), ("retention", retention)):
+            if seconds is None and name != "partition_interval":
+                continue
+            if (type(seconds) not in (int, float) or not math.isfinite(seconds)
+                    or seconds < 0 or seconds * 1e9 >= 2**63
+                    or (name == "partition_interval" and seconds < 1e-9)):
+                raise ValueError(f"invalid {name} duration in seconds")
+        for name, count in (("stream_groups", stream_groups), ("change_log_rows", change_log_rows),
+                            ("settlement_rows", settlement_rows)):
+            if type(count) is not int or count <= 0:
+                raise ValueError(f"{name} must be a positive integer")
         if recreate:
             logger.warning(RECREATE_WARNING)
             if base.exists():
@@ -161,18 +176,19 @@ class Manager:
         self._catalog_cache: dict[str, dict] = {}
         try:
             with phase("Opening the readings store and starting Escapement"):
-                target = engine_path or base / "escapement-epoch.duckdb"
-                if is_postgres(target) and engine_schema is None:
-                    options = parse_qs(urlsplit(str(target)).query).get("options", ())
-                    if not any("search_path" in option for option in options):
-                        engine_schema = "acquirium_epoch"
                 self.core = Core(
                     target,
                     schema=engine_schema,
                     workers=engine_workers,
                     epoch_requests=epoch_requests,
                     max_pending=max_pending_requests,
-                    history_epochs=history_epochs,
+                    memory_limit=memory_limit,
+                    partition_interval=partition_interval,
+                    stream_groups=stream_groups,
+                    seal_after=seal_after,
+                    retention=retention,
+                    change_log_rows=change_log_rows,
+                    settlement_rows=settlement_rows,
                 )
             # Transform installation and experiment metadata delivery share one
             # lock: delivery may reconcile transforms, while installation may edit metadata.
@@ -182,11 +198,8 @@ class Manager:
                 converter=self._ensure_qudt_converter, lock=semantic_lock,
             )
             with phase("Opening the experiment and logbook ledger"):
-                # Experiment records stay in SQL, beside Escapement: the same
-                # PostgreSQL database when Escapement uses one, else DuckDB.
                 if experiments_path is None:
-                    experiments_path = engine_path if engine_path is not None and is_postgres(engine_path) \
-                        else base / "experiments.duckdb"
+                    experiments_path = base / "experiments.duckdb"
                 self.ledger = open_ledger(experiments_path, samples=EscapementSamples(self.core), recreate=recreate)
                 self.logbook = Logbook(self.ledger)
                 self._logbook_lock = Lock()
@@ -286,6 +299,8 @@ class Manager:
                 "Legacy DuckDB or TimescaleDB storage settings are still configured. "
                 "Remove those settings and choose a fresh data directory and storage locations."
             )
+        if "history_epochs" in server or "ACQUIRIUM_HISTORY_EPOCHS" in os.environ:
+            raise ValueError("Replace history_epochs with retention in seconds")
         ont_cfg = load_ontology_config(loaded)
         return cls(
             data_dir=_data_dir,
@@ -295,8 +310,13 @@ class Manager:
             engine_workers=int(os.getenv("ACQUIRIUM_ENGINE_WORKERS", "2")),
             epoch_requests=int(os.getenv("ACQUIRIUM_EPOCH_REQUESTS", "128")),
             max_pending_requests=int(os.getenv("ACQUIRIUM_MAX_PENDING_REQUESTS", "100000")),
-            history_epochs=(int(os.environ["ACQUIRIUM_HISTORY_EPOCHS"])
-                            if "ACQUIRIUM_HISTORY_EPOCHS" in os.environ else None),
+            memory_limit=os.getenv("ACQUIRIUM_MEMORY_LIMIT"),
+            partition_interval=engine_duration("partition_interval", 56 * 86400),
+            stream_groups=int(os.getenv("ACQUIRIUM_STREAM_GROUPS", "8")),
+            seal_after=engine_duration("seal_after", 56 * 86400),
+            retention=engine_duration("retention", 30 * 86400),
+            change_log_rows=int(os.getenv("ACQUIRIUM_CHANGE_LOG_ROWS", "1000000")),
+            settlement_rows=int(os.getenv("ACQUIRIUM_SETTLEMENT_ROWS", "1000000")),
             drain_timeout=float(os.getenv("ACQUIRIUM_DRAIN_TIMEOUT", "10")),
             graph_path=os.getenv("ACQUIRIUM_GRAPH_PATH"),
             ontoenv_root=os.getenv("ACQUIRIUM_ONTOENV_ROOT"),
@@ -590,7 +610,7 @@ class Manager:
         self.experiments.publish_queued_metadata()
         return self.graph_store.graph_status()
 
-    @semantic_operation
+    @semantic_update
     def insert_graph(
         self,
         rdf_graph: str,
@@ -647,7 +667,7 @@ class Manager:
         except Exception as e:
             logging.error("acquirium: failed to insert graph: %s", e)
             raise
-        return self.transforms.reconcile()
+        return {}
 
     def _editing_source(self, source_id: str):
         """Hold the experiment metadata edit while writing a source graph it
@@ -668,8 +688,9 @@ class Manager:
         with self.transforms.lock:
             # Delivery without installed transforms must not submit an empty plan:
             # it would consume capacity reserved for experiment samples.
-            if self.transforms.state["transforms"]:
-                self.transforms.refresh()
+            if not self.transforms.state["transforms"]:
+                return
+        self.transforms.refresh()
 
     def apply_transforms(self, transforms, *, dry_run=False):
         """Install exactly ``transforms``, the configured set; see ``Transforms.apply``."""
@@ -724,21 +745,60 @@ class Manager:
                          batch_size=10_000, value_mode="default", epoch=None, after=None,
                          view="canonical"):
         """Read one view at one epoch; ``after`` waits for a published request."""
+        def read(snapshot, catalog):
+            stream = self._resolve_at([uri], view, catalog, snapshot=snapshot)[uri]
+            return self.core.batches(stream, start=start, end=end, limit=limit, order=order,
+                                     batch_size=batch_size, snapshot=snapshot,
+                                     mode=self._read_mode(value_mode, catalog, stream))
+        return self._pinned_read(epoch, after, read)
+
+    def timeseries_batches_many(self, uris, start=None, end=None, limit=None, order="asc",
+                                batch_size=10_000, value_mode="default", epoch=None, after=None,
+                                view="canonical"):
+        """Read several URIs' views at one epoch as ``LABELLED_SCHEMA`` batches.
+
+        Each row's ``uri`` is the URI that asked for it. ``limit`` and
+        ``order`` apply per URI, and a ``default`` mode reads each stream in
+        its own kind, so every URI gets the rows ``timeseries_batch`` would
+        give it at the same epoch.
+        """
+        uris = list(dict.fromkeys(uris))
+        if not uris:
+            raise ValueError("uris must name at least one stream")
+        def read(snapshot, catalog):
+            streams = self._resolve_at(uris, view, catalog, snapshot=snapshot)
+            reads = {uri: (stream, self._read_mode(value_mode, catalog, stream))
+                     for uri, stream in streams.items()}
+            return self.core.labelled_batches(reads, start=start, end=end, limit=limit,
+                                              order=order, batch_size=batch_size,
+                                              snapshot=snapshot)
+        return self._pinned_read(epoch, after, read)
+
+    @staticmethod
+    def _read_mode(value_mode, catalog, stream):
+        """The value mode a read of ``stream`` uses: ``default`` follows the
+        stream's kind in the catalog the read resolved against."""
+        mode = normalize_value_mode(value_mode)
+        if mode == "default":
+            mode = normalize_value_kind(catalog["kinds"].get(stream, "numeric"))
+        return mode
+
+    def _pinned_read(self, epoch, after, read):
+        """Run ``read(snapshot, catalog)`` at ``epoch``, or the latest epoch,
+        and return its batches as a generator that has already resolved.
+
+        ``after`` first waits for that request to publish. Resolution and
+        validation run before this returns, so their errors reach HTTP
+        before it sends headers; the snapshot lease then belongs to the
+        generator until it is exhausted or closed.
+        """
         if after is not None:
             self.core.wait_for(after)
             if epoch is not None and epoch < self.core.epochs_of([after])[0]:
                 raise ValueError("epoch precedes the after receipt")
         def pinned_batches():
             snapshot = self.core.engine.snapshot(epoch)
-            catalog = self._catalog_at(snapshot)
-            stream = self._resolve_at([uri], view, catalog, snapshot=snapshot)[uri]
-            mode = normalize_value_mode(value_mode)
-            if mode == "default":
-                mode = normalize_value_kind(catalog["kinds"].get(stream, "numeric"))
-            batches = self.core.batches(stream, start=start, end=end, limit=limit, order=order,
-                                        batch_size=batch_size, snapshot=snapshot, mode=mode)
-            # Resolve and validate before HTTP sends its headers. The
-            # snapshot lease then belongs to the iterator until exhaustion or close.
+            batches = read(snapshot, self._catalog_at(snapshot))
             yield
             yield from batches
 
@@ -768,13 +828,12 @@ class Manager:
             raw_units[raw] = catalog["raw_units"].get(raw, [])
         return {"epoch": snapshot.epoch, "streams": streams, "raw_units": raw_units}
 
-    @semantic_operation
     def sparql_snapshot(self, query, include_dependencies, stream_columns):
         """Resolve a semantic query and capture its stream views at one epoch."""
         self.experiments.publish_queued_metadata()
         if not self.transforms.catch_up():
             return {"plan_current": False}
-        with self.graph_store.current_query_view() as revision:
+        with self.transforms.lock, self.graph_store.current_query_view() as revision:
             snapshot = self.core.engine.snapshot()
             if not self.transforms.reflects_revision(revision):
                 return {"plan_current": False}
@@ -913,7 +972,7 @@ class Manager:
             )
         return True
 
-    @semantic_operation
+    @semantic_update
     def sparql_update(self, update: str, source_id: str) -> dict[str, Any]:
         """Execute a SPARQL UPDATE against one explicitly owned data graph.
 
@@ -924,9 +983,9 @@ class Manager:
             graph_uri = self.graph_store.source_graph_uri(source_id)
             result = self.graph_store.sparql_update(update, graph_uri=graph_uri)
         self._sync_stream_refs_from_graph()
-        return {**result, **self.transforms.reconcile()}
+        return result
 
-    @semantic_operation
+    @semantic_update
     def register_streams(self, streams) -> dict[str, Any]:
         """Register streams: the one place a stream reference enters the graph.
 
@@ -940,19 +999,18 @@ class Manager:
         """
         from acquirium.registration import Registrar
 
-        registrar = Registrar(self)
-        writes = registrar.register_streams(streams)
-        for operation, source_id, text in writes:
+        writes, warnings = Registrar(self).plan(streams)
+        for source_id, change in writes:
             with self._editing_source(source_id):
                 graph_uri = self.graph_store.source_graph_uri(source_id)
-                if operation == "insert":
-                    self.graph_store.insert_graph(text, format="turtle", graph_uri=graph_uri)
+                if isinstance(change, Graph):
+                    self.graph_store.insert_graph(change, graph_uri=graph_uri)
                 else:
-                    self.graph_store.sparql_update(text, graph_uri=graph_uri)
+                    self.graph_store.sparql_update(change, graph_uri=graph_uri)
         if not writes:
-            return {"warnings": registrar.warnings}
+            return {"warnings": warnings}
         self._sync_stream_refs_from_graph()
-        return {"warnings": registrar.warnings, **self.transforms.reconcile()}
+        return {"warnings": warnings}
 
     def validate_graph(self) -> dict[str, str | bool]:
         """Validate all registered deployment data against ontology shapes."""

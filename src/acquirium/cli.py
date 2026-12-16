@@ -377,7 +377,10 @@ def reload_command(
         lines += [f"{item['name']}: {warning}" for warning in item.get("warnings", [])]
     for line in lines:
         typer.echo(line)
-    if not dry_run:
+    if "receipt" in result:
+        typer.echo(f"Accepted receipt {result['receipt']['sequence']}. "
+                   "Retry reload after evaluation to apply the actor configuration.")
+    elif not dry_run:
         typer.echo("Installed.")
     elif not lines:
         typer.echo("Nothing would change.")
@@ -434,12 +437,16 @@ def _run_uvicorn(
             # listeners before the app's lifespan shutdown runs.
             from acquirium.Server.app import app as server_app
 
+            startup_task = getattr(server_app.state, "deployment_startup_task", None)
+            if startup_task is not None:
+                startup_task.cancel()
             supervisor = getattr(server_app.state, "drivers", None)
             if supervisor is not None:
                 await asyncio.to_thread(supervisor.stop_all)
             await super().shutdown(sockets)
 
     signal.signal(signal.SIGTERM, _sigterm_as_keyboard_interrupt)
+    os.environ["ACQUIRIUM_SERVER_RELOAD"] = "1" if reload else "0"
     typer.echo(f"Starting Acquirium server on {host}:{port}")
     if reload or workers > 1:
         # uvicorn's own process managers run these; the graph store forbids
@@ -539,6 +546,9 @@ def server_cmd(
     if not server_cfg.get("enabled", True):
         _push_drivers_to_server(cfg)
         return
+    if reload and cfg.get("drivers"):
+        typer.echo("Managed drivers are unavailable with --reload. Start without --reload to run them.", err=True)
+        raise typer.Exit(1)
 
     # The lifespan, ontology loader, and reload child all consume this exact
     # selection. An empty value deliberately means no config.
@@ -635,7 +645,7 @@ def config_init(
 
 # What an Acquirium data folder holds. ``clear`` refuses a folder with none of
 # these, so a mistyped path cannot erase unrelated files.
-_DATA_DIR_MARKERS = (".oxigraph", "escapement-epoch.duckdb", "experiments.duckdb", ".runtime",
+_DATA_DIR_MARKERS = (".oxigraph", "escapement/catalog.duckdb", "escapement-epoch.duckdb", "experiments.duckdb", ".runtime",
                      ".ontoenv", "embedding_cache", "stream-catalogs")
 _EMBEDDING_CACHE = "embedding_cache"
 

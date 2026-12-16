@@ -3,8 +3,7 @@
 ``GraphReads`` resolves text, CURIEs and URIs and reads a property's
 metadata. It owns no connection: its host supplies the primitives
 ``sparql_query``, ``graph_version``, ``_resolve_text``, ``_resolve_texts``,
-``get_conversion_factors``, ``metadata_documents``, ``namespace_manager``
-and ``sparql_update``. ``AcquiriumClient`` supplies them over HTTP, and
+``get_conversion_factors`` and ``namespace_manager``. ``AcquiriumClient`` supplies them over HTTP, and
 ``registration.ManagerReads`` in process from a ``Manager``, so the client
 and the server read the graph the same way.
 """
@@ -15,14 +14,12 @@ import re
 from typing import Any, Optional
 
 from rdflib import URIRef
-from rdflib.namespace import RDFS
 
 from acquirium.Client.explore.attributes import REGISTRY, RESOLVE_MIN_SCORE, raw_predicate
-from acquirium.Client.metadata import plan_write, update_text
-from acquirium.internals.internals_namespaces import DATA_SOURCE, HAS_EXTERNAL_REFERENCE
+from acquirium.Client.metadata import plan_write
+from acquirium.internals.internals_namespaces import HAS_EXTERNAL_REFERENCE
 from acquirium.internals.models import looks_like_uri
-from acquirium.Storage.graph_registry import METADATA_SOURCE_ID
-from acquirium.StreamMetadata import POINT_FIELD_KINDS, POINT_FIELD_PREDICATES
+from acquirium.StreamMetadata import POINT_FIELD_KINDS
 
 _CURIE = re.compile(r"[A-Za-z_][\w.-]*:[^\s:]+")
 
@@ -209,45 +206,6 @@ class GraphReads:
         except Exception:
             return False
 
-    def _property_metadata(self, property_uri: str) -> dict[str, "str | None"]:
-        """Return the semantic metadata a point already has in the graph.
-
-        Keys match the stream-registration field names (``unit``,
-        ``quantity_kind``, ``medium``, ``substance``, ``data_source``);
-        a field the point lacks maps to ``None``. Returns ``{}`` for a
-        point the graph does not know at all.
-        """
-        fields = {**POINT_FIELD_PREDICATES, "data_source": DATA_SOURCE}
-        select = " ".join(f"?{name}" for name in fields)
-        optionals = "\n".join(
-            f"            OPTIONAL {{ <{property_uri}> <{pred}> ?{name} . }}"
-            for name, pred in fields.items()
-        )
-        sparql = f"SELECT {select} WHERE {{\n{optionals}\n        }}"
-        result = self.sparql_query(sparql)
-        rows = result.get("rows") or []
-        if not rows:
-            return {}
-        return dict(zip(result["columns"], rows[0]))
-
-    def _builtin_values(self, property_uri: str) -> dict[str, set[str]]:
-        """``{key: {value, ...}}`` for the unit, quantity kind, medium and
-        substance of a property, read from every predicate the key has
-        (``insert_metadata`` writes the medium of a property with another
-        predicate than a registration does)."""
-        keys = {
-            pred: key for key in POINT_FIELD_PREDICATES for pred in REGISTRY[key].predicates
-        }
-        terms = " ".join(f"<{pred}>" for pred in keys)
-        result = self.sparql_query(
-            f"SELECT ?p ?o WHERE {{ VALUES ?p {{ {terms} }} <{property_uri}> ?p ?o . }}",
-            include_dependencies=False,
-        )
-        found: dict[str, set[str]] = {}
-        for pred, value in result.get("rows") or []:
-            found.setdefault(keys[str(pred)], set()).add(str(value))
-        return found
-
     def _stream_properties(self, stream_uris: Iterable[str]) -> dict[str, list[str]]:
         """``{stream_uri: [property_uri, ...]}`` for the streams the graph
         links to a property; a stream without one is left out."""
@@ -264,22 +222,6 @@ class GraphReads:
                 found.setdefault(str(stream_uri), []).append(str(property_uri))
         return {uri: sorted(properties) for uri, properties in found.items()}
 
-    def _node_labels(self, node_uris: Iterable[str]) -> dict[str, list[str]]:
-        """``{node_uri: [label, ...]}``, sorted; a node without a label is
-        left out."""
-        uris = list(dict.fromkeys(str(u) for u in node_uris))
-        found: dict[str, list[str]] = {}
-        for i in range(0, len(uris), 500):
-            chunk = " ".join(f"<{u}>" for u in uris[i:i + 500])
-            result = self.sparql_query(
-                f"SELECT DISTINCT ?n ?label WHERE {{ VALUES ?n {{ {chunk} }} "
-                f"?n <{RDFS.label}> ?label . }}",
-                include_dependencies=False,
-            )
-            for node, label in result.get("rows") or []:
-                found.setdefault(str(node), []).append(str(label))
-        return {uri: sorted(labels) for uri, labels in found.items()}
-
     def _plan_metadata(self, records: Mapping[str, Mapping[str, Any]],
                        roles: Mapping[str, str]) -> list:
         """One :class:`~acquirium.Client.metadata.Write` per node, planned
@@ -289,10 +231,3 @@ class GraphReads:
         return [plan_write(uri, values, role=roles[uri], resolve=self._resolve_one,
                            namespaces=namespaces)
                 for uri, values in records.items()]
-
-    def _write_metadata(self, writes: list) -> dict[str, Any]:
-        """Apply planned writes as one update to the metadata source graph."""
-        update = update_text(writes)
-        if not update:
-            return {"ok": True}
-        return self.sparql_update(update, source_id=METADATA_SOURCE_ID)

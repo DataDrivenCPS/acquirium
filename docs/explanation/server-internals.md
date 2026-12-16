@@ -57,7 +57,7 @@ Everything the server stores is in one folder, `.acquirium` by default:
 .acquirium/
   .oxigraph/           the graph store
   .ontoenv/            the catalog of the loaded ontologies
-  escapement-epoch.duckdb  the time-series engine store (readings, plans, modules, catalogs)
+  escapement/              the time-series engine store (readings, plans, modules, catalogs)
   experiments.duckdb     the experiment and logbook ledger
   drivers/             the state files of the drivers
   embedding_cache/     the embeddings of the text matcher

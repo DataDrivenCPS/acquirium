@@ -254,7 +254,7 @@ The server reads the graph and checks the whole call before it writes anything, 
 | `POST /timeseries_exists` | Same read selectors; returns `{uris: [...]}` with rows present |
 | `GET /engine/status` | Accepted/applied frontiers, backlog, per-operator failures, processor error, timings, worker queue/RSS, server PID and peak RSS |
 | `GET /engine/snapshot` | Published epoch, applied sequence, complete active plan, per-operator failures. Returns once the plan reflects the metadata graph as of the request; while a transform install is under way it waits up to 30 s, and `plan_current` is `false` if the plan is still behind |
-| `GET /engine/changes` | Bounded signed change-feed pages with `(after, skip)` cursor and complete-epoch frontier |
+
 | `POST /engine/retry` | Request another attempt for failed operators |
 
 Timeseries reads accept `view="canonical"` (the last canonical stage) or `"raw"`
@@ -291,24 +291,6 @@ are dropped and duplicate keys are collapsed. Failed or timed-out computation
 after admission remains accepted/pending;
 inspect the receipt and engine status before retrying with the same identity.
 Admission capacity rejection returns HTTP 503 with `Retry-After: 1`.
-
-The change-feed endpoint accepts `after=0`, `skip=0`, and `limit=1000`
-(maximum 10,000), and returns:
-
-| Field | Meaning |
-| --- | --- |
-| `changes` | signed rows, in epoch and ordinal order |
-| `cursor` | `{"after", "skip"}` resume position: `{"after": complete_through, "skip": 0}` after a complete epoch, or `{"after": epoch - 1, "skip": ordinal + 1}` inside a partial epoch |
-| `published_epoch` | the publication frontier when the page was cut |
-| `complete_through` | every change up to this epoch has now been returned |
-| `has_more` | more rows remain at or below `published_epoch` |
-
-Pages can split epochs and correction pairs; see
-[consume streaming changes](../../how-to/consume-streaming-changes.md) before
-checkpointing or publishing a consumer view.
-
-When retention expires a cursor, rebuild from a current snapshot. To follow
-changes strictly after the rebuilt epoch, pass `after=<epoch>` and `skip=0`.
 
 `GET /engine/status` reports the published epoch, admitted and applied
 request sequences, current backlog, retention point, and any engine fault.
@@ -502,6 +484,7 @@ The `acquirium driver` CLI group is a thin wrapper over these three. See the [dr
 ### `POST /drivers/start`
 
 Start a driver as a child process of this server.
+Returns HTTP 503 during shutdown or when the server runs with `--reload`.
 
 **Request body**
 
@@ -523,7 +506,7 @@ Start a driver as a child process of this server.
 
 The driver's `setup()` runs before this returns, so a slow setup means a slow response, and a setup that raises fails the request rather than leaving a registered driver behind.
 
-**Response** `{"ok": true, "driver": {"name": ..., "spec": ..., "interval": ..., "started_at": ..., "status": "running"}}`
+**Response** `{"ok": true, "driver": {"name": ..., "spec": ..., "interval": ..., "started_at": ..., "pid": ..., "status": "running"}}`
 
 ### `POST /drivers/stop`
 
@@ -550,13 +533,14 @@ List the drivers running on this server. Takes no parameters.
       "spec": "../../scripts/parquet_driver.py:WaterTAPParquetDriver",
       "interval": 120.0,
       "started_at": "2026-08-26T22:22:39.362884+00:00",
+      "pid": 12345,
       "status": "running"
     }
   ]
 }
 ```
 
-`status` is `running`, `stopped`, or `failed: <error>`.
+`status` is `running`, `stopped`, or `failed: exit code <code>`.
 
 ---
 
@@ -620,7 +604,7 @@ automatically. See [storage upgrades and backups](storage-migrations.md).
 - `GET /transforms` lists the installed transforms, their status and their instances.
 - `GET /transforms/{name}` inspects one installed transform: its declaration and each instance's bindings and outputs.
 - `POST /transforms/preview` reports what installing `{"transforms": [...]}`, a list of compiled declarations, beside the installed transforms would do. It installs nothing, and answers 400 with the error when a declaration fails. `client.preview` compiles `aq.Transform` and `aq.CanonicalTransform` instances into this form.
-- `POST /reload` reads the server's configuration file again and installs exactly its `[[transforms]]`, all or nothing. With `{"dry_run": true}` it reports the changes instead.
+- `POST /reload` reads the server's configuration file again and installs its `[[transforms]]` and `[[actors]]`. A 202 response includes a pending transform receipt. Retry the reload after evaluation to reconcile actors. With `{"dry_run": true}` it reports the changes instead.
 - `GET /startup` reports `{"installed": bool, "error": str | null}`: whether the configured transforms were installed at startup. `aq.init` waits for it.
 
 See the [transform reference](../transforms/_index.md) for declaration fields.

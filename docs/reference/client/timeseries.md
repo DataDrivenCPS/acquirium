@@ -93,7 +93,7 @@ Acquirium.insert_timeseries_batch(source_id, streams, *, request_id=None,
                                   replace=(), wait=30, timeout=60, retry_for=60)
 ```
 
-Inserts values into several streams of one source. Large inputs are split into several requests of at most 10,000 rows each. Set `insert_batch_rows` on the client to impose a smaller limit.
+Inserts values into several streams of one source. Large inputs are split into several requests of at most `insert_batch_rows` rows each (10,000, the server's limit, unless the client was created with a smaller value).
 
 **Parameters**
 

@@ -104,4 +104,9 @@ def reload(manager, actors, config, *, dry_run=False):
                 for actor in configured for port, spec in type(actor).outputs.items()
             ])
         result = manager.apply_transforms(transforms)
+        # The new actors can depend on the new plan. While publication is
+        # pending keep the current actors running. Retrying the same reload
+        # adopts the accepted plan before reconciling its actors.
+        if "receipt" in result:
+            return {"transforms": result, "actors": {"pending": True}}
         return {"transforms": result, "actors": actors.reconcile(configured)}

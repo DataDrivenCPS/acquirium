@@ -39,10 +39,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("acquirium.driver.runner")
 
-# Floor for graph-change polling when a driver ticks faster than this. Ticking
-# is the driver's own cadence — for ingest drivers it is also how often buffered
-# observations are inserted — while graph changes are rare, so a fast tick must
-# not turn into a fast poll of the server.
+# Floor for graph-change polling. Ticks drive polling sources, while
+# event drivers also flush independently.
+# A fast tick must not turn into a fast poll of the server.
 DEFAULT_GRAPH_POLL_INTERVAL = 10.0
 
 
@@ -103,7 +102,8 @@ class DriverRunner:
         """Tick immediately, then run ticks and graph checks on separate schedules."""
         name = type(self.driver).__name__
         self.logger.info("Starting driver runner for %s", name)
-        self._tick()
+        if not self._stop_event.is_set():
+            self._tick()
         next_tick = time.monotonic() + self.interval
         next_graph_poll = self._last_graph_poll + self.graph_poll_interval
         while not self._stop_event.is_set():
@@ -198,6 +198,7 @@ def main() -> int:
     try:
         from acquirium.cli import _import_driver_class
         from acquirium.Client.acquirium import Acquirium
+        from acquirium.internals.models import MAX_REQUEST_ROWS
 
         config = payload["config"]
         base_dir = config.get("__config_dir", os.getcwd())
@@ -206,7 +207,7 @@ def main() -> int:
             server_url=payload["server_url"],
             server_port=payload["server_port"],
             use_ssl=payload["use_ssl"],
-            insert_batch_rows=config.get("driver", {}).get("insert_batch_rows", 50_000),
+            insert_batch_rows=config.get("driver", {}).get("insert_batch_rows", MAX_REQUEST_ROWS),
         )
         runner = DriverRunner(driver_cls, config, aq, payload["interval"])
         runner.setup()
@@ -214,9 +215,9 @@ def main() -> int:
         logger.error("driver %s failed to start:\n%s", payload["spec"], traceback.format_exc())
         _report(status, ok=False, error=f"{type(exc).__name__}: {exc}")
         return 1
+    signal.signal(signal.SIGTERM, lambda *_: runner.stop())
     setup_finished.set()
     _report(status, ok=True)
-    signal.signal(signal.SIGTERM, lambda *_: runner.stop())
     try:
         runner.run()
     except Exception:

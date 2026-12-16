@@ -116,7 +116,7 @@ def test_timer_uses_a_pinned_snapshot_and_resumes_committed_state(tmp_path, monk
         raise AssertionError("timer did not publish enough output")
 
     path = tmp_path / "actor.duckdb"
-    with closing(Core(path, history_epochs=1)) as core:
+    with closing(Core(path)) as core:
         # Seed the input and start a timer that publishes the value it sees and its count.
         write(core, 2)
         input_epoch = core.engine.status()["published"]
@@ -126,12 +126,11 @@ def test_timer_uses_a_pinned_snapshot_and_resumes_committed_state(tmp_path, monk
             assert started.wait(15)
             write(core, 4)  # Publish while the first handler is blocked.
             assert not readings(core.engine.snapshot(), count_stream)
-            # Retention can advance to the pinned epoch while the handler is paused.
-            deadline = monotonic() + 5
-            while core.engine.status()["retention"] < input_epoch:
-                assert monotonic() < deadline, "retention did not advance"
-                sleep(0.02)
-            assert core.engine.status()["retention"] == input_epoch
+            # Ask for the latest epoch while the first tick holds its
+            # snapshot. Explicit pruning avoids a wall-clock expiry race.
+            latest = core.engine.status()["published"]
+            assert latest > input_epoch
+            assert core.engine.prune(latest) == input_epoch
             release.set()
             wait_for_count(core, 2)
         finally:

@@ -11,7 +11,7 @@ or the path to the downloaded wheel.
 
 ```sh
 uv venv --python 3.12 .venv
-uv pip install --python .venv "https://downloads.example.com/acquirium-0.4.3b3-py3-none-any.whl" "escapement-db==0.4.5"
+uv pip install --python .venv ./acquirium-0.4.3b4-py3-none-any.whl
 ```
 
 ## 2. Start with a driver

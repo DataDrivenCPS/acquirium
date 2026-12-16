@@ -123,6 +123,6 @@ Alarm minutes after the late readings: 0
 Alarm minutes in the original snapshot: 5
 ```
 
-To send notifications from stored alarm changes, see the [change feed guide](../how-to/consume-streaming-changes.md).
+
 To choose windows, outputs, and settings for your own pipeline, see
 [Write a soft sensor](../how-to/write-soft-sensors.md).

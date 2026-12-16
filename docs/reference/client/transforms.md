@@ -11,8 +11,8 @@ title: Transforms and engine status
 | `engine_status()` | Report publication progress, capacity and failures |
 | `engine_snapshot()` | Capture a published epoch and active plan |
 | `retry_engine()` | Request another attempt for failed operators |
-| `wait(receipt, timeout=30)` | Wait for an accepted write to publish |
-| `changes(after=0, skip=0, limit=1000, timeout=30)` | Read a page of signed changes |
+| `wait(receipt, timeout=30, built=False)` | Wait for evaluation. Set `built=True` to wait for builds too |
+
 
 Inspection can report `pending` during plan activation. Transforms are installed
-only from the configuration; see [installing transforms](../transforms/deploying.md) for details and [the change feed guide](../../how-to/consume-streaming-changes.md) for cursor handling.
+only from the configuration; see [installing transforms](../transforms/deploying.md) for details.

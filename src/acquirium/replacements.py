@@ -227,7 +227,7 @@ def resolve(plan, refs, *, view="canonical"):
 def ready_canonical(snapshot, stages, *, plan=None):
     """Fall back from any canonical stage still backfilling to its previous ready stage.
 
-    Walks back through stages whose maintenance reason is ``"backfilling"`` or
+    Walks back through activating and backfilling stages, including those
     ``"held"`` on a backfilling upstream stage. Current and failed stages (and
     stages held by a failed upstream) are returned unchanged so errors remain
     visible and streams that have finished backfilling serve their cleaned
@@ -265,7 +265,7 @@ def ready_canonical(snapshot, stages, *, plan=None):
             if behind is None:
                 return False
             reason = behind.get("reason")
-            if reason == "backfilling":
+            if reason in {"activating", "backfilling"}:
                 return True
             if reason == "held" and cur in replaces:
                 cur = replaces[cur]

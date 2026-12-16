@@ -30,14 +30,12 @@ _TEST_PROP = URIRef("urn:test:prop:fileLocation")
 
 
 def _registrar() -> Registrar:
-    """A planner with an empty graph whose writes are mocks to inspect."""
+    """A planner that reads from an empty graph."""
     registrar = Registrar(MagicMock())
-    registrar.insert_graph = MagicMock()
     registrar._property_metadata = MagicMock(return_value={})
     registrar._units_compatible = MagicMock(return_value=False)
     registrar._stream_properties = MagicMock(return_value={})
     registrar._node_labels = MagicMock(return_value={})
-    registrar.sparql_update = MagicMock()
     return registrar
 
 
@@ -48,7 +46,7 @@ def _point(stream_name: str, source_id: str = "demo-source") -> str:
 def test_register_streams_inserts_one_graph_for_multiple_streams():
     registrar = _registrar()
 
-    registrar.register_streams(
+    writes, _ = registrar.plan(
         [
             {
                 "property_uri": "urn:test:point:temp",
@@ -69,9 +67,7 @@ def test_register_streams_inserts_one_graph_for_multiple_streams():
         ]
     )
 
-    registrar.insert_graph.assert_called_once()
-    graph_text = registrar.insert_graph.call_args[0][0]
-    g = Graph().parse(data=graph_text, format="turtle")
+    g = _planned_graph(writes)
 
     for stream_name in ("temp", "rh"):
         property_uri = URIRef(f"urn:test:point:{stream_name}")
@@ -89,11 +85,9 @@ def test_register_streams_inserts_one_graph_for_multiple_streams():
 def test_register_stream_without_point_uri_mints_dummy_point():
     registrar = _registrar()
 
-    registrar.register_streams([{"source_id": "demo-source", "stream_name": "cpu_percent", "value_kind": "numeric"}])
+    writes, _ = registrar.plan([{"source_id": "demo-source", "stream_name": "cpu_percent", "value_kind": "numeric"}])
 
-    registrar.insert_graph.assert_called_once()
-    graph_text = registrar.insert_graph.call_args[0][0]
-    g = Graph().parse(data=graph_text, format="turtle")
+    g = _planned_graph(writes)
     stream_uri = compute_stream_uri("demo-source", "cpu_percent")
 
     assert (stream_uri, ACQUIRIUM_SOURCE_ID, Literal("demo-source")) in g
@@ -110,14 +104,12 @@ def test_register_stream_without_point_uri_mints_dummy_point():
 def test_register_streams_without_point_uri_mint_one_dummy_point_each():
     registrar = _registrar()
 
-    registrar.register_streams([
+    writes, _ = registrar.plan([
         {"source_id": "demo-source", "stream_name": "temp", "value_kind": "numeric"},
         {"source_id": "demo-source", "stream_name": "rh", "value_kind": "numeric"},
     ])
 
-    registrar.insert_graph.assert_called_once()
-    graph_text = registrar.insert_graph.call_args[0][0]
-    g = Graph().parse(data=graph_text, format="turtle")
+    g = _planned_graph(writes)
 
     for stream_name in ("temp", "rh"):
         stream_uri = compute_stream_uri("demo-source", stream_name)
@@ -130,8 +122,13 @@ def test_register_streams_without_point_uri_mint_one_dummy_point_each():
     assert len(list(g.subjects(RDF.type, VIRTUAL_POINT))) == 2
 
 
-def _registered_labels(registrar: Registrar) -> list[str]:
-    g = Graph().parse(data=registrar.insert_graph.call_args[0][0], format="turtle")
+def _planned_graph(writes: list[tuple[str, Graph | str]]) -> Graph:
+    [graph] = [change for _, change in writes if isinstance(change, Graph)]
+    return graph
+
+
+def _registered_labels(writes: list[tuple[str, Graph | str]]) -> list[str]:
+    g = _planned_graph(writes)
     return sorted(str(label) for subject, label in g.subject_objects(RDFS.label) if subject != ACQUIRIUM_DB_URI)
 
 
@@ -139,44 +136,43 @@ def test_register_again_with_a_label_replaces_the_old_label():
     registrar = _registrar()
     registrar._node_labels = MagicMock(return_value={_point("temp"): ["temp"]})
 
-    registrar.register_streams([{"source_id": "demo-source", "stream_name": "temp", "label": "Temperature"}])
+    writes, _ = registrar.plan([{"source_id": "demo-source", "stream_name": "temp", "label": "Temperature"}])
 
     point = f"{compute_stream_uri('demo-source', 'temp')}__point"
-    own, metadata = registrar.sparql_update.call_args_list
-    assert own[0][0] == f"DELETE WHERE {{ <{point}> <{RDFS.label}> ?label }}"
-    assert own[1] == {"source_id": "demo-source"}
+    own, metadata, _ = writes
+    assert own == ("demo-source", f"DELETE WHERE {{ <{point}> <{RDFS.label}> ?label }}")
     # the label insert_metadata may have written on the generated property goes too
-    assert f"?p = <{RDFS.label}>" in metadata[0][0] and f"<{point}>" in metadata[0][0]
-    assert metadata[1] == {"source_id": "metadata"}
-    assert _registered_labels(registrar) == ["Temperature"]
+    source_id, update = metadata
+    assert source_id == METADATA_SOURCE_ID
+    assert f"?p = <{RDFS.label}>" in update and f"<{point}>" in update
+    assert _registered_labels(writes) == ["Temperature"]
 
 
 def test_register_again_without_a_label_keeps_the_given_label():
     registrar = _registrar()
     registrar._node_labels = MagicMock(return_value={_point("temp"): ["Temperature"]})
 
-    registrar.register_streams([{"source_id": "demo-source", "stream_name": "temp"}])
+    writes, _ = registrar.plan([{"source_id": "demo-source", "stream_name": "temp"}])
 
-    registrar.sparql_update.assert_not_called()
-    assert _registered_labels(registrar) == ["Temperature"]
+    assert len(writes) == 1
+    assert _registered_labels(writes) == ["Temperature"]
 
 
 def test_register_again_with_the_same_label_deletes_nothing():
     registrar = _registrar()
     registrar._node_labels = MagicMock(return_value={_point("temp"): ["Temperature"]})
 
-    registrar.register_streams([{"source_id": "demo-source", "stream_name": "temp", "label": "Temperature"}])
+    writes, _ = registrar.plan([{"source_id": "demo-source", "stream_name": "temp", "label": "Temperature"}])
 
-    registrar.sparql_update.assert_not_called()
-    assert _registered_labels(registrar) == ["Temperature"]
+    assert len(writes) == 1
+    assert _registered_labels(writes) == ["Temperature"]
 
 
 def test_register_stream_without_point_uri_and_stream_name_raises():
     registrar = _registrar()
 
     with pytest.raises(ValueError, match="property_uri or a"):
-        registrar.register_streams([{"source_id": "demo-source"}])
-    registrar.insert_graph.assert_not_called()
+        registrar.plan([{"source_id": "demo-source"}])
 
 
 _MG_L = "http://qudt.org/vocab/unit/MilliGM-PER-L"
@@ -192,13 +188,12 @@ def test_register_streams_conflicting_metadata_fails_before_insert():
     registrar._property_metadata = MagicMock(return_value={"quantity_kind": _MASS_CONC})
 
     with pytest.raises(ValueError, match="quantity_kind mismatch"):
-        registrar.register_streams([{
+        registrar.plan([{
             "property_uri": "urn:test:point:conc",
             "source_id": "demo-source",
             "stream_name": "conc",
             "quantity_kind": _DENSITY,
         }])
-    registrar.insert_graph.assert_not_called()
 
 
 def test_register_streams_unconvertible_unit_fails():
@@ -206,14 +201,13 @@ def test_register_streams_unconvertible_unit_fails():
     registrar._property_metadata = MagicMock(return_value={"unit": _DEG_C})
 
     with pytest.raises(ValueError, match="not convertible"):
-        registrar.register_streams([{
+        registrar.plan([{
             "property_uri": "urn:test:point:conc",
             "source_id": "demo-source",
             "stream_name": "conc",
             "unit": _MG_L,
         }])
     registrar._units_compatible.assert_called_once_with(URIRef(_MG_L), _DEG_C)
-    registrar.insert_graph.assert_not_called()
 
 
 def test_register_streams_convertible_unit_becomes_storage_unit():
@@ -221,14 +215,14 @@ def test_register_streams_convertible_unit_becomes_storage_unit():
     registrar._property_metadata = MagicMock(return_value={"unit": _G_L})
     registrar._units_compatible = MagicMock(return_value=True)
 
-    registrar.register_streams([{
+    writes, _ = registrar.plan([{
         "property_uri": "urn:test:point:conc",
         "source_id": "demo-source",
         "stream_name": "conc",
         "unit": _MG_L,
     }])
 
-    g = Graph().parse(data=registrar.insert_graph.call_args[0][0], format="turtle")
+    g = _planned_graph(writes)
     stream_uri = compute_stream_uri("demo-source", "conc")
     point = URIRef("urn:test:point:conc")
     assert (stream_uri, HAS_UNIT, URIRef(_MG_L)) in g
@@ -240,7 +234,7 @@ def test_register_streams_matching_unit_lands_on_reference():
     registrar = _registrar()
     registrar._property_metadata = MagicMock(return_value={"unit": _MG_L})
 
-    registrar.register_streams([{
+    writes, _ = registrar.plan([{
         "property_uri": "urn:test:point:conc",
         "source_id": "demo-source",
         "stream_name": "conc",
@@ -248,7 +242,7 @@ def test_register_streams_matching_unit_lands_on_reference():
         "medium": _WATER,  # the point lacks it -> added to the point
     }])
 
-    g = Graph().parse(data=registrar.insert_graph.call_args[0][0], format="turtle")
+    g = _planned_graph(writes)
     stream_uri = compute_stream_uri("demo-source", "conc")
     point = URIRef("urn:test:point:conc")
     assert (stream_uri, HAS_UNIT, URIRef(_MG_L)) in g
@@ -291,31 +285,30 @@ def _connecting_registrar(generated: dict, plant: dict, documents: dict | None =
     registrar.metadata_documents = MagicMock(
         return_value=documents or {_point("pt"): {}, _PLANT: {}})
     registrar._plan_metadata = MagicMock(return_value=[])
-    registrar._write_metadata = MagicMock()
     return registrar
 
 
-def _connect(registrar: Registrar, **fields) -> None:
-    registrar.register_streams([{
+def _connect(registrar: Registrar, **fields) -> tuple[list[tuple[str, Graph | str]], list[str]]:
+    return registrar.plan([{
         "source_id": "demo-source", "stream_name": "pt", "property_uri": _PLANT, **fields}])
 
 
 def test_register_stream_without_property_is_not_marked_once_given_one():
     registrar = _registrar()
 
-    registrar.register_streams([{
+    writes, _ = registrar.plan([{
         "source_id": "demo-source", "stream_name": "pt", "property_uri": _PLANT}])
 
-    g = Graph().parse(data=registrar.insert_graph.call_args[0][0], format="turtle")
+    g = _planned_graph(writes)
     assert list(g.triples((None, IS_DISCONNECTED, None))) == []
 
 
 def test_connecting_a_stream_replaces_its_generated_property():
     registrar = _connecting_registrar({"unit": _BAR}, {"unit": _PA})
 
-    _connect(registrar)
+    writes, _ = _connect(registrar)
 
-    g = Graph().parse(data=registrar.insert_graph.call_args[0][0], format="turtle")
+    g = _planned_graph(writes)
     stream_uri = compute_stream_uri("demo-source", "pt")
     assert (URIRef(_PLANT), HAS_EXTERNAL_REFERENCE, stream_uri) in g
     assert list(g.triples((URIRef(_point("pt")), None, None))) == []
@@ -323,9 +316,10 @@ def test_connecting_a_stream_replaces_its_generated_property():
     assert (stream_uri, HAS_UNIT, URIRef(_BAR)) in g
     assert list(g.objects(URIRef(_PLANT), HAS_UNIT)) == []
     removal = f"DELETE WHERE {{ <{_point('pt')}> ?p ?o }}"
-    assert [(call.args[0], call.kwargs) for call in registrar.sparql_update.call_args_list] == [
-        (removal, {"source_id": "demo-source"}),
-        (removal, {"source_id": METADATA_SOURCE_ID}),
+    assert writes == [
+        ("demo-source", g),
+        ("demo-source", removal),
+        (METADATA_SOURCE_ID, removal),
     ]
 
 
@@ -334,9 +328,9 @@ def test_connecting_a_stream_moves_what_the_property_lacks():
         {"unit": _MG_L, "medium": _WATER, "data_source": "Lab"}, {},
         {_point("pt"): {"sampled_by": "night shift", "info": {"year": 2019}}, _PLANT: {}})
 
-    _connect(registrar)
+    writes, _ = _connect(registrar)
 
-    g = Graph().parse(data=registrar.insert_graph.call_args[0][0], format="turtle")
+    g = _planned_graph(writes)
     plant = URIRef(_PLANT)
     assert (plant, HAS_UNIT, URIRef(_MG_L)) in g
     assert (plant, HAS_MEDIUM, URIRef(_WATER)) in g
@@ -351,8 +345,6 @@ def test_connecting_a_stream_with_an_unconvertible_unit_fails():
 
     with pytest.raises(ValueError, match="not convertible.*pass the key in this call"):
         _connect(registrar)
-    registrar.insert_graph.assert_not_called()
-    registrar.sparql_update.assert_not_called()
 
 
 def test_connecting_a_stream_with_a_conflicting_field_fails():
@@ -360,8 +352,6 @@ def test_connecting_a_stream_with_a_conflicting_field_fails():
 
     with pytest.raises(ValueError, match="quantity_kind mismatch"):
         _connect(registrar)
-    registrar.insert_graph.assert_not_called()
-    registrar.sparql_update.assert_not_called()
 
 
 def test_connecting_a_stream_keeps_the_property_value_of_a_conflicting_key():
@@ -369,13 +359,13 @@ def test_connecting_a_stream_keeps_the_property_value_of_a_conflicting_key():
         _point("pt"): {"sampled_by": "night shift", "site": "north"},
         _PLANT: {"sampled_by": "day shift"}})
 
-    _connect(registrar)
+    writes, warnings = _connect(registrar)
 
-    assert len(registrar.warnings) == 1
-    assert "'sampled_by' of stream 'demo-source'/'pt' is not moved" in registrar.warnings[0]
+    [warning] = warnings
+    assert "'sampled_by' of stream 'demo-source'/'pt' is not moved" in warning
 
     assert registrar._plan_metadata.call_args[0][0] == {_PLANT: {"site": "north"}}
-    registrar.insert_graph.assert_called_once()
+    assert isinstance(writes[0][1], Graph)
 
 
 def test_connecting_a_stream_keeps_the_property_substance_and_data_source():
@@ -384,10 +374,10 @@ def test_connecting_a_stream_keeps_the_property_substance_and_data_source():
         {"substance": chlorine, "data_source": "Lab"},
         {"substance": ammonia, "data_source": "SCADA"})
 
-    _connect(registrar)
+    writes, warnings = _connect(registrar)
 
-    assert sorted(w.split(" of stream")[0] for w in registrar.warnings) == ["'data_source'", "'substance'"]
-    g = Graph().parse(data=registrar.insert_graph.call_args[0][0], format="turtle")
+    assert sorted(w.split(" of stream")[0] for w in warnings) == ["'data_source'", "'substance'"]
+    g = _planned_graph(writes)
     assert list(g.objects(URIRef(_PLANT), DATA_SOURCE)) == []
     assert not any(str(o) == chlorine for o in g.objects(URIRef(_PLANT), None))
 
@@ -397,8 +387,6 @@ def test_connecting_a_stream_with_a_conflicting_medium_fails():
 
     with pytest.raises(ValueError, match="medium mismatch"):
         _connect(registrar)
-    registrar.insert_graph.assert_not_called()
-    registrar.sparql_update.assert_not_called()
 
 
 def test_a_value_given_while_connecting_settles_a_conflict():
@@ -406,9 +394,9 @@ def test_a_value_given_while_connecting_settles_a_conflict():
         {"quantity_kind": _DENSITY}, {"quantity_kind": _MASS_CONC},
         {_point("pt"): {"sampled_by": "night shift"}, _PLANT: {"sampled_by": "day shift"}})
 
-    _connect(registrar, quantity_kind=URIRef(_MASS_CONC), metadata={"sampled_by": "both shifts"})
+    writes, _ = _connect(registrar, quantity_kind=URIRef(_MASS_CONC), metadata={"sampled_by": "both shifts"})
 
-    registrar.insert_graph.assert_called_once()
+    assert isinstance(writes[0][1], Graph)
     assert registrar._plan_metadata.call_args[0][0] == {_PLANT: {"sampled_by": "both shifts"}}
 
 
@@ -416,17 +404,17 @@ def test_a_given_label_moves_when_the_property_has_none():
     registrar = _connecting_registrar({}, {})
     registrar._node_labels = MagicMock(return_value={_point("pt"): ["Feed pressure"]})
 
-    _connect(registrar)
+    writes, _ = _connect(registrar)
 
-    assert _registered_labels(registrar) == ["Feed pressure"]
+    assert _registered_labels(writes) == ["Feed pressure"]
 
 
 def test_the_stream_name_label_does_not_move():
     registrar = _connecting_registrar({}, {})
 
-    _connect(registrar)
+    writes, _ = _connect(registrar)
 
-    assert _registered_labels(registrar) == []
+    assert _registered_labels(writes) == []
 
 
 def test_registering_a_connected_stream_again_describes_its_property():
@@ -434,12 +422,12 @@ def test_registering_a_connected_stream_again_describes_its_property():
     stream_uri = str(compute_stream_uri("demo-source", "pt"))
     registrar._stream_properties = MagicMock(return_value={stream_uri: [_PLANT]})
 
-    registrar.register_streams([{"source_id": "demo-source", "stream_name": "pt", "medium": _WATER}])
+    writes, _ = registrar.plan([{"source_id": "demo-source", "stream_name": "pt", "medium": _WATER}])
 
-    g = Graph().parse(data=registrar.insert_graph.call_args[0][0], format="turtle")
+    g = _planned_graph(writes)
     assert (URIRef(_PLANT), HAS_MEDIUM, URIRef(_WATER)) in g
     assert list(g.triples((URIRef(_point("pt")), None, None))) == []
-    registrar.sparql_update.assert_not_called()
+    assert len(writes) == 1
 
 
 def test_registering_a_stream_on_several_properties_again_needs_a_property_uri():
@@ -448,19 +436,18 @@ def test_registering_a_stream_on_several_properties_again_needs_a_property_uri()
     registrar._stream_properties = MagicMock(return_value={stream_uri: [_PLANT, "urn:test:plant:other"]})
 
     with pytest.raises(ValueError, match="connected to several properties"):
-        registrar.register_streams([{"source_id": "demo-source", "stream_name": "pt"}])
-    registrar.insert_graph.assert_not_called()
+        registrar.plan([{"source_id": "demo-source", "stream_name": "pt"}])
 
 
 def test_a_property_uri_given_as_a_curie_is_expanded():
     registrar = _registrar()
     registrar._expand_curie = MagicMock(return_value="urn:test:plant:pressure")
 
-    registrar.register_streams([{
+    writes, _ = registrar.plan([{
         "source_id": "demo-source", "stream_name": "pt", "property_uri": "plant:pressure"}])
 
     registrar._expand_curie.assert_called_once_with("plant:pressure")
-    g = Graph().parse(data=registrar.insert_graph.call_args[0][0], format="turtle")
+    g = _planned_graph(writes)
     assert (URIRef(_PLANT), HAS_EXTERNAL_REFERENCE, compute_stream_uri("demo-source", "pt")) in g
 
 
@@ -474,11 +461,11 @@ def test_register_again_replaces_the_unit_of_a_generated_property():
     registrar._node_labels = MagicMock(return_value={point: ["temp"]})
     registrar._builtin_values = MagicMock(return_value={"unit": {_MG_L}})
 
-    registrar.register_streams([{"source_id": "demo-source", "stream_name": "temp", "unit": _DEG_C}])
+    writes, _ = registrar.plan([{"source_id": "demo-source", "stream_name": "temp", "unit": _DEG_C}])
 
-    own, metadata = registrar.sparql_update.call_args_list
-    assert own[1] == {"source_id": "demo-source"} and metadata[1] == {"source_id": "metadata"}
-    for update in (own[0][0], metadata[0][0]):
+    own, metadata, _ = writes
+    assert (own[0], metadata[0]) == ("demo-source", METADATA_SOURCE_ID)
+    for update in (own[1], metadata[1]):
         assert f"DELETE {{ <{point}> ?p ?o }}" in update
         assert "?p = <http://qudt.org/schema/qudt/hasUnit>" in update
     registrar._units_compatible.assert_not_called()
@@ -492,9 +479,10 @@ def test_register_again_with_the_same_unit_removes_nothing():
     registrar._node_labels = MagicMock(return_value={point: ["temp"]})
     registrar._builtin_values = MagicMock(return_value={"unit": {_MG_L}})
 
-    registrar.register_streams([{"source_id": "demo-source", "stream_name": "temp", "unit": _MG_L}])
+    writes, _ = registrar.plan([{"source_id": "demo-source", "stream_name": "temp", "unit": _MG_L}])
 
-    registrar.sparql_update.assert_not_called()
+    [(_, change)] = writes
+    assert isinstance(change, Graph)
 
 
 def test_metadata_on_a_stream_is_written_on_its_property():

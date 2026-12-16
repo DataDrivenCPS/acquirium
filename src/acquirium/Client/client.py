@@ -18,6 +18,8 @@ from acquirium.internals.models import (
 )
 from acquirium.internals.internals_namespaces import *
 from acquirium.Client.explore.attributes import ATTR_NS, REGISTRY, raw_predicate
+from acquirium.Client.metadata import update_text
+from acquirium.Storage.graph_registry import METADATA_SOURCE_ID
 from acquirium.Storage.values import normalize_value_mode
 from rdflib import Graph
 from rdflib.namespace import NamespaceManager
@@ -75,6 +77,26 @@ def _send_in_order(chunks, request_id, wait, send):
 
 if TYPE_CHECKING:
     import pyarrow as pa
+
+def _arrow_frame(response) -> pl.DataFrame:
+    """Read a streamed Arrow IPC response into one frame, raising for an
+    error status first."""
+    _raise_for_status(response)
+    try:
+        reader = ipc.RecordBatchStreamReader(response.raw)
+        tables = [pl.from_arrow(batch) for batch in reader]
+        # The Arrow reader stops at the IPC end-of-stream marker and leaves
+        # the HTTP chunked terminator unread, so urllib3 would close the
+        # socket instead of returning it to the pool. Drain to EOF so the
+        # next request reuses the connection.
+        response.raw.read()
+        if tables:
+            return pl.concat(tables)
+        import pyarrow as pa
+        return pl.from_arrow(pa.Table.from_batches([], schema=reader.schema))
+    except Exception as e:
+        raise RuntimeError("could not read timeseries Arrow response") from e
+
 
 def _raise_for_status(response: requests.Response) -> None:
     """Like response.raise_for_status(), but enriches the HTTPError message with the
@@ -380,25 +402,51 @@ class AcquiriumClient(GraphReads):
         headers = {"Accept": "application/vnd.apache.arrow.stream"}
 
         with self._http.get(url, params=params, headers=headers, stream=True, timeout=timeout) as r:
-            _raise_for_status(r)
+            return _arrow_frame(r)
 
-            try:
-                # r.raw is a file-like object
-                reader = ipc.RecordBatchStreamReader(r.raw)
-                # Collect all batches into a single table
-                tables = [pl.from_arrow(batch) for batch in reader]
-                # The Arrow reader stops at the IPC end-of-stream marker and
-                # leaves the HTTP chunked terminator unread, so urllib3 would
-                # close the socket instead of returning it to the pool. Drain
-                # to EOF so the next request reuses the connection.
-                r.raw.read()
-                if tables:
-                    return pl.concat(tables)
-                else:
-                    import pyarrow as pa
-                    return pl.from_arrow(pa.Table.from_batches([], schema=reader.schema))
-            except Exception as e:
-                raise RuntimeError("could not read timeseries Arrow response") from e
+    def timeseries_df_many(
+        self,
+        uris: list[str],
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+        limit: Optional[int] = None,
+        order: Order = "asc",
+        timeout: float = 60.0,
+        *,
+        value_mode: str = "default",
+        epoch: int | None = None,
+        end_ns: int | None = None,
+        after: int | None = None,
+        view: str = "canonical",
+    ) -> pl.DataFrame:
+        """Read several streams at one epoch in one request.
+
+        Returns a frame of ``ts``, ``uri``, ``number`` and ``text``, where
+        ``uri`` is the requested URI a row belongs to and each row sets
+        ``number`` or ``text`` as its stream's value mode selects. The other
+        arguments mean what they mean for :meth:`timeseries_df`, and
+        ``limit`` and ``order`` apply to each URI, so a URI's rows are the
+        ones ``timeseries_df`` returns for it at the same epoch. Pass
+        ``epoch`` to read where an earlier call read; without it the server
+        reads its latest epoch.
+        """
+        value_mode = normalize_value_mode(value_mode)
+        body = {
+            "uris": list(uris),
+            "start": start,
+            "end": end,
+            "end_ns": end_ns,
+            "limit": limit,
+            "order": order,
+            "value_mode": value_mode,
+            "epoch": epoch,
+            "after": after,
+            "view": view,
+        }
+        headers = {"Accept": "application/vnd.apache.arrow.stream"}
+        with self._http.post(f"{self.base_url}/timeseries", json=body, headers=headers,
+                             stream=True, timeout=timeout) as r:
+            return _arrow_frame(r)
 
 
     def timeseries_batches(
@@ -930,7 +978,9 @@ class AcquiriumClient(GraphReads):
         writes = self._plan_metadata(subjects, roles)
         for owner, nodes in self._settle_builtins(subjects, roles, writes).items():
             self.sparql_update(builtin_removal(nodes), source_id=owner)
-        return {**self._write_metadata(writes), "nodes": len(writes)}
+        update = update_text(writes)
+        result = self.sparql_update(update, source_id=METADATA_SOURCE_ID) if update else {"ok": True}
+        return {**result, "nodes": len(writes)}
 
     def _check_study_variable_terms(self, records: Mapping[str, Mapping[str, Any]]) -> None:
         """Raise if a write sets a ``POINT_FIELD_KINDS`` field on a Study
@@ -1078,26 +1128,23 @@ class AcquiriumClient(GraphReads):
                                        params={"wait": wait}, timeout=timeout).json()
         return _send_in_order(chunks, request_id or str(uuid.uuid4()), wait, send)
 
-    def wait(self, receipt, *, timeout=30):
-        """Return the current engine snapshot once the receipt's sequence has applied.
-
-        Raise if a publication fault blocks the request or the wait expires.
-        """
+    def wait(self, receipt, *, timeout=30, built=False):
+        """Wait for live evaluation, optionally including builds, then read the latest snapshot."""
         import math
         if not math.isfinite(timeout) or timeout < 0:
             raise ValueError("timeout must be finite and nonnegative")
         sequence = receipt["sequence"]
-        deadline = time.monotonic() + timeout
-        while True:
-            status = self.engine_status()
-            # A fault after this receipt applied still leaves its write visible.
-            if status["applied"] >= sequence:
-                return self.engine_snapshot()
-            if status["fault"]:
-                raise RuntimeError(f"accepted request {sequence} is blocked: {status['fault']}")
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"accepted request {sequence} remains pending")
-            time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+        response = self._http.get(
+            f"{self.base_url}/engine/snapshot",
+            params={"after": sequence, "timeout": timeout, "built": built},
+            timeout=timeout + 5,
+        )
+        if response.status_code == 408:
+            raise TimeoutError(f"accepted request {sequence} remains pending")
+        if response.status_code == 503:
+            raise RuntimeError(f"accepted request {sequence} is blocked: {response.json()['detail']}")
+        _raise_for_status(response)
+        return response.json()
 
     def engine_status(self):
         """Read the accepted and applied sequence counters and any engine fault."""
@@ -1114,14 +1161,6 @@ class AcquiriumClient(GraphReads):
     def retry_engine(self):
         """Request another attempt for failed soft sensors after repairing the cause."""
         response = self._http.post(f"{self.base_url}/engine/retry")
-        _raise_for_status(response)
-        return response.json()
-
-    def changes(self, *, after=0, skip=0, limit=1000, timeout=30):
-        """Read a bounded page of committed changes after epoch ``after``."""
-        response = self._http.get(f"{self.base_url}/engine/changes",
-                                 params={"after": after, "skip": skip, "limit": limit},
-                                 timeout=timeout)
         _raise_for_status(response)
         return response.json()
 

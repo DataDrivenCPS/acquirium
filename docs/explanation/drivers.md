@@ -33,16 +33,14 @@ it.
 
 ## Drivers and the engine
 
-Two loops run side by side. A driver reads its source, batches what it read
-and inserts it. The engine's processor takes accepted writes from its inbox,
-applies them in epochs, runs the transforms they affect and publishes the result.
-The [Escapement inbox](escapement-core.md#writes) sits between them, and it is
-what keeps them apart.
+Event drivers buffer samples until the [first flush limit](../reference/drivers/configuration.md#event-buffering).
+The sender waits for admission while callbacks continue to collect samples.
+Each sample keeps its original timestamp. Until admission a crash can lose
+buffered readings, so use a replayable source when loss is unacceptable.
 
-An insert returns once the server has accepted the write into its durable
-inbox. The driver can then send another batch while transforms process the accepted
-readings. A slow calculation delays publication; drivers continue sending until
-the inbox reaches its limit.
+The [Escapement inbox](escapement-core.md#writes) holds accepted writes.
+A source publication makes the readings visible. Derived calculations
+can finish later, including during long rebuilds.
 
 The loops meet at three points:
 
