@@ -265,16 +265,13 @@ class MQTTIngestDriver(EventIngestDriver):
         self._check_lag()
         super().tick()
 
-    def flush(self) -> dict[str, Any]:
-        """Move waiting messages into the row buffer and flush it for admission."""
+    def _accepted(self, callbacks: list[Callable[[], None]]) -> None:
+        """Use newly freed capacity before waiting for more broker messages."""
+        super()._accepted(callbacks)
+        # A message larger than the remaining buffer resumes here. Its
+        # acknowledgment joins the batch containing its final observation.
         with self._messages_lock:
             self._buffer_messages()
-        result = super().flush()
-        with self._messages_lock:
-            # The completed send may have made room for the rest of a message.
-            if self._messages:
-                self._added.set()
-        return result
 
     def _buffer_messages(self) -> None:
         """Fill the observation buffer, leaving overflow for the next flush.
@@ -559,7 +556,6 @@ class MQTTIngestDriver(EventIngestDriver):
                     observations, acknowledge, msg.qos,
                 ))
                 self._buffer_messages()
-            self._added.set()
         return on_message
 
 
