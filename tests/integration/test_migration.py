@@ -1,19 +1,77 @@
 """Migrate and verify published readings through a real destination server."""
 
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from math import inf, nextafter
+from types import SimpleNamespace
 from unittest.mock import create_autospec
 
 import polars as pl
+import pyarrow as pa
 import pytest
+from fastapi.testclient import TestClient
 from requests import HTTPError, Response
 
 import acquirium as aq
 import acquirium.migration as migration
 from acquirium.Client.client import AcquiriumClient
+from acquirium.Server.app import app
+from acquirium.core import Core
 from acquirium.internals.timestamps import time_ns
 from acquirium.internals.models import TimeseriesInfo, compute_stream_uri
 from acquirium.migration import migrate_readings
+from tests.epoch_helpers import readings
+
+
+def test_migration_import_keeps_partial_spans_native_across_restart(tmp_path, monkeypatch):
+    @contextmanager
+    def open_destination():
+        """Serve just the migration routes against a real on-disk engine."""
+        with closing(Core(tmp_path / "store", seal_after=0)) as core, closing(TestClient(app)) as http:
+            monkeypatch.setattr(app.state, "manager", SimpleNamespace(core=core), raising=False)
+            yield core, http
+
+    def publish(core, key, time):
+        """Publish one reading in the span this migration is loading."""
+        batch = pa.table({
+            "stream": ["old"], "time": pa.array([time], type=pa.timestamp("ns", "UTC")),
+            "number": [float(time)], "text": pa.nulls(1, pa.string()),
+        })
+        core.wait(core.engine.write("archive", key, batch))
+
+    route = "/engine/migration"
+    with open_destination() as (core, http):
+        engine = core.engine
+        # Preserve a source import registered by another loader.
+        engine.begin_import("source", 0, 10)
+        assert http.put(route).status_code == 409
+        assert http.delete(route).status_code == 409
+        assert engine.pending_import("source") == (0, 10)
+        engine.advance_import("source", 10)
+
+        assert http.put(route).status_code == 200
+        assert http.put(route).status_code == 200  # The first response may have been lost.
+        publish(core, "first", 1)
+        engine.flush()
+        assert engine.status()["change_log"] == 0
+        assert engine.status()["sealed_files"] == 0
+        pending = engine.pending_import("source")
+        assert pending is not None
+
+    # Reopen as an interrupted loader would, with another reading in the same span.
+    with open_destination() as (core, http):
+        engine = core.engine
+        assert engine.pending_import("source") == pending
+        assert http.put(route).status_code == 200
+        publish(core, "second", 2)
+        engine.flush()
+        assert engine.status()["upkeep"]["parquet_rows"] == 0
+        assert http.delete(route).status_code == 200
+        assert http.delete(route).status_code == 200
+        assert engine.pending_import("source") is None
+        engine.flush()
+        assert engine.status()["upkeep"]["parquet_rows"] == 2
+        assert readings(engine.snapshot(), "old") == [1.0, 2.0]
 
 
 @pytest.mark.usefixtures("separate_server")

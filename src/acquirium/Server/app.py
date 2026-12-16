@@ -51,6 +51,11 @@ log = logging.getLogger("acquirium.api")
 # "stored" reads one physical stage, the one an exact query selects.
 View = Literal["canonical", "raw", "stored"]
 
+# Migration copies one stream at a time, so no time prefix is complete
+# until every stream is verified. The endpoints own this full source range.
+_MIGRATION_RANGE = (-(1 << 63), (1 << 63) - 1)
+_migration_import_lock = threading.Lock()
+
 
 def _engine_http_error(error: Exception) -> HTTPException:
     """Bad input is the client's to fix (400); validation raises ``ValueError``,
@@ -863,6 +868,45 @@ def engine_snapshot(after: int | None = Query(None, ge=0), timeout: float = Quer
 def engine_retry():
     app.state.manager.core.engine.retry(uuid.uuid4().hex)
     return engine_status()
+
+
+@app.put("/engine/migration")
+@_engine_errors
+def begin_migration_import():
+    """Defer first seals for a source migration, including after restart.
+
+    Repeating the request resumes the same deferral. A source import
+    registered for a different range must finish before migration starts.
+    """
+    engine = app.state.manager.core.engine
+    # Serialize the check and mutation so replaying an HTTP request is safe.
+    with _migration_import_lock:
+        pending = engine.pending_import("source")
+        if pending is None:
+            engine.begin_import("source", *_MIGRATION_RANGE)
+        elif pending != _MIGRATION_RANGE:
+            raise HTTPException(status_code=409, detail="A different source import is already active")
+    return {"ok": True}
+
+
+@app.delete("/engine/migration")
+@_engine_errors
+def finish_migration_import():
+    """Release the source range once the loader has verified every stream.
+
+    Wait for evaluation through the last published request. A failed wait
+    leaves the deferral in place. Eligible spans can seal in the background.
+    """
+    core = app.state.manager.core
+    engine = core.engine
+    with _migration_import_lock:
+        pending = engine.pending_import("source")
+        if pending == _MIGRATION_RANGE:
+            core.wait_for(engine.status()["applied"])
+            engine.advance_import("source", _MIGRATION_RANGE[1])
+        elif pending is not None:
+            raise HTTPException(status_code=409, detail="A different source import is already active")
+    return {"ok": True}
 
 
 #### DRIVERS API ENDPOINTS ####
