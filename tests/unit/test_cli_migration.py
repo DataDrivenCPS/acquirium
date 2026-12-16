@@ -4,6 +4,7 @@ from unittest.mock import Mock, create_autospec
 
 import polars as pl
 import pytest
+from requests import HTTPError, Response
 from typer.testing import CliRunner
 
 import acquirium.migration as migration
@@ -12,7 +13,10 @@ from acquirium.Client.client import AcquiriumClient
 from acquirium.internals.models import TimeseriesInfo, compute_stream_uri
 
 
-def test_migrate_prints_live_progress_to_stderr_and_summary_to_stdout(tmp_path, monkeypatch):
+@pytest.mark.parametrize("supports_deferral", [True, False], ids=["deferral", "older-destination"])
+def test_migrate_prints_live_progress_to_stderr_and_summary_to_stdout(
+    tmp_path, monkeypatch, supports_deferral,
+):
     source_config, target_config = tmp_path / "source.toml", tmp_path / "target.toml"
     source_config.write_text('[server]\nport = 8001\n')
     target_config.write_text('[server]\nport = 8002\n')
@@ -24,6 +28,10 @@ def test_migrate_prints_live_progress_to_stderr_and_summary_to_stdout(tmp_path, 
         client.address = f"http://127.0.0.1:{port}"
         client.engine_status.return_value = {"accepted": 0, "applied": 0, "fault": None}
     target.list_transforms.return_value = {"transforms": []}
+    if not supports_deferral:
+        missing = Response()
+        missing.status_code = 404
+        target.begin_migration_import.side_effect = HTTPError(response=missing)
     uri = str(compute_stream_uri("gateway", "flow"))
     columns = ["uri", "source_id", "stream_name", "value_kind"]
     source.sparql_query.return_value = {"columns": columns, "rows": [[uri, "gateway", "flow", "numeric"]]}
@@ -39,9 +47,14 @@ def test_migrate_prints_live_progress_to_stderr_and_summary_to_stdout(tmp_path, 
         if target.insert_timeseries_arrow.called:
             yield from source_batches(uri, **options)
 
+    def insert(_source_id, _table):
+        target.begin_migration_import.assert_called_once_with()
+        target.finish_migration_import.assert_not_called()
+        return {"receipts": [{"published": True}]}
+
     source.timeseries_batches.side_effect = source_batches
     target.timeseries_batches.side_effect = target_batches
-    target.insert_timeseries_arrow.return_value = {"receipts": [{"published": True}]}
+    target.insert_timeseries_arrow.side_effect = insert
     monkeypatch.setattr("acquirium.Client.client.AcquiriumClient", lambda host, port, ssl: {
         8001: source, 8002: target,
     }[port])
@@ -51,11 +64,15 @@ def test_migrate_prints_live_progress_to_stderr_and_summary_to_stdout(tmp_path, 
     result = CliRunner().invoke(app, ["migrate", "--from", str(source_config), "--to", str(target_config)])
 
     assert result.exit_code == 0, result.output
+    if supports_deferral:
+        target.finish_migration_import.assert_called_once_with()
+    else:
+        target.finish_migration_import.assert_not_called()
     assert result.stdout.splitlines() == [
         "Found 1 raw streams and 1 legacy rows.",
         "Verified 1 readings in 1 destination streams.",
     ]
-    assert result.stderr.splitlines() == [
+    messages = [
         "Checking source and destination servers...",
         "Reading stream registrations and row counts...",
         "Registering destination streams (1)...",
@@ -67,6 +84,9 @@ def test_migrate_prints_live_progress_to_stderr_and_summary_to_stdout(tmp_path, 
         "Verifying (1/1) gateway/flow done (1 processed in 12.0s)",
         "Migration finished (42.0s).",
     ]
+    if not supports_deferral:
+        messages.insert(2, "Destination lacks import deferral. Upgrade the destination server to defer sealing.")
+    assert result.stderr.splitlines() == messages
 
 
 @pytest.mark.parametrize("conflict", [False, True], ids=["parallel-copy", "preflight-conflict"])

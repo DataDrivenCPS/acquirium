@@ -10,6 +10,8 @@ only readings the destination lacks. ``retries`` repeats a step that lost
 its connection or met a server that may recover, so one dropped request
 does not end a long run. A repeated copy compares its stream again first,
 because the failed attempt may have published some of its readings.
+The destination keeps unsealed source spans native until verification
+finishes. An interrupted copy leaves that deferral available on retry.
 """
 
 from collections.abc import Callable, Collection, Iterable, Iterator
@@ -584,7 +586,8 @@ def migrate_readings(
     Dry runs stop after preflight. A copy preserves destination-only
     readings and verifies imported readings against the source. Keep
     ingestion paused on both servers so their readings stay stable across
-    passes. ``workers`` limits the number of streams processed at once.
+    passes, and run one migration per destination. ``workers`` limits the
+    number of streams processed at once.
     ``retries`` is how many times to repeat the server checks or one
     stream's step after a transient error; other streams continue while
     one waits. The callbacks receive summary lines and optional live progress.
@@ -715,6 +718,18 @@ def migrate_readings(
             progress(f"Dry run finished ({monotonic() - started:.1f}s).")
             return
 
+        # Register before admitting any readings. Even a retry with no
+        # remaining gaps must release the deferral left by an interrupted run.
+        deferred = bool(legacy_rows)
+        if deferred:
+            try:
+                retry("Deferring first seals on destination", target.begin_migration_import)
+            except HTTPError as error:
+                if error.response is None or error.response.status_code != 404:
+                    raise
+                deferred = False
+                progress("Destination lacks import deferral. Upgrade the destination server to defer sealing.")
+
         # Register even empty streams before workers start writing readings.
         if registrations:
             progress(f"Registering destination streams ({changed_streams:,})...")
@@ -727,6 +742,9 @@ def migrate_readings(
             if valueless:
                 with output_lock:
                     report(f"Skipped {valueless} legacy rows with no value for {stream}.")
+
+    if deferred:
+        retry("Releasing destination import after verification", target.finish_migration_import)
 
     report(f"Verified {verified} readings in {len(legacy_streams)} destination streams.")
     if skipped:
