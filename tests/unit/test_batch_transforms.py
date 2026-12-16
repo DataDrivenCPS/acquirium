@@ -59,6 +59,12 @@ def test_packaged_hourly_cleaner_matches_scalar_windows():
     ]
     rows, windows, bindings = run_inputs(groups)
     output = calc.__escapement_batch__(rows, windows, bindings, {"parameters": {}})["canonical"]
+    # Force a chunk boundary inside each constant signal even with one thread.
+    split = pl.concat([rows.head(11), rows.slice(11, rows.height - 22), rows.tail(11)], rechunk=False)
+    assert calc.__escapement_batch__(split, windows, bindings, {"parameters": {}})["canonical"].equals(output)
+    for index in (0, 5):
+        expected = rows.filter(pl.col("window") == index).select(output.columns)
+        assert output.filter(pl.col("window") == index).equals(expected)
     for i, (scope, start, _, _) in enumerate(groups):
         context = dict(instance=scope, parameters={}, anchor_ns=start, body_ns=(start, start + HOUR),
                        inputs=[bindings.row(i, named=True)])

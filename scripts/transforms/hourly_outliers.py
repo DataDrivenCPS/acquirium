@@ -12,12 +12,17 @@ class HourlyOutliers(aq.CanonicalTransform):
 
     def calculate(self, readings, context):
         """Reference calculation for a single measurement hour."""
-        values = readings["value"]
+        # Polars can split the same hour into different chunks after a
+        # parallel filter. Use the same reduction order as the batch slices.
+        values = readings["value"].rechunk()
         mean = values.mean()
-        if mean is None:
+        sigma = values.std(ddof=0)
+        # A constant signal's rounded mean can differ by one ulp from
+        # every sample. With zero spread there are no outliers to remove.
+        if mean is None or sigma == 0:
             return readings.select("time", "value", "text")
         distance = (pl.col("value") - mean).abs()
-        keep = pl.col("value").is_null() | (distance <= 2 * values.std(ddof=0))
+        keep = pl.col("value").is_null() | (distance <= 2 * sigma)
         return readings.filter(keep).select("time", "value", "text")
 
     def calculate_batch(self, readings, windows, parameters):
@@ -25,12 +30,11 @@ class HourlyOutliers(aq.CanonicalTransform):
         if not readings["window"].is_sorted():
             return NotImplemented
         sizes = readings.group_by("window", maintain_order=True).len()
-        values = readings["value"]
+        values = readings["value"].rechunk()
         stats = []
         offset = 0
         for length in sizes["len"]:
-            # Grouped reductions can round differently even for a constant
-            # signal. With zero variance one ulp can reject a whole hour.
+            # Reduce each contiguous hour exactly as in calculate().
             part = values.slice(offset, length)
             stats.append((part.mean(), part.std(ddof=0)))
             offset += length
@@ -38,7 +42,8 @@ class HourlyOutliers(aq.CanonicalTransform):
         limits = sizes.select("window").hstack(bounds)
         joined = readings.join(limits, on="window", maintain_order="left")
         value = pl.col("value")
-        keep = value.is_null() | ((value - pl.col("mean")).abs() <= 2 * pl.col("sigma"))
+        sigma = pl.col("sigma")
+        keep = value.is_null() | (sigma == 0) | ((value - pl.col("mean")).abs() <= 2 * sigma)
         return joined.filter(keep).select("window", "time", "value", "text")
 
 
