@@ -69,7 +69,7 @@ def test_external_experiment_ledger_persists_until_manager_recreates_it(tmp_path
         assert ledger.observe(new_run["run_id"], result["variable_id"], value=12.5)["sequence"] == 1
 
 
-def test_managed_runtime_refuses_legacy_store_before_making_runtime_dir(tmp_path):
+def test_managed_runtime_refuses_legacy_store_before_making_runtime_dir(tmp_path, separate_server):
     import acquirium as aq
 
     legacy = tmp_path / "escapement-epoch.duckdb"
