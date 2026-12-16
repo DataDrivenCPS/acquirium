@@ -85,6 +85,9 @@ def test_codec_state_is_stored_beside_its_checkpoint_and_resumes(tmp_path):
     with epoch_server(tmp_path) as (manager, _, client):
         with run_actor(Bag(name="bag"), client, tmp_path):
             wait_for(manager, "bag", "size", 3)
+        # Stopping can interrupt the wait after a tick has been accepted.
+        # Read its checkpoint and output only after that last tick publishes.
+        manager.core.wait_for(manager.core.engine.status()["accepted"])
         # The checkpoint names the bytes; only the latest published bytes remain.
         saved = checkpoint(manager, "bag")
         last = output(manager, "bag", "size")[-1]
@@ -114,6 +117,9 @@ def test_a_checkpoint_from_other_library_versions_fails_the_start(tmp_path, monk
     with epoch_server(tmp_path) as (manager, _, client):
         with run_actor(Bag(name="bag"), client, tmp_path):
             wait_for(manager, "bag", "size", 1)
+        # Match the restart barrier. A pending tick from the old worker can
+        # otherwise look like an update by the rejected worker.
+        manager.core.wait_for(manager.core.engine.status()["accepted"])
         committed = checkpoint(manager, "bag")
 
         # Decoding with other versions could build the wrong objects, so the actor refuses.
