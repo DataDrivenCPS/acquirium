@@ -19,11 +19,12 @@ For a rolling gap-fill calculation, see the
 
 ## Batch independent fixed buckets
 
-[HourlyOutliers](hourly_outliers.py) computes a separate mean and population
-standard deviation for each measurement and UTC hour. It preserves text
-and drops numeric readings farther than two standard deviations from the
-mean. Its example query selects **all measurements**. Narrow it before
-installing if only some signals should be cleaned.
+[HourlyOutliers](hourly_outliers.py) treats each measurement and UTC hour
+separately. It keeps text and all identical numeric readings in a constant
+hour. When the numeric minimum and maximum differ, it drops readings
+farther than two population standard deviations from the mean. Its example
+query selects **all measurements**. Narrow it before installing if only
+some signals should be cleaned.
 
 ```toml
 [[transforms]]

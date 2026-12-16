@@ -47,7 +47,7 @@ def run_inputs(groups, width=HOUR):
 
 
 def test_packaged_hourly_cleaner_matches_scalar_windows():
-    """The captured calculation must keep scalar rounding even on constant signals."""
+    """Both paths must retain constant hours and filter even small genuine outliers."""
     function, modules, _ = Transforms(None, None, None)._function(hourly_outliers.declaration(), None, None)
     namespace = {"__name__": function["module"]}
     exec(modules[0][-1], namespace)
@@ -55,16 +55,23 @@ def test_packaged_hourly_cleaner_matches_scalar_windows():
     groups = [
         ("a", -HOUR, {}, [0.1] * 12), ("a", 0, {}, ["FAULT", "OFF"]),
         ("a", HOUR, {}, [1.] * 10 + [1000., "FAULT"]), ("b", 0, {}, [1.]),
-        ("b", HOUR, {}, [2., 2., 2., 2., 3.]), ("c", 0, {}, [0.3] * 12),
+        ("b", HOUR, {}, [2., 2., 2., 2., 3.]),
+        # These constant hours can have a rounded mean and either zero
+        # or a tiny positive standard deviation. Text does not count.
+        ("b", 2 * HOUR, {}, [282.68] * 12),
+        ("b", 3 * HOUR, {}, [59.84] * 11),
+        ("b", 4 * HOUR, {}, [59.84] * 5 + ["OFF"] + [59.84] * 6),
+        ("b", 5 * HOUR, {}, [1.] * 11 + [1.00000000001]),
+        ("c", 0, {}, [0.3] * 12),
     ]
     rows, windows, bindings = run_inputs(groups)
     output = calc.__escapement_batch__(rows, windows, bindings, {"parameters": {}})["canonical"]
-    # Force a chunk boundary inside each constant signal even with one thread.
+    # Split the first and last constant hours even with one thread.
     split = pl.concat([rows.head(11), rows.slice(11, rows.height - 22), rows.tail(11)], rechunk=False)
     assert calc.__escapement_batch__(split, windows, bindings, {"parameters": {}})["canonical"].equals(output)
-    for index in (0, 5):
-        expected = rows.filter(pl.col("window") == index).select(output.columns)
-        assert output.filter(pl.col("window") == index).equals(expected)
+    # Only these two readings are outside their respective bounds.
+    expected = rows.filter(~pl.col("value").is_in([1000., 1.00000000001]).fill_null(False))
+    assert output.equals(expected.select(output.columns))
     for i, (scope, start, _, _) in enumerate(groups):
         context = dict(instance=scope, parameters={}, anchor_ns=start, body_ns=(start, start + HOUR),
                        inputs=[bindings.row(i, named=True)])
@@ -72,8 +79,6 @@ def test_packaged_hourly_cleaner_matches_scalar_windows():
         actual = output.filter(pl.col("window") == i).drop("window")
         assert actual.equals(single["canonical"])
     assert output["time"].dtype == TIME
-    assert 1000. not in output["value"].to_list()
-    assert output["text"].drop_nulls().to_list() == ["FAULT", "OFF", "FAULT"]
 
 
 def test_six_hour_interpolation_respects_timestamps_boundaries_and_scope():
@@ -201,7 +206,7 @@ class Twice(aq.Transform):
 
 
 def test_hourly_history_and_correction_survive_reopen(tmp_path):
-    """Build two hours, change one reading, and check the result after restart."""
+    """Correct an outlier to make the hour constant and check every reading after restart."""
     from acquirium.transforms import _window_and_roles
 
     declaration = hourly_outliers.declaration()
@@ -219,8 +224,8 @@ def test_hourly_history_and_correction_survive_reopen(tmp_path):
     }
     path = tmp_path / "hourly.duckdb"
     seed = pa.table({
-        "stream": ["raw"] * 13, "time": [*range(1, 13), HOUR + 7],
-        "number": [1.] * 11 + [100., None], "text": [None] * 12 + ["FAULT"],
+        "stream": ["raw"] * 12, "time": [*range(1, 12), HOUR + 7],
+        "number": [59.84] * 10 + [100., None], "text": [None] * 11 + ["FAULT"],
     })
     with Engine.open(path, workers=1) as engine:
         engine.snapshot(after=engine.write("sensor", "seed", seed))
@@ -230,11 +235,11 @@ def test_hourly_history_and_correction_survive_reopen(tmp_path):
         while engine.status()["backfilling"]:
             assert monotonic() < deadline, engine.status()
             sleep(0.01)
-        assert readings(engine.snapshot(), "clean") == [1.] * 11 + ["FAULT"]
-        patch = seed.slice(11, 1).set_column(2, "number", pa.array([1.]))
+        assert readings(engine.snapshot(), "clean") == [59.84] * 10 + ["FAULT"]
+        patch = seed.slice(10, 1).set_column(2, "number", pa.array([59.84]))
         engine.snapshot(after=engine.write("sensor", "fix", patch))
     with Engine.open(path, workers=1) as engine:
-        assert readings(engine.snapshot(), "clean") == [1.] * 12 + ["FAULT"]
+        assert readings(engine.snapshot(), "clean") == [59.84] * 11 + ["FAULT"]
 
 
 def test_invalid_batch_signature_fails_when_the_class_is_declared():
