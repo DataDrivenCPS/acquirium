@@ -54,7 +54,7 @@ memory_limit = "4GB"
 `aq.init()` uses loopback, an automatically selected port, persistent storage,
 and exact-only resolution by default. Its first caller owns the server lifetime.
 
-Readings written by an earlier release need [fresh storage](storage-migrations.md#move-to-escapement):
+Readings written by an earlier release need [fresh storage](storage-migrations.md#start-with-fresh-storage):
 this release does not open or upgrade them.
 
 Environment overrides include `ACQUIRIUM_DATA_DIR`, `ACQUIRIUM_ENGINE_PATH`,
