@@ -16,6 +16,5 @@ title: Transforms and engine status
 
 Transforms are installed only from the configuration; see
 [installing transforms](../transforms/deploying.md),
-[transform status](../transforms/deploying.md#transform-status) for what inspection
-reports, and [the change feed guide](../../how-to/consume-streaming-changes.md) for
-cursor handling.
+and [transform status](../transforms/deploying.md#transform-status) for what inspection
+reports.

@@ -57,7 +57,7 @@ Everything the server stores is in one folder, `.acquirium` by default:
 .acquirium/
   .oxigraph/           the graph store
   .ontoenv/            the catalog of the loaded ontologies
-  escapement-epoch.duckdb  the time-series engine store (readings, plans, modules, catalogs)
+  escapement/          the time-series engine store (readings, plans, modules, catalogs)
   experiments.duckdb     the experiment and logbook ledger
   drivers/             the state files of the drivers
   embedding_cache/     the embeddings of the text matcher
@@ -72,14 +72,14 @@ It refuses to run while a server is using the folder.
 ## The time-series store
 
 [Escapement](escapement-core.md) stores readings, the durable write queue, published
-epochs, transform plans, captured Python modules, and stream catalogs. The default is
-a DuckDB file. Set `engine_path` to a PostgreSQL URL to store the same engine
-state in PostgreSQL.
+epochs, transform plans, captured Python modules, and stream catalogs in one
+directory: a DuckDB catalog, with older spans of readings sealed into Parquet
+files. Set `engine_path` to use another directory.
 
 The separate SQL ledger stores experiment records and logbook entries. The graph
 stores live registrations and logbook links.
 [Storage upgrades and backups](../reference/server/storage-migrations.md#backup-and-restore)
-covers local files and PostgreSQL.
+covers local files and a PostgreSQL experiment ledger.
 
 ## The graph store
 

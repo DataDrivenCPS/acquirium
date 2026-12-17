@@ -94,35 +94,30 @@ Installed libraries come from the worker's Python environment. Manage package
 installation, and external assets such as models, as part of the server's
 environment. Complete any work a calculation spawns before it returns.
 
-### Background refresh
+### When results appear
 
-Set `freshness = "asynchronous"` on an `aq.Transform` class to run an expensive calculation,
-such as a rolling aggregate over a long history, on Escapement's background
-workers. Transforms default to `"synchronous"` and evaluate as part of the
-epoch that changed their inputs.
-
-The refresher reads a published snapshot and computes the affected windows.
-Source writes continue publishing, and readers use the results already
-published while the refresh runs. A successful refresh publishes its results
-together with updates to synchronous transforms that read them.
-
-Window declarations set the event-time calculation intervals. The refresher
-runs when work is due. Publishing a reload or write receipt can precede
-the first results from an asynchronous transform.
+Escapement publishes a write's source readings first. A background evaluator
+then recalculates the windows that read them and publishes the results in an
+epoch of its own, usually within a fraction of a second, so a write never
+waits for a calculation. A new or redefined transform, or a change too large
+for one pass, is built in the background across many epochs while later
+writes go on being evaluated. To read results that reflect a write, wait on
+its receipt: `client.wait(receipt)` waits for the live evaluation, and
+`client.wait(receipt, built=True)` also waits for those background builds.
 
 ### Transform status
 
-`inspect_transform(name)["transform"]` includes `freshness` and `status`, and
-each of its instances has a status of its own:
+`inspect_transform(name)["transform"]` includes `status`, and each of its
+instances has a status of its own:
 
 | Status | Means |
 | --- | --- |
 | `active` | Current |
 | `pending` | A plan publication is in progress |
-| `refreshing` | A background refresh is due or in progress |
-| `backfilling` | A large activation is catching up across background epochs |
-| `failed` | An evaluation error or a rejected refresh |
-| `stale` | Held behind an upstream failure or backfill |
+| `activating` | The plan is published, and the evaluator has not reached it yet |
+| `backfilling` | Being built across background epochs |
+| `failed` | An evaluation error |
+| `stale` | Held behind an upstream instance that failed or is still building |
 
 A transform reports `failed` if any instance failed; otherwise `pending`
 during a publication, the status its behind instances share, or `stale` when
@@ -130,7 +125,8 @@ they differ. The
 inspection describes the currently published plan.
 
 When any instance is behind, `stale` is `True` and `failures` maps each such
-scope to a record: `reflects`, the epoch its output reflects; `reason`; the
+scope to a record: `frontier`, the first window anchor not yet built;
+`reflects`, the epoch its output from the frontier on reflects; `reason`; the
 error `message` of a failed instance; and, with the reason `held`, `by`, the
 upstream instances holding it. `engine_snapshot()["failures"]` reports the
 same records by output stream.
@@ -138,17 +134,14 @@ same records by output stream.
 ### Failure and recovery
 
 A failed calculation keeps its last successful outputs; one that never
-succeeded has none. Readers of a failed synchronous transform are held until
-it recovers, while raw readings and independent branches continue publishing.
-Readers of an asynchronous transform continue using its last published output,
-including after a failed refresh. Failure status is committed with the values
-and survives restart.
+succeeded has none. Transforms that read a failed one are held at the same
+point until it recovers, while raw readings and independent branches continue
+publishing. Failure status is stored with the values and survives restart.
 
 A corrected reload, a change to a failed instance's inputs, or
 `retry_engine()` requests another attempt. Recovery recomputes the affected
 branch from current inputs, including corrections and deletions received
-while it was held, and publishes the recovered results together with their
-downstream updates before clearing the failure status. A database commit
-failure still stops publication globally.
+while it was held, and builds the held transforms downstream of it up to
+date. A database commit failure still stops publication globally.
 
 Worker-pool settings and limits are in [server configuration](../server/configuration.md).

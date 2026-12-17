@@ -115,20 +115,19 @@ instance would bind and recompute without installing it.
 
 ## Published snapshots and failure recovery
 
-A correction to a source reading and the synchronous results computed from it
-become visible together, in one published snapshot called an epoch. For a
-healthy synchronous chain, the average and its alarm update together.
+A correction to a source reading becomes visible as soon as it is published,
+in a snapshot called an epoch. Escapement then recalculates the results that
+read it in the background and publishes them in a later epoch. For a healthy
+chain, the average and its alarm update in the same pass, a fraction of a
+second after the correction. Every epoch says which source epoch its derived
+results reflect, so a reader can compare like with like.
 
-An [asynchronous transform](../reference/transforms/deploying.md#background-refresh)
-computes in the background while epochs continue publishing. Its readers use
-the last published results. A successful refresh and the synchronous updates
-it causes become visible together in a later epoch.
-
-Earlier snapshots stay readable. That is what lets you look at an alarm as it
+Earlier snapshots stay readable for the configured `retention`, 30 days by
+default. That is what lets you look at an alarm as it
 was when someone acted on it, even after later data withdrew it.
 
 If a calculation fails, Acquirium retains its last successful outputs and
-holds the synchronous transforms downstream of it, rather than let them
+holds the transforms downstream of it, rather than let them
 calculate on results it knows are wrong. Raw readings and independent branches
 continue updating. Recovery recomputes the held branch from current inputs,
 so nothing received while it was held is lost. See
@@ -139,5 +138,5 @@ A failure to commit the database still stops publication: no part of an epoch
 can become visible without a successful transaction.
 
 [Escapement core](escapement-core.md) describes how the engine implements all
-this: how installed transforms become plans, how epochs commit, and what happens on
-restart.
+this: how installed transforms become plans, how writes and results publish,
+and what happens on restart.

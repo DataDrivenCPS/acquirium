@@ -24,7 +24,6 @@ chapters:
   - file: how-to/query-cookbook.md
   - file: how-to/access-a-shared-server.md
   - file: how-to/write-soft-sensors.md
-  - file: how-to/consume-streaming-changes.md
   - file: how-to/check-deploy-transforms.md
   - file: how-to/record-a-whole-model.md
   - file: how-to/record-experiments.md

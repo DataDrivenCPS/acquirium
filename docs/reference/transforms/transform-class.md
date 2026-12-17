@@ -55,7 +55,6 @@ matches nothing fails the reload or the preview rather than the import.
 | `collection_inputs` | A tuple of labels that read any number of streams, at least one |
 | `outputs` | `{port: aq.Output()}`; each window returns one value per port |
 | `window` | `aq.Pointwise()`, `aq.FixedBucket(...)` or `aq.Rolling(...)` |
-| `freshness` | `"synchronous"` (the default) or `"asynchronous"` |
 
 An `aq.CanonicalTransform` sets only `window`, and defines `calculate(self, readings,
 context)`. See [Canonical measurements](outputs.md#canonical-measurements).

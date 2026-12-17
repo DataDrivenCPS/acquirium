@@ -31,7 +31,7 @@ memory_limit = "4GB"
 | `data_dir` | `.acquirium` | Graph, indexes, cached calculation artifacts, and the default Escapement directory |
 | `engine_path` | `data_dir/escapement` | Escapement directory: its DuckDB catalog and sealed Parquet files. A PostgreSQL URL is refused |
 | `experiments_path` | `data_dir/experiments.duckdb` | Experiment ledger: a DuckDB file or a `postgres://` URL. Holds Studies, runs, observations, artifact bytes, and logbook entries; their samples are Escapement streams |
-| `engine_workers` | 2 | Python workers available to synchronous transform calculations |
+| `engine_workers` | 2 | Python workers that evaluate transforms |
 | `epoch_requests` | 128 | Maximum accepted requests published per source epoch |
 | `max_pending_requests` | 100000 | Maximum accepted requests awaiting publication. A full queue returns HTTP 503 for new requests |
 | `memory_limit` | engine default | DuckDB buffer manager limit, for example `"4GB"` |
