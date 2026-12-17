@@ -121,3 +121,16 @@ The copy covers raw readings from registered streams. Load the plant
 model and other graph data separately. Install the updated transforms to rebuild derived readings.
 Keep the legacy backup for experiment runs, artifacts, logs, and older
 versions of corrected readings.
+
+## Rolling back
+
+Never point a new Escapement release at the legacy store or upgrade it in
+place. Until the destination accepts its first write, the paused legacy
+server, with its configuration, release and storage, is a safe fallback.
+
+Once the destination may have accepted a write, including a request that
+timed out, the legacy server is stale. To fall back after that, replay every
+write the destination accepted to the legacy server in its original order,
+from a record of each write's source, request ID and payload, and verify the
+result. If you cannot account for every write, keep writes paused and recover
+the destination instead.
