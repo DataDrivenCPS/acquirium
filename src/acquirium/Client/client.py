@@ -1153,7 +1153,11 @@ class AcquiriumClient(GraphReads):
         return response.json()
 
     def engine_snapshot(self):
-        """Read the latest published epoch, its plan, and which outputs are behind."""
+        """Read the latest published epoch, its plan, and which outputs are behind.
+
+        ``evaluated`` names the source epoch whose readings the derived values
+        at ``epoch`` reflect. Later sources are readable but not yet evaluated.
+        """
         response = self._http.get(f"{self.base_url}/engine/snapshot")
         _raise_for_status(response)
         return response.json()

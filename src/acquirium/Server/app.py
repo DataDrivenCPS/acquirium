@@ -837,7 +837,13 @@ def engine_status():
 @_engine_errors
 def engine_snapshot(after: int | None = Query(None, ge=0), timeout: float = Query(30, ge=0),
                     built: bool = False):
-    """Optionally wait for evaluation of a receipt before capturing the latest epoch."""
+    """Optionally wait for evaluation of a receipt before capturing the latest epoch.
+
+    ``epoch`` is the latest published epoch and ``evaluated`` the source epoch
+    its derived values reflect. Sources published after ``evaluated`` are
+    readable at ``epoch`` but have no derived values there yet, so compare
+    sources read at ``evaluated`` with derived streams read at ``epoch``.
+    """
     if after:
         try:
             app.state.manager.core.wait_for(after, timeout=timeout, built=built)
@@ -847,7 +853,7 @@ def engine_snapshot(after: int | None = Query(None, ge=0), timeout: float = Quer
     core = app.state.manager.core
     failures = {item["stream"]: item["behind"] for item in core.failures(snapshot)}
     return {
-        "epoch": snapshot.epoch, "applied": snapshot.applied,
+        "epoch": snapshot.epoch, "evaluated": snapshot.evaluated, "applied": snapshot.applied,
         "plan": snapshot.plan(), "failures": failures, "plan_current": current,
     }
 
