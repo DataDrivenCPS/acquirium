@@ -1,19 +1,77 @@
 """Migrate and verify published readings through a real destination server."""
 
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from math import inf, nextafter
+from types import SimpleNamespace
 from unittest.mock import create_autospec
 
 import polars as pl
+import pyarrow as pa
 import pytest
+from fastapi.testclient import TestClient
 from requests import HTTPError, Response
 
 import acquirium as aq
 import acquirium.migration as migration
 from acquirium.Client.client import AcquiriumClient
+from acquirium.Server.app import app
+from acquirium.core import Core
 from acquirium.internals.timestamps import time_ns
 from acquirium.internals.models import TimeseriesInfo, compute_stream_uri
 from acquirium.migration import migrate_readings
+from tests.epoch_helpers import readings
+
+
+def test_migration_import_keeps_partial_spans_native_across_restart(tmp_path, monkeypatch):
+    @contextmanager
+    def open_destination():
+        """Serve just the migration routes against a real on-disk engine."""
+        with closing(Core(tmp_path / "store", seal_after=0)) as core, closing(TestClient(app)) as http:
+            monkeypatch.setattr(app.state, "manager", SimpleNamespace(core=core), raising=False)
+            yield core, http
+
+    def publish(core, key, time):
+        """Publish one reading in the span this migration is loading."""
+        batch = pa.table({
+            "stream": ["old"], "time": pa.array([time], type=pa.timestamp("ns", "UTC")),
+            "number": [float(time)], "text": pa.nulls(1, pa.string()),
+        })
+        core.wait(core.engine.write("archive", key, batch))
+
+    route = "/engine/migration"
+    with open_destination() as (core, http):
+        engine = core.engine
+        # Preserve a source import registered by another loader.
+        engine.begin_import("source", 0, 10)
+        assert http.put(route).status_code == 409
+        assert http.delete(route).status_code == 409
+        assert engine.pending_import("source") == (0, 10)
+        engine.advance_import("source", 10)
+
+        assert http.put(route).status_code == 200
+        assert http.put(route).status_code == 200  # The first response may have been lost.
+        publish(core, "first", 1)
+        engine.flush()
+        assert engine.status()["change_log"] == 0
+        assert engine.status()["sealed_files"] == 0
+        pending = engine.pending_import("source")
+        assert pending is not None
+
+    # Reopen as an interrupted loader would, with another reading in the same span.
+    with open_destination() as (core, http):
+        engine = core.engine
+        assert engine.pending_import("source") == pending
+        assert http.put(route).status_code == 200
+        publish(core, "second", 2)
+        engine.flush()
+        assert engine.status()["upkeep"]["parquet_rows"] == 0
+        assert http.delete(route).status_code == 200
+        assert http.delete(route).status_code == 200
+        assert engine.pending_import("source") is None
+        engine.flush()
+        assert engine.status()["upkeep"]["parquet_rows"] == 2
+        assert readings(engine.snapshot(), "old") == [1.0, 2.0]
 
 
 @pytest.mark.usefixtures("separate_server")
@@ -310,5 +368,92 @@ def test_migration_retries_transient_failures_and_rechecks_partial_copies(tmp_pa
         with pytest.raises(HTTPError):
             migrate_readings(legacy, client.client, dry_run=False, report=report.append, retries=2)
         assert legacy.health.call_count == 3
+    finally:
+        aq.shutdown()
+
+
+@pytest.mark.usefixtures("separate_server")
+def test_migration_conflict_policies_keep_or_overwrite_destination_readings(tmp_path):
+    legacy = create_autospec(AcquiriumClient, instance=True)
+    legacy.address = "http://legacy:8000"
+    missing = Response()
+    missing.status_code = 404
+    legacy.engine_status.side_effect = HTTPError(response=missing)
+    uri = str(compute_stream_uri("gateway", "temperature"))
+    legacy.sparql_query.return_value = {
+        "columns": ["uri", "source_id", "stream_name", "property_uri", "value_kind", "unit", "quantity_kind"],
+        "rows": [[uri, "gateway", "temperature", None, "numeric", None, None]],
+    }
+    legacy.timeseries_info_batch.return_value = {uri: TimeseriesInfo(row_count=4)}
+    at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    stamps = [at + timedelta(seconds=index) for index in range(5)]
+    source = list(zip(stamps, [1.0, 2.0, 3.0, 4.0]))
+
+    def legacy_batches(stream_uri, *, value_mode, view, start=None, end=None, timeout=None):
+        frame = pl.DataFrame(source if value_mode == "numeric" else [], schema=["ts", "value"], orient="row")
+        yield from frame.iter_slices(2)
+
+    legacy.timeseries_batches.side_effect = legacy_batches
+
+    client = aq.init(data_dir=tmp_path, exact_only=True, timeout=60)
+    try:
+        # One match, a text reading and a number that both conflict, one gap,
+        # and one destination-only reading that every policy keeps.
+        client.register_streams([{"source_id": "gateway", "stream_name": "temperature", "value_kind": "numeric"}])
+        client.insert_timeseries("gateway", "temperature", [(stamps[0], 1.0), (stamps[2], 30.0), (stamps[4], 5.0)])
+        client.insert_timeseries("gateway", "temperature", [(stamps[1], "Fault")])
+        wave = client.stream("gateway", "temperature")
+
+        report = []
+        migrate_readings(legacy, client.client, dry_run=True, report=report.append, on_conflict="keep")
+        assert report == [
+            "Found 1 raw streams and 4 legacy rows.",
+            "Verified 1 already copied readings.",
+            "Found 2 conflicting destination readings to keep.",
+        ]
+
+        # Keep fills the gap and leaves both conflicts.
+        report, progress = [], []
+        migrate_readings(legacy, client.client, dry_run=False, report=report.append,
+                         progress=progress.append, on_conflict="keep")
+        assert not any(line.startswith("Preflight") for line in progress)
+        assert "Checking (1/1) gateway/temperature..." in progress
+        assert report == [
+            "Found 1 raw streams and 4 legacy rows.",
+            "Kept 2 conflicting destination readings for gateway/temperature.",
+            "Verified 2 readings in 1 destination streams.",
+            "Kept 2 conflicting destination readings in total.",
+        ]
+        assert wave.dataframe(value_mode="numeric").rows() == [
+            (stamps[0], 1.0), (stamps[2], 30.0), (stamps[3], 4.0), (stamps[4], 5.0),
+        ]
+        assert wave.dataframe(value_mode="text").rows() == [(stamps[1], "Fault")]
+
+        # Keeping again writes nothing.
+        applied = client.engine_status()["applied"]
+        migrate_readings(legacy, client.client, dry_run=False, report=report.append, on_conflict="keep")
+        assert client.engine_status()["applied"] == applied
+
+        # The default still refuses before writing.
+        with pytest.raises(ValueError, match="Destination readings differ"):
+            migrate_readings(legacy, client.client, dry_run=False, report=report.append)
+        assert client.engine_status()["applied"] == applied
+
+        # Overwrite replaces both, including the text reading, and verifies them.
+        report = []
+        migrate_readings(legacy, client.client, dry_run=False, report=report.append, on_conflict="overwrite")
+        assert report == [
+            "Found 1 raw streams and 4 legacy rows.",
+            "Overwrote 2 conflicting destination readings for gateway/temperature.",
+            "Verified 4 readings in 1 destination streams.",
+            "Overwrote 2 conflicting destination readings in total.",
+        ]
+        assert wave.dataframe(value_mode="numeric").rows() == [*source, (stamps[4], 5.0)]
+        assert wave.dataframe(value_mode="text").rows() == []
+
+        # Nothing conflicts now, so the default policy passes without writing.
+        applied = client.engine_status()["applied"]
+        migrate_readings(legacy, client.client, dry_run=False, report=report.append)
+        assert client.engine_status()["applied"] == applied
     finally:
         aq.shutdown()

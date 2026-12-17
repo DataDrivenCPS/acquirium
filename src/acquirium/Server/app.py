@@ -25,6 +25,7 @@ import uuid
 from acquirium.Server import deployment
 from acquirium.Server.config import load_active_config
 from acquirium.Server.manager import Manager
+from acquirium.transforms import RevisionConflict
 from acquirium.Storage.graph_store import sparql_results_to_rows as _sparql_results_to_rows
 from escapement import Capacity, Closed, Fault, NotFound, Refused, Timeout
 
@@ -50,12 +51,19 @@ log = logging.getLogger("acquirium.api")
 # "stored" reads one physical stage, the one an exact query selects.
 View = Literal["canonical", "raw", "stored"]
 
+# Migration copies one stream at a time, so no time prefix is complete
+# until every stream is verified. The endpoints own this full source range.
+_MIGRATION_RANGE = (-(1 << 63), (1 << 63) - 1)
+_migration_import_lock = threading.Lock()
+
 
 def _engine_http_error(error: Exception) -> HTTPException:
     """Bad input is the client's to fix (400); validation raises ``ValueError``,
     ``TypeError`` or ``LookupError``. A full inbox, or an engine or database
     failure, may clear, so clients retry it (503). Anything else is a server
     bug (500)."""
+    if isinstance(error, RevisionConflict):
+        return HTTPException(status_code=409, detail=str(error))
     if isinstance(error, (Capacity, Closed, Fault, Timeout, OSError)):
         return HTTPException(status_code=503, detail=str(error), headers={"Retry-After": "1"})
     if isinstance(error, (ValueError, TypeError, LookupError, NotFound, Refused)):
@@ -802,14 +810,19 @@ def preview_transforms(request: TransformPreview) -> dict[str, Any]:
 
 @app.post("/reload")
 @_engine_errors
-def reload_config(request: Reload) -> dict[str, Any]:
+def reload_config(request: Reload, response: Response) -> dict[str, Any]:
     """Install the configuration's transforms as the file now lists them.
 
     Invalid declarations fail before submitting the plan. A publication
     timeout leaves accepted engine work pending.
     """
     cfg = load_active_config().data
-    return {"ok": True, **_reload_config(cfg, dry_run=request.dry_run)}
+    result = _reload_config(cfg, dry_run=request.dry_run)
+    receipt = result["transforms"].get("receipt")
+    if receipt is not None:
+        response.status_code = 202
+        return {"ok": True, "receipt": receipt, **result}
+    return {"ok": True, **result}
 
 
 @app.get("/engine/status")
@@ -826,13 +839,26 @@ def engine_status():
 
 
 @app.get("/engine/snapshot")
-def engine_snapshot():
-    # plan_current: the plan reflects the metadata graph as of this request.
-    snapshot, current = app.state.manager.engine_snapshot()
+@_engine_errors
+def engine_snapshot(after: int | None = Query(None, ge=0), timeout: float = Query(30, ge=0),
+                    built: bool = False):
+    """Optionally wait for evaluation of a receipt before capturing the latest epoch.
+
+    ``epoch`` is the latest published epoch and ``evaluated`` the source epoch
+    its derived values reflect. Sources published after ``evaluated`` are
+    readable at ``epoch`` but have no derived values there yet, so compare
+    sources read at ``evaluated`` with derived streams read at ``epoch``.
+    """
+    if after:
+        try:
+            app.state.manager.core.wait_for(after, timeout=timeout, built=built)
+        except Timeout as error:
+            raise HTTPException(status_code=408, detail=str(error)) from error
+    snapshot, current = app.state.manager.engine_snapshot(timeout=timeout)
     core = app.state.manager.core
     failures = {item["stream"]: item["behind"] for item in core.failures(snapshot)}
     return {
-        "epoch": snapshot.epoch, "applied": snapshot.applied,
+        "epoch": snapshot.epoch, "evaluated": snapshot.evaluated, "applied": snapshot.applied,
         "plan": snapshot.plan(), "failures": failures, "plan_current": current,
     }
 
@@ -844,14 +870,43 @@ def engine_retry():
     return engine_status()
 
 
-@app.get("/engine/changes")
+@app.put("/engine/migration")
 @_engine_errors
-def engine_changes(
-    after: int = Query(0, ge=0, lt=2**64),
-    skip: int = Query(0, ge=0, lt=2**64),
-    limit: int = Query(1000, ge=1, le=10_000),
-):
-    return app.state.manager.core.changes(after=after, skip=skip, limit=limit)
+def begin_migration_import():
+    """Defer first seals for a source migration, including after restart.
+
+    Repeating the request resumes the same deferral. A source import
+    registered for a different range must finish before migration starts.
+    """
+    engine = app.state.manager.core.engine
+    # Serialize the check and mutation so replaying an HTTP request is safe.
+    with _migration_import_lock:
+        pending = engine.pending_import("source")
+        if pending is None:
+            engine.begin_import("source", *_MIGRATION_RANGE)
+        elif pending != _MIGRATION_RANGE:
+            raise HTTPException(status_code=409, detail="A different source import is already active")
+    return {"ok": True}
+
+
+@app.delete("/engine/migration")
+@_engine_errors
+def finish_migration_import():
+    """Release the source range once the loader has verified every stream.
+
+    Wait for evaluation through the last published request. A failed wait
+    leaves the deferral in place. Eligible spans can seal in the background.
+    """
+    core = app.state.manager.core
+    engine = core.engine
+    with _migration_import_lock:
+        pending = engine.pending_import("source")
+        if pending == _MIGRATION_RANGE:
+            core.wait_for(engine.status()["applied"])
+            engine.advance_import("source", _MIGRATION_RANGE[1])
+        elif pending is not None:
+            raise HTTPException(status_code=409, detail="A different source import is already active")
+    return {"ok": True}
 
 
 #### DRIVERS API ENDPOINTS ####

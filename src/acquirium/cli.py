@@ -28,6 +28,7 @@ import json
 import os
 import signal
 from contextlib import contextmanager
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Iterator, Optional
 
@@ -376,10 +377,20 @@ def reload_command(
         lines += [f"{item['name']}: {warning}" for warning in item.get("warnings", [])]
     for line in lines:
         typer.echo(line)
-    if not dry_run:
+    if "receipt" in result:
+        typer.echo(f"Accepted. Waiting for evaluation of receipt {result['receipt']['sequence']}.")
+    elif not dry_run:
         typer.echo("Installed.")
     elif not lines:
         typer.echo("Nothing would change.")
+
+
+class ConflictPolicy(str, Enum):
+    """``acquirium migrate --on-conflict`` choices; ``migration.CONFLICT_POLICIES`` lists the same names."""
+
+    FAIL = "fail"
+    KEEP = "keep"
+    OVERWRITE = "overwrite"
 
 
 @app.command("migrate")
@@ -394,6 +405,11 @@ def migrate(
         "--retries", min=0,
         help="Times to repeat a server check or stream step after a lost connection, timeout, or 502/503/504.",
     )] = 3,
+    on_conflict: Annotated[ConflictPolicy, typer.Option(
+        "--on-conflict", case_sensitive=False,
+        help="When both servers hold different readings at one timestamp: fail before writing (default), "
+             "keep the destination reading, or overwrite it with the legacy reading.",
+    )] = ConflictPolicy.FAIL,
 ) -> None:
     """Copy registered raw readings from an older Acquirium server."""
     from requests import RequestException
@@ -405,7 +421,7 @@ def migrate(
         target_client = AcquiriumClient(*_config_server_address(load_config(destination).data))
         migrate_readings(
             source_client, target_client, dry_run=dry_run, report=typer.echo,
-            progress=lambda message: typer.echo(message, err=True), workers=workers, retries=retries,
+            progress=lambda message: typer.echo(message, err=True), workers=workers, retries=retries, on_conflict=on_conflict.value,
         )
     except (OSError, RequestException, RuntimeError, ValueError) as error:
         typer.echo(f"Migration failed: {error}", err=True)
@@ -641,7 +657,7 @@ def config_init(
 
 # What an Acquirium data folder holds. ``clear`` refuses a folder with none of
 # these, so a mistyped path cannot erase unrelated files.
-_DATA_DIR_MARKERS = (".oxigraph", "escapement-epoch.duckdb", "experiments.duckdb", ".runtime",
+_DATA_DIR_MARKERS = (".oxigraph", "escapement/catalog.duckdb", "escapement-epoch.duckdb", "experiments.duckdb", ".runtime",
                      ".ontoenv", "embedding_cache", "stream-catalogs")
 _EMBEDDING_CACHE = "embedding_cache"
 

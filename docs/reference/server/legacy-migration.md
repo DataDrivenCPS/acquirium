@@ -12,6 +12,7 @@ Escapement release or a pre-Escapement release such as Acquirium v0.4.1.
 
 ```sh
 acquirium migrate --from legacy.toml --to escapement.toml [--dry-run] [--workers N] [--retries N]
+                  [--on-conflict fail|keep|overwrite]
 ```
 
 Connects to the two running servers identified by the configuration files.
@@ -19,7 +20,9 @@ Use `--dry-run` to check the endpoints and count the source streams and
 readings without writing. `--workers N` processes up to N streams at once
 and defaults to one. `--retries N` repeats a server check or one stream's
 step up to N times after a lost connection, a timeout, or a 502, 503, or 504
-answer, and defaults to three.
+answer, and defaults to three. `--on-conflict` chooses what to do when the
+two servers hold different readings at one timestamp, and defaults to `fail`.
+See [Conflicting readings](#conflicting-readings).
 
 ## Copying a deployment
 
@@ -76,9 +79,38 @@ reading is present in the destination.
 To retry an interrupted copy, pause ingestion and rerun the command with the
 same source and destination. For each stream, the command skips matching
 readings, fills gaps in the legacy history, and keeps destination-only
-readings, including newer live data. Different values at the same timestamp
-cause a conflict before any writes. A numeric reading and a text reading at
-the same timestamp also conflict.
+readings, including newer live data.
+
+## Conflicting readings
+
+A conflict is a timestamp where the destination already holds a different
+reading than the legacy server. A numeric reading and a text reading at the
+same timestamp also conflict, as do `1.0` and `"1.0"`. `--on-conflict` decides
+what happens:
+
+- `fail` (the default) compares every populated stream before registering
+  streams or writing readings, and stops at the first conflict with its
+  stream and timestamp. Nothing is written.
+- `keep` leaves the destination reading and copies the rest of the stream.
+- `overwrite` replaces the destination reading with the legacy reading and
+  verifies the result.
+
+With `keep` or `overwrite` a conflict cannot stop the run, so the command
+skips the global preflight. Each stream is compared when its copy begins,
+and streams start copying without waiting for every other stream to be
+checked. The comparison still reads both servers, so a stream that already
+matches is never written again. The output counts the readings kept or
+overwritten for each stream and in total. A dry run with either policy
+reports how many conflicts it found.
+
+Use `overwrite` when the legacy server is authoritative, for example when
+an earlier attempt or a test wrote different values to the destination.
+Use `keep` when the destination holds later corrections. Overwriting a
+reading in a span the destination has already sealed rewrites that span's
+Parquet group. Readings in spans it has not sealed stay in DuckDB until the
+migration is verified. Destination-only readings are kept under every policy.
+Registration metadata that differs, such as a stream's value kind or a
+property's unit, always stops the run.
 
 The copy retains source IDs, stream names and property links, value kinds,
 stored units, quantity kinds, timestamps, and numeric or text values. A stream
@@ -89,3 +121,16 @@ The copy covers raw readings from registered streams. Load the plant
 model and other graph data separately. Install the updated transforms to rebuild derived readings.
 Keep the legacy backup for experiment runs, artifacts, logs, and older
 versions of corrected readings.
+
+## Rolling back
+
+Never point a new Escapement release at the legacy store or upgrade it in
+place. Until the destination accepts its first write, the paused legacy
+server, with its configuration, release and storage, is a safe fallback.
+
+Once the destination may have accepted a write, including a request that
+timed out, the legacy server is stale. To fall back after that, replay every
+write the destination accepted to the legacy server in its original order,
+from a record of each write's source, request ID and payload, and verify the
+result. If you cannot account for every write, keep writes paused and recover
+the destination instead.
