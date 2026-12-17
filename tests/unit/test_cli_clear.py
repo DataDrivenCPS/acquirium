@@ -100,7 +100,7 @@ def test_an_open_graph_store_counts_as_a_running_server(tmp_path):
 def test_uses_the_data_dir_of_the_config(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "acquirium.toml").write_text(
-        '[server]\ndata_dir = "store"\nengine_path = "postgresql://localhost/aq"\n'
+        '[server]\ndata_dir = "store"\nexperiments_path = "postgresql://localhost/aq"\n'
     )
     (tmp_path / "store" / ".oxigraph").mkdir(parents=True)
 
@@ -108,4 +108,4 @@ def test_uses_the_data_dir_of_the_config(tmp_path, monkeypatch):
 
     assert result.exit_code == 0, result.output
     assert list((tmp_path / "store").iterdir()) == []
-    assert "engine_path uses PostgreSQL. Its data was kept" in result.output
+    assert "experiments_path uses PostgreSQL. Its data was kept" in result.output
