@@ -4,9 +4,19 @@ Migration checks all registrations and populated streams before submitting
 writes. The later copy and verification passes can use the preflight's gap
 ranges to avoid rereading history that already matches.
 
+A conflict is a timestamp where the destination already holds a different
+reading than the legacy server. The ``on_conflict`` policy decides what
+happens to it. ``fail``, the default, stops the run in the global preflight
+before anything is written. ``keep`` leaves the destination reading and
+``overwrite`` replaces it with the legacy one. Under either of those a
+conflict cannot stop the run, so the global preflight is skipped for real
+copies. Each stream instead compares itself as its copy begins, and
+copying starts without waiting for every other stream to be checked.
+
 Every step can be repeated. The survey and preflight only read, stream
 registration checks what the destination already holds, and copies write
-only readings the destination lacks. ``retries`` repeats a step that lost
+only readings the destination lacks, or under ``overwrite`` holds
+differently. ``retries`` repeats a step that lost
 its connection or met a server that may recover, so one dropped request
 does not end a long run. A repeated copy compares its stream again first,
 because the failed attempt may have published some of its readings.
@@ -52,6 +62,7 @@ WHERE {
 ORDER BY ?uri
 """
 _VALUE_MODES = ("numeric", "text")
+CONFLICT_POLICIES = ("fail", "keep", "overwrite")
 _MAX_WINDOWS = 8
 # Answers from a proxy or from a server that is restarting or full. The
 # client already resends 503s for writes; reads and checks surface them here.
@@ -194,12 +205,36 @@ class _Window:
 
 
 @dataclass(frozen=True)
+class _Slice:
+    """One timestamp-aligned stretch of a stream comparison.
+
+    ``timestamps`` holds every source reading in the stretch. ``writes``
+    holds the source readings the destination still needs: the missing
+    ones, plus the conflicting ones under ``overwrite``. ``conflicts``
+    counts readings whose destination value differs, whether or not
+    ``writes`` includes them.
+    """
+
+    timestamps: pl.Series
+    writes: pl.DataFrame
+    conflicts: int
+
+
+@dataclass(frozen=True)
 class _Inspection:
-    """Preflight counts and the ranges to copy. A ``None`` plan revisits the whole stream."""
+    """Preflight counts and the ranges to copy. A ``None`` plan revisits the whole stream.
+
+    ``matched`` readings already equal the source. ``pending`` readings
+    must be written, and under ``overwrite`` they include the
+    ``conflicts``. Under ``keep``, conflicts are neither matched nor
+    pending, because the destination value stays.
+    """
 
     total: int
     matched: int
     windows: list[_Window] | None
+    conflicts: int = 0
+    pending: int = 0
 
 
 @dataclass
@@ -346,13 +381,15 @@ def _typed_batches(
 
 def _compare(
     source: AcquiriumClient, target: AcquiriumClient, uri: str, window: _Window | None = None,
-) -> Iterator[tuple[pl.Series, pl.DataFrame]]:
-    """Yield source timestamps and missing readings in timestamp-aligned batches.
+    *, on_conflict: str = "fail",
+) -> Iterator[_Slice]:
+    """Yield the source readings and the writes they need in timestamp-aligned slices.
 
     A left join gives each source reading either a matching timestamp to
     compare or a gap to fill. Readings found only on the destination stay
     outside the result. Keeping separate numeric and text columns preserves
     the distinction between values such as ``1.0`` and ``"1.0"``.
+    Under ``fail`` the first differing reading raises ``ValueError``.
     """
     with ExitStack() as stack:
         readers = [
@@ -376,35 +413,47 @@ def _compare(
                 continue
             expected = pl.concat(source_parts)
             if not target_parts:
-                yield expected["ts"], expected
+                yield _Slice(expected["ts"], expected, 0)
                 continue
             compared = expected.join(pl.concat(target_parts), on="ts", how="left", suffix="_target")
             present = pl.col("number_target").is_not_null() | pl.col("text_target").is_not_null()
-            differs = pl.col("number").ne_missing(pl.col("number_target")) | pl.col("text").ne_missing(
-                pl.col("text_target")
+            differs = present & (
+                pl.col("number").ne_missing(pl.col("number_target"))
+                | pl.col("text").ne_missing(pl.col("text_target"))
             )
-            conflict = compared.filter(present & differs)["ts"].min()
-            if conflict is not None:
-                raise ValueError(f"Destination readings differ for {uri} at {conflict} UTC nanoseconds")
-            yield expected["ts"], compared.filter(~present).select("ts", "number", "text")
+            if on_conflict == "fail":
+                conflict = compared.filter(differs)["ts"].min()
+                if conflict is not None:
+                    raise ValueError(f"Destination readings differ for {uri} at {conflict} UTC nanoseconds")
+            conflicts = compared.select(differs.sum()).item()
+            # A write replaces the whole reading at its key, so overwriting a
+            # conflict is the same request as filling a gap.
+            needed = ~present | differs if on_conflict == "overwrite" else ~present
+            yield _Slice(expected["ts"], compared.filter(needed).select("ts", "number", "text"), conflicts)
 
 
 def _inspect(
     source: AcquiriumClient, target: AcquiriumClient, uri: str, update: Callable[[int], None],
+    *, on_conflict: str = "fail",
 ) -> _Inspection:
     """Preflight one populated stream and plan the ranges to revisit."""
-    total = matched = 0
+    total = matched = conflicts = pending = 0
     windows: list[_Window] | None = []
-    with closing(_compare(source, target, uri)) as batches:
-        for timestamps, missing in batches:
+    with closing(_compare(source, target, uri, on_conflict=on_conflict)) as slices:
+        for part in slices:
+            timestamps, writes = part.timestamps, part.writes
             total += len(timestamps)
-            matched += len(timestamps) - len(missing)
+            conflicts += part.conflicts
+            pending += len(writes)
+            # Under overwrite the conflicts are among the writes already.
+            kept = part.conflicts if on_conflict == "keep" else 0
+            matched += len(timestamps) - len(writes) - kept
             update(total)
-            if windows is None or missing.is_empty():
+            if windows is None or writes.is_empty():
                 continue
-            # Track one range per slice with gaps. Count matching rows inside
+            # Track one range per slice with writes. Count the other rows inside
             # it too, so copy and verification can check what the range returned.
-            start, end = missing["ts"].min(), missing["ts"].max()
+            start, end = writes["ts"].min(), writes["ts"].max()
             rows = timestamps.is_between(start, end).sum()
             if windows and start == windows[-1].end + 1:
                 previous = windows.pop()
@@ -417,34 +466,40 @@ def _inspect(
     # In that case a single range avoids repeated HTTP setup on each pass.
     if windows is not None and sum(window.rows for window in windows) * 2 > total:
         windows = None
-    return _Inspection(total, matched, windows)
+    return _Inspection(total, matched, windows, conflicts, pending)
 
 
 def _compare_ranges(
     source: AcquiriumClient, target: AcquiriumClient, uri: str, windows: list[_Window] | None,
-) -> Iterator[tuple[pl.Series, pl.DataFrame]]:
+    *, on_conflict: str = "fail",
+) -> Iterator[_Slice]:
     """Compare the planned ranges and check their preflight row counts."""
     for window in (None,) if windows is None else windows:
         total = 0
-        with closing(_compare(source, target, uri, window)) as batches:
-            for timestamps, missing in batches:
-                total += len(timestamps)
-                yield timestamps, missing
+        with closing(_compare(source, target, uri, window, on_conflict=on_conflict)) as slices:
+            for part in slices:
+                total += len(part.timestamps)
+                yield part
         if window is not None and total != window.rows:
             raise RuntimeError(f"Legacy reading count changed during migration for {uri}")
 
 
-def _count_matches(
+def _count_unresolved(
     source: AcquiriumClient, target: AcquiriumClient, uri: str, windows: list[_Window] | None,
-    update: Callable[[int], None],
+    update: Callable[[int], None], *, on_conflict: str = "fail",
 ) -> tuple[int, int]:
-    total = matched = 0
-    with closing(_compare_ranges(source, target, uri, windows)) as batches:
-        for timestamps, missing in batches:
-            total += len(timestamps)
-            matched += len(timestamps) - len(missing)
+    """Return the source readings compared and how many still need a write.
+
+    After a successful copy nothing is unresolved. Under ``keep``,
+    conflicts are left in place on purpose and do not count.
+    """
+    total = unresolved = 0
+    with closing(_compare_ranges(source, target, uri, windows, on_conflict=on_conflict)) as slices:
+        for part in slices:
+            total += len(part.timestamps)
+            unresolved += len(part.writes)
             update(total)
-    return total, matched
+    return total, unresolved
 
 
 def _write_batch(target: AcquiriumClient, registration: _Registration, batch: pl.DataFrame) -> None:
@@ -470,14 +525,18 @@ def _write_batch(target: AcquiriumClient, registration: _Registration, batch: pl
 
 def _copy_missing(
     source: AcquiriumClient, target: AcquiriumClient, uri: str, registration: _Registration,
-    windows: list[_Window] | None, update: Callable[[int], None],
+    windows: list[_Window] | None, update: Callable[[int], None], *, on_conflict: str = "fail",
 ) -> int:
-    """Submit only missing rows and return the total source readings examined."""
+    """Submit only the rows the destination needs and return the total source readings examined.
+
+    Those rows are the missing readings, plus the conflicting ones under ``overwrite``.
+    """
     pending: list[pl.DataFrame] = []
     total = buffered = 0
-    with closing(_compare_ranges(source, target, uri, windows)) as readings:
-        for timestamps, missing in readings:
-            total += len(timestamps)
+    with closing(_compare_ranges(source, target, uri, windows, on_conflict=on_conflict)) as slices:
+        for part in slices:
+            total += len(part.timestamps)
+            missing = part.writes
             update(total)
             while not missing.is_empty():
                 count = min(MAX_REQUEST_ROWS - buffered, len(missing))
@@ -525,11 +584,19 @@ def _check_valueless_rows(
 def _copy_stream(
     source: AcquiriumClient, target: AcquiriumClient, uri: str, registration: _Registration,
     checked: _Inspection | None, legacy_count: int, label: str, progress: Callable[[str], None],
+    *, on_conflict: str = "fail",
 ) -> tuple[int, int]:
-    """Copy and verify one physical stream after the global preflight passes."""
-    if checked is not None and checked.total == checked.matched:
-        # The preflight already verified this entire stream.
-        copyable = actual = checked.total
+    """Copy and verify one physical stream once it has been inspected.
+
+    ``checked`` is ``None`` only when the destination holds no readings
+    for the stream. Return the readings now equal on both servers and the
+    legacy rows with no value. Under ``keep``, conflicting readings are
+    left on the destination and are not counted as equal.
+    """
+    kept = checked.conflicts if checked is not None and on_conflict == "keep" else 0
+    if checked is not None and checked.pending == 0:
+        # The preflight already compared this entire stream and found nothing to write.
+        copyable, actual = checked.total, checked.matched
     else:
         windows = None if checked is None else checked.windows
         verified_in_preflight = 0
@@ -541,7 +608,9 @@ def _copy_stream(
                 unit = "window" if len(windows) == 1 else "windows"
                 scope = f"{len(windows)} gap {unit}"
             with _progress(progress, f"Copying {label} ({scope})") as update:
-                copyable = _copy_missing(source, target, uri, registration, windows, update)
+                copyable = _copy_missing(
+                    source, target, uri, registration, windows, update, on_conflict=on_conflict,
+                )
                 if checked.total != copyable + verified_in_preflight:
                     raise RuntimeError(f"Legacy reading count changed during migration for {uri}")
         else:
@@ -555,15 +624,21 @@ def _copy_stream(
                             copyable += len(batch)
                             update(copyable)
         with _progress(progress, f"Verifying {label}") as update:
-            total, actual = _count_matches(source, target, uri, windows, update)
+            total, unresolved = _count_unresolved(
+                source, target, uri, windows, update, on_conflict=on_conflict,
+            )
             if total != copyable:
                 raise RuntimeError(f"Legacy reading count changed during migration for {uri}")
-            if actual != copyable:
+            if unresolved:
+                # Overwrites can land here when ingest stores a value differently
+                # than the source holds it, as with legacy text on a numeric stream.
                 raise RuntimeError(
-                    f"Verification failed for {uri}: expected {copyable} readings, matched {actual}"
+                    f"Verification failed for {uri}: {unresolved} of {copyable} readings "
+                    "are still missing or different"
                 )
         copyable += verified_in_preflight
-        actual += verified_in_preflight
+        # Kept conflicts are the only source readings the destination does not match.
+        actual = copyable - kept
     valueless = 0
     if legacy_count != copyable:
         with _progress(progress, f"Checking legacy rows with no value for {label}") as update:
@@ -580,11 +655,17 @@ def migrate_readings(
     progress: Callable[[str], None] = _quiet,
     workers: int = 1,
     retries: int = 0,
+    on_conflict: str = "fail",
 ) -> None:
     """Plan or copy missing raw readings using the server APIs.
 
     Dry runs stop after preflight. A copy preserves destination-only
-    readings and verifies imported readings against the source. Keep
+    readings and verifies imported readings against the source.
+    ``on_conflict`` decides what happens when both servers hold different
+    readings at one timestamp: ``fail`` stops before any write, ``keep``
+    leaves the destination reading, and ``overwrite`` replaces it with the
+    legacy reading. It does not cover registration metadata, whose
+    differences always fail. Keep
     ingestion paused on both servers so their readings stay stable across
     passes, and run one migration per destination. ``workers`` limits the
     number of streams processed at once.
@@ -596,6 +677,8 @@ def migrate_readings(
         raise ValueError("Migration workers must be at least 1")
     if retries < 0:
         raise ValueError("Migration retries must be at least 0")
+    if on_conflict not in CONFLICT_POLICIES:
+        raise ValueError(f"Conflict policy must be one of {', '.join(CONFLICT_POLICIES)}")
     if source.address == target.address:
         raise ValueError("Source and destination must be different servers")
 
@@ -657,7 +740,7 @@ def migrate_readings(
 
         def inspect():
             with _progress(notify, label) as update:
-                return _inspect(source_client, target_client, uri, update)
+                return _inspect(source_client, target_client, uri, update, on_conflict=on_conflict)
         return uri, retry(label, inspect)
 
     def copy_stream(source_client, target_client, item):
@@ -665,24 +748,34 @@ def migrate_readings(
         stream = f"{registration.source_id}/{registration.stream_name}"
         label = f"({index}/{len(legacy_streams)}) {stream}"
         checked = inspected.get(uri)
+        conflicts = checked.conflicts if checked is not None else 0
         attempts = 0
 
         def copy():
-            nonlocal attempts, checked
+            nonlocal attempts, checked, conflicts
             attempts += 1
-            if attempts > 1:
-                # The failed attempt may have published some readings, so
-                # plan from the destination as it is now, as preflight did.
+            if attempts > 1 or not preflight:
+                # Without a global preflight the stream plans its own copy.
+                # After a failure the attempt may have published some
+                # readings, so plan from the destination as it is now.
                 checked = None
-                if uri in target_client.timeseries_exists_batch([uri], view="stored"):
-                    with _progress(notify, f"Rechecking {label}") as update:
-                        checked = _inspect(source_client, target_client, uri, update)
+                exists = (
+                    uri in populated if attempts == 1
+                    else uri in target_client.timeseries_exists_batch([uri], view="stored")
+                )
+                if exists:
+                    verb = "Checking" if attempts == 1 else "Rechecking"
+                    with _progress(notify, f"{verb} {label}") as update:
+                        checked = _inspect(source_client, target_client, uri, update, on_conflict=on_conflict)
+                    if attempts == 1:
+                        # A retry after partial overwrites finds fewer; report what the run found.
+                        conflicts = checked.conflicts
             return _copy_stream(
                 source_client, target_client, uri, registration,
-                checked, source_info[uri].row_count, label, notify,
+                checked, source_info[uri].row_count, label, notify, on_conflict=on_conflict,
             )
         actual, valueless = retry(f"Copying {label}", copy)
-        return stream, actual, valueless
+        return stream, actual, valueless, conflicts
 
     with _stream_pool(source, target, min(workers, len(legacy_streams) or 1)) as run:
         # Read only missing kinds. Ingest stores each value by its stream's
@@ -706,14 +799,25 @@ def migrate_readings(
                 registrations.extend(updates)
                 changed_streams += 1
 
-        # Finish every inspection before mutating destination registrations or data.
-        candidates = (uri for uri in legacy_streams if uri in populated)
-        inspected = dict(run(enumerate(candidates, start=1), inspect_stream))
+        # Under ``fail``, finish every inspection before mutating destination
+        # registrations or data, so one conflict stops the run before any write.
+        # A policy that resolves conflicts gains nothing from that gate, so
+        # each stream compares itself when its copy starts. Dry runs still
+        # inspect everything because counting is all they do.
+        preflight = dry_run or on_conflict == "fail"
+        inspected: dict[str, _Inspection] = {}
+        if preflight:
+            candidates = (uri for uri in legacy_streams if uri in populated)
+            inspected = dict(run(enumerate(candidates, start=1), inspect_stream))
 
         legacy_rows = sum(source_info[uri].row_count for uri in legacy_streams)
         report(f"Found {len(legacy_streams)} raw streams and {legacy_rows} legacy rows.")
         if inspected:
             report(f"Verified {sum(check.matched for check in inspected.values())} already copied readings.")
+            found = sum(check.conflicts for check in inspected.values())
+            if found:
+                action = "keep" if on_conflict == "keep" else "overwrite"
+                report(f"Found {found} conflicting destination readings to {action}.")
         if dry_run:
             progress(f"Dry run finished ({monotonic() - started:.1f}s).")
             return
@@ -735,13 +839,18 @@ def migrate_readings(
             progress(f"Registering destination streams ({changed_streams:,})...")
             # Registration checks the metadata already present, so resending it is safe.
             retry("Registering destination streams", lambda: target.register_streams(registrations))
-        verified = skipped = 0
-        for stream, actual, valueless in run(enumerate(legacy_streams.items(), start=1), copy_stream):
+        verified = skipped = resolved = 0
+        resolution = "Kept" if on_conflict == "keep" else "Overwrote"
+        for stream, actual, valueless, conflicts in run(enumerate(legacy_streams.items(), start=1), copy_stream):
             verified += actual
             skipped += valueless
+            resolved += conflicts
             if valueless:
                 with output_lock:
                     report(f"Skipped {valueless} legacy rows with no value for {stream}.")
+            if conflicts:
+                with output_lock:
+                    report(f"{resolution} {conflicts} conflicting destination readings for {stream}.")
 
     if deferred:
         retry("Releasing destination import after verification", target.finish_migration_import)
@@ -749,4 +858,6 @@ def migrate_readings(
     report(f"Verified {verified} readings in {len(legacy_streams)} destination streams.")
     if skipped:
         report(f"Skipped {skipped} legacy rows with no value in total.")
+    if resolved:
+        report(f"{resolution} {resolved} conflicting destination readings in total.")
     progress(f"Migration finished ({monotonic() - started:.1f}s).")
