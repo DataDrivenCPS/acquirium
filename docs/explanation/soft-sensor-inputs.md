@@ -114,6 +114,9 @@ by_tank = TankSummary(name="tank-temperature-summary", for_each=tanks, inputs={"
 spec = "temperature_apps.py:by_tank"
 ```
 
+The [temperature summaries example](https://github.com/DataDrivenCPS/acquirium/tree/main/examples/soft_sensors)
+shows how to register the probes and tanks.
+
 The class declares its outputs in `outputs`. Here it declares `mean` and
 `peak`; these names are its output ports. `calculate` returns values under
 those names. Acquirium creates a `mean` stream and a `peak` stream for each

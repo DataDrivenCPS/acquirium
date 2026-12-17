@@ -1,0 +1,6 @@
+[server]
+data_dir = ".acquirium"
+exact_only = true
+
+[[transforms]]
+spec = "calculations.py:transforms"
