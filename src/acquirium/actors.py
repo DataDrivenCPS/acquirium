@@ -37,8 +37,10 @@ class InputSnapshot:
     """Read the actor's resolved inputs at one published epoch.
 
     Reads go to the server over HTTP and name ``epoch``, so every read of
-    one callback sees the same data however long the callback runs. A server
-    opened with ``history_epochs`` may prune that epoch first; reads then fail.
+    one callback sees the same data however long the callback runs. Transform
+    outputs at that epoch reflect the sources at its ``evaluated`` epoch, which
+    can trail it. A callback that outlasts the server's ``retention`` can find
+    the epoch pruned; reads then fail.
     """
 
     _client: Any
