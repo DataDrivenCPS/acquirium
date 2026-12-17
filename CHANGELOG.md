@@ -10,6 +10,10 @@ change in any release.
 
 ## [Unreleased]
 
+- **Breaking:** Acquirium now requires `escapement-db` 0.5, which stores
+  DuckDB readings in a layout 10 directory instead of a single file. Earlier
+  stores need a new readings directory; see
+  [Storage migrations](docs/reference/server/storage-migrations.md).
 - Use `acquirium.to_timestamp()` for scalar timestamps and timestamp columns.
   It replaces `acquirium.timestamp()`.
 
