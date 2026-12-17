@@ -4,18 +4,20 @@ title: Storage migrations
 
 ## Escapement readings
 
-Layout 10 requires a new readings directory. Follow the
-[directory migration rehearsal](layout10-rehearsal.md) to copy published
-values through the API and verify the result. Preserve the old store
-with its matching binary for rollback and access to prior epochs.
+Escapement 0.5 keeps readings in a directory store, and it does not open or
+upgrade a store written by an earlier release. Start the new release with
+fresh storage and copy the readings from a server running the old release
+with [`acquirium migrate`](legacy-migration.md). Keep the old store, its
+configuration and the release that wrote it, for rollback and for earlier
+versions of corrected readings.
 
-## Historical SQL migrations
+## SQL schemas
 
-The following describes the older SQL tables. It does not upgrade an
-Escapement file to the directory layout.
-The shared runner in `src/acquirium/Storage/migrations.py` records each applied
-migration in `schema_migrations`, keyed by component and version. Timeseries
-and experiment schemas have independent version sequences.
+The experiment ledger and the logbook keep their tables in SQL. The shared
+runner in `src/acquirium/Storage/migrations.py` records each applied
+migration in `schema_migrations`, keyed by component and version, so each
+component has its own version sequence. The experiment ledger's version 1
+creates its whole schema. Ledgers from releases before it are not upgraded.
 
 To change a schema:
 
@@ -34,33 +36,7 @@ Failures roll back schema changes and migration history together. Opening a
 schema with unknown migration versions or changed names raises an error.
 `recreate=True` resets the migration history along with the managed tables.
 
-The first migrations also adopt databases upgraded before this ledger existed.
-For DuckDB, adding the constrained publication columns to a populated table
-requires rebuilding that table inside the migration transaction. Existing
-samples and reference IDs are retained; allow space for the replacement table
-when upgrading a large database. Subsequent openings skip this migration.
-
-DuckDB timeseries schema version 2 removes the `UNIQUE (ref_id, ts)` constraint
-from `timeseries`. DuckDB cannot drop a constraint in place, so a table that
-still has it is rebuilt the same way. A table created without the constraint
-is left as is.
-
-The next timeseries schema version (3 on DuckDB, 2 on Timescale) renames the
-`ref` and `point` names to `stream` and `property`: the `ref_ids` table becomes
-`stream_ids`, and the `ref_id`, `ref_uri`, `ref_name` and `point_uri` columns
-become `stream_id`, `stream_uri`, `stream_name` and `property_uri` in
-`timeseries`, `streams`, `logs`, `stream_resets` and `materialization_lineage`.
-The columns are renamed in place and no rows are copied. DuckDB cannot alter a
-table that has secondary indexes, so they are dropped and recreated when the
-store opens. Index names are unchanged. Experiment schema version 4 renames
-`experiment_observations.ref_uri` to `stream_uri` the same way.
-
-Experiment schema version 2 moves variable, run, and annotation metadata to the
-graph. It first converts existing SQL snapshots and pinned resolutions into
-resolved outbox operations in the schema transaction, then removes the snapshot
-columns, annotation metadata payloads, and the resolution table. A failed
-conversion rolls back the migration. Existing observations, IDs, sample ranges,
-and artifact associations are retained.
+## Experiment metadata delivery
 
 The next metadata read delivers the outbox. Entries are removed only after their
 graph update and source flush succeed; retries do not re-resolve saved units. Backups must retain
@@ -69,16 +45,14 @@ updates, but cannot reconstruct metadata whose updates were already acknowledged
 The experiment ledger runs only inside the server, against the server's graph;
 clients reach it through `aq.init()`.
 
-Experiment schema version 3 adds a declaration format and scheduled delivery
-frontier to the existing outbox state. Before normalized reads, the metadata
+The outbox records each update's declaration format and a scheduled delivery
+frontier. Before normalized reads, the metadata
 component checks the graph generation and drains older operations. It reads
 complete variable documents outside the SQL writer transaction, while holding
 the shared metadata delivery lock. Known semantic, index, and source fields
 stay explicit. Namespaced JSON is preserved; other descriptive fields move
 under `metadata`. Identical duplicates merge. Conflicting duplicates abort
 before scheduling any normalized mutation and identify fields requiring repair.
-For legacy SQL snapshots this check also precedes schema conversion, preserving
-the original data if repair is needed.
 
 Explicit metadata-source overrides are normalized in their own graph; semantic
 assertions remain in their original sources. Existing semantic RDF terms are reused without a resolver, and original or
