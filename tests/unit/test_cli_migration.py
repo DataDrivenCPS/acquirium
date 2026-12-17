@@ -2,6 +2,7 @@ from itertools import count
 from threading import Barrier, get_ident
 from unittest.mock import Mock, create_autospec
 
+import click
 import polars as pl
 import pytest
 from requests import HTTPError, Response
@@ -275,4 +276,6 @@ def test_migrate_rejects_an_unknown_conflict_policy(tmp_path):
     config.write_text('[server]\nport = 8001\n')
     result = CliRunner().invoke(app, ["migrate", "--from", str(config), "--to", str(config), "--on-conflict", "newest"])
     assert result.exit_code == 2
-    assert "Invalid value for '--on-conflict'" in result.output
+    # Typer's Rich errors style each part of the option name when the
+    # environment asks for colour, as CI does.
+    assert "Invalid value for '--on-conflict'" in click.unstyle(result.output)
