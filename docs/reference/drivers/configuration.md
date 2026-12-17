@@ -9,6 +9,7 @@ Drivers are configured in the server's configuration file, `acquirium.toml`. The
 | [How the tables are combined](#how-the-tables-are-combined) | What a driver sees in `self.config` |
 | [Keys of a `[[drivers]]` entry](#keys-of-a-drivers-entry) | `spec`, `name` |
 | [Keys read for every driver](#keys-read-for-every-driver) | `interval`, `setup_timeout`, `graph_poll_interval`, `driver_id`, `insert_batch_rows` |
+| [Event buffering](#event-buffering) | `flush_delay`, `flush_idle`, `flush_rows` |
 | [Connection keys](#connection-keys) | `server_url`, `server_port`, `use_ssl` |
 | [The `spec` value](#the-spec-value) | How a driver class is named |
 | [Driver status](#driver-status) | What `running`, `stopped` and `failed` mean |
@@ -59,17 +60,51 @@ These keys can be set in `[driver]` or in a `[[drivers]]` entry.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `interval` | `float` | `10.0` | Seconds between two ticks. For an ingest driver this is also how often buffered values are inserted. Must be greater than zero |
+| `interval` | `float` | `10.0` | Seconds between ticks. Event drivers also send buffered observations between ticks. Must be greater than zero |
 | `setup_timeout` | `float` | `60.0` | Seconds the server waits for the child to connect, import its driver, and finish setup. Must be finite and greater than zero |
 | `graph_poll_interval` | `float` | the larger of `interval` and `10.0` | Seconds between two checks for a change of the graph. See [`on_graph_change`](hooks.md#driveron_graph_change). Must be greater than zero |
 | `driver_id` | `str` | none | Name of the driver's [state file](state.md). Without it the file is named after the class |
-| `insert_batch_rows` | `int` | `50000` | Requested rows per JSON write from the driver, capped at the server limit of 10,000. Includes calls to `self.aq.insert_timeseries_batch` and mixed observations that require JSON transport |
+| `insert_batch_rows` | `int` | `10000` | Largest number of rows per JSON write from the driver, at most the server limit of 10,000. Includes calls to `self.aq.insert_timeseries_batch` and mixed observations that require JSON transport |
 
 Note that without `driver_id` the state file is `<ClassName>.json`. If the `[driver]` table itself has a `spec` key, the file is `<ClassName>_<hash of that spec>.json`.
 
 `source_id` is not read by the base classes. `FileIngestDriver` and the built-in drivers read it from the configuration, see [Built-in drivers](built-in-drivers.md). A driver of your own assigns `self.source_id` in `setup()`, from a constant or from a key it reads itself.
 
 The data directory used by [`self.data_dir()`](helpers.md#driverdata_dir) comes from `[server] data_dir`.
+
+## Event buffering
+
+[`EventIngestDriver`](base-classes.md#eventingestdriver) and its subclasses,
+including MQTT, read these settings from `[driver]` or a `[[drivers]]` entry.
+The first limit reached makes a batch ready. A tick also sends any partial batch.
+
+| Key | Type | Default | Meaning |
+|---|---|---:|---|
+| `flush_delay` | positive number | `0.1` | Seconds from the first pending item, including time spent sending a previous batch |
+| `flush_idle` | positive number | `0.02` | Seconds of quiet after a burst |
+| `flush_rows` | integer | `10000` | Maximum rows per driver batch, from 1 to 10,000 |
+
+For example, twenty 1 kHz sensors produce about 2,000 observations every
+100 ms. These settings send a batch when it reaches that size, reaches
+100 ms of age or sees 20 ms of quiet.
+
+```toml
+[driver]
+flush_delay = 0.100
+flush_idle = 0.020
+flush_rows = 2000
+```
+
+The driver keeps collecting while its single sender waits for admission.
+A busy sender can delay delivery beyond the timer. Each sample keeps its
+original timestamp and value. Several sources in one batch are sent in
+separate requests. The default 100,000-row memory limit includes queued,
+pending and in-flight rows. At capacity, `add` raises `DriverBufferFull`.
+Rows in memory can be lost on a crash. For a replayable source, acknowledge
+delivery in `when_accepted` once the server has durably accepted the rows.
+
+These settings leave polling, file imports and explicit
+[`insert_observations`](helpers.md#ingestdriverinsert_observations) calls unchanged.
 
 ## Connection keys
 

@@ -41,12 +41,11 @@ from uuid import uuid4
 from pathlib import Path
 from threading import RLock
 from typing import Any, Mapping
-from typing import Literal as TypeLiteral
 
 from acquirium.transform_spec import (
     FixedBucket, Pointwise, PythonFunction, Rolling, duration, is_simple_name,
 )
-from escapement import Receipt
+from escapement import Receipt, Timeout
 from rdflib import Graph, Literal, RDF, RDFS, URIRef
 
 from acquirium import replacements
@@ -248,7 +247,6 @@ class Declaration:
     # The for_each query of a scoped transform; None for one instance.
     scope: Selection | None = None
     collections: tuple[str, ...] = ()
-    freshness: TypeLiteral["synchronous", "asynchronous"] = "synchronous"
     # Constants for every instance, and per-scope overrides keyed by scope URI.
     parameters: Mapping[str, Any] = field(default_factory=dict)
     scope_parameters: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
@@ -261,8 +259,6 @@ class Declaration:
             )
         if not isinstance(self.window, (Pointwise, FixedBucket, Rolling)):
             raise ValueError("window must be aq.Pointwise(), aq.FixedBucket(...) or aq.Rolling(...)")
-        if self.freshness not in ("synchronous", "asynchronous"):
-            raise ValueError("transform freshness must be 'synchronous' or 'asynchronous'")
         if not isinstance(self.function, PythonFunction):
             raise ValueError(f"transform {self.name!r} requires a PythonFunction")
         self.function.to_dict()
@@ -284,8 +280,8 @@ class Declaration:
             if (len(self.inputs) != 1 or len(self.outputs) != 1 or replaced != list(self.inputs)
                     or self.collections):
                 raise ValueError("a replacement port replaces its transform's one input, which is not a collection")
-            if self.function.sequential or self.scope is not None or self.freshness != "synchronous":
-                raise ValueError("a transform with a replacement port is synchronous, not sequential, and has no for_each")
+            if self.function.sequential or self.scope is not None:
+                raise ValueError("a replacement port cannot use sequential calculations or for_each")
         if not isinstance(self.attach, bool):
             raise ValueError("attach is True or False")
         if self.attach and self.scope is None:
@@ -319,7 +315,6 @@ class Declaration:
                      for port, spec in self.outputs.items()},
             function=self.function.to_dict(),
             window=self.window.to_dict(),
-            freshness=self.freshness,
             parameters=dict(self.parameters),
             scope_parameters={str(scope): dict(values) for scope, values in self.scope_parameters.items()},
             attach=self.attach,
@@ -328,7 +323,7 @@ class Declaration:
     @classmethod
     def from_dict(cls, data):
         """Read the ``to_dict`` form back, validating it."""
-        required = {"name", "scope", "inputs", "outputs", "function", "window", "freshness",
+        required = {"name", "scope", "inputs", "outputs", "function", "window",
                     "parameters", "scope_parameters", "attach"}
         if not isinstance(data, Mapping) or set(data) != required:
             raise ValueError(f"transform fields must be {sorted(required)}")
@@ -349,7 +344,6 @@ class Declaration:
             window=_window_from_dict(data["window"]),
             scope=None if data["scope"] is None else _selection_from_dict(data["scope"]),
             collections=tuple(collections),
-            freshness=data["freshness"],
             parameters=data["parameters"],
             scope_parameters=data["scope_parameters"],
             attach=data["attach"],
@@ -586,7 +580,11 @@ def _failure_status(failure):
     if "message" in failure:
         return "failed"
     reason = failure["reason"]
-    return reason if reason in {"backfilling", "refreshing"} else "stale"
+    return reason if reason in {"backfilling", "activating"} else "stale"
+
+
+class RevisionConflict(ValueError):
+    """A graph or plan change invalidated the compiler's inputs before publication."""
 
 
 class AmbiguousInputs(ValueError):
@@ -597,10 +595,10 @@ class Transforms:
     """The installed transform declarations, their compiled plan, and its reports.
 
     ``state`` holds the adopted declarations and plan; ``report`` holds the
-    compiler's per-instance readiness for each transform. Every change goes
-    through ``_install`` under ``lock``, and is adopted only once the engine
-    publishes the plan, so readers never see declarations the engine has not
-    accepted.
+    compiler's per-instance readiness for each transform. Compilation runs
+    outside the semantic lock. Publication checks both the graph revision and
+    the identity of the adopted state under that lock. Adoption replaces the
+    state as a whole, so a compiler can safely finish reading its old plan.
 
     ``catalog(plan)`` builds ``(revision, payload_bytes)`` for a candidate
     plan; every install publishes the plan and catalog payload together in
@@ -702,7 +700,7 @@ class Transforms:
         index = columns.index(selection.scope)
         return sorted({str(row[index]) for row in result.get("rows", []) if row[index] is not None})
 
-    def _compile(self, declarations, graph):
+    def _compile(self, declarations, graph, previous_plan):
         """Resolve declared scopes and inputs against the graph into a plan.
 
         Transforms compile in dependency order, so a query that names another
@@ -847,7 +845,7 @@ class Transforms:
             return dict(binding, stream=target, context=canonical_json(context))
 
         resolved = replacements.compile(
-            plan, bindings, declarations, views, streams=cached_streams, previous_plan=self.state["plan"],
+            plan, bindings, declarations, views, streams=cached_streams, previous_plan=previous_plan,
             compatible=self._compatible_units, rebind=rebind,
         )
         statuses = self._readiness(plan, bindings, declarations)
@@ -1065,10 +1063,12 @@ class Transforms:
             "digest": digest,
         }, [(module, digest, f"<acquirium:{declaration.name}>", False, code)], runtime
 
-    def _candidate(self, declarations, *, redeploy=()):
+    def _candidate(self, declarations, *, redeploy=(), state=None):
         """Return ``(plan, wrappers, revision, report)``: a candidate plan,
         the module bytes it needs (see ``_function``), the graph revision it
         was compiled at, and its compile report."""
+        if state is None:
+            state = self.state
         if not declarations:
             empty = {"templates": [], "instances": [], "bindings": []}
             return empty, [], self.graph.graph_status()["source_version"], {}
@@ -1076,10 +1076,10 @@ class Transforms:
         sources = self.graph.transform_sources() | desired
         with self.graph.selection_snapshot(sources) as view:
             view.stage({source: Graph() for source in sources - desired})
-            plan, records, report = self._compile(declarations, view)
+            plan, records, report = self._compile(declarations, view, state["plan"])
 
-        old_templates = {row["id"]: row for row in (self.state["plan"] or {}).get("templates", [])}
-        old_declarations = self.state["transforms"]
+        old_templates = {row["id"]: row for row in (state["plan"] or {}).get("templates", [])}
+        old_declarations = state["transforms"]
         wrappers = []
         for name, declaration in sorted(declarations.items()):
             function, transform_wrappers, runtime = self._function(
@@ -1100,7 +1100,7 @@ class Transforms:
                 "id": name,
                 "definition": {
                     "function": function, "window": window, "roles": roles,
-                    "ports": ports, "freshness": declaration.freshness,
+                    "ports": ports,
                 },
                 "annotations": {
                     "transform": declaration.to_dict(),
@@ -1134,7 +1134,7 @@ class Transforms:
             return
         receipt, revision = self._pending
         if snapshot is None:
-            snapshot = self.core.wait(receipt)
+            snapshot = self.core.wait(receipt, built=True)
         (epoch,) = self.core.engine.epochs_of([receipt])
         if epoch is None or epoch > snapshot.epoch:
             return
@@ -1155,55 +1155,72 @@ class Transforms:
             self._adopt(snapshot.plan())
             if status["pending"]:
                 self._pending = Receipt(status["accepted"]), None
-            else:
-                self.reconcile()
+                return
+        self.reconcile()
 
-    def _install(self, declarations, *, redeploy=(), strict=False):
+    def _check_candidate(self, state, revision):
+        """Under the semantic lock, reject stale inputs before handing work to the driver."""
+        if (self.state is not state or self._pending is not None
+                or self.graph.graph_status()["source_version"] != revision):
+            raise RevisionConflict("metadata or transform plan changed during compilation, retry the request")
+
+    def _install(self, declarations, state, *, redeploy=(), strict=False):
         """Activate a changed plan and adopt it after the engine publishes it.
 
         ``strict`` refuses a plan that would leave an instance ambiguous,
         as installing a configuration does; a graph change only reports it.
         """
-        plan, wrappers, revision, report = self._candidate(declarations, redeploy=redeploy)
+        plan, wrappers, revision, report = self._candidate(declarations, redeploy=redeploy, state=state)
         if strict:
             ambiguous = [line for name in sorted(report) for line in _warnings(report[name])
                          if "several measurements" in line]
             if ambiguous:
                 raise AmbiguousInputs("ambiguous transform inputs:\n  " + "\n  ".join(ambiguous))
-        changed = plan != self.state["plan"]
-        catalog_revision, catalog_payload = self.catalog(plan)
-        if changed or catalog_revision != self._catalog_revision:
-            receipt = self.core.engine.publish_catalog(
-                uuid4().hex, catalog_payload, plan if changed else None, modules=wrappers,
-            )
-            self._pending = receipt, revision
-            self._settle()
-        else:
-            self._adopt(plan, revision)
+        with self.lock:
+            self._check_candidate(state, revision)
+            changed = plan != state["plan"]
+            catalog_revision, catalog_payload = self.catalog(plan)
+            if changed or catalog_revision != self._catalog_revision:
+                receipt = self.core.engine.publish_catalog(
+                    uuid4().hex, catalog_payload, plan if changed else None, modules=wrappers,
+                )
+                self._pending = receipt, revision
+                try:
+                    self._settle()
+                except Timeout:
+                    # The engine owns the accepted plan. A reload can return its
+                    # receipt while graph reconciliation must still report lag.
+                    if strict:
+                        return receipt
+                    raise
+            else:
+                self._adopt(plan, revision)
 
     def refresh(self):
         """Recompile the adopted declarations when the source graph has changed."""
-        with self.lock:
-            try:
+        try:
+            with self.lock:
                 self._settle()
                 if self._revision == self.graph.graph_status()["source_version"]:
                     return
-                self._install(dict(self.state["transforms"]))
-            except Exception as error:
+                state = self.state
+            self._install(dict(state["transforms"]), state)
+        except RevisionConflict:
+            # A newer adoption owns the error shown by inspect.
+            raise
+        except Exception as error:
+            with self.lock:
                 self.error = f"{type(error).__name__}: {error}"
-                raise
+            raise
 
     def reconcile(self) -> dict[str, str]:
-        """Refresh after a committed graph change or startup and report any error.
-
-        The published plan remains the recovery point when compilation fails.
-        """
-        with self.lock:
-            try:
-                self.refresh()
-            except Exception:
-                logging.getLogger(__name__).warning("Transform reconciliation failed: %s", self.error)
-                return {"transform_reconciliation_error": self.error}
+        """Report compilation errors separately from an already committed graph edit."""
+        try:
+            self.refresh()
+        except Exception as error:
+            detail = f"{type(error).__name__}: {error}"
+            logging.getLogger(__name__).warning("Transform reconciliation failed: %s", detail)
+            return {"transform_reconciliation_error": detail}
         return {}
 
     def catch_up(self, timeout: float = 30.0) -> bool:
@@ -1218,17 +1235,19 @@ class Transforms:
         install, or when installing fails, whose error ``inspect`` reports.
         """
         revision = self.graph.graph_status()["source_version"]
-        if self._revision >= revision:
+        if self._pending is None and self._revision >= revision:
             return True
         if not self.lock.acquire(timeout=timeout):
             return False
         try:
-            if self._revision < revision:
-                self.refresh()
-        except Exception:
-            return False
+            if self._pending is None and self._revision >= revision:
+                return True
         finally:
             self.lock.release()
+        try:
+            self.refresh()
+        except Exception:
+            return False
         return self._revision >= revision
 
     def reflects_revision(self, revision):
@@ -1255,46 +1274,47 @@ class Transforms:
         changes. If the plan does not publish within the engine wait, the
         accepted plan remains in the engine and is adopted once it publishes.
         """
+        declarations = self._definitions(transforms)
         with self.lock:
             self._settle()
-            declarations = self._definitions(transforms)
-            installed = set(self.state["transforms"])
-            summary = {
-                "dry_run": dry_run,
-                "added": sorted(declarations.keys() - installed),
-                "removed": sorted(installed - declarations.keys()),
-                "kept": sorted(declarations.keys() & installed),
-            }
-            if dry_run:
-                plan, *_, report = self._candidate(declarations, redeploy=set(declarations))
-                return summary | {"transforms": self._previews(plan, report, declarations)}
-            self._install(declarations, redeploy=set(declarations), strict=True)
-            # One snapshot for every transform's report.
-            return summary | {"transforms": self._inspect(sorted(declarations))}
+            state = self.state
+            installed = set(state["transforms"])
+        summary = {
+            "dry_run": dry_run,
+            "added": sorted(declarations.keys() - installed),
+            "removed": sorted(installed - declarations.keys()),
+            "kept": sorted(declarations.keys() & installed),
+        }
+        if dry_run:
+            return summary | {"transforms": self._preview(declarations, state, declarations)}
+        pending = self._install(declarations, state, redeploy=set(declarations), strict=True)
+        if pending is not None:
+            return summary | {"transforms": [], "receipt": {"sequence": pending.sequence}}
+        return summary | {"transforms": self._inspect(sorted(declarations))}
 
     def preview(self, transforms):
-        """Report what installing ``transforms`` beside the installed set would do, changing nothing.
-
-        Each report lists every instance, ready or not, with what each input
-        matched and the stage it reads, the binding changes from the
-        installed version, and the engine's estimate of the work.
-        """
+        """Preview declarations alongside the installed set without publishing a plan."""
+        definitions = self._definitions(transforms)
         with self.lock:
             self._settle()
-            definitions = self._definitions(transforms)
-            declarations = {**self.state["transforms"], **definitions}
-            plan, *_, report = self._candidate(declarations, redeploy=set(definitions))
-            return self._previews(plan, report, definitions)
+            state = self.state
+        declarations = {**state["transforms"], **definitions}
+        return self._preview(declarations, state, definitions)
+
+    def _preview(self, declarations, state, names):
+        """Estimate work only if the installed plan still matches the compiler's base."""
+        plan, _, revision, report = self._candidate(declarations, redeploy=set(names), state=state)
+        with self.lock:
+            self._check_candidate(state, revision)
+            return self._previews(plan, report, names)
 
     def _previews(self, plan, report, names):
         preview = self.core.engine.preview(plan)
-        templates = {t["id"]: t for t in plan["templates"]}
         work = {}
         for (template_id, key), counts in preview["instances"].items():
             work.setdefault(template_id, {})[key] = counts
         result = []
         for name in sorted(names):
-            template = templates[name]
             instances = [
                 {**item, **({"work": work[name][item["scope"]]} if item["scope"] in work.get(name, {}) else {})}
                 for item in report[name]["instances"]
@@ -1302,7 +1322,6 @@ class Transforms:
             result.append({
                 "name": name, "dry_run": True, "plan": _plan_id(plan),
                 "active_plan": _plan_id(self.state["plan"]), "epoch": preview["base"],
-                "freshness": template["definition"]["freshness"],
                 "warnings": _warnings(report[name]),
                 "changes": binding_changes(self.report.get(name), report[name]),
                 "within_limits": all(counts["within_limits"] for counts in work.get(name, {}).values()),
@@ -1377,7 +1396,7 @@ class Transforms:
                 status = "active"
             result.append({
                 "name": name, "definition": definition.to_dict(), "status": status,
-                "active_plan": active_plan, "freshness": spec["freshness"],
+                "active_plan": active_plan,
                 "error": error or "\n".join(dict.fromkeys(errors)) or None,
                 "stale": bool(failures), "failures": failures,
                 "warnings": _warnings(report[name]),

@@ -57,7 +57,7 @@ Everything the server stores is in one folder, `.acquirium` by default:
 .acquirium/
   .oxigraph/           the graph store
   .ontoenv/            the catalog of the loaded ontologies
-  escapement-epoch.duckdb  the time-series engine store (readings, plans, modules, catalogs)
+  escapement/          the time-series engine store (readings, plans, modules, catalogs)
   experiments.duckdb     the experiment and logbook ledger
   drivers/             the state files of the drivers
   embedding_cache/     the embeddings of the text matcher
@@ -72,14 +72,14 @@ It refuses to run while a server is using the folder.
 ## The time-series store
 
 [Escapement](escapement-core.md) stores readings, the durable write queue, published
-epochs, transform plans, captured Python modules, and stream catalogs. The default is
-a DuckDB file. Set `engine_path` to a PostgreSQL URL to store the same engine
-state in PostgreSQL.
+epochs, transform plans, captured Python modules, and stream catalogs in one
+directory: a DuckDB catalog, with older spans of readings sealed into Parquet
+files. Set `engine_path` to use another directory.
 
 The separate SQL ledger stores experiment records and logbook entries. The graph
 stores live registrations and logbook links.
 [Storage upgrades and backups](../reference/server/storage-migrations.md#backup-and-restore)
-covers local files and PostgreSQL.
+covers local files and a PostgreSQL experiment ledger.
 
 ## The graph store
 
@@ -137,7 +137,7 @@ The server does these in order:
 - It builds the indexes of the text matcher.
 - It rebuilds the stream lookup from the graph and adopts the engine's published transform plan.
 - It starts answering requests.
-- It starts the drivers of `acquirium.toml`, then installs its `[[transforms]]`. `aq.init` returns once they are installed; `GET /startup` reports whether that succeeded.
+- It starts the drivers of `acquirium.toml`, then installs its `[[transforms]]`. `aq.init` returns once the install has finished; `GET /startup` reports whether it succeeded.
 
 In our runs a server with `exact_only = true` answered requests about 45 seconds after the command on a new data folder, and about 15 seconds on later starts.
 

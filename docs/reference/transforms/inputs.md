@@ -18,13 +18,10 @@ An input can also be bound to:
 - another transform's output, `upstream.output("port")`. See
   [Reading another transform's output](#reading-another-transforms-output).
 
-An input query reads each measurement's
-[canonical](outputs.md#canonical-measurements) stage, even when it names a
-stream (`stream=`), a point (`uri=`) or a transform (`transform=`), so a canonical
-added later reaches it. `.view("raw")` reads the original readings, and
-`.view("exact")` exactly the stage the query names, as
-`upstream.output("port")` does. Client reads follow the same
-rule. A transform never reads its own outputs, even when its query would
+An input query reads each measurement's last
+[canonical](outputs.md#canonical-measurements) stage, as client reads do;
+[Reading stages](outputs.md#reading-stages) lists the views that read another
+stage. A transform never reads its own outputs, even when its query would
 match them.
 
 ## Scopes
@@ -62,6 +59,9 @@ query alias, so the calculation can tell the streams apart. A plant-wide
 rollup is an unscoped transform whose collection input matches every tank:
 
 ```python
+import acquirium as aq
+
+
 class PlantMean(aq.Transform):
     collection_inputs = ("level",)
     outputs = {"mean": aq.Output()}
@@ -77,7 +77,7 @@ plant_mean = PlantMean(name="plant-mean", inputs={"level": tanks.measurement(ali
 
 Each row of the `level` frame has a `tank` and a `level` column with the URIs
 it matched through. Name a relation with a predicate list, as in
-`.related(PLANT, alias="plant", via=[PART_OF])`, so the query is compiled
+`.related("Tank", alias="tank", via=["contains"])`, so the query is compiled
 exactly; a nearest search (`nearest=True`) cannot be a transform input.
 
 ## Reading another transform's output
@@ -203,8 +203,26 @@ transform then reads the converted canonical values.
 scope's URI to values that override them:
 
 ```python
-HighTurbidity(
-    ...,
+import acquirium as aq
+
+TURBIDITY = "http://qudt.org/vocab/quantitykind/Turbidity"
+
+
+class HighTurbidity(aq.Transform):
+    inputs = ("turbidity",)
+    outputs = {"high": aq.Output()}
+    window = aq.Pointwise()
+
+    def calculate(self, inputs, context):
+        value = inputs["turbidity"]["value"].max()
+        return {"high": value if value > context["parameters"]["threshold"] else None}
+
+
+analysers = aq.Query().measurement(alias="turbidity", quantity_kind=TURBIDITY)
+high_turbidity = HighTurbidity(
+    name="high-turbidity",
+    for_each=analysers,
+    inputs={"turbidity": analysers},
     parameters={"threshold": 5.0},
     scope_parameters={"urn:bulk/loc-2": {"threshold": 0.5}},
 )

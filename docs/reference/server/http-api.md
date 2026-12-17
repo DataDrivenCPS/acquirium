@@ -244,23 +244,23 @@ The server reads the graph and checks the whole call before it writes anything, 
 | Endpoint | Contract |
 | --- | --- |
 | `POST /resolve_storage_keys` | Resolve property and stream URIs at an optional epoch. Ambiguous properties fail |
-| `POST /stream_views` | `{uris: [...], epoch: optional}` returns the epoch and each reference's `current` and `raw` streams, with unit metadata when available |
+| `POST /stream_views` | `{uris: [...], epoch: optional}` returns the epoch and each reference's `canonical` and `raw` streams, with the canonical stage's `unit` when known |
 | `POST /sparql_snapshot` | Resolve SPARQL bindings and stream views at one published epoch |
 | `POST /insert_timeseries` | JSON list of `{source_id, stream_name, request_id, values, replace: false}`; items sharing a `request_id` form one atomic request, and `replace` makes that stream hold exactly `values` |
 | `POST /insert_timeseries_arrow` | Arrow `source_id, stream_name, ts, value`; required `X-Acquirium-Request-Id` |
 | `POST /delete_timeseries` | `{source_id, stream_name, timestamps: [UTC-ns], request_id}` |
-| `GET /timeseries` | Arrow columns `ts`, `value`, and `uri`. `after=<sequence>` waits for the receipt to publish |
-| `POST /timeseries_info` | `{uris: [...], view: "current", epoch: optional}` to counts and UTC bounds |
+| `GET /timeseries` | Arrow columns `ts`, `value`, and `uri`. `after=<sequence>` waits until derived values reflect the receipt |
+| `POST /timeseries` | Several streams at one epoch. Takes the `GET /timeseries` parameters as JSON, with `uris: [...]` in place of `uri`, and returns Arrow columns `ts`, `uri`, `number` and `text`. `uri` is the URI that asked for the row; `limit` and `order` apply to each URI |
+| `POST /timeseries_info` | `{uris: [...], view: "canonical", epoch: optional}` to counts and UTC bounds |
 | `POST /timeseries_exists` | Same read selectors; returns `{uris: [...]}` with rows present |
 | `GET /engine/status` | Accepted/applied frontiers, backlog, per-operator failures, processor error, timings, worker queue/RSS, server PID and peak RSS |
-| `GET /engine/snapshot` | Published epoch, applied sequence, complete active plan, per-operator failures. Returns once the plan reflects the metadata graph as of the request; while a transform install is under way it waits up to 30 s, and `plan_current` is `false` if the plan is still behind |
-| `GET /engine/changes` | Bounded signed change-feed pages with `(after, skip)` cursor and complete-epoch frontier |
+| `GET /engine/snapshot` | Published `epoch`, the source epoch its derived values reflect (`evaluated`), applied sequence, complete active plan, per-operator failures. Returns once the plan reflects the metadata graph as of the request; while a transform install is under way it waits up to 30 s, and `plan_current` is `false` if the plan is still behind |
 | `POST /engine/retry` | Request another attempt for failed operators |
 
 Timeseries reads accept `view="canonical"` (the last canonical stage) or `"raw"`
 (the chain's original input). The internal `"stored"` view reads the
 requested physical stream as is.
-`GET /timeseries` uses query parameters. `/resolve_storage_keys`,
+`GET /timeseries` uses query parameters. `POST /timeseries`, `/resolve_storage_keys`,
 `/timeseries_info`, and `/timeseries_exists` accept `view` and `epoch` in their
 JSON bodies. Resolution, counts, and readings use the selected epoch. Without
 an explicit epoch, `/timeseries` captures the current one after waiting for
@@ -287,34 +287,19 @@ or IDs commit independently. Ingestion's `wait` query parameter is a nonnegative
 publication timeout in seconds (default 30, zero for immediate durable admission).
 Responses include database-scoped receipt sequences and `accepted`/`published`
 state. `rows_inserted` counts normalized observations after missing values
-are dropped and duplicate keys are collapsed. Failed or timed-out computation
-after admission remains accepted/pending;
+are dropped and duplicate keys are collapsed. A write that times out after
+admission remains accepted/pending;
 inspect the receipt and engine status before retrying with the same identity.
 Admission capacity rejection returns HTTP 503 with `Retry-After: 1`.
-
-The change-feed endpoint accepts `after=0`, `skip=0`, and `limit=1000`
-(maximum 10,000), and returns:
-
-| Field | Meaning |
-| --- | --- |
-| `changes` | signed rows, in epoch and ordinal order |
-| `cursor` | `{"after", "skip"}` resume position: `{"after": complete_through, "skip": 0}` after a complete epoch, or `{"after": epoch - 1, "skip": ordinal + 1}` inside a partial epoch |
-| `published_epoch` | the publication frontier when the page was cut |
-| `complete_through` | every change up to this epoch has now been returned |
-| `has_more` | more rows remain at or below `published_epoch` |
-
-Pages can split epochs and correction pairs; see
-[consume streaming changes](../../how-to/consume-streaming-changes.md) before
-checkpointing or publishing a consumer view.
-
-When retention expires a cursor, rebuild from a current snapshot. To follow
-changes strictly after the rebuilt epoch, pass `after=<epoch>` and `skip=0`.
 
 `GET /engine/status` reports the published epoch, admitted and applied
 request sequences, current backlog, retention point, and any engine fault.
 `process.peak_rss_bytes` reports the server process's peak resident memory
 where available. `GET /engine/snapshot` reports the plan and stream failures
-at the captured epoch.
+at the captured epoch. Sources publish before the evaluator brings derived
+streams up to them: `evaluated` names the source epoch the derived values at
+`epoch` reflect, so compare sources read at `evaluated` with derived streams
+read at `epoch`.
 
 Timeseries parameters include `uri`, optional `start` and `end` datetime strings or
 `start_ns` and `end_ns` integers, optional `limit`, `order=asc|desc`, and an optional
@@ -623,7 +608,7 @@ automatically. See [storage upgrades and backups](storage-migrations.md).
 - `GET /transforms/{name}` inspects one installed transform: its declaration and each instance's bindings and outputs.
 - `POST /transforms/preview` reports what installing `{"transforms": [...]}`, a list of compiled declarations, beside the installed transforms would do. It installs nothing, and answers 400 with the error when a declaration fails. `client.preview` compiles `aq.Transform` and `aq.CanonicalTransform` instances into this form.
 - `POST /reload` reads the server's configuration file again and installs exactly its `[[transforms]]`, all or nothing. With `{"dry_run": true}` it reports the changes instead.
-- `GET /startup` reports `{"installed": bool, "error": str | null}`: whether the configured transforms were installed at startup. `aq.init` waits for it.
+- `GET /startup` reports `{"installed": bool, "error": str | null}`. `installed` turns true once the startup install has finished, whether or not it succeeded. `error` is then null, or says why the configured transforms were not installed; in that case the transforms recovered from the last run keep running. `aq.init` waits for it and reports the error without raising.
 
 See the [transform reference](../transforms/_index.md) for declaration fields.
 The server reports `pending` while a transform activation is publishing.

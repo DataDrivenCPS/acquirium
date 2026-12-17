@@ -11,7 +11,7 @@ chapters:
   - file: tutorials/inserting-metadata.md
   - file: tutorials/inserting-plant-model.md
   - file: tutorials/a-full-example.md
-  - file: tutorials/advanced/first-soft-sensor.md
+  - file: tutorials/first-soft-sensor.md
   - file: tutorials/turbidity.md
   - file: tutorials/acquirium-at-a-glance.md
   - file: tutorials/advanced/_index.md
@@ -25,7 +25,6 @@ chapters:
   - file: how-to/query-cookbook.md
   - file: how-to/access-a-shared-server.md
   - file: how-to/write-soft-sensors.md
-  - file: how-to/consume-streaming-changes.md
   - file: how-to/check-deploy-transforms.md
   - file: how-to/record-a-whole-model.md
   - file: how-to/record-experiments.md
@@ -86,6 +85,7 @@ chapters:
     - file: reference/server/configuration.md
     - file: reference/server/http-api.md
     - file: reference/server/storage-migrations.md
+    - file: reference/server/legacy-migration.md
   - file: reference/glossary.md
 - file: explanation/_index.md
   sections:

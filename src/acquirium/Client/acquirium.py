@@ -45,7 +45,7 @@ class Acquirium:
             server_url: str = "127.0.0.1",
             server_port: int = 8000,
             use_ssl: bool = False,
-            insert_batch_rows: int = 50_000,
+            insert_batch_rows: int = MAX_REQUEST_ROWS,
             health_timeout: float | None = 60.0,
             token: str | None = None,
         ):
@@ -61,6 +61,10 @@ class Acquirium:
         for the server's ``/health`` to answer, retrying while it boots, and
         raises ``ConnectionError`` if it never does. Pass
         ``health_timeout=None`` (or 0) to skip the check.
+
+        ``insert_batch_rows`` can lower the rows ``insert_timeseries_batch``
+        sends per request below the server's limit, ``MAX_REQUEST_ROWS``;
+        a larger value is capped at that limit.
         """
         self.insert_batch_rows = int(insert_batch_rows)
         if self.insert_batch_rows <= 0:
@@ -439,8 +443,9 @@ class Acquirium:
         """
         return self.client.reload(dry_run=dry_run)
 
-    def wait(self, receipt, *, timeout=30):
-        return self.client.wait(receipt, timeout=timeout)
+    def wait(self, receipt, *, timeout=30, built=False):
+        """Wait for live evaluation, including outstanding builds when built=True."""
+        return self.client.wait(receipt, timeout=timeout, built=built)
 
     def engine_status(self):
         return self.client.engine_status()
@@ -451,10 +456,6 @@ class Acquirium:
     def retry_engine(self):
         """Retry failed soft sensors after repairing their code or environment."""
         return self.client.retry_engine()
-
-    def changes(self, *, after=0, skip=0, limit=1000, timeout=30):
-        """Page committed changes after epoch ``after``; persist the cursor with sink updates."""
-        return self.client.changes(after=after, skip=skip, limit=limit, timeout=timeout)
 
     def delete_timeseries(self, source_id, stream_name, timestamps, *, request_id=None, wait=30, timeout=60,
                           retry_for=CAPACITY_RETRY_S):

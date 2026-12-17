@@ -8,7 +8,7 @@ and publishes an alarm when the mean exceeds a limit. Adapt its queries,
 window, and outputs to your own streams.
 
 If you haven't installed a transform before, start with [Build your first soft
-sensor](../tutorials/advanced/first-soft-sensor.md).
+sensor](../tutorials/first-soft-sensor.md).
 
 ## Transform classes
 
@@ -101,7 +101,7 @@ A correction revisits each window that reads the affected sample.
 
 ## Install the transforms
 
-[Start the sine-wave server](../tutorials/advanced/first-soft-sensor.md#start-the-server)
+[Start the sine-wave server](../tutorials/first-soft-sensor.md#start-the-server)
 from the repository root. Then list `transforms` in
 `examples/transformation/acquirium.toml`:
 
@@ -147,8 +147,8 @@ query follows the output's canonical stage, while `output()` reads the transform
 own stage.
 
 The alarm stores the mean only where it exceeds the limit. When a correction
-takes the mean below it, Acquirium retracts that alarm row. To act on those
-changes, use the [streaming change feed](consume-streaming-changes.md).
+takes the mean below it, Acquirium retracts that alarm row. A read at the
+epoch before the correction still returns it.
 
 For a cleaning stage that becomes the default value for an existing
 measurement, use [`aq.CanonicalTransform`](../reference/transforms/outputs.md#canonical-measurements).

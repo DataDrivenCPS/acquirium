@@ -11,7 +11,7 @@ Analyser readings → Clean turbidity → Sustained alarm
 ```
 
 For a single calculation with a few sample readings, start with
-[Build your first soft sensor](advanced/first-soft-sensor.md).
+[Build your first soft sensor](first-soft-sensor.md).
 
 From `examples/turbidity`, run the example on a temporary server.
 
@@ -123,6 +123,5 @@ Alarm minutes after the late readings: 0
 Alarm minutes in the original snapshot: 5
 ```
 
-To send notifications from stored alarm changes, see the [change feed guide](../how-to/consume-streaming-changes.md).
 To choose windows, outputs, and settings for your own pipeline, see
 [Write a soft sensor](../how-to/write-soft-sensors.md).

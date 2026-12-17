@@ -4,7 +4,7 @@ title: Server configuration
 
 This is the reference for `acquirium.toml`: every key of the `[server]`
 section, the environment variables that override them, the `[ontologies]`
-section, and the endpoint map.
+section, and the `[[transforms]]` section.
 The driver sections are in the [driver reference](../drivers/configuration.md).
 For starting the server, see [run the server](cli.md#acquirium-server).
 
@@ -12,7 +12,6 @@ Relative paths in a config file always resolve against that file's own
 directory, never the working directory.
 
 All servers use one embedded Escapement engine and one embedded Oxigraph graph.
-Paths resolve relative to the configuration file.
 
 ```toml
 [server]
@@ -24,36 +23,66 @@ recreate = false
 engine_workers = 2
 epoch_requests = 128
 max_pending_requests = 100000
+memory_limit = "4GB"
 ```
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `data_dir` | `.acquirium` | Graph, indexes, cached calculation artifacts, and default engine database |
-| `engine_path` | `data_dir/escapement-epoch.duckdb` | Escapement store, either a DuckDB file or a PostgreSQL URL |
-| `engine_schema` | URL `search_path` when provided, otherwise `acquirium_epoch` | PostgreSQL schema for Escapement |
-| `experiments_path` | `engine_path` if it is a `postgres://` URL, else `data_dir/experiments.duckdb` | Experiment ledger: a DuckDB file or a `postgres://` URL. Holds Studies, runs, observations, artifact bytes, and logbook entries; their samples are Escapement streams |
-| `engine_workers` | 2 | Python workers available to synchronous transform calculations |
-| `epoch_requests` | 128 | Maximum accepted requests processed per epoch |
+| `data_dir` | `.acquirium` | Graph, indexes, cached calculation artifacts, and the default Escapement directory |
+| `engine_path` | `data_dir/escapement` | Escapement directory: its DuckDB catalog and sealed Parquet files. A PostgreSQL URL is refused |
+| `experiments_path` | `data_dir/experiments.duckdb` | Experiment ledger: a DuckDB file or a `postgres://` URL. Holds Studies, runs, observations, artifact bytes, and logbook entries; their samples are Escapement streams |
+| `engine_workers` | 2 | Python workers that evaluate transforms |
+| `epoch_requests` | 128 | Maximum accepted requests published per source epoch |
 | `max_pending_requests` | 100000 | Maximum accepted requests awaiting publication. A full queue returns HTTP 503 for new requests |
-| `history_epochs` | unlimited | Optional number of recent epochs to retain. Escapement prunes as each epoch publishes, never past a live snapshot or an unfinished read. Older snapshots and feed cursors can expire, including epochs referenced by experiments |
+| `memory_limit` | engine default | DuckDB buffer manager limit, for example `"4GB"` |
+| `partition_interval` | 4838400 | Span width in seconds (56 days). Fixed when the store is created; reopen with the same width |
+| `stream_groups` | 8 | Target contiguous stream ID groups per span, separately for sources and derived readings |
+| `seal_after` | 4838400 | Seconds after a span ends before it is sealed to Parquet. `"none"` keeps every span native; zero lets an explicit flush seal the current span |
+| `retention` | 2592000 | Seconds of prior versions to keep (30 days). `"none"` disables age-based pruning. A current reading stays readable whatever its timestamp |
+| `change_log_rows` | 1000000 | Changes that wake storage maintenance; an idle timer handles smaller batches |
+| `settlement_rows` | 1000000 | Target changes per maintenance transaction. A larger single epoch is kept whole |
 | `drain_timeout` | 10 | Seconds shutdown waits for pending writes to publish; what's left is processed at the next start |
 | `graph_path` | `data_dir/.oxigraph` | Embedded RDF storage |
-| `exact_only` | false | Resolve exact ontology surfaces without downloading an embedding model |
+| `embedding_model` | `BAAI/bge-small-en-v1.5-fp32` | Model that embeds ontology concepts for close text matches |
+| `exact_only` | false | Match text exactly, without an embedding model; see [exact-only matching](#exact-only-matching) |
 | `recreate` | false | Explicitly erase the configured data directory and the experiment ledger at startup |
 | `read_batch_size` | 50000 | Arrow response page size |
 | `workers` | 1 | HTTP processes; must remain one |
 | `host`, `port` | `0.0.0.0`, 8000 | Standalone bind address |
+| `enabled` | true | With `false`, `acquirium server` starts no server and sends the config's `[[drivers]]` to the server named in `[driver]` |
 
 `aq.init()` uses loopback, an automatically selected port, persistent storage,
 and exact-only resolution by default. Its first caller owns the server lifetime.
 
-Environment overrides include `ACQUIRIUM_DATA_DIR`, `ACQUIRIUM_ENGINE_PATH`, `ACQUIRIUM_ENGINE_SCHEMA`,
-`ACQUIRIUM_EXPERIMENTS_PATH`,
-`ACQUIRIUM_ENGINE_WORKERS`,
-`ACQUIRIUM_EPOCH_REQUESTS`,
-`ACQUIRIUM_MAX_PENDING_REQUESTS`, `ACQUIRIUM_HISTORY_EPOCHS`, `ACQUIRIUM_ACTOR_STATE_MAX_BYTES`, `ACQUIRIUM_DRAIN_TIMEOUT`, `ACQUIRIUM_GRAPH_PATH`,
-`ACQUIRIUM_EXACT_ONLY`, `ACQUIRIUM_EMBEDDING_MODEL`, `ACQUIRIUM_RECREATE`, and
-`ACQUIRIUM_WORKERS`.
+Readings written by an earlier release need [fresh storage](storage-migrations.md#move-to-escapement):
+this release does not open or upgrade them.
+
+Environment overrides include `ACQUIRIUM_DATA_DIR`, `ACQUIRIUM_ENGINE_PATH`,
+`ACQUIRIUM_EXPERIMENTS_PATH`, `ACQUIRIUM_ENGINE_WORKERS`,
+`ACQUIRIUM_EPOCH_REQUESTS`, `ACQUIRIUM_MAX_PENDING_REQUESTS`,
+`ACQUIRIUM_MEMORY_LIMIT`, `ACQUIRIUM_PARTITION_INTERVAL`,
+`ACQUIRIUM_STREAM_GROUPS`, `ACQUIRIUM_SEAL_AFTER`, `ACQUIRIUM_RETENTION`,
+`ACQUIRIUM_CHANGE_LOG_ROWS`, `ACQUIRIUM_SETTLEMENT_ROWS`,
+`ACQUIRIUM_DRAIN_TIMEOUT`, `ACQUIRIUM_GRAPH_PATH`, `ACQUIRIUM_EXACT_ONLY`,
+`ACQUIRIUM_EMBEDDING_MODEL`, `ACQUIRIUM_RECREATE`, and `ACQUIRIUM_WORKERS`.
+An environment variable takes precedence over the file.
+
+## Exact-only matching
+
+With `exact_only = true`, the server indexes ontology concepts without
+embedding them. It downloads and loads no model, writes nothing under
+`data_dir/embedding_cache`, and builds its indexes in seconds instead of
+several minutes on first start. That suits a small deployment, a host without
+internet access, or CI.
+
+It gives up close matches. Text resolution still answers exact names, labels
+and unit symbols (`"aeration basin"`, `"mg/L"`) with the same URIs it would
+return with embeddings. Text that is only close (`"basin for aeration"`)
+matches nothing instead of the nearest concept. `GET /embedding_status`
+reports `"semantic": false`.
+
+The setting applies to each start, not to the data directory: a later start
+without it builds the embeddings.
 
 ## The [driver] and [[drivers]] sections
 
@@ -113,33 +142,6 @@ environment variable.
 
 ## The HTTP API
 
-The Python client covers all of these; the raw endpoints are listed for
-scripting against the server directly.
-This table is the map; each endpoint's parameters and response shape are in
-the [HTTP API reference](http-api.md).
-A running server also serves the generated OpenAPI schema at `/docs` and
-`/openapi.json`.
-
-| area | endpoints |
-|---|---|
-| liveness | `GET /health`, `GET /graph_version`, `GET /embedding_status` |
-| graph | `POST /insert_graph`, `GET /export_graph`, `POST /sparql_update`, `POST /streams/register`, `POST /validate_graph`, `GET /namespace/list` |
-| sparql | `GET /sparql` (standards-compatible), `GET\|POST /sparql_json` (legacy `{columns, rows}`) |
-| timeseries | `POST /insert_timeseries`, `POST /insert_timeseries_arrow`, `GET /timeseries`, `POST /timeseries_info` |
-| resolution | `GET /resolve_text`, `POST /resolve_record`, `POST /resolve_unit`, `POST /resolve_conversion`, `POST /conversion_factors` |
-| drivers | `POST /drivers/start`, `POST /drivers/stop`, `GET /drivers/list` |
-| transforms | `GET /transforms`, `GET /transforms/{name}`, `POST /transforms/preview`, `POST /reload` |
-| logbook | `POST /insert_log`, `GET /query_logs`, `DELETE /delete_logs` |
-
-The conventions across all of them:
-
-- Almost every failure is an HTTP 400 with the reason in `detail`.
-  404 is reserved for an unknown driver or transform.
-- `GET /timeseries` streams Arrow record batches, not JSON.
-- `/sparql_json` accepts POST with a JSON body because resolved traversal
-  queries exceed URL length limits; the client always POSTs.
-- `GET /sparql` is the SPARQL 1.1 endpoint for outside tools, with content
-  negotiation on `Accept`. `/sparql_json` stays for the Python client's
-  `{columns, rows}` contract.
-- Graph reads take `include_dependencies` (default true) and `wait_for_fresh`
-  (default false).
+Each endpoint's parameters, response and error codes are in the
+[HTTP API reference](http-api.md). A running server also serves its generated
+OpenAPI schema at `/docs` and `/openapi.json`.

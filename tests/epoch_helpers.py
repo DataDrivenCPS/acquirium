@@ -20,7 +20,15 @@ class _TestTransport:
     def get(self, *args, stream=False, **kwargs):
         if (params := kwargs.get("params")) is not None:
             kwargs["params"] = {key: value for key, value in params.items() if value is not None}
-        response = self.http.get(*args, **kwargs)
+        return self._streamed(self.http.get(*args, **kwargs), stream)
+
+    def post(self, *args, stream=False, **kwargs):
+        return self._streamed(self.http.post(*args, **kwargs), stream)
+
+    @staticmethod
+    def _streamed(response, stream):
+        """Give a buffered response the ``raw`` body and context manager of
+        a streamed requests response."""
         if stream:
             response.raw = BytesIO(response.content)
             return nullcontext(response)
@@ -85,7 +93,6 @@ def plan(module, *, name="transform", source="urn:sensor", output="urn:derived",
                     "x": {"reach": {"span": {"before": 0, "after": 0}}, "reads": "bound", "driving": True},
                 },
                 "ports": ["out"],
-                "freshness": "synchronous",
             },
             "annotations": None,
         }],
@@ -98,29 +105,6 @@ def plan(module, *, name="transform", source="urn:sensor", output="urn:derived",
             "valid_from": None, "valid_to": None, "context": "",
         }],
     }
-
-
-@contextmanager
-def pause_publication(core, directory, stream):
-    """Hold publication of writes to a stream until the test exits this block."""
-    flag = directory / "blocked"
-    module = directory / "blocking_calculation.py"
-    module.write_text(
-        "import time\n"
-        "from pathlib import Path\n"
-        "def calculate(frame, context):\n"
-        f"    while Path({str(flag)!r}).exists(): time.sleep(0.01)\n"
-        "    return {'out': frame.select('time', 'value', 'text')}\n"
-    )
-    # Engines without module paths, such as a Manager's, need the source.
-    code = module.read_bytes()
-    supplied = [(module.stem, sha256(code).hexdigest(), str(module), False, code)]
-    core.wait(core.engine.activate("pause-publication", plan(module, source=stream), modules=supplied))
-    flag.touch()
-    try:
-        yield
-    finally:
-        flag.unlink()
 
 
 def all_readings(core):

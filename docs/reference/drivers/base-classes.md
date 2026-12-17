@@ -117,7 +117,7 @@ class TankDriver(aq.PollingIngestDriver):
 EventIngestDriver(aq, config)
 ```
 
-Driver whose data arrives through callbacks, for example from a message broker. The callback reports values with `self.add(...)`. Each tick sends the buffered rows, so values are inserted once per interval and not once per message.
+Driver whose data arrives through callbacks, for example from a message broker. The callback reports values with `self.add(...)`. A background sender flushes when the oldest item reaches its deadline, a burst ends or the batch fills. See [Event buffering](configuration.md#event-buffering). Ticks and shutdown also flush pending observations.
 
 `add` may be called from another thread.
 

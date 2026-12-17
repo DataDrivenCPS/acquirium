@@ -3,15 +3,17 @@ title: Escapement core
 ---
 
 Escapement is Acquirium's time-series store and execution engine. The
-server owns one engine with background epoch and refresh workers. The default
-store is `escapement-epoch.duckdb` under the data directory. Set `engine_path`
-to use another file or a PostgreSQL URL.
+server owns one engine. Its store is the `escapement` directory under the data
+directory: a DuckDB catalog, with older spans of readings sealed into Parquet
+files. Set `engine_path` to use another directory.
 
-The engine keeps a durable inbox of accepted writes and plan activations. Each
-epoch applies the next run of accepted requests, evaluates the affected
-synchronous transform instances in dependency order, and commits source values, derived
-values, version history and progress together. While an epoch runs, readers see
-the last published one.
+The engine keeps a durable inbox of accepted writes and plan activations. An
+epoch driver publishes each run of accepted requests as a source epoch, which
+makes the writes readable. A background evaluator then brings the derived
+streams up to the published sources in passes, each published as an epoch of
+its own, so a write never waits for a calculation. Work too large for a pass,
+such as the history of a new or redefined transform, is built in the
+background beside the live passes. Readers see the last published epoch.
 
 Acquirium owns everything semantic: the graph and its ontology inference,
 stream registrations, transform compilation, unit resolution, and the HTTP and Python
@@ -42,8 +44,8 @@ decides how a written value is stored; see [Values](values.md).
 
 Times are UTC nanoseconds and ranges are half-open. A read uses one snapshot or
 an explicit epoch throughout its pages, and a `DataObject` reads all its streams
-at one epoch. `after=<sequence>` waits for that receipt to publish first, so a
-writer can read its own data. Stream counts and time bounds come from the
+at one epoch. `after=<sequence>` first waits until the derived values reflect
+that receipt, so a writer can read its own data and what it feeds. Stream counts and time bounds come from the
 engine's statistics without reading rows.
 
 (historical-stream-metadata)=
@@ -75,14 +77,12 @@ publishes, Acquirium projects its output metadata into the graph. A restart
 rebuilds that projection from the active plan. Each activation has its own
 retry identity, so returning to an earlier plan activates it again.
 
-A failed calculation retains its last successful outputs. Downstream instances of
-a failed synchronous transform are blocked, while source data and independent
-branches continue publishing. Readers of an asynchronous transform continue
-using its published outputs.
-Failure status is committed with the values and survives restart.
-[How derived streams stay current](transforms.md#published-snapshots-and-failure-recovery)
-describes freshness and recovery; [transform installation and recovery](../how-to/check-deploy-transforms.md#recover-from-a-failed-calculation)
-shows how to retry.
+Failure status is stored with the values, so it survives restart along with
+the outputs it retains. A pass with a failed instance still publishes: the
+engine leaves that instance's outputs, and the instances downstream of it, at
+their last values and commits everything else. [Derived stream updates](transforms.md#published-snapshots-and-failure-recovery)
+explains why, and [failure and recovery](../reference/transforms/deploying.md#failure-and-recovery)
+lists the statuses and how to retry.
 
 Shutdown waits up to `drain_timeout` seconds for pending writes to publish.
 Escapement cannot interrupt a running calculation, so one still running at the
@@ -93,16 +93,11 @@ or a database failure.
 Graph edits commit before the corresponding catalog and plan publish. If
 reconciliation fails, the graph edit still stands and transform inspection reports
 the error. `GET /engine/snapshot` reports whether the published plan has caught
-up to the graph with `plan_current`.
-
-## Change feed
-
-`GET /engine/changes` derives signed changes from Escapement's stored versions, so a consumer
-can follow every committed source and derived change and resume after a
-restart. [Consume streaming changes](../how-to/consume-streaming-changes.md)
-describes how to use it.
+up to the graph with `plan_current`, and with `evaluated` which source epoch
+the derived values reflect.
 
 ## Limits
 
-Escapement stores current values and reading history in DuckDB or PostgreSQL.
-Acquirium keeps history by default.
+Escapement keeps current readings whatever their timestamp, and prior versions
+of corrected readings for the configured `retention`, 30 days by default. Set
+`retention = "none"` to keep every version.
