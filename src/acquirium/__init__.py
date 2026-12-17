@@ -14,6 +14,7 @@ from acquirium.transforms import Output
 from acquirium.declarations import CanonicalTransform, Transform
 from acquirium.transform_spec import FixedBucket, Pointwise, Rolling
 from acquirium.Client.streams import Stream, StreamInterval
+from acquirium.actors import Actor, GraphChange, InputChange, TimerFired, Transition
 from acquirium.ExperimentValues import register_value_handler
 from acquirium.ModelAdapters import AdapterDefinition, Component, ModelAdapter
 from acquirium.ObjectCodecs import BytesCodec, CloudpickleCodec, Codec, JsonCodec, PickleCodec

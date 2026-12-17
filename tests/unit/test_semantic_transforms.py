@@ -1,7 +1,6 @@
 """Installing transforms against the graph: chains, recovery, scopes, parameters and previews."""
 
 from datetime import datetime, timezone
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -954,21 +953,31 @@ def test_reload_returns_pending_receipt_and_adopts_on_retry(system, monkeypatch)
     from escapement import Timeout
     from acquirium.Server import deployment
 
+    from acquirium.Server.app import app
+
     manager, http, client = system
     transform = mean("pending-reload", register(system, "pending-reload"))
-    monkeypatch.setattr(deployment, "load", lambda *args: [transform])
+    actors = Mock()
+    actors.reconcile.return_value = {}
+    monkeypatch.setattr(app.state, "actors", actors, raising=False)
+    monkeypatch.setattr(deployment, "load", lambda cfg, reads, section, kinds:
+                        [transform] if section == "transforms" else [])
     with monkeypatch.context() as patch:
         # Time out only the wait after durable submission. Keep the real queue
         # and let the next snapshot settle the accepted plan.
         patch.setattr(manager.core, "wait", Mock(side_effect=Timeout("still evaluating")))
         response = http.post("/reload", json={})
     assert response.status_code == 202, response.text
+    # The actors wait for the plan they may read; only the dry run checked them.
+    assert response.json()["actors"] == {"pending": True}
+    actors.reconcile.assert_called_once_with([], dry_run=True)
     receipt = response.json()["receipt"]
     assert receipt["sequence"] == manager.core.engine.status()["accepted"]
     assert client.wait(receipt, built=True)["plan_current"]
     response = http.post("/reload", json={})
     assert response.status_code == 200, response.text
     assert response.json()["transforms"]["kept"] == [transform.name]
+    actors.reconcile.assert_called_with([])
     assert manager.core.engine.status()["accepted"] == receipt["sequence"]
     remove(manager, transform.name)
 
