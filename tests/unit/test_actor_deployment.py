@@ -204,6 +204,7 @@ def test_reload_installs_listed_instances_and_registers_outputs(tmp_path):
     path = actor_file(tmp_path)
     config = {"__config_dir": str(tmp_path), "actors": [{"spec": f"{path.name}:counters"}]}
     manager, actors = Mock(), Mock()
+    manager.apply_transforms.return_value = {"added": [], "removed": [], "transforms": []}
     actors.reconcile.return_value = {"added": ["a", "b"]}
     result = deployment.reload(manager, actors, config)
     assert result["actors"] == {"added": ["a", "b"]}

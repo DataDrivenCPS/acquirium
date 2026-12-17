@@ -84,6 +84,8 @@ def reload(manager, actors, config, *, dry_run=False):
     output streams are registered, since a transform may read those. Each
     actor then starts in its own process; one that fails to start is listed
     under the actors' ``failed`` with its error, and the rest still start.
+    When the transform plan is accepted but not yet published, the actors are
+    left as they are and reported as ``{"pending": True}``.
     """
     from acquirium.actors import Actor
     from acquirium.declarations import CanonicalTransform, Transform
@@ -105,4 +107,9 @@ def reload(manager, actors, config, *, dry_run=False):
                 for actor in configured for port, spec in type(actor).outputs.items()
             ])
         result = manager.apply_transforms(transforms)
+        # The new actors can read the new plan's outputs. While its publication
+        # is pending, keep the current actors running; retrying the same reload
+        # adopts the accepted plan and then reconciles its actors.
+        if "receipt" in result:
+            return {"transforms": result, "actors": {"pending": True}}
         return {"transforms": result, "actors": actors.reconcile(configured)}
