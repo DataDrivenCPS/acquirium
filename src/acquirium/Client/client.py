@@ -200,6 +200,12 @@ class AcquiriumClient(GraphReads):
         """The HTTP(S) address of the server this client uses."""
         return self.base_url
 
+    def _new_connection(self) -> "AcquiriumClient":
+        """Open a separate HTTP session for a worker using the same request headers."""
+        client = AcquiriumClient(self.address)
+        client._http.headers.update(self._http.headers)
+        return client
+
     # These intentionally thin methods are transport only. The public client
     # turns them into Study/Experiment/Variable objects in Experiments.py.
     def define_experiment(self, name: str) -> dict: return self._experiment_post("/experiments/templates", {"name": name})
@@ -1122,26 +1128,23 @@ class AcquiriumClient(GraphReads):
                                        params={"wait": wait}, timeout=timeout).json()
         return _send_in_order(chunks, request_id or str(uuid.uuid4()), wait, send)
 
-    def wait(self, receipt, *, timeout=30):
-        """Return the current engine snapshot once the receipt's sequence has applied.
-
-        Raise if a publication fault blocks the request or the wait expires.
-        """
+    def wait(self, receipt, *, timeout=30, built=False):
+        """Wait for live evaluation, optionally including builds, then read the latest snapshot."""
         import math
         if not math.isfinite(timeout) or timeout < 0:
             raise ValueError("timeout must be finite and nonnegative")
         sequence = receipt["sequence"]
-        deadline = time.monotonic() + timeout
-        while True:
-            status = self.engine_status()
-            # A fault after this receipt applied still leaves its write visible.
-            if status["applied"] >= sequence:
-                return self.engine_snapshot()
-            if status["fault"]:
-                raise RuntimeError(f"accepted request {sequence} is blocked: {status['fault']}")
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"accepted request {sequence} remains pending")
-            time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+        response = self._http.get(
+            f"{self.base_url}/engine/snapshot",
+            params={"after": sequence, "timeout": timeout, "built": built},
+            timeout=timeout + 5,
+        )
+        if response.status_code == 408:
+            raise TimeoutError(f"accepted request {sequence} remains pending")
+        if response.status_code == 503:
+            raise RuntimeError(f"accepted request {sequence} is blocked: {response.json()['detail']}")
+        _raise_for_status(response)
+        return response.json()
 
     def engine_status(self):
         """Read the accepted and applied sequence counters and any engine fault."""
@@ -1149,8 +1152,22 @@ class AcquiriumClient(GraphReads):
         _raise_for_status(response)
         return response.json()
 
+    def begin_migration_import(self):
+        """Keep unsealed source spans native until the migration is verified."""
+        response = self._http.put(f"{self.base_url}/engine/migration", timeout=60)
+        _raise_for_status(response)
+
+    def finish_migration_import(self):
+        """Release the source deferral after all migration readings are verified."""
+        response = self._http.delete(f"{self.base_url}/engine/migration", timeout=60)
+        _raise_for_status(response)
+
     def engine_snapshot(self):
-        """Read the latest published epoch, its plan, and which outputs are behind."""
+        """Read the latest published epoch, its plan, and which outputs are behind.
+
+        ``evaluated`` names the source epoch whose readings the derived values
+        at ``epoch`` reflect. Later sources are readable but not yet evaluated.
+        """
         response = self._http.get(f"{self.base_url}/engine/snapshot")
         _raise_for_status(response)
         return response.json()
@@ -1158,14 +1175,6 @@ class AcquiriumClient(GraphReads):
     def retry_engine(self):
         """Request another attempt for failed soft sensors after repairing the cause."""
         response = self._http.post(f"{self.base_url}/engine/retry")
-        _raise_for_status(response)
-        return response.json()
-
-    def changes(self, *, after=0, skip=0, limit=1000, timeout=30):
-        """Read a bounded page of committed changes after epoch ``after``."""
-        response = self._http.get(f"{self.base_url}/engine/changes",
-                                 params={"after": after, "skip": skip, "limit": limit},
-                                 timeout=timeout)
         _raise_for_status(response)
         return response.json()
 

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from importlib import import_module
+from threading import Event
 from unittest.mock import MagicMock
 
 import polars as pl
@@ -172,7 +174,7 @@ def eventually(condition, timeout=5.0):
 
 
 def test_event_driver_sends_a_burst_without_waiting_for_a_tick(tmp_path):
-    driver = make_driver(Events, tmp_path)
+    driver = make_driver(Events, tmp_path, flush_delay=60, flush_idle=0.02)
     try:
         for value in (21.5, 22.0, 22.5):  # as if from a broker callback
             driver.add("temp", value)
@@ -182,6 +184,137 @@ def test_event_driver_sends_a_burst_without_waiting_for_a_tick(tmp_path):
         assert cols["value"] == [21.5, 22.0, 22.5]
     finally:
         driver._shutdown()
+
+
+@pytest.mark.parametrize(("option", "value"), [
+    ("flush_rows", 0), ("flush_rows", True), ("flush_rows", 10_001), ("flush_rows", 2.5),
+    ("flush_delay", float("inf")), ("flush_delay", -1), ("flush_delay", "0.1"),
+    ("flush_idle", False), ("flush_idle", float("nan")), ("flush_idle", 0),
+])
+def test_invalid_event_limits_fail_before_startup(tmp_path, option, value):
+    with pytest.raises(ValueError, match=option):
+        make_driver(Events, tmp_path, **{option: value})
+
+
+def test_pending_deadline_keeps_running_during_an_earlier_send(tmp_path, monkeypatch):
+    """A sample that has already waited a whole interval should go out immediately."""
+    clock = MagicMock()
+    clock.monotonic.return_value = 0.0
+    monkeypatch.setattr(import_module("acquirium.Drivers.Driver"), "time", clock)
+    driver = make_driver(Events, tmp_path, flush_rows=2, flush_delay=60, flush_idle=120)
+    entered, release, accepted = Event(), Event(), Event()
+
+    def send(source, table, **kwargs):
+        """Block the first admission while producers continue on the synthetic clock."""
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        return {"ok": True, "rows_inserted": len(table), "receipts": []}
+
+    driver.aq.insert_timeseries_arrow.side_effect = send
+    try:
+        # A full batch wakes the sender even with both timers far in the future.
+        driver.add("temp", 1.0)
+        driver.add("temp", 2.0)
+        assert entered.wait(2)
+        clock.monotonic.return_value = 5.0
+        driver.add("temp", 3.0)
+        clock.monotonic.return_value = 64.0
+        driver.when_accepted(accepted.set)
+        assert not accepted.is_set()
+
+        # No further samples or tick will wake the sender. The third sample
+        # is 61 seconds old, even though its callback arrived just 2 seconds ago.
+        clock.monotonic.return_value = 66.0
+        release.set()
+        assert accepted.wait(2)
+        assert [cols["value"] for _, cols in inserted(driver)] == [[1.0, 2.0], [3.0]]
+    finally:
+        release.set()
+        driver._shutdown()
+
+
+def test_event_queue_counts_in_flight_rows_and_sends_full_batches_before_tail(tmp_path):
+    """Rows arriving during a slow send stay bounded and keep their order."""
+    driver = make_driver(Events, tmp_path, flush_rows=2, flush_delay=60, flush_idle=60)
+    driver.max_buffered_rows = 5
+    started, release, second = Event(), Event(), Event()
+
+    def send(source, table, **kwargs):
+        """Keep the first two rows in flight until the other three are buffered."""
+        if not started.is_set():
+            started.set()
+            assert release.wait(5)
+        else:
+            second.set()
+        return {"ok": True, "rows_inserted": len(table), "receipts": []}
+
+    driver.aq.insert_timeseries_arrow.side_effect = send
+    try:
+        driver.add("temp", 1.0)
+        driver.add("temp", 2.0)
+        assert started.wait(2)
+        for i in (3.0, 4.0, 5.0):
+            driver.add("temp", i)
+        with pytest.raises(DriverBufferFull):
+            driver.add("temp", 6.0)
+        release.set()
+        assert second.wait(2)
+        # The fifth observation belongs to a fresh partial batch. A tick
+        # must drain that batch even though its deadline is far away.
+        assert driver.flush()["rows_inserted"] == 1
+        assert [cols["value"] for _, cols in inserted(driver)] == [[1.0, 2.0], [3.0, 4.0], [5.0]]
+    finally:
+        release.set()
+        driver._shutdown()
+
+
+def test_event_sender_retries_without_another_callback_or_tick(tmp_path):
+    driver = make_driver(Events, tmp_path, flush_rows=2, flush_delay=60, flush_idle=60)
+    driver.flush_retry = 0.01
+    accepted = Event()
+    submit = driver.aq.insert_timeseries_arrow
+    submit.side_effect = [ConnectionError("offline"), {"ok": True, "rows_inserted": 2, "receipts": [1]}]
+    try:
+        driver.add("temp", 1.0)
+        driver.when_accepted(accepted.set)
+        driver.add("temp", 2.0)
+        assert accepted.wait(2)
+        first, retry = submit.call_args_list
+        assert first.kwargs["request_id"] == retry.kwargs["request_id"]
+        assert first.args[1].equals(retry.args[1])
+    finally:
+        driver._shutdown()
+
+
+def test_full_batches_preserve_retry_order_and_acknowledgments(tmp_path):
+    """A failed middle batch must retain its ID and prevent the tail passing it."""
+    driver = Events(make_aq(), {"driver": {"flush_rows": 2}, "server": {"data_dir": str(tmp_path)}})
+    driver.setup()  # Keep the background sender stopped to make each drain explicit.
+    driver.max_buffered_rows = 5
+    accepted = []
+    for i in range(5):
+        driver.add("temp", float(i))
+        driver.when_accepted(lambda i=i: accepted.append(i))
+    with pytest.raises(DriverBufferFull):
+        driver.add("temp", 5.0)
+
+    submit = driver.aq.insert_timeseries_arrow
+    pair = {"ok": True, "rows_inserted": 2, "receipts": [1]}
+    single = {"ok": True, "rows_inserted": 1, "receipts": [2]}
+    submit.side_effect = [pair, ConnectionError("offline"), pair, single, single]
+    with pytest.raises(ConnectionError):
+        driver.flush()
+    assert accepted == [0, 1]
+    driver.add("temp", 5.0)
+    driver.when_accepted(lambda: accepted.append(5))
+    assert driver.flush()["rows_inserted"] == 4
+    assert accepted == list(range(6))
+    assert [cols["value"] for _, cols in inserted(driver)] == [
+        [0.0, 1.0], [2.0, 3.0], [2.0, 3.0], [4.0], [5.0],
+    ]
+    ids = [call.kwargs["request_id"] for call in submit.call_args_list]
+    assert ids[1] == ids[2] and len(set(ids)) == 4
 
 
 def test_acceptance_callbacks_wait_for_their_rows(tmp_path):

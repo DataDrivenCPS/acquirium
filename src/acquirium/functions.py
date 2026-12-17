@@ -36,6 +36,11 @@ replaces an input takes a number or a string, since it continues that
 input's stream; any other port takes what its value kind says. A fixed bucket
 can also publish result frames at their row timestamps.
 
+For independent fixed buckets a class can opt into ``calculate_batch``.
+The extra ``window`` column identifies one scope and bucket within this
+call. The worker validates ownership of every returned timestamp and
+retries windows individually if the method declines or fails.
+
 This module is part of the worker's runtime identity (see
 ``function_runtime.runtime_manifest``): changing it requires reinstalling transforms with ``acquirium reload``.
 """
@@ -91,7 +96,7 @@ def _datetime(ns, *, boundary=False):
     return datetime_from_ns(ns, round_up=boundary)
 
 
-def _readings(frame, inputs, *, time_type=_TIME):
+def _readings(frame, inputs, *, time_type=_TIME, batch_roles=None):
     """The window's readings joined to their binding's alias columns.
 
     Each binding's context holds ``aliases`` (one entity or point URI per
@@ -99,10 +104,15 @@ def _readings(frame, inputs, *, time_type=_TIME):
     factors from that stream's unit. Of two bindings of one stream to one
     input, the later wins, as the plan orders them.
     """
+    batched = batch_roles is not None
     aliases, rows = [], []
     for bound in inputs:
         context = json.loads(bound["context"])
+        # Ordinary inputs discard aliases. Avoid building and joining a
+        # binding table when the whole batch just needs the original rows.
         names = context.get("aliases", {})
+        if batched and not batch_roles[bound["role"]]["collection"]:
+            names = {}
         aliases.extend(name for name in names if name not in aliases)
         conversion = context.get("conversion")
         rows.append({
@@ -113,6 +123,8 @@ def _readings(frame, inputs, *, time_type=_TIME):
                 float(conversion["from_offset"]) * float(conversion["from_multiplier"])
                 / float(conversion["to_multiplier"]) - float(conversion["to_offset"])),
         })
+        if batched:
+            rows[-1]["window"] = bound["window"]
     # The worker already tags each reading with its role and stream. A
     # plain binding adds nothing, so avoid a Polars join for each window.
     if not aliases and all(row["scale"] is None for row in rows):
@@ -121,12 +133,17 @@ def _readings(frame, inputs, *, time_type=_TIME):
         return frame.with_columns(pl.col("time").cast(time_type))
     schema = {"role": pl.String, "stream": pl.String, "__scale": pl.Float64, "__shift": pl.Float64,
               **{name: pl.String for name in aliases}}
+    keys = ["role", "stream"]
+    if batched:
+        # Two scopes can bind the same stream with different aliases or units.
+        keys.insert(0, "window")
+        schema["window"] = frame.schema["window"]
     bindings = pl.DataFrame(
-        [{"role": row["role"], "stream": row["stream"], "__scale": row["scale"], "__shift": row["shift"],
+        [{**{key: row[key] for key in keys}, "__scale": row["scale"], "__shift": row["shift"],
           **{name: row["aliases"].get(name) for name in aliases}} for row in rows],
         schema=schema,
-    ).unique(subset=["role", "stream"], keep="last", maintain_order=True)
-    public = frame.join(bindings, on=["role", "stream"], how="left", maintain_order="left")
+    ).unique(subset=keys, keep="last", maintain_order=True)
+    public = frame.join(bindings, on=keys, how="left", maintain_order="left")
     # (value + from_offset) * from_multiplier / to_multiplier - to_offset
     value = pl.col("value")
     return public.with_columns(
@@ -136,25 +153,29 @@ def _readings(frame, inputs, *, time_type=_TIME):
     )
 
 
-def _input_frames(readings, roles):
+def _input_frames(readings, roles, *, batched=False):
     """One frame per declared input label.
 
     An ordinary input has exactly ``time``, ``value``, ``text`` and
     ``stream``. A collection adds one String column per alias of its query,
     in the declared order, so its schema does not depend on which streams
-    have readings in this window.
+    have readings in this window. In a batch, each frame also keeps the
+    worker's window number, even when no row binds to a particular label.
     """
+    columns = ["time", "value", "text", "stream"]
+    if batched:
+        columns.insert(0, "window")
     if len(roles) == 1:
         ((role, spec),) = roles.items()
         aliases = spec["aliases"] if spec["collection"] else []
         if not aliases:
-            return {role: readings.select("time", "value", "text", "stream")}
+            return {role: readings.select(columns)}
     frames = {}
     for role, spec in roles.items():
         aliases = spec["aliases"] if spec["collection"] else []
         rows = readings.filter(pl.col("role") == role)
         frames[role] = rows.select(
-            "time", "value", "text", "stream",
+            *columns,
             *(pl.col(name) if name in rows.columns else pl.lit(None, pl.String).alias(name)
               for name in aliases),
         )
@@ -226,7 +247,7 @@ def _scalar(port, kind, value, output_time):
     return pl.DataFrame(row, schema=SCHEMA)
 
 
-def _transform_outputs(outputs, ports, output_time, *, fixed_bucket):
+def _transform_outputs(outputs, ports, output_time, *, fixed_bucket, batched=False):
     """Validate a ``{port: value}`` result; every declared port is required."""
     if not isinstance(outputs, dict):
         raise TypeError(f"a transform function returns a dict of its outputs, not {type(outputs).__name__}")
@@ -240,8 +261,8 @@ def _transform_outputs(outputs, ports, output_time, *, fixed_bucket):
     frames = {}
     for port, kind in ports.items():
         value = outputs[port]
-        if fixed_bucket and isinstance(value, pl.DataFrame):
-            frames[port] = _bucket_rows(port, kind, value, output_time)
+        if batched or (fixed_bucket and isinstance(value, pl.DataFrame)):
+            frames[port] = _bucket_rows(port, kind, value, output_time, batched=batched)
         else:
             if not fixed_bucket and kind is None:
                 value = value_at(value, output_time)
@@ -281,15 +302,17 @@ def value_at(output, output_time):
     return row.get("value")
 
 
-def _bucket_rows(port, kind, output, output_time):
+def _bucket_rows(port, kind, output, output_time, *, batched=False):
     """Stamp untimed results and pass timestamped rows to the engine for validation."""
+    if batched and (not isinstance(output, pl.DataFrame) or "window" not in output or "time" not in output):
+        raise TypeError(f"batch port {port!r} requires a frame with window and time")
     if not output.columns:
         return pl.DataFrame(schema=SCHEMA)
     if "time" not in output.columns:
         if output.height > 1:
             raise ValueError(f"port {port!r} must supply timestamps for multiple bucket rows")
         output = output.with_columns(pl.lit(output_time, dtype=_TIME).alias("time"))
-    _check_result_frame(output, allow_nanoseconds=True)
+    _check_result_frame(output.drop("window") if batched else output, allow_nanoseconds=True)
     if output["time"].null_count():
         raise ValueError(f"port {port!r} has a missing timestamp")
     if kind == "numeric" and "text" in output.columns and output["text"].is_not_null().any():
@@ -299,10 +322,37 @@ def _bucket_rows(port, kind, output, output_time):
     text = pl.col("text").cast(pl.String) if "text" in output.columns else pl.lit(None, pl.String)
     value = pl.col("value").cast(pl.Float64) if "value" in output.columns else pl.lit(None, pl.Float64)
     return output.select(
+        *(["window"] if batched else []),
         pl.col("time").cast(pl.Datetime("ns", "UTC")),
         pl.when(text.is_null()).then(value).alias("value"),
         text.alias("text"),
     ).filter(pl.col("value").is_not_null() | pl.col("text").is_not_null())
+
+
+def _batch_calculation(cls, roles, ports):
+    """Build the worker hook for independent fixed buckets.
+
+    A run can span scopes, and role bindings may change between buckets.
+    Keep the worker's window numbers intact across filtering and joins.
+    Escapement owns fallback and window-level failure reporting.
+    """
+    def batch(rows, windows, inputs, context):
+        """Expose bucket timestamps, scope IDs and per-scope parameters together."""
+        if (windows["anchor_ns"] % 1000 != 0).any():
+            return NotImplemented
+        bindings = inputs.select("window", "role", "stream", "context").iter_rows(named=True)
+        readings = _readings(rows, bindings, time_type=pl.Datetime("ns", "UTC"), batch_roles=roles)
+        frames = _input_frames(readings, roles, batched=True)
+        buckets = windows.select(
+            "window", pl.col("instance").alias("scope"), pl.col("anchor").alias("output_time"),
+            pl.col("body_start").alias("window_start"), pl.col("body_end").alias("window_end"),
+        )
+        outputs = object.__new__(cls)._batch_results(frames, buckets, context["parameters"])
+        if outputs is NotImplemented:
+            return NotImplemented
+        return _transform_outputs(outputs, ports, None, fixed_bucket=True, batched=True)
+
+    return batch
 
 
 def calculation(cls, window, ports, roles, *, sequential=False):
@@ -325,6 +375,11 @@ def calculation(cls, window, ports, roles, *, sequential=False):
             outputs, ports, public_context["output_time"], fixed_bucket=fixed_bucket,
         )
 
+    # A collection alias named "window" already owns that column. Keep its
+    # original schema, just as we keep previous-dependent calls in order.
+    if (fixed_bucket and not sequential and "calculate_batch" in vars(cls)
+            and not any(spec["collection"] and "window" in spec["aliases"] for spec in roles.values())):
+        call.__escapement_batch__ = _batch_calculation(cls, roles, ports)
     return call
 
 
