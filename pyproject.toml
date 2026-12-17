@@ -1,6 +1,6 @@
 [project]
 name = "acquirium"
-version = "0.4.3b4+migration.1"
+version = "0.4.3b4+migration.2"
 description = "Acquirium: A data-metadata management platform for water treatment systems"
 readme = "README.md"
 authors = [

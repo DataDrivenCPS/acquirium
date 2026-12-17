@@ -370,3 +370,90 @@ def test_migration_retries_transient_failures_and_rechecks_partial_copies(tmp_pa
         assert legacy.health.call_count == 3
     finally:
         aq.shutdown()
+
+
+@pytest.mark.usefixtures("separate_server")
+def test_migration_conflict_policies_keep_or_overwrite_destination_readings(tmp_path):
+    legacy = create_autospec(AcquiriumClient, instance=True)
+    legacy.address = "http://legacy:8000"
+    missing = Response()
+    missing.status_code = 404
+    legacy.engine_status.side_effect = HTTPError(response=missing)
+    uri = str(compute_stream_uri("gateway", "temperature"))
+    legacy.sparql_query.return_value = {
+        "columns": ["uri", "source_id", "stream_name", "property_uri", "value_kind", "unit", "quantity_kind"],
+        "rows": [[uri, "gateway", "temperature", None, "numeric", None, None]],
+    }
+    legacy.timeseries_info_batch.return_value = {uri: TimeseriesInfo(row_count=4)}
+    at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    stamps = [at + timedelta(seconds=index) for index in range(5)]
+    source = list(zip(stamps, [1.0, 2.0, 3.0, 4.0]))
+
+    def legacy_batches(stream_uri, *, value_mode, view, start=None, end=None, timeout=None):
+        frame = pl.DataFrame(source if value_mode == "numeric" else [], schema=["ts", "value"], orient="row")
+        yield from frame.iter_slices(2)
+
+    legacy.timeseries_batches.side_effect = legacy_batches
+
+    client = aq.init(data_dir=tmp_path, exact_only=True, timeout=60)
+    try:
+        # One match, a text reading and a number that both conflict, one gap,
+        # and one destination-only reading that every policy keeps.
+        client.register_streams([{"source_id": "gateway", "stream_name": "temperature", "value_kind": "numeric"}])
+        client.insert_timeseries("gateway", "temperature", [(stamps[0], 1.0), (stamps[2], 30.0), (stamps[4], 5.0)])
+        client.insert_timeseries("gateway", "temperature", [(stamps[1], "Fault")])
+        wave = client.stream("gateway", "temperature")
+
+        report = []
+        migrate_readings(legacy, client.client, dry_run=True, report=report.append, on_conflict="keep")
+        assert report == [
+            "Found 1 raw streams and 4 legacy rows.",
+            "Verified 1 already copied readings.",
+            "Found 2 conflicting destination readings to keep.",
+        ]
+
+        # Keep fills the gap and leaves both conflicts.
+        report, progress = [], []
+        migrate_readings(legacy, client.client, dry_run=False, report=report.append,
+                         progress=progress.append, on_conflict="keep")
+        assert not any(line.startswith("Preflight") for line in progress)
+        assert "Checking (1/1) gateway/temperature..." in progress
+        assert report == [
+            "Found 1 raw streams and 4 legacy rows.",
+            "Kept 2 conflicting destination readings for gateway/temperature.",
+            "Verified 2 readings in 1 destination streams.",
+            "Kept 2 conflicting destination readings in total.",
+        ]
+        assert wave.dataframe(value_mode="numeric").rows() == [
+            (stamps[0], 1.0), (stamps[2], 30.0), (stamps[3], 4.0), (stamps[4], 5.0),
+        ]
+        assert wave.dataframe(value_mode="text").rows() == [(stamps[1], "Fault")]
+
+        # Keeping again writes nothing.
+        applied = client.engine_status()["applied"]
+        migrate_readings(legacy, client.client, dry_run=False, report=report.append, on_conflict="keep")
+        assert client.engine_status()["applied"] == applied
+
+        # The default still refuses before writing.
+        with pytest.raises(ValueError, match="Destination readings differ"):
+            migrate_readings(legacy, client.client, dry_run=False, report=report.append)
+        assert client.engine_status()["applied"] == applied
+
+        # Overwrite replaces both, including the text reading, and verifies them.
+        report = []
+        migrate_readings(legacy, client.client, dry_run=False, report=report.append, on_conflict="overwrite")
+        assert report == [
+            "Found 1 raw streams and 4 legacy rows.",
+            "Overwrote 2 conflicting destination readings for gateway/temperature.",
+            "Verified 4 readings in 1 destination streams.",
+            "Overwrote 2 conflicting destination readings in total.",
+        ]
+        assert wave.dataframe(value_mode="numeric").rows() == [*source, (stamps[4], 5.0)]
+        assert wave.dataframe(value_mode="text").rows() == []
+
+        # Nothing conflicts now, so the default policy passes without writing.
+        applied = client.engine_status()["applied"]
+        migrate_readings(legacy, client.client, dry_run=False, report=report.append)
+        assert client.engine_status()["applied"] == applied
+    finally:
+        aq.shutdown()

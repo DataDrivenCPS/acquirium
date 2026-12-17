@@ -124,7 +124,7 @@ def test_parallel_migration_checks_all_streams_before_any_copy(tmp_path, monkeyp
     inspecting = Barrier(2)
     inspected = set()
 
-    def inspect_stream(source_client, target_client, uri, _update):
+    def inspect_stream(source_client, target_client, uri, _update, **_options):
         assert source_client.owner == target_client.owner == get_ident()
         inspecting.wait(timeout=5)
         if conflict and uri == rows[1][0]:
@@ -134,7 +134,8 @@ def test_parallel_migration_checks_all_streams_before_any_copy(tmp_path, monkeyp
 
     copying = Barrier(2)
 
-    def copy_stream(source_client, target_client, uri, _registration, _checked, _count, _label, _progress):
+    def copy_stream(source_client, target_client, uri, _registration, _checked, _count, _label, _progress,
+                    **_options):
         assert source_client.owner == target_client.owner == get_ident()
         assert inspected == populated
         assert target.register_streams.called
@@ -212,3 +213,66 @@ def test_batches_uses_migration_read_timeout():
         view="stored",
         timeout=migration._READ_TIMEOUT_S,
     )
+
+
+@pytest.mark.parametrize("policy", ["keep", "overwrite"])
+def test_conflict_policy_inspects_each_stream_as_its_copy_starts(tmp_path, monkeypatch, policy):
+    source_config, target_config = tmp_path / "source.toml", tmp_path / "target.toml"
+    source_config.write_text('[server]\nport = 8001\n')
+    target_config.write_text('[server]\nport = 8002\n')
+    source = create_autospec(AcquiriumClient, instance=True)
+    target = create_autospec(AcquiriumClient, instance=True)
+    for client, port in ((source, 8001), (target, 8002)):
+        client.address = f"http://127.0.0.1:{port}"
+        client.engine_status.return_value = {"accepted": 0, "applied": 0, "fault": None}
+    target.list_transforms.return_value = {"transforms": []}
+    rows = [[str(compute_stream_uri("gateway", name)), "gateway", name, "numeric"] for name in ("first", "second")]
+    columns = ["uri", "source_id", "stream_name", "value_kind"]
+    source.sparql_query.return_value = {"columns": columns, "rows": rows}
+    target.sparql_query.return_value = {"columns": columns, "rows": rows}
+    source.timeseries_info_batch.return_value = {row[0]: TimeseriesInfo(row_count=2) for row in rows}
+    target.timeseries_exists_batch.return_value = {row[0] for row in rows}
+    monkeypatch.setattr("acquirium.Client.client.AcquiriumClient", lambda _host, port, _ssl: {
+        8001: source, 8002: target,
+    }[port])
+
+    # Record whether each stream was inspected before or after the other copied.
+    events = []
+
+    def inspect_stream(_source, _target, uri, _update, *, on_conflict):
+        assert on_conflict == policy
+        events.append(("inspect", uri))
+        return migration._Inspection(total=2, matched=1, windows=None, conflicts=1, pending=0)
+
+    def copy_stream(_source, _target, uri, _registration, checked, _count, _label, _progress, *, on_conflict):
+        assert on_conflict == policy and checked.conflicts == 1
+        events.append(("copy", uri))
+        return 1, 0
+
+    monkeypatch.setattr(migration, "_inspect", inspect_stream)
+    monkeypatch.setattr(migration, "_copy_stream", copy_stream)
+
+    result = CliRunner().invoke(app, [
+        "migrate", "--from", str(source_config), "--to", str(target_config), "--on-conflict", policy,
+    ])
+
+    assert result.exit_code == 0, result.output
+    # No global preflight: the first stream copies before the second is compared.
+    assert events == [("inspect", rows[0][0]), ("copy", rows[0][0]), ("inspect", rows[1][0]), ("copy", rows[1][0])]
+    action = "Kept" if policy == "keep" else "Overwrote"
+    assert result.stdout.splitlines() == [
+        "Found 2 raw streams and 4 legacy rows.",
+        f"{action} 1 conflicting destination readings for gateway/first.",
+        f"{action} 1 conflicting destination readings for gateway/second.",
+        "Verified 2 readings in 2 destination streams.",
+        f"{action} 2 conflicting destination readings in total.",
+    ]
+    assert "Checking (1/2) gateway/first..." in result.stderr.splitlines()
+
+
+def test_migrate_rejects_an_unknown_conflict_policy(tmp_path):
+    config = tmp_path / "server.toml"
+    config.write_text('[server]\nport = 8001\n')
+    result = CliRunner().invoke(app, ["migrate", "--from", str(config), "--to", str(config), "--on-conflict", "newest"])
+    assert result.exit_code == 2
+    assert "Invalid value for '--on-conflict'" in result.output
