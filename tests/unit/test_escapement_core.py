@@ -8,10 +8,11 @@ import time
 import pandas as pd
 import polars as pl
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 from escapement import Closed, NotFound, Refused
 
-from acquirium.core import Core, SCHEMA
+from acquirium.core import Core, LABELLED_SCHEMA, SCHEMA
 from acquirium.internals.timestamps import time_ns, times_ns
 from tests.epoch_helpers import plan, readings, value
 
@@ -291,6 +292,48 @@ def test_values_are_stored_as_their_stream_kind(core):
     assert read("coalesce")["value"].to_pylist() == ["20.0", "21.5", "Bad", "1.0"]
     assert read("text").schema.field("value").type == pa.string()
     assert pa.Table.from_batches(list(core.batches("urn:none", mode="text"))).num_rows == 0
+
+
+def test_labelled_reads_give_each_label_its_own_read(core):
+    mixed = frame([1, 2, 3, 4], [1, "Bad", 3, 4]).with_columns(pl.lit("numeric").alias("value_kind"))
+    status = frame([2, 5], ["ON", "OFF"], stream="urn:status").with_columns(pl.lit("text").alias("value_kind"))
+    snapshot = core.wait(core.ingest("gateway", "kinds", pl.concat([mixed, status])).receipt)
+    reads = {
+        "urn:point:flow": ("urn:sensor", "numeric"),
+        # A second label for the same stream and mode repeats its rows.
+        "urn:sensor": ("urn:sensor", "numeric"),
+        "urn:point:faults": ("urn:sensor", "text"),
+        "urn:status": ("urn:status", "coalesce"),
+        "urn:never-written": ("urn:none", "numeric"),
+    }
+    options = dict(start=2, limit=2, order="desc", snapshot=snapshot)
+    batches = list(core.labelled_batches(reads, batch_size=1, **options))
+    assert {batch.num_rows for batch in batches} == {1}
+    table = pa.Table.from_batches(batches)
+    assert table.schema == LABELLED_SCHEMA
+
+    def rows(label):
+        mine = table.filter(pc.equal(table["uri"], label))
+        return list(zip(mine["ts"].cast(pa.int64()).to_pylist(), mine["number"].to_pylist(),
+                        mine["text"].to_pylist()))
+
+    # Each label's rows are the ones a single-stream read in its mode gives.
+    for label, (stream, mode) in reads.items():
+        alone = pa.Table.from_batches(list(core.batches(stream, mode=mode, **options)))
+        values = alone["value"].to_pylist()
+        expected = [(t, v, None) if mode == "numeric" else (t, None, v)
+                    for t, v in zip(alone["ts"].cast(pa.int64()).to_pylist(), values)]
+        assert rows(label) == expected, label
+    assert rows("urn:point:flow") == [(4, 4.0, None), (3, 3.0, None)]
+    assert rows("urn:point:faults") == [(2, None, "Bad")]
+    assert rows("urn:status") == [(5, None, "OFF"), (2, None, "ON")]
+    assert rows("urn:never-written") == []
+
+    empty = list(core.labelled_batches({"urn:none": ("urn:none", "text")}))
+    assert [batch.num_rows for batch in empty] == [0]
+    assert empty[0].schema == LABELLED_SCHEMA
+    with pytest.raises(ValueError, match="mode must be"):
+        core.labelled_batches({"urn:sensor": ("urn:sensor", "default")})
 
 
 @pytest.mark.parametrize("explicit_operations", [

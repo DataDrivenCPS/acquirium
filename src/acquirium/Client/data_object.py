@@ -194,9 +194,6 @@ def _deduplicate_contexts(contexts: list[dict[str, str]]) -> list[dict[str, str]
     return result
 
 
-def _is_numeric_dtype(dtype: pl.DataType) -> bool:
-    return bool(getattr(dtype, "is_numeric", lambda: False)())
-
 _CAST_VALUES = ("float", "int", "str", None)
 
 
@@ -206,41 +203,26 @@ def _validate_cast_value(cast_value: str | None) -> str | None:
     return cast_value
 
 
-def _split_value_column(df: pl.DataFrame, cast_value: str | None = None) -> pl.DataFrame:
-    """Split the server's ``value`` column into ``value_numeric``/``value_text``.
+def _value_columns(df: pl.DataFrame, cast_value: str | None = None) -> pl.DataFrame:
+    """Turn a read's ``number``/``text`` columns into ``value_numeric``/``value_text``.
 
-    A numeric column goes to ``value_numeric`` and a text column to
-    ``value_text``. ``cast_value`` changes that: ``"float"``/``"int"`` send
-    every text value that reads as a number to ``value_numeric`` and only the
-    rest stays text, so a status stream carrying ``"12.5"`` next to ``"ON"``
-    keeps both; ``"str"`` sends every value to ``value_text``. Both are
-    vectorized polars casts, not per-row Python.
+    Each row of a read sets one of the two, as its stream's value mode
+    selects. ``cast_value`` moves values between them: ``"float"``/``"int"``
+    send every text value that reads as a number to ``value_numeric`` and
+    only the rest stays text, so a status stream carrying ``"12.5"`` next to
+    ``"ON"`` keeps both; ``"str"`` sends every value to ``value_text``. Both
+    are vectorized polars casts, not per-row Python.
     """
-    if "value" not in df.columns:
-        return df
+    number, text = pl.col("number"), pl.col("text")
     if cast_value == "str":
-        return df.with_columns([
-            pl.lit(None, dtype=pl.Float64).alias("value_numeric"),
-            pl.col("value").cast(pl.Utf8).alias("value_text"),
-        ]).drop("value")
-    if _is_numeric_dtype(df.schema["value"]):
-        return df.with_columns([
-            pl.col("value").cast(pl.Float64).alias("value_numeric"),
-            pl.lit(None, dtype=pl.Utf8).alias("value_text"),
-        ]).drop("value")
-    if cast_value in ("float", "int"):
-        parsed = pl.col("value").cast(pl.Utf8).str.strip_chars().cast(pl.Float64, strict=False)
-        return df.with_columns([
-            parsed.alias("value_numeric"),
-            pl.when(parsed.is_null())
-            .then(pl.col("value").cast(pl.Utf8))
-            .otherwise(pl.lit(None, dtype=pl.Utf8))
-            .alias("value_text"),
-        ]).drop("value")
-    return df.with_columns([
-        pl.lit(None, dtype=pl.Float64).alias("value_numeric"),
-        pl.col("value").cast(pl.Utf8).alias("value_text"),
-    ]).drop("value")
+        number, text = pl.lit(None, dtype=pl.Float64), pl.coalesce(text, number.cast(pl.Utf8))
+    elif cast_value in ("float", "int"):
+        parsed = text.str.strip_chars().cast(pl.Float64, strict=False)
+        number = pl.coalesce(number, parsed)
+        text = pl.when(parsed.is_null()).then(text).otherwise(pl.lit(None, dtype=pl.Utf8))
+    return df.with_columns(
+        number.alias("value_numeric"), text.alias("value_text"),
+    ).drop("number", "text")
 
 
 def _restore_single_value_column(df: pl.DataFrame) -> pl.DataFrame:
@@ -770,37 +752,35 @@ class DataObject:
             epoch = self._client.engine_snapshot()["epoch"]
         view = self._query_params.get("view", "canonical")
         bounds = inclusive_bounds(start, end)
-        # One request per stream. A stream matched by several data nodes
-        # (a pump's measurement node and its connection point's, say) has one
-        # binding per node; they share the fetched frame and differ only in
-        # alias, point, unit and entity columns below.
-        fetched: dict[str, pl.DataFrame] = {}
-        for binding in bindings:
-            if binding.stream_uri not in fetched:
-                fetched[binding.stream_uri] = self._client.timeseries_df(
-                    binding.stream_uri,
-                    **bounds,
-                    limit=limit,
-                    order=order,
-                    value_mode=value_mode,
-                    epoch=epoch,
-                    view=view,
-                )
+        # One request reads every stream at the pinned epoch. A stream matched
+        # by several data nodes (a pump's measurement node and its connection
+        # point's, say) has one binding per node; they share the stream's rows
+        # and differ only in alias, point, unit and entity columns below.
+        rows = self._client.timeseries_df_many(
+            list(dict.fromkeys(binding.stream_uri for binding in bindings)),
+            **bounds,
+            limit=limit,
+            order=order,
+            value_mode=value_mode,
+            epoch=epoch,
+            view=view,
+        )
+        # A stream with no rows in the window has no partition.
+        fetched = {
+            uri: _value_columns(frame, cast_value).rename({"ts": "time"}).drop("uri")
+            for (uri,), frame in rows.partition_by("uri", as_dict=True).items()
+        }
 
         frames: list[pl.DataFrame] = []
         for binding in bindings:
-            df = fetched[binding.stream_uri]
-            if df.is_empty():
+            df = fetched.get(binding.stream_uri)
+            if df is None:
                 continue
-
-            df = df.rename({"ts": "time", "uri": "stream_uri"})
             df = df.with_columns(
                 pl.lit(binding.alias).alias("data_alias"),
                 pl.lit(binding.property_uri).alias("property_uri"),
+                pl.lit(binding.stream_uri).alias("stream_uri"),
             )
-            # Drop the stream_uri from timeseries (use the one from SPARQL)
-            df = df.drop("stream_uri")
-            df = df.with_columns(pl.lit(binding.stream_uri).alias("stream_uri"))
 
             # --- Case 3 auto-conversion: raw rows are stored in the external
             # reference's unit; the point's annotation is the unit of record.
@@ -812,9 +792,7 @@ class DataObject:
                 try:
                     factors = _get_factors(binding.stream_unit, target_unit)
                     if factors.get("compatible", False):
-                        df = self._apply_conversion(
-                            df.with_columns(pl.col("value").cast(pl.Float64)), factors
-                        )
+                        df = self._apply_conversion(df, factors)
                     else:
                         warnings.warn(
                             f"point <{binding.property_uri}> is annotated {target_unit} but its "
@@ -848,7 +826,7 @@ class DataObject:
         if not frames:
             return self._empty_tall()
 
-        tall = pl.concat([_split_value_column(df, cast_value) for df in frames], how="vertical")
+        tall = pl.concat(frames, how="vertical")
 
         # Apply the conversions convert_to() recorded on a lazy object. The
         # user asked for these, so a failure is an error, not a frame in

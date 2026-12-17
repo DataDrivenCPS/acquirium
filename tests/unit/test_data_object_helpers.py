@@ -216,24 +216,31 @@ class TestCastValue:
         with pytest.raises(ValueError, match="cast_value must be"):
             _validate_cast_value("double")
 
+    @staticmethod
+    def _read(numbers, texts):
+        """Rows as a read returns them: each sets ``number`` or ``text``."""
+        return pl.DataFrame({"number": pl.Series(numbers, dtype=pl.Float64),
+                             "text": pl.Series(texts, dtype=pl.String)})
+
     def test_str_sends_everything_to_text(self):
-        from acquirium.Client.data_object import _split_value_column
-        out = _split_value_column(pl.DataFrame({"value": [1.5, 2.0]}), "str")
-        assert out["value_numeric"].to_list() == [None, None]
-        assert out["value_text"].to_list() == ["1.5", "2.0"]
+        from acquirium.Client.data_object import _value_columns
+        out = _value_columns(self._read([1.5, 2.0, None], [None, None, "ON"]), "str")
+        assert out["value_numeric"].to_list() == [None, None, None]
+        assert out["value_text"].to_list() == ["1.5", "2.0", "ON"]
 
     def test_float_parses_numbers_out_of_text(self):
-        from acquirium.Client.data_object import _split_value_column
-        df = pl.DataFrame({"value": ["12.5", "ON", None, " 3 "]})
-        out = _split_value_column(df, "float")
-        assert out["value_numeric"].to_list() == [12.5, None, None, 3.0]
-        assert out["value_text"].to_list() == [None, "ON", None, None]
+        from acquirium.Client.data_object import _value_columns
+        out = _value_columns(self._read([None, None, None, None, 7.0],
+                                        ["12.5", "ON", None, " 3 ", None]), "float")
+        assert out["value_numeric"].to_list() == [12.5, None, None, 3.0, 7.0]
+        assert out["value_text"].to_list() == [None, "ON", None, None, None]
 
-    def test_no_cast_keeps_text_as_text(self):
-        from acquirium.Client.data_object import _split_value_column
-        out = _split_value_column(pl.DataFrame({"value": ["12.5", "ON"]}), None)
-        assert out["value_numeric"].to_list() == [None, None]
-        assert out["value_text"].to_list() == ["12.5", "ON"]
+    def test_no_cast_keeps_each_value_where_it_was_read(self):
+        from acquirium.Client.data_object import _value_columns
+        out = _value_columns(self._read([None, None, 4.0], ["12.5", "ON", None]), None)
+        assert out.columns == ["value_numeric", "value_text"]
+        assert out["value_numeric"].to_list() == [None, None, 4.0]
+        assert out["value_text"].to_list() == ["12.5", "ON", None]
 
     def test_int_returns_int64_columns(self):
         d = self._object([1.0, 2.0], "int")
@@ -373,8 +380,8 @@ class TestLazyStats:
             self.R1: SimpleNamespace(row_count=3, earliest=self.T0, latest=self.T1),
         }
         client.timeseries_exists_batch.return_value = {self.R1}
-        client.timeseries_df.return_value = pl.DataFrame(
-            {"ts": [self.T0], "value": [1.0], "uri": [self.R1]}
+        client.timeseries_df_many.return_value = pl.DataFrame(
+            {"ts": [self.T0], "uri": [self.R1], "number": [1.0], "text": pl.Series([None], dtype=pl.String)}
         )
         data = Query(client=client).entity("urn:t#A", alias="a").measurement(alias="m").data()
         return data, client
