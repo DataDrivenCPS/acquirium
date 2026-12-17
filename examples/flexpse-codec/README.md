@@ -75,5 +75,5 @@ against.
 
 ## See also
 
-- [Object variables and codecs](../../docs/reference/experiments.md#object-variables-and-codecs)
+- [Object variables and codecs](../../docs/reference/experiments/codecs-and-values.md)
 - [Save objects to restore later](../../docs/how-to/record-experiments.md#object-storage-and-restoration)

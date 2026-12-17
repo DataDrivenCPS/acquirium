@@ -4,6 +4,9 @@ title: Streams
 
 A stream is one series of timestamped values. It is identified by a `source_id` and a `stream_name`, and Acquirium derives its `stream_uri` from the two. A stream must be registered before values are inserted into it. Registration also links the stream to a property in the graph and records metadata such as the unit.
 
+See the [Querying Data tutorial](../../tutorials/querying-data.md#reading-one-stream)
+for an example of reading a known stream.
+
 | Item | Purpose |
 |---|---|
 | [`Acquirium.register_streams`](#acquiriumregister_streams) | Register streams and their metadata |
@@ -46,6 +49,8 @@ Acquirium.register_streams(streams)
 
 Registers one or more streams. Each stream is a dictionary. Registering a stream that already exists adds to what is known about it, so the call can be repeated.
 
+The call is one request. The server checks every stream in it before writing any, so when one raises `ValueError`, nothing from the call is written. A stream can be read and written as soon as the call returns.
+
 **Parameters**
 
 - `streams` (iterable of `dict`): one dictionary per stream, with the keys below.
@@ -55,7 +60,7 @@ Keys of a stream dictionary:
 - `source_id` (`str`, required): name of the source the stream belongs to, such as a driver or a file.
 - `stream_name` (`str`): name of the stream within its `source_id`. The pair identifies the stream.
 - `property_uri` (`str`, optional): URI of the property in the graph that this stream measures. When omitted, Acquirium generates a property for the stream and marks it `is_disconnected`. See [Streams without a property](#streams-without-a-property).
-- `value_kind` (`str`, optional): `"numeric"` or `"text"`. When omitted, the kind is inferred from the values: the stream becomes numeric once it receives a numeric value, and is read as text until then.
+- `value_kind` (`str`, optional): `"numeric"` or `"text"`. When omitted, the stream is numeric; a value that is not a number is still kept as text.
 - `label` (`str`, optional): readable name, written on the property. A generated property without a label gets the `stream_name`. Registering again with a `label` replaces the one this source wrote. Registering again without one keeps it.
 - `unit`, `quantity_kind`, `medium`, `substance` (`str` or `URIRef`, optional): a URI is used as given. Plain text such as `"L/min"` is matched to a URI, as [`resolve_property_metadata`](metadata.md#acquiriumresolve_property_metadata) does. Text that matches nothing is skipped with a `UserWarning`.
 - `data_source` (`str`, optional): a tag written on the property. Queries can filter on it.
@@ -153,15 +158,18 @@ In the example, `urn:ex:tank-1-temp` now has the unit `DEG_C` and the label `"Ta
 ## `Acquirium.stream`
 
 ```python
-Acquirium.stream(source_id_or_uri, name=None)
+Acquirium.stream(source, name)
+Acquirium.stream(uri=stream_uri)
 ```
 
 Returns a [`Stream`](#stream) handle. The call does not contact the server and does not check that the stream exists.
 
 **Parameters**
 
-- `source_id_or_uri` (`str` or `URIRef`): the `source_id` when `name` is given. Otherwise the `stream_uri`.
-- `name` (`str`, optional): the `stream_name`.
+- `source` (`str`): the `source_id` used to register or write to the stream.
+- `name` (`str`): the `stream_name` within that source.
+- `uri` (`str` or `URIRef`): use this form when you already have the `stream_uri`.
+  A single positional argument also accepts a stream URI.
 
 **Returns**
 
@@ -170,9 +178,9 @@ A [`Stream`](#stream).
 **Example**
 
 ```python
-flow = acq.stream("lab", "flow")
+flow = acq.stream(source="lab", name="flow")
 print(flow)
-print(acq.stream(flow.stream_uri) == flow)
+print(acq.stream(uri=flow.stream_uri) == flow)
 ```
 
 ```text
@@ -216,6 +224,16 @@ acquirium.Stream(stream_uri)
 A handle for one stream. It holds no data: each read asks the server for the current values. Get one from [`Acquirium.stream`](#acquiriumstream). A `Stream` built directly is not bound to a client and cannot read.
 
 Two handles are equal when their `stream_uri` is equal. `str(stream)` returns the `stream_uri`.
+
+For a declaration that names its streams before the server starts, use
+`Stream.from_source(source, name)` to make an unbound handle from the
+registered source and stream names.
+
+```python
+import acquirium as aq
+
+flow = aq.Stream.from_source("lab", "flow")
+```
 
 **Attributes**
 
@@ -268,8 +286,10 @@ Reads the values of the stream.
 - `limit` (`int`, optional): largest number of rows to return.
 - `order` (`str`, default `"asc"`): `"asc"` for oldest first, `"desc"` for newest first.
 - `timeout` (`float`, default `60.0`): seconds to wait for the server.
+- `epoch` (`int`, optional): read at a published epoch. See [historical stream metadata](../../explanation/escapement-core.md#historical-stream-metadata) for epochs from before catalog history.
+- `view` (`str`, default `"canonical"`): `"canonical"` reads the last replacement and `"raw"` the original input.
 - `value_mode` (`str`, default `"default"`): which values are returned.
-  - `"default"`: the values of the stream's kind. A text value in a numeric stream is returned as null.
+  - `"default"`: only values of the stream's effective kind at the selected epoch.
   - `"numeric"`: only the numeric values.
   - `"text"`: only the text values.
   - `"coalesce"`: every value, as text.
@@ -302,7 +322,7 @@ shape: (3, 2)
 ┌─────────────────────────┬───────┐
 │ time                    ┆ value │
 │ ---                     ┆ ---   │
-│ datetime[μs, UTC]       ┆ f64   │
+│ datetime[ns, UTC]       ┆ f64   │
 ╞═════════════════════════╪═══════╡
 │ 2026-01-01 00:00:00 UTC ┆ 1.5   │
 │ 2026-01-01 01:00:00 UTC ┆ 2.5   │
@@ -312,7 +332,7 @@ shape: (1, 2)
 ┌─────────────────────────┬───────┐
 │ time                    ┆ value │
 │ ---                     ┆ ---   │
-│ datetime[μs, UTC]       ┆ f64   │
+│ datetime[ns, UTC]       ┆ f64   │
 ╞═════════════════════════╪═══════╡
 │ 2026-01-01 02:00:00 UTC ┆ 3.5   │
 └─────────────────────────┴───────┘

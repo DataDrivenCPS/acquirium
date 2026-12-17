@@ -36,7 +36,7 @@ Filters one node of the query by its attributes. All conditions given in one cal
 How a value is read depends on the attribute. See [Built-in attributes](#built-in-attributes).
 
 - For attributes that hold a concept (`type`, `process`, `cp_type`, `medium`, `substance`, `quantity_kind`, `unit`, `enumeration_kind`), the value is a URI or free text. Text is matched against the names the instance knows, and the best match is used.
-- For attributes that hold plain values (`label`, `id`, `data_source`, `app`, `is_disconnected` and every attribute written with `insert_metadata`), the value is compared as given.
+- For attributes that hold plain values (`label`, `id`, `data_source`, `transform`, `is_disconnected` and every attribute written with `insert_metadata`), the value is compared as given.
 
 A bare `==`, `!=` or `is_in` expression is the same filter as the keyword form. `where(acq.attr.unit == "Pa")` equals `where(unit="Pa")`.
 
@@ -153,7 +153,7 @@ dir(acq.attr)
 ```
 
 ```text
-['app', 'cp_type', 'data_source', 'enumeration_kind', 'generation', 'id', 'is_disconnected', 'label', 'medium', 'process', 'product_info', 'quantity_kind', 'substance', 'tags', 'type', 'unit']
+['cp_type', 'data_source', 'enumeration_kind', 'generation', 'id', 'is_disconnected', 'label', 'medium', 'process', 'product_info', 'quantity_kind', 'substance', 'tags', 'transform', 'type', 'unit']
 ```
 
 ```python
@@ -372,7 +372,7 @@ Every instance knows these attributes. Attributes written with `insert_metadata`
 | `unit` | measurement | concept | QUDT unit, such as "Pa" or "K". |
 | `enumeration_kind` | measurement | concept | Enumeration kind of a state property, such as "on off". |
 | `data_source` | measurement | plain value | Origin tag of the data, such as "Lab" or "SCADA". |
-| `app` | measurement | plain value | Name of the app that calculated the stream. Absent on streams written by a driver. |
+| `transform` | measurement | plain value | Name of the transform that calculated the stream. Absent on streams written by a driver. |
 | `is_disconnected` | measurement | plain value | `True` on the property generated for a stream that was registered without a `property_uri`. The attribute is removed when the stream is connected to a plant property. |
 | `label` | entity, measurement | plain value | Label of the node. |
 | `id` | entity, measurement | plain value | The id saved on the node with `insert_metadata`, or the URI of the node when no id is saved. A filter accepts the saved id, the URI or a CURIE. |
@@ -380,7 +380,7 @@ Every instance knows these attributes. Attributes written with `insert_metadata`
 A measurement node accepts only the attributes that apply to a measurement. Using another one, such as `process`, raises `ValueError`.
 Entity nodes and property nodes accept every attribute. The column is null where a node does not have it.
 
-`include("all")` leaves out `type`, `cp_type`, `id` and `is_disconnected`, and also `app` and `label` on a measurement node. Include them by name when they are needed.
+`include("all")` leaves out `type`, `cp_type`, `id` and `is_disconnected`, and also `transform` and `label` on a measurement node. Include them by name when they are needed.
 
 **Example**
 

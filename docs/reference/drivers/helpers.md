@@ -38,7 +38,7 @@ Declares a stream and its metadata. The declaration is kept in memory and sent t
 
 - `stream_name` (`str`): name of the stream within its `source_id`.
 - `source_id` (`str`, optional): the `source_id` the stream belongs to. Defaults to `self.source_id`. Pass it only in a driver that writes to several `source_id` values, and then pass the same value to `add`.
-- `value_kind` (`str`, optional): `"numeric"` or `"text"`. When omitted, the server infers it from the values: the stream becomes numeric once it receives a numeric value.
+- `value_kind` (`str`, optional): `"numeric"` or `"text"`. When omitted, the stream is numeric.
 - `property_uri` (`str`, optional): URI of the property in the graph that this stream measures. When omitted, the server creates a property for the stream.
 - `label` (`str`, optional): readable name, written on the property.
 - `unit` (`str` or `URIRef`, optional): unit of the values. A URI is used as given. Plain text such as `"psi"` is matched to a unit by the server.
@@ -183,7 +183,7 @@ d.flush()
 ## `IngestDriver.insert_observations`
 
 ```python
-IngestDriver.insert_observations(observations, *, publication_id=None)
+IngestDriver.insert_observations(observations, *, request_id=None)
 ```
 
 Inserts a dataframe of values right away, without the buffer. Use it when the data is already a table. Pending declarations are sent first.
@@ -191,7 +191,7 @@ Inserts a dataframe of values right away, without the buffer. Use it when the da
 **Parameters**
 
 - `observations` (`polars.DataFrame` or `None`): rows with the columns `ts`, `stream_name` and `value`. A `source_id` column is optional; without it every row belongs to `self.source_id`. Other columns are ignored. `None` and an empty dataframe insert nothing.
-- `publication_id` (`str`, optional): an identifier attached to the insert request. `flush` sets it. Driver code can leave it out.
+- `request_id` (`str`, optional): identifies the insert request, so a resent request is deduplicated. `flush` sets it. Driver code can leave it out.
 
 **Returns**
 

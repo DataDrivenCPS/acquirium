@@ -31,7 +31,7 @@ Adds attribute columns to the metadata table. The column is named `<alias>.<attr
 
 **Parameters**
 
-- `*names` (`str`): the columns to add. `"all"` adds the usual attributes of the node. It leaves out `type`, `cp_type`, `id` and `is_disconnected`, and also `app` and `label` on a measurement node.
+- `*names` (`str`): the columns to add. `"all"` adds the usual attributes of the node. It leaves out `type`, `cp_type`, `id` and `is_disconnected`, and also `transform` and `label` on a measurement node.
 - `of` (`str | None`, default `None`): the alias of the node the attribute names refer to. The default is the current node.
 - `required` (`bool`, default `False`): `False` keeps every row and puts null where a node has no value. `True` keeps only the rows that have a value.
 - `type` (`str | type | None`, default `None`): cast the named columns to this type. One of `"string"`, `"int"`, `"float"`, `"bool"`, `"date"`, `"datetime"`, `"struct"`, `"object"`, or the matching Python type or polars dtype. Lists are cast element by element.
