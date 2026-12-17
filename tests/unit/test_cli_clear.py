@@ -19,7 +19,8 @@ def data_dir(tmp_path, monkeypatch):
     folder = tmp_path / ".acquirium"
     (folder / ".oxigraph").mkdir(parents=True)
     (folder / ".runtime").mkdir()
-    (folder / "escapement-epoch.duckdb").write_bytes(b"data")
+    (folder / "escapement").mkdir()
+    (folder / "escapement" / "catalog.duckdb").write_bytes(b"data")
     (folder / "embedding_cache" / "qudt").mkdir(parents=True)
     (folder / "embedding_cache" / "qudt" / "x_vectors.npz").write_bytes(b"vectors")
     return folder
@@ -45,12 +46,12 @@ def test_asks_before_erasing(data_dir):
     declined = _clear(input="n\n")
 
     assert declined.exit_code == 1
-    assert (data_dir / "escapement-epoch.duckdb").exists()
+    assert (data_dir / "escapement").exists()
 
     accepted = _clear(input="y\n")
 
     assert accepted.exit_code == 0, accepted.output
-    assert not (data_dir / "escapement-epoch.duckdb").exists()
+    assert not (data_dir / "escapement").exists()
 
 
 def test_a_missing_folder_is_not_an_error(tmp_path, monkeypatch):
@@ -82,7 +83,7 @@ def test_refuses_while_a_server_uses_the_folder(data_dir, monkeypatch):
 
     assert result.exit_code == 1
     assert "Stop it first" in result.output
-    assert (data_dir / "escapement-epoch.duckdb").exists()
+    assert (data_dir / "escapement").exists()
 
 
 def test_an_open_graph_store_counts_as_a_running_server(tmp_path):
