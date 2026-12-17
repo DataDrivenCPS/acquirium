@@ -201,7 +201,7 @@ class AcquiriumClient(GraphReads):
         return self.base_url
 
     def _new_connection(self) -> "AcquiriumClient":
-        """Give a migration worker a private session with the same address and headers."""
+        """Open a separate HTTP session for a worker using the same request headers."""
         client = AcquiriumClient(self.address)
         client._http.headers.update(self._http.headers)
         return client
