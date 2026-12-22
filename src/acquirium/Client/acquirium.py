@@ -437,11 +437,12 @@ class Acquirium:
         return [by_name[declaration.name] for declaration in declarations]
 
     def reload(self, *, dry_run: bool = False) -> dict[str, Any]:
-        """Install the server configuration's ``[[transforms]]``.
+        """Reload configured transforms and actors, or preview with ``dry_run``.
 
-        The server reads its configuration file again and installs exactly
-        what it lists, all or nothing; ``dry_run`` reports the differences
-        instead. ``acquirium reload`` calls this.
+        A receipt means the plan is pending and actor setup has been deferred.
+        After publication, inspect ``result["actors"]["failed"]`` for individual
+        setup failures. Retry to start those actors while keeping healthy ones.
+        Output registrations can survive a failed plan installation.
         """
         return self.client.reload(dry_run=dry_run)
 
