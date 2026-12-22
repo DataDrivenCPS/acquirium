@@ -51,6 +51,7 @@ from rdflib import Graph, Literal, RDF, RDFS, URIRef
 from acquirium import replacements
 from acquirium.function_runtime import runtime_manifest
 from acquirium.functions import RESERVED_COLUMNS
+from acquirium.internals._log import StartupProgress
 from acquirium.internals.atomic_file import canonical_json, is_sha256
 from acquirium.internals.models import compute_stream_uri, looks_like_uri
 from acquirium.Storage.graph_registry import DERIVED_SOURCE_PREFIX
@@ -422,6 +423,14 @@ def output_point(stream):
 
 
 def output_graph(name, records):
+    """Materialize candidate outputs only for selections that read them."""
+    graph = Graph()
+    for triple in _output_triples(name, records):
+        graph.add(triple)
+    return graph
+
+
+def _output_triples(name, records):
     """The graph metadata of transform ``name``'s output records.
 
     Each stream names its source and value kind, and its point names the
@@ -429,29 +438,27 @@ def output_graph(name, records):
     kind it has. A record that attaches also hangs the point on its scope
     entity with ``s223:hasProperty``.
     """
-    rdf = Graph()
     for record in records:
         ref, point = URIRef(record["stream"]), URIRef(output_point(record["stream"]))
         scope, unit, quantity_kind = record["scope"], record["unit"], record["quantity_kind"]
-        rdf.add((ref, ACQUIRIUM_SOURCE_ID, Literal(_source_id(name))))
-        rdf.add((ref, ACQUIRIUM_REF_NAME, Literal(canonical_json([scope, record["port"]]))))
-        rdf.add((ref, ACQUIRIUM_VALUE_KIND, Literal(record["value_kind"])))
-        rdf.add((point, RDF.type, VIRTUAL_POINT))
-        rdf.add((point, RDF.type, S223.Property))
+        yield (ref, ACQUIRIUM_SOURCE_ID, Literal(_source_id(name)))
+        yield (ref, ACQUIRIUM_REF_NAME, Literal(canonical_json([scope, record["port"]])))
+        yield (ref, ACQUIRIUM_VALUE_KIND, Literal(record["value_kind"]))
+        yield (point, RDF.type, VIRTUAL_POINT)
+        yield (point, RDF.type, S223.Property)
         if record["value_kind"] == "numeric" and unit and quantity_kind:
-            rdf.add((point, RDF.type, S223.QuantifiableProperty))
-        rdf.add((point, HAS_EXTERNAL_REFERENCE, ref))
-        rdf.add((point, PRODUCED_BY, Literal(name)))
-        rdf.add((point, OUTPUT_PORT, Literal(record["port"])))
-        rdf.add((point, OUTPUT_SCOPE, URIRef(scope) if looks_like_uri(scope) else Literal(scope)))
+            yield (point, RDF.type, S223.QuantifiableProperty)
+        yield (point, HAS_EXTERNAL_REFERENCE, ref)
+        yield (point, PRODUCED_BY, Literal(name))
+        yield (point, OUTPUT_PORT, Literal(record["port"]))
+        yield (point, OUTPUT_SCOPE, URIRef(scope) if looks_like_uri(scope) else Literal(scope))
         if record["attach"]:
-            rdf.add((URIRef(scope), S223.hasProperty, point))
-        rdf.add((point, RDFS.label, Literal(record["label"])))
+            yield (URIRef(scope), S223.hasProperty, point)
+        yield (point, RDFS.label, Literal(record["label"]))
         if unit:
-            rdf.add((point, HAS_UNIT, URIRef(unit)))
+            yield (point, HAS_UNIT, URIRef(unit))
         if quantity_kind:
-            rdf.add((point, HAS_QUANTITY_KIND, URIRef(quantity_kind)))
-    return rdf
+            yield (point, HAS_QUANTITY_KIND, URIRef(quantity_kind))
 
 
 def output_reference(transform: str, scope: str, port: str) -> str:
@@ -1073,9 +1080,7 @@ class Transforms:
             empty = {"templates": [], "instances": [], "bindings": []}
             return empty, [], self.graph.graph_status()["source_version"], {}
         desired = {_source_id(name) for name in declarations}
-        sources = self.graph.transform_sources() | desired
-        with self.graph.selection_snapshot(sources) as view:
-            view.stage({source: Graph() for source in sources - desired})
+        with self.graph.selection_snapshot(desired) as view:
             plan, records, report = self._compile(declarations, view, state["plan"])
 
         old_templates = {row["id"]: row for row in (state["plan"] or {}).get("templates", [])}
@@ -1112,20 +1117,25 @@ class Transforms:
         return plan, wrappers, view.revision, report
 
     def _adopt(self, plan, revision=None):
-        """Project a published plan's declarations and output metadata back into Acquirium."""
+        """Project the published outputs and return the verified graph revision.
+
+        On restart we have no compilation revision. Verify the stored quads
+        before resolving bindings, even if the catalog digest still matches.
+        """
         declarations, sources, report = {}, {}, {}
         for template in plan["templates"]:
             name, annotation = template["id"], template["annotations"]
             if not annotation or "transform" not in annotation:
                 raise ValueError(f"template {name!r} has no Acquirium declaration")
             declarations[name] = Declaration.from_dict(annotation["transform"])
-            sources[_source_id(name)] = output_graph(name, annotation["outputs"])
+            sources[_source_id(name)] = _output_triples(name, annotation["outputs"])
             report[name] = annotation["report"]
         before, after = self.graph.project_transform_sources(sources)
         self.state = {"transforms": declarations, "plan": plan}
         self.report = report
         self._revision = after if revision == before else -1
         self.error = None
+        return after
 
     def _settle(self, *, snapshot=None):
         """Adopt the pending plan once it publishes. A reader supplies its
@@ -1152,11 +1162,17 @@ class Transforms:
             status = self.core.engine.status()
             snapshot = self.core.engine.snapshot()
             self._catalog_revision = snapshot.catalog_revision
-            self._adopt(snapshot.plan())
+            stages = StartupProgress(logging.getLogger(__name__), total=3)
+            with stages.phase("Reading the published plan"):
+                plan = snapshot.plan()
+            with stages.phase(f"Verifying output metadata for {len(plan['instances'])} instances"):
+                projected = self._adopt(plan)
+            verified = self.state, projected
             if status["pending"]:
                 self._pending = Receipt(status["accepted"]), None
                 return
-        self.reconcile()
+        with stages.phase("Resolving bindings and compiling installed declarations"):
+            self.reconcile(verified=verified)
 
     def _check_candidate(self, state, revision):
         """Under the semantic lock, reject stale inputs before handing work to the driver."""
@@ -1164,7 +1180,7 @@ class Transforms:
                 or self.graph.graph_status()["source_version"] != revision):
             raise RevisionConflict("metadata or transform plan changed during compilation, retry the request")
 
-    def _install(self, declarations, state, *, redeploy=(), strict=False):
+    def _install(self, declarations, state, *, redeploy=(), strict=False, verified=None):
         """Activate a changed plan and adopt it after the engine publishes it.
 
         ``strict`` refuses a plan that would leave an instance ambiguous,
@@ -1193,10 +1209,17 @@ class Transforms:
                     if strict:
                         return receipt
                     raise
+            elif self._revision == revision or (
+                verified is not None and verified[0] is state and verified[1] == revision
+            ):
+                # The candidate is identical and the graph has not changed
+                # since projection. Only now is its compilation verified.
+                self._revision = revision
+                self.error = None
             else:
                 self._adopt(plan, revision)
 
-    def refresh(self):
+    def refresh(self, *, verified=None):
         """Recompile the adopted declarations when the source graph has changed."""
         try:
             with self.lock:
@@ -1204,7 +1227,7 @@ class Transforms:
                 if self._revision == self.graph.graph_status()["source_version"]:
                     return
                 state = self.state
-            self._install(dict(state["transforms"]), state)
+            self._install(dict(state["transforms"]), state, verified=verified)
         except RevisionConflict:
             # A newer adoption owns the error shown by inspect.
             raise
@@ -1213,10 +1236,10 @@ class Transforms:
                 self.error = f"{type(error).__name__}: {error}"
             raise
 
-    def reconcile(self) -> dict[str, str]:
+    def reconcile(self, *, verified=None) -> dict[str, str]:
         """Report compilation errors separately from an already committed graph edit."""
         try:
-            self.refresh()
+            self.refresh(verified=verified)
         except Exception as error:
             detail = f"{type(error).__name__}: {error}"
             logging.getLogger(__name__).warning("Transform reconciliation failed: %s", detail)

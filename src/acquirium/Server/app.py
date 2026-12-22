@@ -57,7 +57,6 @@ _MIGRATION_RANGE = (-(1 << 63), (1 << 63) - 1)
 _migration_import_lock = threading.Lock()
 
 
-
 def _engine_http_error(error: Exception) -> HTTPException:
     """Bad input is the client's to fix (400); validation raises ``ValueError``,
     ``TypeError`` or ``LookupError``. A full inbox, or an engine or database
@@ -549,10 +548,12 @@ async def lifespan(app: FastAPI):
     app.state.read_batch_size = int(server_cfg.get("read_batch_size", 50_000))
 
     try:
-        with startup.phase("Preparing the query graph and indexing stream references"):
-            m._sync_stream_refs_from_graph()
+        # Interrupted projection can leave malformed generated references.
+        # Repair first. Pending admission can defer compilation and indexing.
         with startup.phase("Recovering installed transforms"):
             m.recover_transforms()
+        with startup.phase("Checking the query graph and stream references"):
+            m._current_refs()
     except Exception as e:
         log.exception("Startup failed: %s", e)
         try:

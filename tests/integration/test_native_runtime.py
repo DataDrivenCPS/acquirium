@@ -55,6 +55,10 @@ def test_config_installs_the_sine_driver_and_python_threshold(tmp_path):
         finished = re.findall(r"^INFO: +\((\d+)/6\) (.+) \(done in \d+\.\d+s\)$", startup, re.MULTILINE)
         assert [number for number, _ in started] == ["1", "2", "3", "4", "5", "6"]
         assert finished == started
+        assert "Reading the published plan" in startup
+        assert "Verifying output metadata" in startup
+        assert "Resolving bindings" in startup
+        assert startup.index("Verifying output metadata") < startup.index("Checking the query graph")
 
         deadline = time.monotonic() + 30
         # Wait for a full cycle so the comparison exercises both sides of the threshold.
