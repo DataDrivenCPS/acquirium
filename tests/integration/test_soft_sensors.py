@@ -212,7 +212,7 @@ def test_native_warm_worker_failure_is_isolated_and_retryable(tmp_path, monkeypa
             "        soft_sensor_test_dependency.check()\n        return {\"mean\": inputs",
         )
     )
-    config = configure(tmp_path, "soft_sensor_calculations.py:transforms", server="engine_workers = 1\n")
+    config = configure(tmp_path, "soft_sensor_calculations.py:transforms", server="live_workers = 1\n")
     client = aq.init(config, timeout=180)
     try:
         register(client)

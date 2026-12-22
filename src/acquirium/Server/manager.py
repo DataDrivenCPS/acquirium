@@ -98,12 +98,13 @@ class Manager:
         data_dir: str | Path | None = None,
         *,
         engine_path: str | Path | None = None,
-        engine_schema: str | None = None,
         experiments_path: str | Path | None = None,
-        engine_workers: int = 2,
+        live_workers: int = 2,
+        build_workers: int | None = None,
+        evaluation_row_budget: int | None = None,
         epoch_requests: int = 128,
         max_pending_requests: int = 100_000,
-        memory_limit: str | int | None = None,
+        duckdb_memory_limit: str | int | None = None,
         partition_interval: float = 56 * 86400,
         stream_groups: int = 8,
         seal_after: float | None = 56 * 86400,
@@ -137,9 +138,23 @@ class Manager:
                     or (name == "partition_interval" and seconds < 1e-9)):
                 raise ValueError(f"invalid {name} duration in seconds")
         for name, count in (("stream_groups", stream_groups), ("change_log_rows", change_log_rows),
-                            ("settlement_rows", settlement_rows)):
+                            ("settlement_rows", settlement_rows), ("live_workers", live_workers)):
             if type(count) is not int or count <= 0:
                 raise ValueError(f"{name} must be a positive integer")
+        # Optional engine overrides: left out of Engine.open when not given,
+        # so Escapement's own defaults apply. An omitted build_workers
+        # inherits live_workers there, and an omitted row budget is
+        # Escapement's 500,000 rows a pass.
+        engine_overrides: dict[str, int | str] = {}
+        if duckdb_memory_limit is not None:
+            engine_overrides["memory_limit"] = duckdb_memory_limit
+        for name, key, count in (("build_workers", "build_workers", build_workers),
+                                 ("evaluation_row_budget", "pass_rows", evaluation_row_budget)):
+            if count is None:
+                continue
+            if type(count) is not int or count <= 0:
+                raise ValueError(f"{name} must be a positive integer")
+            engine_overrides[key] = count
         if recreate:
             # Recreate erases the default directory before Engine.open can
             # reject an older layout. Check the catalog without starting a
@@ -189,17 +204,16 @@ class Manager:
             with phase("Opening the readings store and starting Escapement"):
                 self.core = Core(
                     target,
-                    schema=engine_schema,
-                    workers=engine_workers,
+                    workers=live_workers,
                     epoch_requests=epoch_requests,
                     max_pending=max_pending_requests,
-                    memory_limit=memory_limit,
                     partition_interval=partition_interval,
                     stream_groups=stream_groups,
                     seal_after=seal_after,
                     retention=retention,
                     change_log_rows=change_log_rows,
                     settlement_rows=settlement_rows,
+                    **engine_overrides,
                 )
             # Transform installation and experiment metadata delivery share one
             # lock: delivery may reconcile transforms, while installation may edit metadata.
@@ -295,7 +309,9 @@ class Manager:
         # Ontology sources are read directly from acquirium.toml —
         # ACQUIRIUM_CONFIG points at it. Keeps the environment-variable
         # surface small.
-        from acquirium.Server.config import load_active_config, load_ontology_config
+        from acquirium.Server.config import (
+            check_removed_settings, load_active_config, load_ontology_config, positive_setting,
+        )
 
         loaded = load_active_config()
         server = loaded.data.get("server", {})
@@ -310,18 +326,21 @@ class Manager:
                 "Legacy DuckDB or TimescaleDB storage settings are still configured. "
                 "Remove those settings and choose a fresh data directory and storage locations."
             )
+        check_removed_settings(server)
         if "history_epochs" in server or "ACQUIRIUM_HISTORY_EPOCHS" in os.environ:
             raise ValueError("Replace history_epochs with retention in seconds")
         ont_cfg = load_ontology_config(loaded)
         return cls(
             data_dir=_data_dir,
             engine_path=os.getenv("ACQUIRIUM_ENGINE_PATH"),
-            engine_schema=os.getenv("ACQUIRIUM_ENGINE_SCHEMA"),
             experiments_path=os.getenv("ACQUIRIUM_EXPERIMENTS_PATH"),
-            engine_workers=int(os.getenv("ACQUIRIUM_ENGINE_WORKERS", "2")),
+            live_workers=positive_setting("live_workers", os.getenv("ACQUIRIUM_LIVE_WORKERS")) or 2,
+            build_workers=positive_setting("build_workers", os.getenv("ACQUIRIUM_BUILD_WORKERS")),
+            evaluation_row_budget=positive_setting(
+                "evaluation_row_budget", os.getenv("ACQUIRIUM_EVALUATION_ROW_BUDGET")),
             epoch_requests=int(os.getenv("ACQUIRIUM_EPOCH_REQUESTS", "128")),
             max_pending_requests=int(os.getenv("ACQUIRIUM_MAX_PENDING_REQUESTS", "100000")),
-            memory_limit=os.getenv("ACQUIRIUM_MEMORY_LIMIT"),
+            duckdb_memory_limit=os.getenv("ACQUIRIUM_DUCKDB_MEMORY_LIMIT"),
             partition_interval=engine_duration("partition_interval", 56 * 86400),
             stream_groups=int(os.getenv("ACQUIRIUM_STREAM_GROUPS", "8")),
             seal_after=engine_duration("seal_after", 56 * 86400),
