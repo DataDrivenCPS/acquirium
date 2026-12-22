@@ -39,10 +39,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("acquirium.driver.runner")
 
-# Floor for graph-change polling when a driver ticks faster than this. Ticking
-# is the driver's own cadence — for ingest drivers it is also how often buffered
-# observations are inserted — while graph changes are rare, so a fast tick must
-# not turn into a fast poll of the server.
+# Floor for graph-change polling. Ticks drive polling sources, while
+# event drivers also flush independently.
+# A fast tick must not turn into a fast poll of the server.
 DEFAULT_GRAPH_POLL_INTERVAL = 10.0
 
 
