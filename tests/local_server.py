@@ -11,8 +11,8 @@ from acquirium.Storage.ledger import open_ledger
 def isolated_postgres_url(schema):
     """A ``postgres://`` URL for ACQUIRIUM_TEST_PG_DSN that uses only ``schema``.
 
-    Escapement and the experiment ledger both take URLs; the schema keeps a
-    test's tables away from anything else in the database.
+    The experiment ledger takes it as ``experiments_path``; the schema keeps
+    a test's tables away from anything else in the database.
     """
     from psycopg.conninfo import conninfo_to_dict
 
@@ -53,8 +53,9 @@ def local_server_storage(directory, backend="duckdb"):
 
     ``aq.init(**options)`` starts a server on it. ``open_ledger()`` opens the
     server's experiment ledger directly, for use only while no server is
-    running. ``backend="postgres"`` keeps Escapement and the ledger in a new
-    schema of the ACQUIRIUM_TEST_PG_DSN database, dropped afterwards.
+    running. ``backend="postgres"`` keeps the ledger in a new schema of the
+    ACQUIRIUM_TEST_PG_DSN database, dropped afterwards; Escapement stays in
+    the data directory, since it stores readings only in a directory.
     """
     if backend == "duckdb":
         yield dict(data_dir=directory, exact_only=True), lambda: open_ledger(directory / "experiments.duckdb")
@@ -66,7 +67,7 @@ def local_server_storage(directory, backend="duckdb"):
         config.write_text(
             "[server]\n"
             'data_dir = "data"\n'
-            f"engine_path = {json.dumps(url)}\n"  # a JSON string is a TOML string
+            f"experiments_path = {json.dumps(url)}\n"  # a JSON string is a TOML string
         )
         yield dict(config=config, exact_only=True), lambda: open_ledger(url)
 

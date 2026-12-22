@@ -17,7 +17,7 @@ from filelock import FileLock, Timeout
 import requests
 
 from acquirium.Client.acquirium import Acquirium
-from acquirium.Server.config import LoadedConfig, load_local_config
+from acquirium.Server.config import LoadedConfig, check_storage_paths, load_local_config
 
 _lock = threading.RLock()
 _session = None
@@ -207,6 +207,9 @@ def init(
             return client
 
         assert loaded_config is not None and root is not None
+        paths = {}
+        loaded_config.apply_server_env(paths)
+        check_storage_paths(root, paths.get("ACQUIRIUM_ENGINE_PATH"))
         directory = root / ".runtime"
         directory.mkdir(parents=True, exist_ok=True)
         cold = not exact_only and _cold_start(root)

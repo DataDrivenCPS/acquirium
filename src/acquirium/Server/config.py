@@ -131,7 +131,13 @@ _SERVER_ENV_MAP: dict[str, str] = {
     "engine_workers": "ACQUIRIUM_ENGINE_WORKERS",
     "epoch_requests": "ACQUIRIUM_EPOCH_REQUESTS",
     "max_pending_requests": "ACQUIRIUM_MAX_PENDING_REQUESTS",
-    "history_epochs": "ACQUIRIUM_HISTORY_EPOCHS",
+    "memory_limit": "ACQUIRIUM_MEMORY_LIMIT",
+    "partition_interval": "ACQUIRIUM_PARTITION_INTERVAL",
+    "stream_groups": "ACQUIRIUM_STREAM_GROUPS",
+    "seal_after": "ACQUIRIUM_SEAL_AFTER",
+    "retention": "ACQUIRIUM_RETENTION",
+    "change_log_rows": "ACQUIRIUM_CHANGE_LOG_ROWS",
+    "settlement_rows": "ACQUIRIUM_SETTLEMENT_ROWS",
     "drain_timeout": "ACQUIRIUM_DRAIN_TIMEOUT",
     "graph_path": "ACQUIRIUM_GRAPH_PATH",
     "embedding_model": "ACQUIRIUM_EMBEDDING_MODEL",
@@ -139,6 +145,36 @@ _SERVER_ENV_MAP: dict[str, str] = {
     "recreate": "ACQUIRIUM_RECREATE",
     "workers": "ACQUIRIUM_WORKERS",
 }
+
+
+def check_storage_paths(base: Path, engine_path: str | Path | None) -> None:
+    """Refuse a legacy store before creating runtime files or clearing any state."""
+    for name in ("timeseries.duckdb", "escapement-epoch.duckdb"):
+        for legacy in (base / name, base / f"{name}.wal"):
+            if legacy.exists() or legacy.is_symlink():
+                raise ValueError(
+                    f"Legacy Acquirium storage at {legacy}. Keep the original for export "
+                    "and migrate into a fresh data directory."
+                )
+    if engine_path is not None:
+        if is_postgres(engine_path):
+            raise ValueError("This Escapement build requires a directory, not a PostgreSQL URL")
+        path = Path(engine_path)
+        if path.is_file() or path.name == "escapement-epoch.duckdb":
+            raise ValueError(f"engine_path must be a directory. Migrate {path} into a fresh store.")
+
+
+def engine_duration(name: str, default: float) -> float | None:
+    """Parse seconds without conflating immediate maintenance with a disabled policy."""
+    raw = os.getenv(f"ACQUIRIUM_{name.upper()}")
+    if raw is None:
+        return default
+    if raw.strip().lower() == "none" and name != "partition_interval":
+        return None
+    try:
+        return float(raw)
+    except ValueError as error:
+        raise ValueError(f"{name} must specify seconds") from error
 
 
 # The managed runtime is deliberately private, persistent, and dependency-free.
