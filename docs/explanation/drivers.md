@@ -38,7 +38,7 @@ The server calls `setup()` once, registers the declared streams, and then calls 
 The base classes implement `tick()` for you:
 
 - `PollingIngestDriver`: calls your `read()`, then inserts the values you added.
-- `EventIngestDriver`: your callbacks add values at any time, and the tick inserts them.
+- `EventIngestDriver` sends callback observations in the background. Each tick also flushes any partial batch.
 - `FileIngestDriver`: finds the files of the folder, calls your `read()` for each file, and inserts what it returns.
 
 The drivers are set up one at a time, so two drivers do not write to the graph at the same moment during `setup()`.
@@ -49,9 +49,15 @@ This is useful for a driver that reads its streams from the plant model.
 
 ## Buffering
 
-`add()` does not send anything.
-It puts the value in a buffer in the memory of the driver, and the buffer is inserted with one request at the end of the tick.
-A value is therefore visible in queries at most one `interval` after it was added.
+`add()` places the timestamp and value in the driver's memory.
+Polling drivers send the observations at the end of a tick.
+Event drivers send them when a batch fills, the oldest observation reaches
+its deadline, or the stream goes quiet. See [event buffering](../reference/drivers/configuration.md#event-buffering).
+
+While the sender waits, the next batch can fill and its timer keeps running.
+The deadline controls when a batch is ready. Delivery, durable admission
+and publication all take additional time. Use `when_accepted()` to acknowledge
+replayable messages after admission.
 
 Streams are registered the same way.
 `declare()` only records the stream, and the new declarations are registered together before the next insert.
@@ -123,7 +129,7 @@ RuntimeError: the sensor did not answer
 The other cases are handled as follows:
 
 - An error in `setup()`: the driver is not started, and the start request reports the error.
-- A failed insert, for example when the server is busy: the rows are put back in the buffer and sent again on the next tick.
+- A failed buffered insert keeps its request ID and its place in the queue. The next flush retries it first.
 - A file that cannot be read by a `FileIngestDriver`: the error is logged and the other files are still read.
 - A driver process that ends with an error: `acquirium driver list` shows it as `failed`. It is not started again automatically.
 
