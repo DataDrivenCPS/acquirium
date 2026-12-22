@@ -10,6 +10,10 @@ change in any release.
 
 ## [Unreleased]
 
+- Replace `engine_workers` with `live_workers` and `memory_limit` with
+  `duckdb_memory_limit`. Remove `engine_schema`. Unset `build_workers` inherits
+  the live count. See [resource settings](docs/reference/server/configuration.md#resource-settings).
+
 - **Breaking:** Acquirium now requires `escapement-db==0.5.0b2`, which stores
   DuckDB readings in a layout 11 directory instead of a single file. Earlier
   stores need a new readings directory; see

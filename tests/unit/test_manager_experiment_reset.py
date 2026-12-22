@@ -99,7 +99,7 @@ def test_tier_settings_reach_directory_store(tmp_path, monkeypatch, age, files):
 
     config = tmp_path / "settings.toml"
     config.write_text(
-        '[server]\ndata_dir="data"\nexact_only=true\nmemory_limit="512MiB"\n'
+        '[server]\ndata_dir="data"\nexact_only=true\nduckdb_memory_limit="512MiB"\n'
         f'partition_interval=3600\nstream_groups=2\nseal_after={age}\nretention="none"\n'
         'change_log_rows=7\nsettlement_rows=3\n'
     )
