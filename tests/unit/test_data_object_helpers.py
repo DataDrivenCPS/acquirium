@@ -223,8 +223,8 @@ class TestCastValue:
                              "text": pl.Series(texts, dtype=pl.String)})
 
     def test_str_sends_everything_to_text(self):
-        from acquirium.Client.data_object import _value_columns
-        out = _value_columns(self._read([1.5, 2.0, None], [None, None, "ON"]), "str")
+        from acquirium.Client.data_object import _as_text, _value_columns
+        out = _as_text(_value_columns(self._read([1.5, 2.0, None], [None, None, "ON"])))
         assert out["value_numeric"].to_list() == [None, None, None]
         assert out["value_text"].to_list() == ["1.5", "2.0", "ON"]
 

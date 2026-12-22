@@ -223,3 +223,33 @@ def test_grouped_read_holds_one_snapshot_until_finished_or_disconnected(tmp_path
             client.timeseries_df_many(uris, epoch=epoch, value_mode="typed")
         with pytest.raises(HTTPError, match="retention"):
             client.timeseries_df(uris[0], epoch=epoch, value_mode="typed")
+
+
+def test_point_units_are_applied_before_string_presentation(ac):
+    from acquirium.internals.models import compute_stream_uri
+
+    source = "power-presentation"
+    watts = "http://qudt.org/vocab/unit/W"
+    kilowatts = "http://qudt.org/vocab/unit/KiloW"
+    ac.register_streams([dict(source_id=source, stream_name=kind, value_kind=kind, unit=watts)
+                         for kind in ("numeric", "text")])
+    ac.client.insert_timeseries_batch(source, {"numeric": [(1, 2000.), (2, "fault")], "text": [(1, "003000")]})
+
+    def read(mode="default", cast=None, kind="numeric"):
+        """Read a meter in watts through a binding annotated in kilowatts."""
+        binding = BindingInfo(nid=1, property_uri="urn:power", stream_uri=str(compute_stream_uri(source, kind)),
+                              alias="power", entity_contexts=[{}], stream_unit=watts, property_unit=kilowatts)
+        data = DataObject(_bindings=[binding], _entity_columns=[], _query_graph=QueryGraph(),
+                          _client=ac.client, _query_params={"value_mode": mode, "cast_value": cast})
+        frame = data.dataframe(shape="narrow", compact=False)
+        assert data.units() == {"power": [kilowatts]}
+        return frame.select("value_numeric", "value_text").rows()
+
+    assert read() == [(2., None)]
+    assert read("typed", "float") == [(2., None), (None, "fault")]
+    assert read(cast="str") == [(None, "2.0")]
+    assert read("coalesce") == [(None, "2.0"), (None, "fault")]
+    assert read("typed", "str") == [(None, "2.0"), (None, "fault")]
+    # Numeric-looking text only participates in conversion with a numeric cast.
+    assert read("coalesce", kind="text") == [(None, "003000")]
+    assert read("coalesce", "float", kind="text") == [(3., None)]

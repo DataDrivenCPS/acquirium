@@ -14,6 +14,7 @@ import polars as pl
 import warnings
 
 from acquirium.Client.streams import Stream, inclusive_bounds
+from acquirium.Storage.values import normalize_value_mode
 from acquirium.internals.timestamps import to_timestamp as _utc
 from acquirium.replacements import QUERY_VIEWS, input_view
 from acquirium.internals._names import accepts_old_names
@@ -204,25 +205,23 @@ def _validate_cast_value(cast_value: str | None) -> str | None:
 
 
 def _value_columns(df: pl.DataFrame, cast_value: str | None = None) -> pl.DataFrame:
-    """Turn a read's ``number``/``text`` columns into ``value_numeric``/``value_text``.
-
-    Each row of a read sets one of the two, as its stream's value mode
-    selects. ``cast_value`` moves values between them: ``"float"``/``"int"``
-    send every text value that reads as a number to ``value_numeric`` and
-    only the rest stays text, so a status stream carrying ``"12.5"`` next to
-    ``"ON"`` keeps both; ``"str"`` sends every value to ``value_text``. Both
-    are vectorized polars casts, not per-row Python.
-    """
+    """Parse requested numeric casts before unit conversion, preserving fault text."""
     number, text = pl.col("number"), pl.col("text")
-    if cast_value == "str":
-        number, text = pl.lit(None, dtype=pl.Float64), pl.coalesce(text, number.cast(pl.Utf8))
-    elif cast_value in ("float", "int"):
+    if cast_value in ("float", "int"):
         parsed = text.str.strip_chars().cast(pl.Float64, strict=False)
         number = pl.coalesce(number, parsed)
         text = pl.when(parsed.is_null()).then(text).otherwise(pl.lit(None, dtype=pl.Utf8))
     return df.with_columns(
         number.alias("value_numeric"), text.alias("value_text"),
     ).drop("number", "text")
+
+
+def _as_text(df: pl.DataFrame) -> pl.DataFrame:
+    """Render converted numbers as text and leave stored strings intact."""
+    return df.with_columns(
+        pl.lit(None, dtype=pl.Float64).alias("value_numeric"),
+        pl.coalesce("value_text", pl.col("value_numeric").cast(pl.String)).alias("value_text"),
+    )
 
 
 def _restore_single_value_column(df: pl.DataFrame) -> pl.DataFrame:
@@ -735,7 +734,17 @@ class DataObject:
         standard tall layout. Does not touch ``self``.
         """
         cast_value = self._query_params.get("cast_value")
-        value_mode = self._query_params.get("value_mode", "default")
+        value_mode = normalize_value_mode(self._query_params.get("value_mode"))
+
+        def needs_conversion(binding):
+            return (binding.stream_unit and binding.property_unit
+                    and binding.stream_unit != binding.property_unit)
+
+        # Server-side coalescing loses the distinction between a number to
+        # convert and a string such as "007". Keep both kinds until display.
+        if value_mode == "coalesce" and any(map(needs_conversion, bindings)):
+            value_mode = "typed"
+            cast_value = cast_value or "str"
 
         # Cache conversion factors to avoid repeated server calls
         _factors_cache: dict[tuple[str, str], dict] = {}
@@ -786,7 +795,7 @@ class DataObject:
             # reference's unit; the point's annotation is the unit of record.
             # Conversions requested with convert_to() are applied afterwards.
             target_unit = binding.property_unit
-            if binding.stream_unit and target_unit and binding.stream_unit != target_unit:
+            if needs_conversion(binding):
                 # The user did not ask for this conversion, so a failure is a
                 # warning they can see; the raw values are returned as stored.
                 try:
@@ -848,6 +857,9 @@ class DataObject:
             mask = self._binding_mask(key)
             converted = self._apply_conversion(tall.filter(mask), factors)
             tall = pl.concat([tall.filter(~mask), converted], how="vertical")
+
+        if cast_value == "str":
+            tall = _as_text(tall)
 
         # Reorder columns for consistency
         base_cols = ["data_alias", "property_uri", "stream_uri"] + self._entity_columns + ["time", "value_numeric", "value_text"]
