@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
-from acquirium.Drivers.supervisor import DriverStartsUnavailable, DriverSupervisor
+from acquirium.Server.children import ChildStartsUnavailable, ChildSupervisor
 
 
 def test_start_reaps_a_child_that_misses_the_setup_deadline(monkeypatch):
@@ -27,8 +27,8 @@ def test_start_reaps_a_child_that_misses_the_setup_deadline(monkeypatch):
         children.append(proc)
         return proc
 
-    monkeypatch.setattr("acquirium.Drivers.supervisor.subprocess.Popen", stalled_child)
-    supervisor = DriverSupervisor("localhost", 8000)
+    monkeypatch.setattr("acquirium.Server.children.subprocess.Popen", stalled_child)
+    supervisor = ChildSupervisor("localhost", 8000)
     with pytest.raises(TimeoutError, match="setup timed out"):
         supervisor.start_driver(spec="example:Sensor", config={"driver": {"setup_timeout": 0.2}})
     child, = children
@@ -63,12 +63,12 @@ def test_child_exits_when_parent_stdin_closes_during_setup(tmp_path):
 
 @pytest.mark.parametrize("exit_code", [0, 3, None])
 def test_stop_reports_exit_failure_or_timeout(exit_code):
-    supervisor = DriverSupervisor("localhost", 8000)
+    supervisor = ChildSupervisor("localhost", 8000)
     proc = Mock()
     proc.wait.side_effect = (
         [subprocess.TimeoutExpired("driver", 10), -9] if exit_code is None else [exit_code]
     )
-    supervisor._drivers["sensor"] = {"name": "sensor", "proc": proc, "ready": True, "stopping": False}
+    supervisor._children["sensor"] = {"kind": "driver", "name": "sensor", "proc": proc, "ready": True, "stopping": False}
 
     if exit_code == 3:
         with pytest.raises(RuntimeError, match="exit code 3"):
@@ -84,13 +84,13 @@ def test_stop_reports_exit_failure_or_timeout(exit_code):
 
 
 def test_stop_all_signals_every_driver_first_and_shares_one_deadline(monkeypatch, caplog):
-    supervisor = DriverSupervisor("localhost", 8000)
+    supervisor = ChildSupervisor("localhost", 8000)
     failed, stuck = Mock(), Mock()
-    supervisor._drivers = {
-        "failed": {"name": "failed", "proc": failed, "ready": True, "stopping": False},
-        "stuck": {"name": "stuck", "proc": stuck, "ready": True, "stopping": False},
+    supervisor._children = {
+        "failed": {"kind": "driver", "name": "failed", "proc": failed, "ready": True, "stopping": False},
+        "stuck": {"kind": "driver", "name": "stuck", "proc": stuck, "ready": True, "stopping": False},
     }
-    monkeypatch.setattr("acquirium.Drivers.supervisor.time.monotonic", Mock(side_effect=[100, 104, 110]))
+    monkeypatch.setattr("acquirium.Server.children.time.monotonic", Mock(side_effect=[100, 104, 110]))
 
     def failed_exit(*, timeout):
         # Waiting on the first process must not delay signaling the others.
@@ -107,7 +107,7 @@ def test_stop_all_signals_every_driver_first_and_shares_one_deadline(monkeypatch
     assert "exit code 3" in caplog.text
     assert supervisor.list_drivers() == []
     supervisor.stop_all()
-    with pytest.raises(DriverStartsUnavailable, match="shutting down"):
+    with pytest.raises(ChildStartsUnavailable, match="shutting down"):
         supervisor.start_driver(spec="example:Sensor", config={})
 
 
@@ -122,24 +122,24 @@ def test_shutdown_reaps_a_child_still_in_setup_and_rejects_queued_starts(monkeyp
         spawned.set()
         return child
 
-    monkeypatch.setattr("acquirium.Drivers.supervisor.subprocess.Popen", stalled_child)
-    supervisor = DriverSupervisor("localhost", 8000)
+    monkeypatch.setattr("acquirium.Server.children.subprocess.Popen", stalled_child)
+    supervisor = ChildSupervisor("localhost", 8000)
     with ThreadPoolExecutor(max_workers=2) as pool:
         pending = pool.submit(supervisor.start_driver, spec="example:Sensor", config={"driver": {"setup_timeout": 5}})
         assert spawned.wait(2)
         queued = pool.submit(supervisor.start_driver, spec="example:Second", config={"driver": {"setup_timeout": 5}})
         supervisor.stop_all(timeout=1)
         for start in (pending, queued):
-            with pytest.raises(DriverStartsUnavailable, match="shutting down"):
+            with pytest.raises(ChildStartsUnavailable, match="shutting down"):
                 start.result(timeout=2)
     [child] = children
     assert child.poll() is not None
 
 
 def test_shutdown_waits_for_a_driver_already_stopping():
-    supervisor = DriverSupervisor("localhost", 8000)
+    supervisor = ChildSupervisor("localhost", 8000)
     proc = Mock()
-    supervisor._drivers["sensor"] = {"name": "sensor", "proc": proc, "ready": True, "stopping": False}
+    supervisor._children["sensor"] = {"kind": "driver", "name": "sensor", "proc": proc, "ready": True, "stopping": False}
     stopping, drained = Event(), Event()
 
     def wait(*, timeout):
@@ -166,14 +166,46 @@ def test_reload_rejects_configured_drivers(tmp_path):
     config.write_text('[[drivers]]\nspec = "example:Sensor"\n')
     result = CliRunner().invoke(app, ["server", "--config", str(config), "--reload"])
     assert result.exit_code == 1
-    assert "Managed drivers are unavailable with --reload" in result.output
+    assert "Managed drivers and actors are unavailable with --reload" in result.output
 
 
-@pytest.mark.parametrize("reason", ["The server is shutting down", "Managed drivers are unavailable with --reload"])
+@pytest.mark.parametrize("reason", ["The server is shutting down", "Managed drivers and actors are unavailable with --reload"])
 def test_driver_start_endpoint_returns_503_when_starts_are_disabled(monkeypatch, reason):
     from acquirium.Server.app import app
 
-    monkeypatch.setattr(app.state, "drivers", DriverSupervisor("localhost", 8000, start_disabled=reason), raising=False)
+    monkeypatch.setattr(app.state, "drivers", ChildSupervisor("localhost", 8000, start_disabled=reason), raising=False)
     response = TestClient(app).post("/drivers/start", json={"spec": "example:Sensor"})
     assert response.status_code == 503
     assert response.json() == {"detail": reason}
+
+
+def test_child_logs_are_copied_to_a_file_that_rotates_and_can_be_followed(tmp_path, monkeypatch):
+    from acquirium.Server import children
+
+    monkeypatch.setattr(children, "LOG_MAX_BYTES", 200)
+    supervisor = ChildSupervisor("localhost", 8000, log_directory=tmp_path)
+    path = supervisor.log_path("actor", "actor:probe")
+    assert path == tmp_path / "actors" / "probe.log"
+
+    def run(lines):
+        """Run a child that writes ``lines`` to stderr, copying its log as the supervisor does."""
+        script = "import sys\n" + "".join(f"print({line!r}, file=sys.stderr)\n" for line in lines)
+        proc = subprocess.Popen([sys.executable, "-c", script], stderr=subprocess.PIPE)
+        children._copy_log(proc, path)
+        proc.wait()
+
+    run(["first"])
+    assert supervisor.read_log("actor", "probe", lines=1)["text"] == "first\n"
+    offset = supervisor.read_log("actor", "probe")["offset"]
+
+    # A restart appends; reading from the offset returns only the new lines.
+    run(["second"])
+    follow = supervisor.read_log("actor", "probe", offset=offset)
+    assert follow["text"].startswith("--- started pid") and follow["text"].endswith("second\n")
+
+    # Past the size limit the log moves aside, and an old offset reads the new file from the top.
+    run([f"line {i:03d} " + "x" * 40 for i in range(10)])
+    assert path.with_name("probe.log.1").exists() and path.stat().st_size <= 200
+    assert supervisor.read_log("actor", "probe", offset=follow["offset"])["text"] == path.read_text()
+    with pytest.raises(KeyError, match="No log for driver 'missing'"):
+        supervisor.read_log("driver", "missing")

@@ -127,6 +127,7 @@ _SERVER_ENV_MAP: dict[str, str] = {
     "data_dir": "ACQUIRIUM_DATA_DIR",
     "engine_path": "ACQUIRIUM_ENGINE_PATH",
     "experiments_path": "ACQUIRIUM_EXPERIMENTS_PATH",
+    "actor_state_max_bytes": "ACQUIRIUM_ACTOR_STATE_MAX_BYTES",
     "live_workers": "ACQUIRIUM_LIVE_WORKERS",
     "build_workers": "ACQUIRIUM_BUILD_WORKERS",
     "max_pending_requests": "ACQUIRIUM_MAX_PENDING_REQUESTS",
