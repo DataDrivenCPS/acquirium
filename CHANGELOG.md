@@ -15,8 +15,8 @@ change in any release.
   the live count. See [resource settings](docs/reference/server/configuration.md#resource-settings).
 
 - **Breaking:** Acquirium now requires `escapement-db==0.5.0b2`, which stores
-  DuckDB readings in a layout 11 directory instead of a single file. Earlier
-  stores need a new readings directory; see
+  DuckDB readings in a layout 11 directory instead of a single file. The migration
+  command only copies readings between layout 11 servers. See
   [Storage migrations](docs/reference/server/storage-migrations.md).
 - Use `acquirium.to_timestamp()` for scalar timestamps and timestamp columns.
   It replaces `acquirium.timestamp()`.

@@ -166,7 +166,7 @@ class Manager:
                 if catalog.exists():
                     with duckdb.connect(str(catalog), read_only=True) as db:
                         if db.execute("SELECT layout FROM store_state").fetchall() != [(11,)]:
-                            raise ValueError(f"Legacy Acquirium storage at {directory}. Migrate into a fresh store.")
+                            raise ValueError(f"Legacy Acquirium storage at {directory}. Choose a fresh directory.")
             logger.warning(RECREATE_WARNING)
             if base.exists():
                 _wipe_dir_contents(base)

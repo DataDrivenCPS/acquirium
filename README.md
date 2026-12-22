@@ -46,9 +46,9 @@ finally:
 
 Acquirium uses [Escapement](https://github.com/gtfierro/escapement) to
 store readings in a layout 11 directory and run calculations. The experiment
-ledger supports DuckDB and PostgreSQL. For an older installation, follow the
-[reading migration guide](docs/reference/server/legacy-migration.md) before
-switching servers. See the [documentation index](docs/_index.md) for more guides.
+ledger supports DuckDB and PostgreSQL. See how to
+[copy stored readings](docs/reference/server/copy-readings.md) between layout 11 servers.
+See the [documentation index](docs/_index.md) for more guides.
 
 ## Run the tests
 
