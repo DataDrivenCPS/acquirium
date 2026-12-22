@@ -400,3 +400,42 @@ def test_one_request_reads_several_streams_as_their_own_reads(client):
     url = f"{client.base_url}/timeseries"
     assert requests.post(url, json={"uris": [flow], "order": "up"}).status_code == 400
     assert requests.post(url, json={"uris": []}).status_code == 422
+
+
+def test_exact_bounds_and_typed_pages_share_one_half_open_selection(client):
+    import polars as pl
+    import pyarrow as pa
+
+    source = f"precision-{uuid4().hex[:8]}"
+    client.register_streams([
+        {"source_id": source, "stream_name": "state", "value_kind": "text"},
+        {"source_id": source, "stream_name": "empty", "value_kind": "numeric"},
+    ])
+    uri, empty = (str(compute_stream_uri(source, name)) for name in ("state", "empty"))
+    # Use timestamps beyond Float64's exact integer range.
+    origin = 1_700_000_000_000_000_000
+    client.insert_timeseries(source_id=source, stream_name="state",
+                             rows=[(origin + i, str(i).zfill(3)) for i in range(4)])
+    options = dict(start_ns=origin + 1, end_ns=origin + 3, epoch=client.engine_snapshot()["epoch"],
+                   view="stored", value_mode="typed")
+    frame = client.timeseries_df_many([empty, uri, uri], **options)
+    assert frame.with_columns(pl.col("ts").cast(pl.Int64)).rows() == [
+        (origin + 1, uri, None, "001"), (origin + 2, uri, None, "002"),
+    ]
+    assert client.timeseries_df(uri, **options).equals(frame)
+    assert pl.concat(list(client.timeseries_batches(uri, **options))).equals(frame)
+    assert client.timeseries_df_many([uri], start="2099-01-01", end="2000-01-01", **options).equals(frame)
+    assert client.timeseries_df(uri, value_mode="typed", start="2023-11-14T23:13:20.000000001+01:00",
+                                end="2023-11-14T22:13:20.000000003Z").equals(frame)
+
+    # Empty responses carry the same schema and an explicit IPC end marker.
+    response = requests.post(f"{client.base_url}/timeseries", json=dict(uris=[uri], limit=0, **options))
+    response.raise_for_status()
+    assert response.content.endswith(bytes.fromhex("ffffffff 00000000"))
+    with pa.ipc.open_stream(response.content) as reader:
+        assert reader.schema == pa.schema([("ts", pa.timestamp("ns", "UTC")), ("uri", pa.string()),
+                                           ("number", pa.float64()), ("text", pa.string())])
+        assert reader.read_all().num_rows == 0
+    assert client.timeseries_df(empty, **options).equals(frame.head(0))
+    with pytest.raises(HTTPError, match="start must not exceed end"):
+        client.timeseries_df_many([uri], start_ns=2, end_ns=1)

@@ -78,22 +78,21 @@ def _send_in_order(chunks, request_id, wait, send):
 if TYPE_CHECKING:
     import pyarrow as pa
 
-def _arrow_frame(response) -> pl.DataFrame:
-    """Read a streamed Arrow IPC response into one frame, raising for an
-    error status first."""
+def _arrow_batches(response) -> Iterator[pl.DataFrame]:
+    """Read one IPC stream incrementally and preserve the schema on empty reads."""
     _raise_for_status(response)
     try:
-        reader = ipc.RecordBatchStreamReader(response.raw)
-        tables = [pl.from_arrow(batch) for batch in reader]
-        # The Arrow reader stops at the IPC end-of-stream marker and leaves
-        # the HTTP chunked terminator unread, so urllib3 would close the
-        # socket instead of returning it to the pool. Drain to EOF so the
-        # next request reuses the connection.
-        response.raw.read()
-        if tables:
-            return pl.concat(tables)
-        import pyarrow as pa
-        return pl.from_arrow(pa.Table.from_batches([], schema=reader.schema))
+        with ipc.RecordBatchStreamReader(response.raw) as reader:
+            empty = True
+            for batch in reader:
+                empty = False
+                yield pl.from_arrow(batch)
+            # IPC ends before the HTTP chunked terminator. Drain it so urllib3
+            # can return the socket to the pool on a fully consumed read.
+            response.raw.read()
+            if empty:
+                import pyarrow as pa
+                yield pl.from_arrow(pa.Table.from_batches([], schema=reader.schema))
     except Exception as e:
         raise RuntimeError("could not read timeseries Arrow response") from e
 
@@ -361,6 +360,16 @@ class AcquiriumClient(GraphReads):
             source_id=source_id,
         )
 
+    def _timeseries(self, timeout, *, value_mode, **selection):
+        """Send the same selection as GET parameters or a grouped POST body."""
+        selection["value_mode"] = normalize_value_mode(value_mode)
+        url = f"{self.base_url}/timeseries"
+        options = dict(headers={"Accept": "application/vnd.apache.arrow.stream"},
+                       stream=True, timeout=timeout)
+        if "uris" in selection:
+            return self._http.post(url, json=selection, **options)
+        return self._http.get(url, params=selection, **options)
+
     def timeseries_df(
         self,
         uri: str,
@@ -372,37 +381,27 @@ class AcquiriumClient(GraphReads):
         *,
         value_mode: str = "default",
         epoch: int | None = None,
+        start_ns: int | None = None,
         end_ns: int | None = None,
         after: int | None = None,
         view: str = "canonical",
     ) -> pl.DataFrame:
         """
         Fetch the full timeseries payload and return a single Polars DataFrame.
-        Best for small to medium responses. Bounds are half-open; ``end_ns``
-        gives the end in UTC nanoseconds instead of ``end``. ``after`` is a
-        request sequence the read waits for and includes.
+        Best for small to medium responses. Bounds are half-open.
+        Integer UTC ``start_ns`` and ``end_ns`` override their respective string
+        bounds. Typed reads return ``ts, uri, number, text`` with the requested
+        URI. Other modes return ``ts, value, uri`` with the resolved URI.
+        ``after`` is a request sequence the read waits for and includes.
         ``view`` selects the final replacement ("canonical") or original
         input ("raw") at the read's epoch. The internal "stored" view reads one
         physical stream exactly, the stage a ``view("exact")`` query selects.
         """
-        value_mode = normalize_value_mode(value_mode)
-        url = f"{self.base_url}/timeseries"
-        params = {
-            "uri": uri,
-            "start": start,
-            "end": end,
-            "end_ns": end_ns,
-            "limit": limit,
-            "order": order,
-            "value_mode": value_mode,
-            "epoch": epoch,
-            "after": after,
-            "view": view,
-        }
-        headers = {"Accept": "application/vnd.apache.arrow.stream"}
-
-        with self._http.get(url, params=params, headers=headers, stream=True, timeout=timeout) as r:
-            return _arrow_frame(r)
+        with self._timeseries(
+            timeout, uri=uri, start=start, end=end, start_ns=start_ns, end_ns=end_ns,
+            limit=limit, order=order, value_mode=value_mode, epoch=epoch, after=after, view=view,
+        ) as response:
+            return pl.concat(list(_arrow_batches(response)))
 
     def timeseries_df_many(
         self,
@@ -415,6 +414,7 @@ class AcquiriumClient(GraphReads):
         *,
         value_mode: str = "default",
         epoch: int | None = None,
+        start_ns: int | None = None,
         end_ns: int | None = None,
         after: int | None = None,
         view: str = "canonical",
@@ -430,24 +430,11 @@ class AcquiriumClient(GraphReads):
         ``epoch`` to read where an earlier call read; without it the server
         reads its latest epoch.
         """
-        value_mode = normalize_value_mode(value_mode)
-        body = {
-            "uris": list(uris),
-            "start": start,
-            "end": end,
-            "end_ns": end_ns,
-            "limit": limit,
-            "order": order,
-            "value_mode": value_mode,
-            "epoch": epoch,
-            "after": after,
-            "view": view,
-        }
-        headers = {"Accept": "application/vnd.apache.arrow.stream"}
-        with self._http.post(f"{self.base_url}/timeseries", json=body, headers=headers,
-                             stream=True, timeout=timeout) as r:
-            return _arrow_frame(r)
-
+        with self._timeseries(
+            timeout, uris=list(uris), start=start, end=end, start_ns=start_ns, end_ns=end_ns,
+            limit=limit, order=order, value_mode=value_mode, epoch=epoch, after=after, view=view,
+        ) as response:
+            return pl.concat(list(_arrow_batches(response)))
 
     def timeseries_batches(
         self,
@@ -459,6 +446,8 @@ class AcquiriumClient(GraphReads):
         *,
         value_mode: str = "default",
         epoch: int | None = None,
+        start_ns: int | None = None,
+        end_ns: int | None = None,
         timeout: float = 60.0,
         after: int | None = None,
         view: str = "canonical",
@@ -466,36 +455,14 @@ class AcquiriumClient(GraphReads):
         """
         Stream an Arrow IPC response and yield Polars DataFrames per RecordBatch.
 
-        This requires the server to return a *single* Arrow IPC stream that contains
-        multiple record batches (not multiple concatenated streams).
+        Selections and projections match ``timeseries_df``. Close the iterator
+        when stopping early to release the response.
         """
-        value_mode = normalize_value_mode(value_mode)
-        url = f"{self.base_url}/timeseries"
-        params = {
-            "uri": uri,
-            "start": start,
-            "end": end,
-            "limit": limit,
-            "order": order,
-            "value_mode": value_mode,
-            "epoch": epoch,
-            "view": view,
-            "after": after,
-        }
-        headers = {"Accept": "application/vnd.apache.arrow.stream"}
-
-        # stream=True means requests won't buffer the full body into memory
-        with self._http.get(url, params=params, headers=headers, stream=True, timeout=timeout) as r:
-            _raise_for_status(r)
-
-            # r.raw is a file-like object
-            reader = ipc.RecordBatchStreamReader(r.raw)
-
-            for batch in reader:
-                # batch is a pyarrow.RecordBatch; convert to Polars
-                yield pl.from_arrow(batch)
-            # Drain to EOF so the pooled connection is reused (see timeseries_df).
-            r.raw.read()
+        with self._timeseries(
+            timeout, uri=uri, start=start, end=end, start_ns=start_ns, end_ns=end_ns,
+            limit=limit, order=order, value_mode=value_mode, epoch=epoch, after=after, view=view,
+        ) as response:
+            yield from _arrow_batches(response)
 
     def timeseries_info_batch(self, uris: list[str], *, view="canonical", epoch: int | None = None) -> dict:
         """Fetch counts and bounds for multiple URIs at one published epoch."""

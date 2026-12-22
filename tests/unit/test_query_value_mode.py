@@ -125,3 +125,101 @@ def test_data_object_reads_every_stream_in_one_request():
     assert sorted(zip(df["data_alias"], df["stream_uri"])) == [
         ("port", "urn:ref:1"), ("pump", "urn:ref:1"), ("tank", "urn:ref:2"),
     ]
+
+
+def test_typed_stream_keeps_nanoseconds_and_types_across_pages(tmp_path):
+    import pyarrow as pa
+    from tests.epoch_helpers import epoch_server
+    from acquirium.internals.models import compute_stream_uri
+
+    with epoch_server(tmp_path, read_batch_size=1) as (manager, _, acq):
+        uri = str(compute_stream_uri("device", "mix"))
+        acq.register_streams([dict(source_id="device", stream_name="mix", value_kind="numeric")])
+        stream = acq.stream("device", "mix")
+        schema = {"time": pl.Datetime("ns", "UTC"), "number": pl.Float64, "text": pl.String}
+        assert stream.dataframe(value_mode="typed").schema == schema
+        rows = pa.table({"stream": [uri] * 3, "time": pa.array([1, 2, 1000], pa.timestamp("ns", "UTC")),
+                         "number": [1., None, None], "text": [None, "1.0", "fault"]})
+        manager.core.wait(manager.core.engine.write("device", "mixed", rows))
+        result = stream.dataframe(value_mode="typed")
+        assert result.schema == schema
+        assert result.with_columns(pl.col("time").cast(pl.Int64)).rows() == [
+            (1, 1., None), (2, None, "1.0"), (1000, None, "fault")]
+        assert stream.dataframe(value_mode="typed", end="1970-01-01T00:00:00Z").equals(result.head(2))
+        assert stream.dataframe(value_mode="typed", limit=1).schema == schema
+        assert stream.dataframe()["value"].to_list() == [1.]
+
+        # Compare the same descending selection across modes. Numeric text
+        # must survive unchanged and filtering must precede the limit.
+        for mode, expected in {
+            "default": [(1, 1., None)],
+            "numeric": [(1, 1., None)],
+            "text": [(1000, None, "fault"), (2, None, "1.0")],
+            "coalesce": [(1000, None, "fault"), (2, None, "1.0"), (1, None, "1.0")],
+            "typed": [(1000, None, "fault"), (2, None, "1.0"), (1, 1., None)],
+        }.items():
+            options = dict(value_mode=mode, order="desc", limit=3)
+            grouped = acq.client.timeseries_df_many([uri, "urn:missing"], **options)
+            assert grouped.select(pl.col("ts").cast(pl.Int64), "number", "text").rows() == expected
+            alone = acq.client.timeseries_df(uri, **options)
+            if mode == "typed":
+                assert alone.equals(grouped)
+            else:
+                assert alone["ts"].equals(grouped["ts"])
+                assert alone["value"].to_list() == [n if t is None else t for _, n, t in expected]
+        pages = list(acq.client.timeseries_batches(uri, value_mode="typed", start_ns=1, end_ns=1000))
+        assert [len(page) for page in pages] == [1, 1]
+
+
+def test_grouped_read_holds_one_snapshot_until_finished_or_disconnected(tmp_path):
+    import asyncio
+
+    from requests import HTTPError
+    from starlette.requests import ClientDisconnect
+
+    from acquirium.Server.app import _arrow_response
+    from acquirium.internals.models import compute_stream_uri
+    from tests.epoch_helpers import epoch_server
+
+    with epoch_server(tmp_path, read_batch_size=1) as (manager, _, acq):
+        client = acq.client
+        acq.register_streams([dict(source_id="meter", stream_name=name, value_kind=kind)
+                              for name, kind in [("flow", "numeric"), ("state", "text")]])
+        uris = [str(compute_stream_uri("meter", name)) for name in ("flow", "state")]
+        first = manager.insert_timeseries_batch("meter", {"flow": [(1, 1.)], "state": [(1, "ON")]})
+        pages = manager.timeseries_batches_many(uris, after=first.receipt.sequence)
+        assert next(pages)["number"].to_pylist() == [1.]
+        epoch = client.engine_snapshot()["epoch"]
+
+        # Publish a correction between the numeric and text scans.
+        correction = manager.insert_timeseries_batch("meter", {"state": [(1, "OFF")]})
+        after = correction.receipt.sequence
+        latest = client.timeseries_df_many(uris, after=after, value_mode="typed")
+        assert latest["text"].drop_nulls().to_list() == ["OFF"]
+        assert [batch["text"].to_pylist() for batch in pages] == [["ON"]]
+        # A receipt is a lower bound. Only an explicit epoch pins the old value.
+        original = first.receipt.sequence
+        assert client.timeseries_df(uris[1], after=original)["value"].to_list() == ["OFF"]
+        assert client.timeseries_df(uris[1], after=original, epoch=epoch)["value"].to_list() == ["ON"]
+        with pytest.raises(HTTPError, match="epoch precedes"):
+            client.timeseries_df_many(uris, epoch=epoch, after=after)
+
+        # Interrupt an actual ASGI response mid-stream. A leaked snapshot
+        # would prevent the engine from pruning this epoch.
+        current = client.engine_snapshot()["epoch"]
+        engine = manager.core.engine
+        batches = manager.timeseries_batches_many(uris, value_mode="typed", epoch=epoch, batch_size=1)
+        assert engine.prune(current) == epoch
+
+        async def disconnect(message):
+            if message["type"] == "http.response.body":
+                raise OSError("connection lost")
+
+        with pytest.raises(ClientDisconnect):
+            scope = {"type": "http", "asgi": {"spec_version": "2.4"}}
+            asyncio.run(_arrow_response(batches)(scope, None, disconnect))
+        assert engine.prune(current) == current
+        with pytest.raises(HTTPError, match="retention"):
+            client.timeseries_df_many(uris, epoch=epoch, value_mode="typed")
+        with pytest.raises(HTTPError, match="retention"):
+            client.timeseries_df(uris[0], epoch=epoch, value_mode="typed")
