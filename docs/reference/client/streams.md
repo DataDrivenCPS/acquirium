@@ -264,19 +264,20 @@ Reads the values of the stream.
 **Parameters**
 
 - `start` (`datetime` or `str`, optional): only values at or after this time. A value without a time zone is taken as UTC.
-- `end` (`datetime` or `str`, optional): only values at or before this time.
+- `end` (`datetime` or `str`, optional): include the entire final microsecond.
 - `limit` (`int`, optional): largest number of rows to return.
 - `order` (`str`, default `"asc"`): `"asc"` for oldest first, `"desc"` for newest first.
 - `timeout` (`float`, default `60.0`): seconds to wait for the server.
 - `value_mode` (`str`, default `"default"`): which values are returned.
-  - `"default"`: the values of the stream's kind. A text value in a numeric stream is returned as null.
+  - `"default"`: only the values of the stream's kind.
   - `"numeric"`: only the numeric values.
   - `"text"`: only the text values.
   - `"coalesce"`: every value, as text.
+  - `"typed"` returns `time` (UTC nanoseconds), `number` (nullable Float64) and `text` (nullable String). Each sample sets one value column.
 
 **Returns**
 
-A Polars `DataFrame` with the columns `time` (UTC) and `value`. `value` is `f64` for a numeric stream and `str` for a text stream. A stream with no values, or one that does not exist, gives an empty frame.
+A Polars `DataFrame`. Modes other than `"typed"` return `time` (UTC nanoseconds) and `value` (`f64` for numbers or `str` for text). A stream with no values, or one that does not exist, gives an empty frame.
 
 **Raises**
 

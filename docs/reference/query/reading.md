@@ -176,7 +176,7 @@ A query without a measurement node returns an empty `DataObject`.
   - `"float"`: text that reads as a number becomes a number. Other text stays text.
   - `"int"`: as `"float"`, and number columns are returned as integers. Fractions are cut off, with a `UserWarning`.
   - `"str"`: every value is returned as text.
-- `value_mode` (`str`, default `"default"`): which stored values of a stream are read. `"default"` follows the kind of the stream. `"numeric"` reads only numeric values, `"text"` only text values, and `"coalesce"` both, as text.
+- `value_mode` (`str`, default `"default"`): which stored values of a stream are read. `"default"` follows the kind of the stream. `"numeric"` reads only numeric values, `"text"` only text values, and `"coalesce"` both, as text. `"typed"` keeps both kinds separate before query casts and unit conversions.
 
 **Returns**
 

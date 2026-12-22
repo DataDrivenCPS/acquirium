@@ -124,19 +124,18 @@ acq.insert_timeseries("lab", "feed-temp", [(datetime(2026, 1, 1, 1, tzinfo=timez
 acq.stream("lab", "feed-temp").dataframe()
 ```
 ```text
-shape: (2, 2)
+shape: (1, 2)
 ┌─────────────────────────┬───────┐
 │ time                    ┆ value │
 │ ---                     ┆ ---   │
-│ datetime[μs, UTC]       ┆ f64   │
+│ datetime[ns, UTC]       ┆ f64   │
 ╞═════════════════════════╪═══════╡
-│ 2026-01-01 00:00:00 UTC ┆ null  │
 │ 2026-01-01 01:00:00 UTC ┆ 21.5  │
 └─────────────────────────┴───────┘
 ```
 
 The text value is still stored.
-A numeric stream returns it as null, and `value_mode="coalesce"` returns every value as text (see [Values](values.md)).
+The default numeric read skips it. Use `value_mode="typed"` to keep both kinds or `"coalesce"` to read everything as text (see [Values](values.md)).
 
 Since rows are overwritten by stream and timestamp, running an import twice does not duplicate anything.
 `replace=True` goes further and makes the stream contain exactly the rows of the call (see [1 - Inserting Data](../tutorials/inserting-data.md#inserting-the-same-data-twice)).

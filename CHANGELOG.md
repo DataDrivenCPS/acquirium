@@ -57,6 +57,10 @@ change in any release.
   `setup()` still wins.
 
 ### Added
+- `value_mode="typed"` keeps numbers and text separate. Typed GET and POST
+  label each row with the requested URI even when reading a canonical stage.
+  `timeseries_df`, `timeseries_df_many` and `timeseries_batches` accept exact
+  half-open `start_ns` and `end_ns` bounds.
 - `POST /timeseries` reads several streams at one epoch in one request, and
   `client.timeseries_df_many(uris, ...)` calls it. The body takes the
   `GET /timeseries` parameters with `uris` in place of `uri`. The Arrow

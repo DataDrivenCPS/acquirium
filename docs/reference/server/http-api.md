@@ -278,21 +278,58 @@ High-throughput insert via Apache Arrow IPC stream. The request body is a binary
 
 ### `GET /timeseries`
 
-Read timeseries data for a single stream. Returns an Apache Arrow IPC stream (`application/vnd.apache.arrow.stream`).
+Use `GET /timeseries` for one URI or `POST /timeseries` for several.
+Both return one Apache Arrow IPC stream (`application/vnd.apache.arrow.stream`),
+including a schema when the selection is empty.
 
-| Parameter | Default | Description |
+### `POST /timeseries`
+
+Send a JSON object with a nonempty `uris` array in place of the GET query
+parameter `uri`. The other fields are shared.
+
+| Parameter | Default | Meaning |
 | --- | --- | --- |
-| `uri` | required | Ref URI or property URI of the stream |
-| `start` | — | ISO 8601 start timestamp (inclusive) |
-| `end` | — | ISO 8601 end timestamp (exclusive) |
-| `limit` | — | Maximum number of rows to return |
-| `order` | `asc` | Row order: `asc` or `desc` |
-| `value_mode` | `default` | Value projection mode (see below) |
+| `uri` (GET) or `uris` (POST) | required | Stream reference or property URI, or a list of them |
+| `view` | `canonical` | Ready canonical stage, original input (`raw`), or the selected physical stage (`stored`) |
+| `epoch` | latest published | Snapshot for resolving the view, value kinds and all readings |
+| `after` | omitted | Wait for this request sequence to publish before reading |
+| `start`, `end` | unbounded | ISO 8601 timestamps, inclusive start and exclusive end |
+| `start_ns`, `end_ns` | omitted | Integer UTC nanoseconds since the Unix epoch, each overriding its corresponding ISO bound |
+| `limit` | unlimited | Maximum rows per URI after value filtering, including zero |
+| `order` | `asc` | Oldest first (`asc`) or newest first (`desc`) within each URI |
+| `value_mode` | `default` | [Which values to return](../../explanation/values.md#numbers-and-text) |
 
-The Arrow schema is `(ts: timestamp[us, UTC], value: float64 or utf8, uri: utf8)`.
+The URI identifies what you requested. The view selects the values, the
+snapshot fixes when the selection is evaluated, and the value mode determines
+their representation. An expired epoch or one preceding `after` fails with
+HTTP 400. An explicit epoch never advances to a newer snapshot.
 
-See the [values guide](../../explanation/values.md#numbers-and-text) for a full description of the
-`value_mode` options.
+**All POST reads and typed GET reads** return `ts` (timestamp[ns, UTC]),
+`uri` (UTF-8), `number` (nullable Float64) and `text` (nullable UTF-8).
+Each observation sets one value column. The URI stays the requested URI
+even when a canonical stage supplies the values or falls back during backfill.
+Distinct URIs resolving to one stage each get its readings. Repeated identical
+URIs count once. Rows for different URIs can interleave. Empty or unknown
+streams contribute no rows.
+
+**Other GET modes** retain `ts` (timestamp[ns, UTC]), `value` (Float64 or
+UTF-8) and `uri` (the resolved physical stream).
+
+With an `AcquiriumClient`, read one frame or iterate over a longer history.
+
+```python
+epoch = client.engine_snapshot()["epoch"]
+frame = client.timeseries_df_many(
+    uris, value_mode="typed", view="canonical", epoch=epoch,
+    start_ns=lower, end_ns=upper,
+)
+for page in client.timeseries_batches(uris[0], value_mode="typed", view="stored", epoch=epoch):
+    print(len(page))
+```
+
+`timeseries_df(uri, ...)` and `timeseries_batches(uri, ...)` use GET.
+All three methods use half-open ranges. In contrast, the higher-level
+`Stream.dataframe(end=...)` includes the entire final microsecond.
 
 ### `POST /timeseries_info`
 
