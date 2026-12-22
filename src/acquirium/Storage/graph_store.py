@@ -206,35 +206,20 @@ def sparql_results_to_rows(serialized: bytes) -> dict[str, Any]:
     return {"columns": columns, "rows": rows, "datatypes": datatypes}
 
 
-def _stored_triples(graph):
-    # Oxigraph normalizes simple literals to xsd:string.
-    return {
-        (s, p, Literal(str(o), datatype=XSD.string)
-         if isinstance(o, Literal) and not (o.datatype or o.language) else o)
-        for s, p, o in graph
-    }
-
-
-def _same_triples(a, b):
-    """Whether two graphs hold the same triples once stored in Oxigraph."""
-    return _stored_triples(a) == _stored_triples(b)
-
-
 class _SelectionSnapshot:
-    """The store's query view, with transform-owned source graphs replaced.
+    """Resolve transform inputs against the proposed set of output owners.
 
-    Until a staged graph differs from the one the store holds, queries read
-    the store's own view. Once one differs, the snapshot infers deployment
-    data from the store's other sources and the staged ones, and holds it in
-    a graph of the store's query dataset, queried beside the dependency
-    closure already published there; the closure is neither copied nor
-    loaded again. One snapshot exists at a time; leaving it drops that graph.
+    Metadata queries retain installed outputs except obsolete sources.
+    Input queries substitute the candidates compiled so far. The selection
+    lock protects the temporary query graph until the context exits.
     """
 
-    def __init__(self, store, revision, sources):
-        self._store, self.revision, self._sources = store, revision, sources
-        self._diverged = self._inferred = False
-        self._has_published_apps = any(map(len, sources.values()))
+    def __init__(self, store, revision, desired, published):
+        self._store, self.revision = store, revision
+        self._owners = desired | published
+        self._obsolete = published - desired
+        self._has_published_apps = bool(published)
+        self._inferred = False
         self._query_sources = None
         self._selection_built = False
 
@@ -248,28 +233,13 @@ class _SelectionSnapshot:
         finally:
             self._store._selection_lock.release()
 
-    def data_graph(self, source_id):
-        return self._sources.get(source_id, Graph())
-
-    def stage(self, changes):
-        """Replace staged graphs by source ID and report any triple changes.
-
-        A real change invalidates this snapshot's inferred graph. Equivalent
-        graphs can reuse the view already available to the snapshot.
-        """
-        changed = any(not _same_triples(graph, self.data_graph(source)) for source, graph in changes.items())
-        self._sources.update(changes)
-        if changed:
-            self._diverged, self._inferred = True, False
-        return changed
-
     def sparql_query(self, query, *, wait_for_fresh=False):
         """Query the freshest published view or infer a view for staged data."""
-        if not self._diverged:
+        if not self._obsolete:
             return self._store.sparql_query(query, wait_for_fresh=True)
         if not self._inferred:
             self._selection_built = True
-            self._store._publish_selection(self._sources)
+            self._store._publish_selection({name: Graph() for name in self._obsolete})
             self._inferred, self._query_sources = True, None
         return self._store._query_selection(query)
 
@@ -281,7 +251,7 @@ class _SelectionSnapshot:
             self._selection_built = True
             self._inferred = False
             self._store._publish_selection({
-                name: sources[name] if name in sources else Graph() for name in self._sources
+                name: sources[name] if name in sources else Graph() for name in self._owners
             })
             self._query_sources = sources
         return self._store._query_selection(query)
@@ -523,21 +493,20 @@ class OxigraphGraphStore:
             return {
                 unquote(str(graph.identifier).removeprefix(SOURCE_GRAPH_PREFIX))
                 for graph in self.source_dataset.graphs()
-                if str(graph.identifier).startswith(prefix) and len(graph)
+                if str(graph.identifier).startswith(prefix)
+                and next(self.source_dataset.store._inner.quads_for_pattern(
+                    None, None, None, NamedNode(str(graph.identifier))), None) is not None
             }
 
-    def selection_snapshot(self, sources):
-        """A query view in which the transform-owned ``sources`` can be replaced,
-        to use as a context manager; ``sources`` start as stored."""
+    def selection_snapshot(self, desired):
+        """Capture owners at one revision without copying retained output graphs."""
         self._selection_lock.acquire()
         try:
             with self._lock:
-                revision = self._source_version
-                staged = {source: self.data_graph(source) for source in sources}
+                return _SelectionSnapshot(self, self._source_version, desired, self.transform_sources())
         except BaseException:
             self._selection_lock.release()
             raise
-        return _SelectionSnapshot(self, revision, staged)
 
     def _publish_selection(self, sources):
         """Infer deployment data with ``sources`` in place of the stored ones
@@ -582,12 +551,28 @@ class OxigraphGraphStore:
         with self._lock:
             revision = self._source_version
             changed = False
+            from oxrdflib.store import to_ox
+
+            store = self.source_dataset.store._inner
             for source in sorted(self.transform_sources() | sources.keys()):
-                old = self.data_graph(source)
-                new = sources.get(source, Graph())
-                if not _same_triples(old, new):
-                    _replace_named_graph(self.source_dataset, new, self.source_graph_uri(source))
-                    changed = True
+                uri = self.source_graph_uri(source)
+                name = NamedNode(str(uri))
+                # Compare in storage terms. Oxigraph folds simple literals and
+                # xsd:string together. A set also collapses duplicate triples
+                # from output records without building RDFLib indexes.
+                expected = {to_ox((*triple, uri))
+                            for triple in sources.get(source, ())}
+                count = 0
+                for quad in store.quads_for_pattern(None, None, None, name):
+                    if quad not in expected:
+                        break
+                    count += 1
+                else:
+                    if count == len(expected):
+                        continue
+                store.clear_graph(name)
+                store.extend(expected)
+                changed = True
             if changed:
                 self._prune_orphan_metadata()
                 self._finalize_source_write(affects_closure=False)
@@ -752,9 +737,9 @@ class OxigraphGraphStore:
         self._closure_version += 1
         self._invalidate_dependency_cache()
 
-    def _ensure_dependency_cache_current(self) -> Graph:
+    def _ensure_dependency_cache_current(self, data=None) -> Graph:
         if self._dependency_graph_closure_version != self._closure_version:
-            return self._refresh_dependency_cache()
+            return self._refresh_dependency_cache(data)
         cached = self._dependency_graph_cache or Graph()
         _logger.debug(
             "_ensure_dependency_cache_current: cache hit (closure_v=%d, %d dep triples)",
@@ -762,14 +747,16 @@ class OxigraphGraphStore:
         )
         return cached
 
-    def _refresh_dependency_cache(self) -> Graph:
+    def _refresh_dependency_cache(self, data=None) -> Graph:
         with timed_debug(_logger, "_refresh_dependency_cache (closure_v=%d)", self._closure_version):
             # owl:imports may be declared by the plant or any source-owned
             # graph, so the whole deployment-data union is the working graph.
             # import_dependencies resolves those imports into it in place (and
             # drops the now-resolved owl:imports triples); keep only the delta
             # it introduced as the dependency/shape cache.
-            data_graph = self._source_data_graph()
+            # Reuse the caller's complete source snapshot under the same
+            # lock. Only the closure copy is mutated by import resolution.
+            data_graph = self._source_data_graph() if data is None else data
             closure = Graph() + data_graph
             self.env.import_dependencies(closure)
             deps = closure - data_graph
@@ -780,8 +767,8 @@ class OxigraphGraphStore:
 
     def _source_graph_with_dependencies(self) -> Graph:
         """Materialize the export view: source graph plus imported triples."""
-        merged = Graph() + self._source_data_graph()
-        merged += self._ensure_dependency_cache_current()
+        merged = self._source_data_graph()
+        merged += self._ensure_dependency_cache_current(merged)
         return merged
 
     def _query_cache_is_current(self) -> bool:
@@ -793,14 +780,14 @@ class OxigraphGraphStore:
     def _snapshot_query_inputs(self) -> tuple[int, int, Graph, Graph]:
         """Capture one consistent data/shapes generation while holding ``_lock``.
 
-        ``_source_data_graph`` already returns a fresh graph; the shapes are
-        copied off the shared dependency cache so inference reads a snapshot
-        detached from a concurrent refresh.
+        The data graph is fresh. A closure refresh replaces the shapes graph
+        wholesale, so inference can hold the previous generation by reference
+        after dropping the lock, just as staged selections do.
         """
         with timed_debug(_logger, "derived snapshot data"):
             data = self._source_data_graph()
         with timed_debug(_logger, "derived snapshot shapes"):
-            shapes = Graph() + self._ensure_dependency_cache_current()
+            shapes = self._ensure_dependency_cache_current(data)
         return self._source_version, self._closure_version, data, shapes
 
     def _build_query_views(self, data: Graph, shapes: Graph) -> Graph:

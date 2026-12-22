@@ -16,7 +16,7 @@ The server holds three things:
 - the timeseries store, with the rows of the streams,
 - the indexes of the text matcher.
 
-It also runs the drivers and the apps.
+It also coordinates drivers and transforms.
 Each driver runs in its own process and talks to the server like a client (see [How drivers work](drivers.md)).
 Escapement runs calculations in two Python worker pools. Live workers evaluate new writes and build workers process historical data (see [resource settings](../reference/server/configuration.md#resource-settings)).
 
@@ -51,13 +51,14 @@ Both are the same server and store the data the same way.
 
 ## The data folder
 
-Everything the server stores is in one folder, `.acquirium` by default:
+The default data folder holds the following stores. You can set separate paths in the server configuration.
 
 ```text
 .acquirium/
   .oxigraph/           the graph store
   .ontoenv/            the catalog of the loaded ontologies
-  timeseries.duckdb    the timeseries store
+  escapement/          the readings catalog, native data and Parquet segments
+  experiments.duckdb   the experiment ledger and logbook
   drivers/             the state files of the drivers
   embedding_cache/     the embeddings of the text matcher
   .runtime/            the log and lock files of a server started by aq.init()
@@ -70,16 +71,12 @@ It refuses to run while a server is using the folder.
 
 ## The timeseries store
 
-The rows of all streams are in one table, with one row per stream and timestamp.
-A row has a numeric value or a text value (see [Values](values.md)).
-Next to it are the `streams` table described in [The stream lifecycle](stream-lifecycle.md#registration-and-the-streams-table) and the logs.
-
-There are two backends, selected with `timeseries_backend`:
-
-- `duckdb` is the default. It is one file in the data folder and needs nothing else installed. Reads use their own connections, so a long read does not block the inserts of a driver.
-- `timescale` stores the same tables in Postgres with the TimescaleDB extension, at the address given in `pg_dsn`. Rows older than 7 days are compressed automatically.
-
-Note that the graph store is a local folder with both backends.
+Escapement stores the latest numeric or text value for each stream and
+timestamp, plus retained history. It publishes source writes before
+evaluating derived outputs. See [Publication and evaluation](../reference/client/timeseries.md#publication-and-evaluation)
+for reading at a consistent epoch. PostgreSQL can host the experiment ledger.
+Readings require an Escapement directory. See [Storage migrations](../reference/server/storage-migrations.md)
+before opening an earlier installation.
 
 ## The graph store
 
@@ -131,17 +128,20 @@ See [the text matcher](text-resolution.md) for how a match is made.
 
 ## What happens at startup
 
-The server does these in order:
+The server opens the graph, readings and experiment stores and prepares
+the text matcher. On every start it reads Escapement's published plan.
+It compares the actual generated output graphs with the annotations in
+that plan. Missing, damaged and obsolete outputs are repaired before
+indexing stream references. User graphs remain under their original owners.
 
-- It opens the two stores. When the data folder is new, the ontologies that ship with Acquirium are loaded into the graph store.
-- It builds the indexes of the text matcher.
-- It fills the `streams` table from the graph, and prepares the deployed apps.
-- It starts answering requests.
-- It starts the drivers of `acquirium.toml`, and then deploys the apps of `acquirium.toml`.
+The server resolves bindings again. It can reuse the verification while
+the adopted plan and graph revision are unchanged. Pending admissions
+settle through their receipts before reconciliation uses the new state.
+No verification marker survives a restart.
 
-In our runs a server with `exact_only = true` answered requests about 45 seconds after the command on a new data folder, and about 15 seconds on later starts.
-
-Note that a stream node in the graph with a wrong `stream_uri` makes the third step fail, and the server does not start (see [The stream lifecycle](stream-lifecycle.md#registration-and-the-streams-table)).
+Once the server answers requests, it starts configured drivers, then
+installs the configured transforms. Recovery does not depend on a successful
+configuration reload.
 
 ## Next
 
