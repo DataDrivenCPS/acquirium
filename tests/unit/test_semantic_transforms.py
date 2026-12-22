@@ -1024,3 +1024,69 @@ def test_compile_releases_semantic_lock_and_refuses_stale_revision(system, monke
             result.result(timeout=20)
     assert manager.core.engine.status()["accepted"] == accepted
     assert not manager.transforms.reconcile()
+
+
+def test_recovery_verifies_projection_once_and_repairs_interruption(tmp_path, monkeypatch):
+    """Simulate losing projection writes after the engine already published."""
+    from rdflib import Graph, Literal, URIRef, XSD
+    from acquirium.Storage.graph_store import OxigraphGraphStore
+
+    monkeypatch.setattr("acquirium.Storage.graph_store.BUNDLED_FILES", ())
+    monkeypatch.setattr(Manager, "_build_embedding_indexes", lambda self: None)
+    declaration = mean("probe", "urn:input")
+    source = "derived:probe"
+    with epoch_server(tmp_path) as (manager, _, _):
+        graph = manager.graph_store
+
+        def interrupt(sources):
+            raise OSError("lost projection")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(graph, "project_transform_sources", interrupt)
+            with pytest.raises(OSError, match="lost projection"):
+                manager.apply_transforms([declaration])
+        published = manager.core.engine.snapshot().plan()
+        assert published["templates"] and not len(graph.data_graph(source))
+
+    with epoch_server(tmp_path) as (manager, _, _):
+        graph = manager.graph_store
+        assert manager.core.engine.snapshot().plan() == published
+        expected = graph.data_graph(source)
+        assert len(expected)
+        plan = manager.core.engine.snapshot().plan()
+        revision = graph.graph_status()["source_version"]
+        equivalent = Graph()
+        for s, p, o in expected:
+            equivalent.add((s, p, Literal(str(o)) if isinstance(o, Literal) and o.datatype == XSD.string else o))
+        assert graph.project_transform_sources({source: equivalent}) == (revision, revision)
+
+    calls = []
+    project = OxigraphGraphStore.project_transform_sources
+
+    def counted(self, sources):
+        calls.append(set(sources))
+        return project(self, sources)
+
+    monkeypatch.setattr(OxigraphGraphStore, "project_transform_sources", counted)
+    with epoch_server(tmp_path) as (manager, _, _):
+        manager.transforms.preview([declaration])
+        manager.apply_transforms([declaration])
+        assert calls == [{source}]
+        graph = manager.graph_store
+        assert graph.graph_status()["source_version"] == revision
+        assert manager.core.engine.snapshot().plan() == plan
+        # A user edit invalidates verification even if the plan will
+        # compile identically. Its triples must survive output repair.
+        graph.insert_graph("<urn:user> <urn:p> <urn:plant> .", graph_uri=graph.source_graph_uri("plant"))
+        manager.transforms.refresh()
+        assert calls == [{source}, {source}]
+        changed = Graph()
+        changed.add((URIRef("urn:s"), URIRef("urn:p"), Literal("wrong")))
+        graph.project_transform_sources({source: changed, "derived:obsolete": changed})
+
+    with epoch_server(tmp_path) as (manager, _, _):
+        graph = manager.graph_store
+        assert graph.transform_sources() == {source}
+        assert (URIRef("urn:user"), URIRef("urn:p"), URIRef("urn:plant")) in graph.data_graph("plant")
+        assert set(graph.data_graph(source)) == set(expected)
+        assert manager.core.engine.snapshot().plan() == plan
