@@ -184,8 +184,8 @@ def test_values_that_json_cannot_carry_are_rejected(ledger):
     assert ledger.observations(study["template_id"]) == []
 
 
-def test_recordings_read_at_the_epoch_that_published_them(ledger):
-    from tests.epoch_helpers import readings
+def test_recording_commits_before_evaluation_and_reads_at_the_recorded_epoch(ledger, tmp_path):
+    from tests.epoch_helpers import block_evaluation, readings
 
     study = ledger.define("recorded epochs")["template_id"]
     level = ledger.declare(study, "level", "output", "timeseries", {})["variable_id"]
@@ -193,19 +193,25 @@ def test_recordings_read_at_the_epoch_that_published_them(ledger):
     cost = ledger.declare(study, "cost", "output", "scalar", {})["variable_id"]
     run = ledger.start(study, {})["run_id"]
     core = ledger.store.samples.core
-    core.ingest("plant", "flow-1", sample_frame("urn:plant:flow", [(WHEN, 2.0)]))
-    [sample] = ledger.record_batch(run, [
-        {"form": "samples", "variable_id": level, "samples": [(WHEN, 1.0)]},
-    ])
-    # A reference writes nothing. It notes the sequence accepted so far,
-    # which here is the sample batch, so both resolve to the same epoch.
-    ledger.record_batch(run, [
-        {"form": "reference", "variable_id": used, "stream_uri": "urn:plant:flow", "interval": [WHEN, WHEN]},
-        {"form": "value", "variable_id": cost, "value": 3},
-    ])
-    core.wait_for(sample["accepted"])
+    # Hold derived publication while the sample and reference recordings commit.
+    with block_evaluation(core, tmp_path, "urn:plant:flow") as wait_for_entry:
+        flow = core.ingest("plant", "flow-1", sample_frame("urn:plant:flow", [(WHEN, 2.0)]))
+        source = core.wait(flow.receipt, derived=False)
+        wait_for_entry()
+        [sample] = ledger.record_batch(run, [
+            {"form": "samples", "variable_id": level, "samples": [(WHEN, 1.0)]},
+        ])
+        ledger.record_batch(run, [
+            {"form": "reference", "variable_id": used, "stream_uri": "urn:plant:flow", "interval": [WHEN, WHEN]},
+            {"form": "value", "variable_id": cost, "value": 3},
+        ])
+        # Source writes publish independently. Both ledger commits must
+        # return while the evaluator is still blocked on the first one.
+        assert sample["accepted"] > flow.receipt.sequence
+        assert core.engine.status()["evaluated"] < source.epoch
 
-    # A scalar in the same batch does not depend on any engine epoch.
+    # Publication supplies the epoch for both stream recordings. A scalar
+    # in the same batch does not depend on any engine epoch.
     epochs = {item["variable"]: item["epoch"] for item in ledger.observations(study)}
     [published] = core.epochs_of([sample["accepted"]])
     assert epochs == {"level": published, "used": published, "cost": None}

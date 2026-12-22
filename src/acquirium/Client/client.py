@@ -392,7 +392,7 @@ class AcquiriumClient(GraphReads):
         Integer UTC ``start_ns`` and ``end_ns`` override their respective string
         bounds. Typed reads return ``ts, uri, number, text`` with the requested
         URI. Other modes return ``ts, value, uri`` with the resolved URI.
-        ``after`` is a request sequence the read waits for and includes.
+        ``after`` waits for live evaluation through that sequence.
         ``view`` selects the final replacement ("canonical") or original
         input ("raw") at the read's epoch. The internal "stored" view reads one
         physical stream exactly, the stage a ``view("exact")`` query selects.

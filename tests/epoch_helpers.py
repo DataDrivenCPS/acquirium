@@ -107,6 +107,41 @@ def plan(module, *, name="transform", source="urn:sensor", output="urn:derived",
     }
 
 
+@contextmanager
+def block_evaluation(core, directory, stream):
+    """Hold the live calculation until exit and expose its entry signal."""
+    import time
+
+    entered = directory / "entered"
+
+    def wait_for_entry():
+        """Require the worker to have entered the calculation before checking lag."""
+        deadline = time.monotonic() + 10
+        while not entered.exists():
+            assert time.monotonic() < deadline, "calculation never started"
+            time.sleep(0.01)
+
+    flag = directory / "blocked"
+    module = directory / "blocking_calculation.py"
+    module.write_text(
+        "import time\n"
+        "from pathlib import Path\n"
+        "def calculate(frame, context):\n"
+        f"    Path({str(entered)!r}).touch()\n"
+        f"    while Path({str(flag)!r}).exists(): time.sleep(0.01)\n"
+        "    return {'out': frame.select('time', 'value', 'text')}\n"
+    )
+    # Engines without module paths, such as a Manager's, need the source.
+    code = module.read_bytes()
+    supplied = [(module.stem, sha256(code).hexdigest(), str(module), False, code)]
+    core.wait(core.engine.activate("block-evaluation", plan(module, source=stream), modules=supplied))
+    flag.touch()
+    try:
+        yield wait_for_entry
+    finally:
+        flag.unlink()
+
+
 def all_readings(core):
     """Every sample in the ledger's Escapement, as (stream, time, value)."""
     snapshot = core.wait_for(core.engine.status()["accepted"])

@@ -996,7 +996,7 @@ def _receipt(receipt, source_id, request_id, wait):
     error = None
     try:
         if wait > 0:
-            core.wait(receipt, timeout=wait)
+            core.wait(receipt, timeout=wait, derived=False)
     except (Fault, Timeout) as exception:
         error = str(exception)
     status = core.engine.status()

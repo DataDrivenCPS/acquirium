@@ -209,12 +209,12 @@ class Core:
         """
         return self.engine.snapshot(after=receipt, timeout=timeout, derived=derived, built=built)
 
-    def wait_for(self, sequence: int, timeout: float = 30, *, built=False):
-        """Wait until request ``sequence`` is evaluated. Sequence 0 names the
+    def wait_for(self, sequence: int, timeout: float = 30, *, derived=True, built=False):
+        """Wait until request ``sequence`` is evaluated (or just published with derived=False). Sequence 0 names the
         empty store, which epoch 0 already holds."""
         if sequence == 0:
             return self.engine.snapshot()
-        return self.wait(Receipt(sequence), timeout=timeout, built=built)
+        return self.wait(Receipt(sequence), timeout=timeout, derived=derived, built=built)
 
     def epochs_of(self, sequences):
         """The epoch that published each sequence; 0 for sequence 0."""

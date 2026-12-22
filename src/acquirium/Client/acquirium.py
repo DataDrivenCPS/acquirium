@@ -237,7 +237,7 @@ class Acquirium:
         timeout: float = 60,
         retry_for: float = CAPACITY_RETRY_S,
     ) -> dict[str, Any]:
-        """Upsert observations; wait=0 returns after durable acceptance.
+        """Wait for source publication, or return on durable admission with wait=0.
 
         ``replace=True`` keeps exactly the supplied rows, removing readings at
         other timestamps; an empty replacement clears the stream. A replacement

@@ -67,11 +67,12 @@ def test_semantic_python_chain_repairs_the_discovered_outputs(tmp_path):
         assert client.inspect_transform(MEAN)["transform"]["instances"] == []
         register(client)
         assert [len(instances(client, name)) for name in (MEAN, HOTTEST, ALARM)] == [2, 1, 1]
-        client.insert_timeseries_batch(SOURCE, {
+        result = client.insert_timeseries_batch(SOURCE, {
             "a1": [(SECOND, 20), (11 * SECOND, 22)],
             "a2": [(2 * SECOND, 40), (12 * SECOND, 36)],
             "b1": [(3 * SECOND, 24), (13 * SECOND, 25)],
         })
+        client.wait(result["receipts"][-1])
         initial = {
             MEAN_A: [(0, 30), (10, 29)],
             MEAN_B: [(0, 24), (10, 25)],
@@ -87,10 +88,11 @@ def test_semantic_python_chain_repairs_the_discovered_outputs(tmp_path):
 
         # A late negative timestamp belongs to the preceding bucket. Correcting two
         # later readings retracts the alarm and leaves the original epoch readable.
-        client.insert_timeseries_batch(SOURCE, {
+        result = client.insert_timeseries_batch(SOURCE, {
             "a1": [(-SECOND // 2, 18), (SECOND // 2, 26)],
             "a2": [(2 * SECOND, 20), (12 * SECOND, 20)],
         })
+        client.wait(result["receipts"][-1])
         assert_outputs(client, {
             MEAN_A: [(-10, 18), (0, 22), (10, 21)],
             HIGHEST: [(-10, 18), (0, 24), (10, 25)],
@@ -154,11 +156,13 @@ def test_rolling_app_repairs_overlapping_windows_through_restart(tmp_path):
         # Three readings fall on the grid. The 10 s window includes both endpoints.
         register(client)
         assert client.inspect_transform(MEAN)["transform"]["status"] == "active"
-        client.insert_timeseries(SOURCE, "a1", [(0, 4), (5 * SECOND, 8), (10 * SECOND, 10)])
+        result = client.insert_timeseries(SOURCE, "a1", [(0, 4), (5 * SECOND, 8), (10 * SECOND, 10)])
+        client.wait(result["receipts"][-1])
         assert_outputs(client, {MEAN_A: [(0, 4), (5, 6), (10, 22 / 3), (15, 9), (20, 10)]})
 
         # Correcting 5 s repairs three windows. A late reading at -5 s stops contributing after 5 s.
-        client.insert_timeseries(SOURCE, "a1", [(5 * SECOND, 14), (-5 * SECOND, 2)])
+        result = client.insert_timeseries(SOURCE, "a1", [(5 * SECOND, 14), (-5 * SECOND, 2)])
+        client.wait(result["receipts"][-1])
         assert_outputs(client, {
             MEAN_A: [(-5, 2), (0, 3), (5, 20 / 3), (10, 28 / 3), (15, 12), (20, 10)],
         })
@@ -175,7 +179,8 @@ def test_rolling_app_repairs_overlapping_windows_through_restart(tmp_path):
     try:
         assert client.engine_snapshot()["plan"] == plan
         assert_outputs(client, {MEAN_A: remaining})
-        client.insert_timeseries(SOURCE, "a1", [(5 * SECOND, 8)])
+        result = client.insert_timeseries(SOURCE, "a1", [(5 * SECOND, 8)])
+        client.wait(result["receipts"][-1])
         assert_outputs(client, {MEAN_A: [(-5, 2), (0, 3), (5, 14 / 3), (10, 6), (15, 8)]})
     finally:
         aq.shutdown()
@@ -211,9 +216,10 @@ def test_native_warm_worker_failure_is_isolated_and_retryable(tmp_path, monkeypa
     client = aq.init(config, timeout=180)
     try:
         register(client)
-        client.insert_timeseries_batch(SOURCE, {
+        result = client.insert_timeseries_batch(SOURCE, {
             "a1": [(SECOND, 20)], "a2": [(2 * SECOND, 40)], "b1": [(3 * SECOND, 24)],
         })
+        client.wait(result["receipts"][-1])
         before = {MEAN_A: [(0, 30)], MEAN_B: [(0, 24)], HIGHEST: [(0, 30)], ALARM_STREAM: [(0, 30)]}
         epoch = assert_outputs(client, before)
         # The server imported it once to load the configuration; leave that out.
@@ -227,8 +233,8 @@ def test_native_warm_worker_failure_is_isolated_and_retryable(tmp_path, monkeypa
         correction = [(2 * SECOND, 20)]
         receipt, = client.insert_timeseries(SOURCE, "a2", correction, request_id="blocked")["receipts"]
         assert receipt["accepted"] and receipt["published"]
+        snapshot = client.wait(receipt)
         status = client.engine_status()
-        snapshot = client.engine_snapshot()
         assert status["accepted"] == status["applied"]
         assert status["published"] == snapshot["epoch"] > epoch
         assert status["pending"] == 0 and status["fault"] is None
