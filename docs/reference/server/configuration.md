@@ -61,8 +61,7 @@ as the port, storage paths and matching mode. The managed runtime
 still enforces loopback, persistence, and a single worker.
 
 `recreate = true` clears the local data directory at startup. Back up the
-whole store before using it. Readings from an earlier release must be
-[copied to fresh storage](legacy-migration.md). This build
+whole store before using it. Earlier store layouts are unsupported. This build
 supports the DuckDB directory store and refuses PostgreSQL URLs.
 
 Reopen with the same span width. Use `seal_after = "none"` for native

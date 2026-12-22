@@ -84,7 +84,7 @@ chapters:
     - file: reference/server/configuration.md
     - file: reference/server/http-api.md
     - file: reference/server/storage-migrations.md
-    - file: reference/server/legacy-migration.md
+    - file: reference/server/copy-readings.md
   - file: reference/glossary.md
 - file: explanation/_index.md
   sections:

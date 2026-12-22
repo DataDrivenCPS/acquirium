@@ -4,12 +4,10 @@ title: Storage migrations
 
 ## Escapement readings
 
-Escapement 0.5.0b2 keeps readings in a layout 11 directory, and it does not open or
-upgrade a store written by an earlier release. Start the new release with
-fresh storage and copy the readings from a server running the old release
-with [`acquirium migrate`](legacy-migration.md). Keep the old store, its
-configuration and the release that wrote it, for rollback and for earlier
-versions of corrected readings.
+Escapement 0.5.0b2 requires a layout 11 directory. Earlier layouts cannot
+be opened, upgraded or copied with this release. Preserve incompatible
+stores separately and start with fresh storage. To move readings between
+layout 11 servers, use [`acquirium migrate`](copy-readings.md).
 
 ## SQL schemas
 

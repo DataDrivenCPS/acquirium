@@ -1119,6 +1119,16 @@ class AcquiriumClient(GraphReads):
         _raise_for_status(response)
         return response.json()
 
+    def begin_migration_import(self):
+        """Keep unsealed source spans native until the migration is verified."""
+        response = self._http.put(f"{self.base_url}/engine/migration", timeout=60)
+        _raise_for_status(response)
+
+    def finish_migration_import(self):
+        """Release the source deferral after all migration readings are verified."""
+        response = self._http.delete(f"{self.base_url}/engine/migration", timeout=60)
+        _raise_for_status(response)
+
     def engine_snapshot(self):
         """Read the latest published epoch, its plan, and which outputs are behind.
 

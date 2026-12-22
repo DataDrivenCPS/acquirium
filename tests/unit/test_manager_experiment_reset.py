@@ -74,9 +74,10 @@ def test_managed_runtime_refuses_legacy_store_before_making_runtime_dir(tmp_path
 
     legacy = tmp_path / "escapement-epoch.duckdb"
     legacy.write_bytes(b"keep")
-    with pytest.raises(ValueError, match="migrate"):
+    with pytest.raises(ValueError, match="Legacy Acquirium storage.*choose a fresh data directory"):
         aq.init(data_dir=tmp_path)
     assert list(tmp_path.iterdir()) == [legacy]
+    assert legacy.read_bytes() == b"keep"
 
 
 @pytest.mark.parametrize("setting, value", [
