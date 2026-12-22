@@ -271,6 +271,12 @@ DataObject.convert_to(to_unit, *, from_unit=None, alias=None)
 
 Returns a new `DataObject` with values converted to another unit. The original object is not changed. Each property is converted from its own unit, so an alias with properties in different units ends up in one unit.
 
+With `value_mode="coalesce"`, the object keeps numbers numeric until it
+displays them as strings. Calling `convert_to()` before or after reading a
+frame gives the same result. For example, 2,000 W displayed in kW becomes
+`"2.0"`. Stored strings such as `"003000"` and `"fault"` keep their spelling
+unless you explicitly request a numeric cast.
+
 **Parameters**
 
 - `to_unit` (`str`): the target unit. A unit URI, or text such as a label or symbol (`"kW"`).

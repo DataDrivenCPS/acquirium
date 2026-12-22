@@ -430,10 +430,10 @@ class DataObject:
     # object built without one makes its own from its bindings.
     _stats: _StreamStats | None = field(default=None, repr=False)
 
-    # Conversions recorded by convert_to() on a lazy object, applied when the
-    # values are fetched: ((alias, property_uri, stream_uri), from_uri, to_uri),
-    # one per binding.
-    _pending_conversions: list[tuple[tuple[str, str, str], str, str]] = field(
+    # Keep the original binding units for fresh reads such as latest().
+    # Each fetch applies these conversions once, in order. Cached rows
+    # already include them.
+    _conversions: list[tuple[tuple[str, str, str], str, str]] = field(
         default_factory=list, repr=False
     )
 
@@ -602,11 +602,13 @@ class DataObject:
         if not self._bindings:
             return []
         stats = self._shared_stats().get()
+        targets = {key: target for key, _, target in self._conversions}
         filled: list[BindingInfo] = []
         for b in self._bindings:
             info = stats.get(b.stream_uri)
             filled.append(replace(
                 b,
+                property_unit=targets.get(self._key(b), b.property_unit),
                 row_count=info.row_count if info else 0,
                 earliest=info.earliest if info else None,
                 latest=info.latest if info else None,
@@ -690,11 +692,11 @@ class DataObject:
 
         The property's annotation, else the external reference's unit (Case
         3.2), else None; overlaid with any conversion recorded for this
-        binding by ``convert_to()`` that has not been applied yet.
+        binding by ``convert_to()``.
         """
         unit = b.property_unit or b.stream_unit
         key = self._key(b)
-        for k, _, to_unit in self._pending_conversions:
+        for k, _, to_unit in self._conversions:
             if k == key:
                 unit = to_unit
         return unit
@@ -736,15 +738,10 @@ class DataObject:
         cast_value = self._query_params.get("cast_value")
         value_mode = normalize_value_mode(self._query_params.get("value_mode"))
 
-        def needs_conversion(binding):
-            return (binding.stream_unit and binding.property_unit
-                    and binding.stream_unit != binding.property_unit)
-
-        # Server-side coalescing loses the distinction between a number to
-        # convert and a string such as "007". Keep both kinds until display.
-        if value_mode == "coalesce" and any(map(needs_conversion, bindings)):
+        # A caller can still convert the object after materialization.
+        # Coalesce only for display so stored text never needs reparsing.
+        if value_mode == "coalesce":
             value_mode = "typed"
-            cast_value = cast_value or "str"
 
         # Cache conversion factors to avoid repeated server calls
         _factors_cache: dict[tuple[str, str], dict] = {}
@@ -795,7 +792,7 @@ class DataObject:
             # reference's unit; the point's annotation is the unit of record.
             # Conversions requested with convert_to() are applied afterwards.
             target_unit = binding.property_unit
-            if needs_conversion(binding):
+            if binding.stream_unit and target_unit and binding.stream_unit != target_unit:
                 # The user did not ask for this conversion, so a failure is a
                 # warning they can see; the raw values are returned as stored.
                 try:
@@ -837,10 +834,10 @@ class DataObject:
 
         tall = pl.concat(frames, how="vertical")
 
-        # Apply the conversions convert_to() recorded on a lazy object. The
+        # Apply the conversions convert_to() recorded on this object. The
         # user asked for these, so a failure is an error, not a frame in
         # the wrong unit.
-        for key, from_unit, to_unit in self._pending_conversions:
+        for key, from_unit, to_unit in self._conversions:
             alias, property_uri, _ref = key
             try:
                 factors = _get_factors(from_unit, to_unit)
@@ -857,9 +854,6 @@ class DataObject:
             mask = self._binding_mask(key)
             converted = self._apply_conversion(tall.filter(mask), factors)
             tall = pl.concat([tall.filter(~mask), converted], how="vertical")
-
-        if cast_value == "str":
-            tall = _as_text(tall)
 
         # Reorder columns for consistency
         base_cols = ["data_alias", "property_uri", "stream_uri"] + self._entity_columns + ["time", "value_numeric", "value_text"]
@@ -882,15 +876,15 @@ class DataObject:
             limit=self._query_params.get("limit"),
             order=self._query_params.get("order", "asc"),
         )
-        if self._pending_conversions:
-            # Values are now in the requested units; record that on the
-            # bindings so units() and later convert_to() calls start there.
-            targets = {key: to_unit for key, _, to_unit in self._pending_conversions}
-            self._bindings = [
-                replace(b, property_unit=targets[self._key(b)]) if self._key(b) in targets else b
-                for b in self._bindings
-            ]
         self._materialized = True
+
+    def _present_values(self, tall: pl.DataFrame) -> pl.DataFrame:
+        """Render strings only on the way out, leaving cached numbers convertible."""
+        cast = self._query_params.get("cast_value")
+        mode = normalize_value_mode(self._query_params.get("value_mode"))
+        if cast == "str" or (mode == "coalesce" and cast is None):
+            return _as_text(tall)
+        return tall
 
     def _cast_output(self, df: pl.DataFrame, columns: list[str] | None = None) -> pl.DataFrame:
         """Apply ``cast_value="int"`` to the numeric columns of a result frame.
@@ -959,7 +953,7 @@ class DataObject:
         # is what makes keep="first" mean the first row of _tall; without it
         # polars picks an arbitrary duplicate and shuffles the surviving rows.
         subset = subset.unique(subset=["property_uri", "time"], keep="first", maintain_order=True)
-        subset = _restore_single_value_column(subset)
+        subset = _restore_single_value_column(self._present_values(subset))
         subset = self._cast_output(subset, ["value"])
         # (time, property_uri) is unique after the dedup above, so sorting on both
         # gives a total order — repeated access returns identical frames.
@@ -995,6 +989,7 @@ class DataObject:
                     _client=self._client,
                     _query_params=self._query_params,
                     _tall=sub_tall,
+                    _conversions=self._conversions,
                     _materialized=True,
                     _stats=self._stats,
                 )
@@ -1026,7 +1021,7 @@ class DataObject:
                 _query_params=self._query_params,
                 _tall=None,
                 _materialized=False,
-                _pending_conversions=list(self._pending_conversions),
+                _conversions=list(self._conversions),
                 _stats=self._stats,
             )
 
@@ -1128,6 +1123,7 @@ class DataObject:
         if windowed.is_empty():
             return windowed
 
+        windowed = self._present_values(windowed)
         if compact:
             return self._compact_dataframe(windowed, shape=shape, include_stream=include_stream,
                                            descending=descending)
@@ -1328,7 +1324,7 @@ class DataObject:
             tall.sort("time", descending=True)
             .unique(subset=["data_alias", "property_uri"], keep="first", maintain_order=True)
         )
-        newest = self._cast_output(_restore_single_value_column(newest), ["value"])
+        newest = self._cast_output(_restore_single_value_column(self._present_values(newest)), ["value"])
 
         if alias is None:
             return newest.select("data_alias", "property_uri", "time", "value").sort("data_alias", "property_uri")
@@ -1484,48 +1480,17 @@ class DataObject:
             f = _factors(src, to_unit)
             conversions.append((self._key(b), f["from_uri"], f["to_uri"]))
 
-        factors_cache: dict[tuple[str, str], dict] = {
-            (f["from_uri"], f["to_uri"]): f for f in raw_pairs.values()
-        }
-
-        if self._materialized and self._tall is not None:
-            # Eager path: convert the fetched rows of each binding.
-            tall = self._tall.clone()
+        # Only the new conversions apply to cached rows. Fresh reads start
+        # from the original units and need the full sequence.
+        tall = self._tall
+        if tall is not None:
+            factors = {(f["from_uri"], f["to_uri"]): f for f in raw_pairs.values()}
             for key, fu, tu in conversions:
                 mask = self._binding_mask(key)
-                converted = self._apply_conversion(tall.filter(mask), factors_cache[(fu, tu)])
+                converted = self._apply_conversion(tall.filter(mask), factors[(fu, tu)])
                 tall = pl.concat([tall.filter(~mask), converted], how="vertical")
-            targets = {key: tu for key, _, tu in conversions}
-            new_bindings = [
-                replace(b, property_unit=targets[self._key(b)]) if self._key(b) in targets else b
-                for b in self._bindings
-            ]
-            return DataObject(
-                _bindings=new_bindings,
-                _entity_columns=self._entity_columns,
-                _query_graph=self._query_graph,
-                _client=self._client,
-                _query_params=self._query_params,
-                _tall=tall,
-                _materialized=True,
-                _stats=self._stats,
-            )
 
-        # Lazy path: record the conversions for _materialize(). The bindings
-        # keep their annotated units until the values are actually converted;
-        # _effective_unit() overlays the pending targets meanwhile.
-        pending = list(self._pending_conversions) + conversions
-        return DataObject(
-            _bindings=list(self._bindings),
-            _entity_columns=self._entity_columns,
-            _query_graph=self._query_graph,
-            _client=self._client,
-            _query_params=self._query_params,
-            _tall=None,
-            _materialized=False,
-            _pending_conversions=pending,
-            _stats=self._stats,
-        )
+        return replace(self, _tall=tall, _conversions=self._conversions + conversions)
 
     # ------------------------------------------------------------------
     # Display

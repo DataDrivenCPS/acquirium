@@ -33,7 +33,7 @@ class RecordingClient:
     ("numeric", "value_numeric", 21.5),
     ("coalesce", "value_text", "Manual Control"),
 ])
-def test_data_object_passes_value_mode_to_timeseries_client(mode, column, value):
+def test_data_object_selects_transport_for_value_mode(mode, column, value):
     client = RecordingClient()
     data = DataObject(
         _bindings=[
@@ -62,7 +62,7 @@ def test_data_object_passes_value_mode_to_timeseries_client(mode, column, value)
     df = data.dataframe(shape="narrow")
 
     assert df[column].to_list() == [value]
-    assert client.calls[0][1]["value_mode"] == mode
+    assert client.calls[0][1]["value_mode"] == ("typed" if mode == "coalesce" else mode)
     assert client.calls[0][1]["epoch"] == 7
 
 
@@ -253,3 +253,34 @@ def test_point_units_are_applied_before_string_presentation(ac):
     # Numeric-looking text only participates in conversion with a numeric cast.
     assert read("coalesce", kind="text") == [(None, "003000")]
     assert read("coalesce", "float", kind="text") == [(3., None)]
+
+
+@pytest.mark.parametrize("materialize_first", [False, True], ids=["lazy", "eager"])
+@pytest.mark.parametrize("annotated", ["W", "KiloW"], ids=["stored-unit", "automatic-conversion"])
+def test_coalesced_conversion_preserves_numbers_until_display(ac, materialize_first, annotated):
+    from acquirium.internals.models import compute_stream_uri
+
+    unit = "http://qudt.org/vocab/unit/"
+    source = f"coalesced-{annotated}-{materialize_first}"
+    ac.register_streams([dict(source_id=source, stream_name=kind, value_kind=kind, unit=unit + "W")
+                         for kind in ("numeric", "text")])
+    ac.client.insert_timeseries_batch(source, {"numeric": [(1, "fault"), (2, 2000.)], "text": [(1, "003000")]})
+    bindings = [
+        BindingInfo(nid=i, property_uri=f"urn:{kind}", stream_uri=str(compute_stream_uri(source, kind)),
+                    alias=kind, entity_contexts=[{}], stream_unit=unit + "W", property_unit=unit + annotated)
+        for i, kind in enumerate(("numeric", "text"))
+    ]
+    data = DataObject(_bindings=bindings, _entity_columns=[], _query_graph=QueryGraph(),
+                      _client=ac.client, _query_params={"value_mode": "coalesce"})
+    original = "2000.0" if annotated == "W" else "2.0"
+    if materialize_first:
+        assert data["numeric"]["value"].to_list() == ["fault", original]
+
+    converted = data.convert_to(unit + "MegaW")
+    assert converted.units()["numeric"] == [unit + "MegaW"]
+    frame = converted.dataframe(shape="narrow", compact=False)
+    assert frame["value_numeric"].null_count() == 3
+    assert frame.filter(pl.col("data_alias") == "numeric")["value_text"].to_list() == ["fault", "0.002"]
+    assert converted["text"]["value"].to_list() == ["003000"]
+    assert converted.latest("numeric")["value"].to_list() == ["0.002"]
+    assert data["numeric"]["value"].to_list() == ["fault", original]
