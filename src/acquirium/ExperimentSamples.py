@@ -45,7 +45,7 @@ class EscapementSamples:
 
     def wait(self, sequence: int) -> None:
         """Wait until the request at ``sequence`` is published."""
-        self.core.wait_for(sequence, timeout=self.timeout)
+        self.core.wait_for(sequence, timeout=self.timeout, derived=False)
 
     def epochs(self, sequences) -> dict[int, int]:
         """The epoch that published each sequence, waiting for any not yet."""
@@ -57,7 +57,7 @@ class EscapementSamples:
 
     def settled(self):
         """A snapshot holding every sample whose write has returned."""
-        return self.core.wait_for(self.accepted(), timeout=self.timeout)
+        return self.core.wait_for(self.accepted(), timeout=self.timeout, derived=False)
 
     def count(self, refs, snapshot) -> int:
         """Count the samples of ``refs`` at ``snapshot``."""

@@ -17,6 +17,21 @@ The three methods share these rules:
 - A value is a number, a string or `None`. Numeric streams parse numeric strings and keep other text for `value_mode="typed"` or `"text"`. Text streams store numbers as text. Missing values are skipped.
 - A stream registered without a `value_kind` becomes numeric when it receives its first number.
 
+## Publication and evaluation
+
+Each response includes a list of `receipts` (omitted from the examples below).
+`wait=0` returns after durable admission. A positive wait (default 30 seconds)
+allows time for source publication. Check the last receipt's `published` and
+`error` fields. A timeout leaves the accepted request in progress. To retry
+after a lost response, reuse the same `request_id` and payload.
+
+For a derived result, call `acq.wait(result["receipts"][-1])` or pass its
+sequence as `after=` on a time-series read. Both wait for live evaluation.
+The receipt sets a lower bound. Reads select the latest snapshot unless you
+specify a valid epoch. Pass `built=True` to `acq.wait` to include eligible
+historical builds. Inspect `failures` for outstanding work. Compare source
+readings at `evaluated` with derived readings at `epoch` from that same snapshot.
+
 The examples on this page use the streams registered on the [Streams](streams.md) page and these two timestamps:
 
 ```python
@@ -29,7 +44,7 @@ t1 = datetime(2026, 1, 1, 1, 0, tzinfo=timezone.utc)
 ## `Acquirium.insert_timeseries`
 
 ```python
-Acquirium.insert_timeseries(source_id, stream_name, rows, *, property_uri=None,
+Acquirium.insert_timeseries(source_id, stream_name, rows, *, request_id=None, wait=30,
                             replace=False)
 ```
 
@@ -40,7 +55,6 @@ Inserts values into one stream.
 - `source_id` (`str`): name of the source the stream belongs to.
 - `stream_name` (`str`): name of the stream within the source.
 - `rows` (`list` of `(datetime, value)` tuples): the values to insert. The timestamp can also be an ISO 8601 string.
-- `property_uri` (`str`, optional): kept for older code. It has no effect. Connect a stream to a property with [`register_streams`](streams.md#acquiriumregister_streams).
 - `replace` (`bool`, default `False`): when `True`, the stream holds exactly `rows` afterwards. Values at other timestamps are removed, and an empty `rows` clears the stream.
 
 **Returns**
@@ -91,7 +105,7 @@ requests.exceptions.HTTPError: 400 Client Error: Bad Request for url: http://127
 ## `Acquirium.insert_timeseries_batch`
 
 ```python
-Acquirium.insert_timeseries_batch(source_id, streams)
+Acquirium.insert_timeseries_batch(source_id, streams, *, request_id=None, wait=30, replace=())
 ```
 
 Inserts values into several streams of one source. Large inputs are split into several requests of at most `insert_batch_rows` rows each (10,000, the server's limit, unless the client was created with a smaller value).
@@ -141,10 +155,10 @@ shape: (2, 2)
 ## `Acquirium.insert_timeseries_arrow`
 
 ```python
-Acquirium.insert_timeseries_arrow(source_id, table, *, publication_id=None)
+Acquirium.insert_timeseries_arrow(source_id, table, *, request_id=None, wait=30)
 ```
 
-Inserts a PyArrow table that holds values of one or more streams of one source. The table is sent in one request in a binary format, which is faster than the other two methods for large amounts of data.
+Inserts a PyArrow table that holds values of one or more streams of one source. Tables are split into atomic requests of at most 10,000 rows.
 
 **Parameters**
 
@@ -153,7 +167,6 @@ Inserts a PyArrow table that holds values of one or more streams of one source. 
   - `ts`: the timestamp.
   - `stream_name`: the name of the stream the row belongs to.
   - `value`: the value. The column has one type, so numbers and strings go in separate tables.
-- `publication_id` (`str`, optional): an identifier sent along with the request for tracing. It does not prevent a repeated request from being applied again.
 
 **Returns**
 

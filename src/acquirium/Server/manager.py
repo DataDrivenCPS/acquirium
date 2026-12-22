@@ -755,7 +755,7 @@ class Manager:
     def timeseries_batch(self, uri, start=None, end=None, limit=None, order="asc",
                          batch_size=10_000, value_mode="default", epoch=None, after=None,
                          view="canonical"):
-        """Read one view at one epoch; ``after`` waits for a published request."""
+        """Read one view at one epoch; ``after`` waits for live evaluation."""
         return self._pinned_read([uri], view, value_mode, epoch, after, single=True,
                                  start=start, end=end, limit=limit, order=order, batch_size=batch_size)
 
@@ -778,7 +778,7 @@ class Manager:
     def _pinned_read(self, uris, view, value_mode, epoch, after, *, single, **bounds):
         """Resolve all requested labels and value kinds at the snapshot we read.
 
-        ``after`` first waits for that request to publish. Resolution and
+        ``after`` first waits for live evaluation. Resolution and
         validation run before this returns, so their errors reach HTTP
         before it sends headers; the snapshot lease then belongs to the
         generator until it is exhausted or closed.
@@ -786,7 +786,7 @@ class Manager:
         mode = normalize_value_mode(value_mode)
 
         if after is not None:
-            # The wait returns the receipt's publication epoch. It is only a
+            # The receipt defines a
             # lower bound: later corrections must be visible on a latest read.
             self.core.wait_for(after)
             if epoch is not None and epoch < self.core.epochs_of([after])[0]:
