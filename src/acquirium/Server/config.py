@@ -197,15 +197,15 @@ def check_storage_paths(base: Path, engine_path: str | Path | None) -> None:
         for legacy in (base / name, base / f"{name}.wal"):
             if legacy.exists() or legacy.is_symlink():
                 raise ValueError(
-                    f"Legacy Acquirium storage at {legacy}. Keep the original for export "
-                    "and migrate into a fresh data directory."
+                    f"Legacy Acquirium storage at {legacy}. Preserve the original and "
+                    "choose a fresh data directory."
                 )
     if engine_path is not None:
         if is_postgres(engine_path):
             raise ValueError("This Escapement build requires a directory, not a PostgreSQL URL")
         path = Path(engine_path)
         if path.is_file() or path.name == "escapement-epoch.duckdb":
-            raise ValueError(f"engine_path must be a directory. Migrate {path} into a fresh store.")
+            raise ValueError(f"engine_path must be a directory. Choose a fresh directory instead of {path}.")
 
 
 def engine_duration(name: str, default: float) -> float | None:
