@@ -522,6 +522,15 @@ Delete all log entries for a property URI.
 
 ---
 
+## Actors
+
+See [Actors and timers](../actors.md) for callback semantics and recovery.
+`GET /actors` lists child status, including setup failures.
+`GET /actors/{name}/logs` reads the child log using `lines` or a byte `offset`.
+Children restore from `GET /actors/{name}/checkpoint` and submit a checkpoint
+and all outputs in one `POST /actors/{name}/transition`. Input reads use the
+ordinary grouped timeseries endpoint with typed values at the callback epoch.
+
 ## Drivers
 
 The `acquirium driver` CLI group is a thin wrapper over these three. See the [driver reference](../drivers/_index.md) for what a driver is and how it is configured.

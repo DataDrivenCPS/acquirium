@@ -177,6 +177,9 @@ def test_drivers_run_as_child_processes(tmp_path):
 
         frame = _poll(_ingested, timeout=30, message="driver observations")
         assert set(frame["value"].to_list()) == {7.0}
+        # The driver's own logging is kept in its log.
+        log = requests.get(f"{base}/drivers/counter/logs", timeout=10).json()["text"]
+        assert f"--- started pid {pid}" in log and "Starting driver runner" in log
 
         # A setup failure is reported to the caller with its reason.
         start = {

@@ -630,14 +630,20 @@ class Manager:
         """Return the store-owned source-data generation."""
         return int(self.graph_status()["source_version"])
 
-    def graph_status(self) -> dict[str, int | bool]:
+    def graph_status(self, *, fresh: bool = False) -> dict[str, int | bool]:
         """Return source and derived-query generation status.
 
         Queued experiment writes are published first, so the version covers
         every committed write. Clients cache attribute discovery by version;
         a version that missed queued runs would keep their new keys unknown.
+        With ``fresh``, wait until the query view reflects every write made
+        before the call, so queries sent afterwards see at least
+        ``published_version``.
         """
         self.experiments.publish_queued_metadata()
+        if fresh:
+            with self.graph_store.current_query_view():
+                pass
         return self.graph_store.graph_status()
 
     @semantic_update
@@ -722,9 +728,9 @@ class Manager:
                 return
         self.transforms.refresh()
 
-    def apply_transforms(self, transforms, *, dry_run=False):
+    def apply_transforms(self, transforms, *, dry_run=False, built=True):
         """Install exactly ``transforms``, the configured set; see ``Transforms.apply``."""
-        result = self.transforms.apply(transforms, dry_run=dry_run)
+        result = self.transforms.apply(transforms, dry_run=dry_run, built=built)
         # Installing projects new output metadata. Publish the matching query
         # view before a client can query those outputs using the result.
         self._current_refs()
@@ -1023,6 +1029,15 @@ class Manager:
         visible to ingest before this returns, and one reconcile recompiles
         the transforms that read them. Returns ``{"warnings": [...], **reconcile}``.
         """
+        return self._register_streams(streams)
+
+    def register_actor_outputs(self, streams):
+        """Register under the edit lock. The following install reconciles the new declarations."""
+        with self.transforms.lock:
+            return self._register_streams(streams)
+
+    def _register_streams(self, streams):
+        """Plan the full set under the caller's lock before making any graph edits."""
         from acquirium.registration import Registrar
 
         writes, warnings = Registrar(self).plan(streams)
