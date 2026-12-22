@@ -45,9 +45,10 @@ finally:
 - [Run a shared server](docs/reference/server/configuration.md) and connect through the [HTTP API](docs/reference/server/http-api.md).
 
 Acquirium uses [Escapement](https://github.com/gtfierro/escapement) to
-store readings and run calculations, with DuckDB for local use or PostgreSQL
-for a server deployment. See the [documentation index](docs/_index.md) for
-more guides and reference material.
+store readings in a layout 11 directory and run calculations. The experiment
+ledger supports DuckDB and PostgreSQL. For an older installation, follow the
+[reading migration guide](docs/reference/server/legacy-migration.md) before
+switching servers. See the [documentation index](docs/_index.md) for more guides.
 
 ## Run the tests
 
