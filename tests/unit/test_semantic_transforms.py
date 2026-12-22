@@ -434,7 +434,7 @@ def test_python_apps_isolate_captured_helpers_and_can_reinstall_stale_runtime(tm
     def output(snapshot, name, when):
         return value(snapshot, output_reference(name, name, "out"), when)
 
-    with closing(Manager(data_dir=data, exact_only=True, engine_workers=1)) as manager:
+    with closing(Manager(data_dir=data, exact_only=True, live_workers=1)) as manager:
         manager.recover_transforms()
         graph = Graph()
         _build_stream_triples(graph, dict(source_id=source, stream_name="reading", value_kind="numeric"),
@@ -449,7 +449,7 @@ def test_python_apps_isolate_captured_helpers_and_can_reinstall_stale_runtime(tm
     # Changing a helper on disk and restarting still uses each captured helper.
     (tmp_path / "left" / "calculation_gain.py").write_text("GAIN = 4\n")
     right = declaration("right")
-    with closing(Manager(data_dir=data, exact_only=True, engine_workers=1)) as manager:
+    with closing(Manager(data_dir=data, exact_only=True, live_workers=1)) as manager:
         manager.recover_transforms()
         snapshot = write(manager, 2000, 10)
         assert (output(snapshot, "left", 2000), output(snapshot, "right", 2000)) == (20., 30.)

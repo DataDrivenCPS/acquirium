@@ -18,7 +18,9 @@ directory, never the working directory.
 host               = "0.0.0.0"
 port               = 8000
 data_dir           = ".acquirium"
-memory_limit       = "4GB"
+live_workers       = 2
+build_workers      = 1
+duckdb_memory_limit = "4GB"
 partition_interval = 4838400
 ```
 
@@ -29,10 +31,12 @@ partition_interval = 4838400
 | `data_dir` | `".acquirium"` | root directory for local graph, embedding, and default DuckDB files |
 | `engine_path` | `data_dir/escapement` | Escapement directory, including the DuckDB catalog and sealed Parquet files |
 | `experiments_path` | `data_dir/experiments.duckdb` | experiment ledger |
-| `engine_workers` | `2` | Python evaluation workers |
+| `live_workers` | `2` | Python workers for live evaluation; see [resource settings](#resource-settings) |
+| `build_workers` | `live_workers` | Python workers for backfills, recomputation and deferred work |
+| `evaluation_row_budget` | engine default (`500000`) | advanced: approximate rows one evaluation pass reads |
 | `epoch_requests` | `128` | maximum requests per source publication |
 | `max_pending_requests` | `100000` | bound on accepted requests awaiting publication |
-| `memory_limit` | engine default | DuckDB buffer manager limit, for example `"4GB"` |
+| `duckdb_memory_limit` | engine default | DuckDB buffer manager limit only, for example `"4GB"` |
 | `partition_interval` | `4838400` | span width in seconds (56 days), fixed when creating the store |
 | `stream_groups` | `8` | target contiguous stream ID groups per span, separately for sources and derived readings |
 | `seal_after` | `4838400` | seconds after a span ends before sealing it to Parquet |
@@ -68,6 +72,43 @@ to prior versions, so a current reading stays available even if its
 timestamp is older than the history window. Replace `history_epochs` with
 a duration in seconds chosen for the required history.
 
+### Resource settings
+
+Remove `engine_schema` and `ACQUIRIUM_ENGINE_SCHEMA` before startup. Only the experiment ledger (`experiments_path`) accepts PostgreSQL.
+
+Escapement evaluates transforms in two pools of Python worker processes.
+**Live workers** (`live_workers`, two by default) bring derived values up to
+each write. **Build workers** (`build_workers`) run backfills, recomputation
+and work deferred to the background. Their pool starts when there is such
+work, and its size inherits `live_workers` when omitted. Both pools share the
+machine's cores, so on a laptop two live workers and one build worker keep
+writes responsive during a long rebuild.
+
+```toml
+[server]
+live_workers  = 2
+build_workers = 1
+```
+
+`evaluation_row_budget` is an advanced setting, left unset in the example
+configuration. It is an approximate target for the rows one evaluation pass
+reads, its inputs and the stored outputs it reads to compare with, and
+defaults to Escapement's 500,000. It applies to each live or build pass
+independently, and up to two build passes can run at once, so it is not a
+bound on the server's memory. A single large window, wide downstream fan-out,
+the differences a pass holds before it commits and Python's own allocations
+can all exceed what the budget suggests. A very small budget makes long
+sequential repairs much slower.
+
+`duckdb_memory_limit` limits DuckDB's buffer manager, for example `"4GB"`. It
+does not cover Python workers, transform calculations or other allocations,
+and there is no server-wide memory cap.
+
+Worker counts and the row budget must be positive integers. The settings
+`engine_workers` and `memory_limit`, and their variables
+`ACQUIRIUM_ENGINE_WORKERS` and `ACQUIRIUM_MEMORY_LIMIT`, were renamed; a
+server that still sets one refuses to start and names the replacement.
+
 ### Exact-only matching
 
     [server]
@@ -97,10 +138,12 @@ standalone server start without it builds the embeddings normally; zero-config
 | `ACQUIRIUM_DATA_DIR` | `[server] data_dir` |
 | `ACQUIRIUM_ENGINE_PATH` | `[server] engine_path` |
 | `ACQUIRIUM_EXPERIMENTS_PATH` | `[server] experiments_path` |
-| `ACQUIRIUM_ENGINE_WORKERS` | `[server] engine_workers` |
+| `ACQUIRIUM_LIVE_WORKERS` | `[server] live_workers` |
+| `ACQUIRIUM_BUILD_WORKERS` | `[server] build_workers` |
+| `ACQUIRIUM_EVALUATION_ROW_BUDGET` | `[server] evaluation_row_budget` |
 | `ACQUIRIUM_EPOCH_REQUESTS` | `[server] epoch_requests` |
 | `ACQUIRIUM_MAX_PENDING_REQUESTS` | `[server] max_pending_requests` |
-| `ACQUIRIUM_MEMORY_LIMIT` | `[server] memory_limit` |
+| `ACQUIRIUM_DUCKDB_MEMORY_LIMIT` | `[server] duckdb_memory_limit` |
 | `ACQUIRIUM_PARTITION_INTERVAL` | `[server] partition_interval` |
 | `ACQUIRIUM_STREAM_GROUPS` | `[server] stream_groups` |
 | `ACQUIRIUM_SEAL_AFTER` | `[server] seal_after` |

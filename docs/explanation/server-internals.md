@@ -18,7 +18,7 @@ The server holds three things:
 
 It also runs the drivers and the apps.
 Each driver runs in its own process and talks to the server like a client (see [How drivers work](drivers.md)).
-The apps run inside the server, at most `materialization_workers` at the same time (see [Apps](apps.md)).
+Escapement runs calculations in two Python worker pools. Live workers evaluate new writes and build workers process historical data (see [resource settings](../reference/server/configuration.md#resource-settings)).
 
 Be aware that only one server can use a data folder.
 A second server on the same folder does not start, because the graph store can be opened by one process only.
