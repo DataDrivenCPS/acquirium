@@ -16,6 +16,7 @@ import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,7 +25,7 @@ from typing import TYPE_CHECKING, Any, Callable
 from rdflib import URIRef
 
 from acquirium.DriverState import DriverState
-from acquirium.internals.models import compute_stream_uri
+from acquirium.internals.models import MAX_REQUEST_ROWS, compute_stream_uri
 from acquirium.internals._log import timed_debug
 from acquirium.internals._names import accepts_old_names, warn_deprecated
 
@@ -348,9 +349,11 @@ class IngestDriver(Driver):
     infer an omitted value kind from the first meaningful values.
     """
 
-    #: Hard in-memory limit. ``add`` rejects a new row once this many accepted
-    #: rows are pending or in flight; accepted rows are never silently dropped.
+    #: Hard limit for pending, queued and in-flight observations combined.
     max_buffered_rows: int = 100_000
+    # Polling drivers keep one batch until the tick ends. Event drivers
+    # also cut batches on the producer side to enforce their row limit.
+    flush_rows: int | None = None
 
     def __init__(self, aq: "Acquirium", config: dict) -> None:
         super().__init__(aq, config)
@@ -361,7 +364,10 @@ class IngestDriver(Driver):
         self._on_accepted: list[Callable[[], None]] = []
         self._pending_lock = threading.Lock()
         self._flush_lock = threading.Lock()
-        self._active_batch: _IngestBatch | None = None
+        # Only the sender removes batches. The head counts against capacity
+        # until its last request succeeds, even across a transport failure.
+        self._ready: deque[_IngestBatch] = deque()
+        self._queued_rows = 0
         self._declaration_lock = threading.Lock()
         self._declarations: dict[tuple[str, str], dict[str, Any]] = {}
         self._registered: set[tuple[str, str]] = set()
@@ -483,7 +489,8 @@ class IngestDriver(Driver):
         UTC. ``source_id`` defaults to ``self.source_id`` when this method is
         called and only needs passing by drivers spanning several datasources.
 
-        Buffered rows are inserted by :meth:`flush` at the end of each tick.
+        Ticks flush pending observations. Event drivers also send batches
+        in the background when a row limit or deadline is reached.
         """
         source = source_id if source_id is not None else self.source_id
         key = (source, str(stream_name))
@@ -502,7 +509,12 @@ class IngestDriver(Driver):
                     f"{type(self).__name__} buffer is full "
                     f"(max_buffered_rows={self.max_buffered_rows})"
                 )
+            # A busy sender may still be admitting an earlier batch. Cut the
+            # full prefix here so its successor gets its own clock and ID.
+            if len(self._pending) == self.flush_rows:
+                self._queue_pending()
             self._pending.append((source, ts, str(stream_name), value))
+            self._pending_changed()
 
     def when_accepted(self, callback: Callable[[], None]) -> None:
         """Call ``callback`` once the server has accepted every observation
@@ -515,33 +527,43 @@ class IngestDriver(Driver):
         """
         with self._pending_lock:
             self._on_accepted.append(callback)
+            self._pending_changed()
+
+    def _pending_changed(self) -> None:
+        """Called under the pending lock after appending a row or callback."""
+
+    def _queue_pending(self) -> None:
+        """Freeze the current rows and acknowledgments under the pending lock."""
+        if self._pending or self._on_accepted:
+            self._ready.append(_IngestBatch(str(uuid.uuid4()), self._pending, self._on_accepted))
+            self._queued_rows += len(self._pending)
+            self._pending, self._on_accepted = [], []
 
     def _buffered_rows(self) -> int:
         """Count queued and in-flight rows with the pending lock held."""
-        active = len(self._active_batch.rows) if self._active_batch is not None else 0
-        return len(self._pending) + active
+        return len(self._pending) + self._queued_rows
 
     def flush(self) -> dict[str, Any]:
-        """Insert everything buffered by :meth:`add` and clear the buffer.
+        """Admit all rows buffered at the start of this call, including any retry.
 
-        Called for you at the end of every tick. It returns once the server has
-        accepted the rows, without waiting for them to publish. On insert
-        failure the exception propagates. The next flush retries the same
-        batch with its original request ID before sending new rows.
+        Concurrent producers can keep adding rows. An error leaves the
+        failed batch at the head with the same ID and callbacks. Admission
+        is durable but publication can still be pending.
         """
+        return self._drain(include_pending=True)
+
+    def _drain(self, *, include_pending: bool) -> dict[str, Any]:
+        """Serialize senders and drain a fixed prefix so a tick can finish."""
         result = {"ok": True, "rows_inserted": 0, "receipts": []}
         with self._flush_lock:
-            if self._active_batch is not None:
-                self._send_batch(self._active_batch, result)
             with self._pending_lock:
-                if not self._pending and not self._on_accepted:
-                    return result
-                # Swap the queues under the lock so producers can keep adding
-                # rows while the HTTP request is in flight.
-                batch = _IngestBatch(str(uuid.uuid4()), self._pending, self._on_accepted)
-                self._pending, self._on_accepted = [], []
-                self._active_batch = batch
-            self._send_batch(batch, result)
+                if include_pending:
+                    self._queue_pending()
+                count = len(self._ready)
+            # Producers only append to the right. Keep the pending lock
+            # out of transport and callback code, which may itself add rows.
+            for _ in range(count):
+                self._send_batch(self._ready[0], result)
         return result
 
     def _send_batch(self, batch: _IngestBatch, result: dict[str, Any]) -> None:
@@ -551,7 +573,8 @@ class IngestDriver(Driver):
             result["rows_inserted"] += reply["rows_inserted"]
             result["receipts"].extend(reply["receipts"])
         with self._pending_lock:
-            self._active_batch = None
+            self._ready.popleft()
+            self._queued_rows -= len(batch.rows)
         self._accepted(batch.callbacks)
 
     def _accepted(self, callbacks: list[Callable[[], None]]) -> None:
@@ -870,36 +893,50 @@ class FileIngestDriver(IngestDriver):
 
 
 class EventIngestDriver(IngestDriver):
-    """Ingest driver whose data arrives asynchronously and is pushed by callbacks.
+    """Collect callback observations independently of durable admission.
 
-    Callbacks report values with ``self.add(...)``. A background thread sends
-    them as soon as they stop arriving (``flush_idle`` seconds without an
-    ``add``) or ``flush_delay`` seconds after the first, whichever is sooner,
-    so the server's inbox, not this process, holds them. Ticks flush too.
+    A full batch, a quiet period or the oldest pending item's deadline
+    wakes the sender. An overlapping send can delay admission, but never
+    restarts a pending batch's clock. Ticks also flush partial batches.
     """
 
-    #: Seconds without a new observation after which the buffer is sent.
     flush_idle: float = 0.02
-    #: Longest an observation waits in memory before it is sent.
     flush_delay: float = 0.1
-    #: Seconds to wait after a failed flush before trying again.
+    flush_rows: int = MAX_REQUEST_ROWS
     flush_retry: float = 1.0
 
     def __init__(self, aq: "Acquirium", config: dict) -> None:
         super().__init__(aq, config)
-        self._added = threading.Event()
+        options = config.get("driver", {})
+        for key in ("flush_delay", "flush_idle"):
+            value = options.get(key, getattr(self, key))
+            if type(value) not in (int, float) or not 0 < value <= threading.TIMEOUT_MAX:
+                raise ValueError(f"driver.{key} must be a positive, finite number of seconds")
+            setattr(self, key, float(value))
+        self.flush_rows = options.get("flush_rows", self.flush_rows)
+        if type(self.flush_rows) is not int or not 1 <= self.flush_rows <= MAX_REQUEST_ROWS:
+            raise ValueError(f"driver.flush_rows must be an integer from 1 to {MAX_REQUEST_ROWS}")
+
+        self._changed = threading.Condition(self._pending_lock)
+        self._first_pending = self._last_pending = 0.0
         self._stopping = threading.Event()
         self._flusher: threading.Thread | None = None
 
-    def add(self, *args: Any, **kwargs: Any) -> None:
-        super().add(*args, **kwargs)
-        self._added.set()
+    def _pending_changed(self) -> None:
+        """Start the age clock on first arrival and track the quiet deadline.
 
-    def when_accepted(self, callback: Callable[[], None]) -> None:
-        super().when_accepted(callback)
-        self._added.set()
+        Later arrivals can only postpone the idle timeout, so the sleeping
+        sender only needs a wakeup for a new batch or a full one.
+        """
+        self._last_pending = time.monotonic()
+        if len(self._pending) + len(self._on_accepted) == 1:
+            self._first_pending = self._last_pending
+            self._changed.notify()
+        elif len(self._pending) == self.flush_rows:
+            self._changed.notify()
 
     def tick(self) -> None:
+        """Send any partial batch even if its timer has not expired."""
         self.flush()
 
     def _after_setup(self) -> None:
@@ -910,27 +947,37 @@ class EventIngestDriver(IngestDriver):
         self._flusher.start()
 
     def _flush_promptly(self) -> None:
-        """Coalesce arriving rows until the buffer goes quiet or the deadline expires."""
-        while not self._stopping.is_set():
-            if not self._added.wait(0.5):
-                continue
-            deadline = time.monotonic() + self.flush_delay
-            # Gather a burst: send once observations stop arriving.
-            while True:
-                self._added.clear()
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or not self._added.wait(min(self.flush_idle, remaining)):
-                    break
+        """Recheck deadlines under the producer lock after every wake or send."""
+        while True:
+            with self._changed:
+                # Test the stop flag under the same lock as the wait. A
+                # shutdown notification must never pass an idle sender.
+                if self._stopping.is_set():
+                    return
+                if self._pending or self._on_accepted:
+                    deadline = min(self._first_pending + self.flush_delay,
+                                   self._last_pending + self.flush_idle)
+                    remaining = deadline - time.monotonic()
+                    if len(self._pending) >= self.flush_rows or remaining <= 0:
+                        self._queue_pending()
+                    elif not self._ready:
+                        self._changed.wait(remaining)
+                        continue
+                elif not self._ready:
+                    self._changed.wait()
+                    continue
             try:
-                self.flush()
+                # A new partial batch may have arrived after the cut.
+                self._drain(include_pending=False)
             except Exception:
                 logger.warning("%s: flush failed; retrying", type(self).__name__, exc_info=True)
-                self._added.set()
                 self._stopping.wait(self.flush_retry)
 
     def _shutdown(self) -> None:
         """Join the background flusher before running the driver's final flush."""
-        self._stopping.set()
+        with self._changed:
+            self._stopping.set()
+            self._changed.notify()
         if self._flusher is not None:
             self._flusher.join()
         super()._shutdown()
