@@ -2,7 +2,6 @@
 
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
-import time
 
 import pyarrow as pa
 import pytest
@@ -21,7 +20,7 @@ def test_arrow_batches_pin_the_epoch_before_iteration_until_close(tmp_path, monk
     source, name = "retention", "reading"
     ref = str(compute_stream_uri(source, name))
 
-    with closing(Manager(data_dir=tmp_path, exact_only=True, history_epochs=1)) as manager:
+    with closing(Manager(data_dir=tmp_path, exact_only=True, retention=0)) as manager:
         manager.recover_transforms()
         graph = Graph()
         _build_stream_triples(graph, dict(source_id=source, stream_name=name, value_kind="numeric"),
@@ -32,20 +31,15 @@ def test_arrow_batches_pin_the_epoch_before_iteration_until_close(tmp_path, monk
         # Leave the response unstarted while another write supersedes the old epoch.
         with closing(manager.timeseries_batch(ref, epoch=original, batch_size=1)) as batches:
             latest = manager.core.wait(manager.insert_timeseries_batch(source, {name: [(1_000, 3)]}).receipt).epoch
-            deadline = time.monotonic() + 5
-            while manager.core.engine.status()["retention"] < original:
-                assert time.monotonic() < deadline
-                time.sleep(0.02)
+            manager.core.engine.flush()
             assert manager.core.engine.status()["retention"] == original
             assert next(batches).column("value").to_pylist() == [1.0]
 
         # Closing an unfinished response releases the retention lease. The
         # engine prunes as epochs publish, so the next write frees that history.
         manager.core.wait(manager.insert_timeseries_batch(source, {name: [(2_000, 4)]}).receipt)
-        deadline = time.monotonic() + 5
-        while manager.core.engine.status()["retention"] < latest:
-            assert time.monotonic() < deadline
-            time.sleep(0.02)
+        manager.core.engine.flush()
+        assert manager.core.engine.status()["retention"] >= latest
 
 
 def test_historical_reads_keep_the_catalog_that_published_their_samples(tmp_path, monkeypatch):

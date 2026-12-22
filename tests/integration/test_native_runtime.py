@@ -71,10 +71,12 @@ def test_config_installs_the_sine_driver_and_python_threshold(tmp_path):
         instance, = client.inspect_transform("high-wave")["transform"]["instances"]
         output = client.stream(instance["outputs"]["high"])
 
-        # Compare the driver and transform output at the same published epoch.
-        epoch = client.engine_snapshot()["epoch"]
-        readings = client.stream("sine-wave", "signal").dataframe(epoch=epoch)
-        raised = output.dataframe(epoch=epoch)
+        # The driver keeps publishing while the evaluator runs behind it, so
+        # read the sources at the epoch the derived values reflect.
+        snapshot = client.engine_snapshot()
+        assert snapshot["evaluated"] <= snapshot["epoch"]
+        readings = client.stream("sine-wave", "signal").dataframe(epoch=snapshot["evaluated"])
+        raised = output.dataframe(epoch=snapshot["epoch"])
         assert dict(raised.iter_rows()) == {
             timestamp: value for timestamp, value in readings.iter_rows() if value > 0.5
         }

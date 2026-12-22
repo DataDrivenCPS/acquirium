@@ -140,10 +140,11 @@ def _read_range(start, end, limit, order, batch_size):
 class Core:
     """Acquirium's Arrow transport for Escapement."""
 
-    def __init__(self, path: str | Path, *, history_epochs: int | None = None, **settings):
-        # Escapement prunes to the last ``history_epochs`` published epochs
-        # after each publication, never past a pinned snapshot or open read.
-        self.engine = Engine.open(path, history_epochs=history_epochs, **settings)
+    def __init__(self, path: str | Path, **settings):
+        """Open an Escapement directory. Durations are seconds, including retention."""
+        if "history_epochs" in settings:
+            raise ValueError("Replace history_epochs with retention in seconds")
+        self.engine = Engine.open(path, **settings)
 
     def ingest(self, source: str, request_id: str, frame: pl.DataFrame, *, replace=()) -> IngestResult:
         """Submit ``stream_uri``, timezone-aware ``ts`` and ``value`` rows, or rows
@@ -201,16 +202,19 @@ class Core:
             raise ValueError("clear needs at least one stream")
         return self.engine.write(source, request_id, deletes=deletes)
 
-    def wait(self, receipt, timeout: float = 30):
-        """Return the snapshot that publishes the accepted request."""
-        return self.engine.snapshot(after=receipt, timeout=timeout)
+    def wait(self, receipt, timeout: float = 30, *, derived=True, built=False):
+        """Wait for live evaluation by default. Use derived=False for the source
+        publication epoch, or built=True to also wait for outstanding builds.
+        Inspect failures on the returned snapshot before trusting a derived value.
+        """
+        return self.engine.snapshot(after=receipt, timeout=timeout, derived=derived, built=built)
 
-    def wait_for(self, sequence: int, timeout: float = 30):
-        """Wait until request ``sequence`` is published. Sequence 0 names the
+    def wait_for(self, sequence: int, timeout: float = 30, *, built=False):
+        """Wait until request ``sequence`` is evaluated. Sequence 0 names the
         empty store, which epoch 0 already holds."""
         if sequence == 0:
             return self.engine.snapshot()
-        return self.wait(Receipt(sequence), timeout=timeout)
+        return self.wait(Receipt(sequence), timeout=timeout, built=built)
 
     def epochs_of(self, sequences):
         """The epoch that published each sequence; 0 for sequence 0."""
@@ -312,51 +316,6 @@ class Core:
                 latest=iso_from_ns(row.get("last")),
             )
         return result
-
-    def changes(self, *, after=0, skip=0, limit=1000):
-        """Page signed changes published after epoch ``after``, skipping the
-        first ``skip`` changes of epoch ``after + 1``."""
-        if any(type(value) is not int or not 0 <= value < 2**64 for value in (after, skip)):
-            raise ValueError("after and skip must be unsigned 64-bit integers")
-        if type(limit) is not int or not 1 <= limit <= 10_000:
-            raise ValueError("limit must be between 1 and 10,000")
-        snapshot = self.engine.snapshot()
-        frontier = snapshot.epoch
-        if after > frontier:
-            raise ValueError("cursor must refer to published history")
-        feed = snapshot.changes(after, skip=skip, limit=limit + 1)
-        with pa.RecordBatchReader.from_stream(feed) as reader:
-            table = reader.read_all()
-        columns = {name: table[name].to_pylist() for name in
-                   ("stream", "number", "text", "since", "epoch", "ordinal", "weight")}
-        columns["time"] = table["time"].cast(pa.int64()).to_pylist()
-        page = [
-            {
-                "epoch": row["epoch"], "ordinal": row["ordinal"], "weight": row["weight"],
-                "row": {
-                    "key": {"stream": row["stream"], "time": row["time"]},
-                    "data": {"value": row["text"] if row["number"] is None else row["number"]},
-                    "revision": row["since"],
-                },
-            }
-            for row in (dict(zip(columns, values)) for values in zip(*columns.values()))
-        ]
-        # One change past the page tells whether the last epoch on the page is complete.
-        if len(page) <= limit:
-            complete = frontier
-            cursor = {"after": frontier, "skip": 0}
-        else:
-            overflow = page.pop()
-            complete = overflow["epoch"] - 1
-            cursor = (
-                {"after": complete, "skip": 0}
-                if overflow["epoch"] > page[-1]["epoch"]
-                else {"after": complete, "skip": page[-1]["ordinal"] + 1}
-            )
-        return {
-            "changes": page, "cursor": cursor,
-            "published_epoch": frontier, "complete_through": complete, "has_more": complete != frontier,
-        }
 
     def close(self, *, drain=True, timeout: float | None = None) -> bool:
         """Stop the engine, draining pending requests unless ``drain`` is false.
