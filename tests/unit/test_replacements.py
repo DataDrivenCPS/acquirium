@@ -193,7 +193,7 @@ def values(client, ref, **kwargs):
     return client.client.timeseries_df(ref, **kwargs)["value"].to_list()
 
 
-def test_replacement_views_and_consumers_follow_plan_changes(system):
+def test_replacement_views_and_consumers_follow_plan_changes(system, monkeypatch):
     from acquirium.internals.internals_namespaces import S223
 
     manager, http, client, module, _, point, ref = system
@@ -214,6 +214,32 @@ def test_replacement_views_and_consumers_follow_plan_changes(system):
     assert values(client, ref, view="raw") == [1., 2.]
     assert values(client, clean, view="stored") == [2., 4.]
     assert values(client, head, view="raw") == [1., 2.]
+    # Hold the head in backfill deterministically. Use the actual published
+    # plan and stored rows so resolution must walk back to the first stage.
+    from unittest.mock import Mock
+
+    from acquirium import replacements
+
+    resolve = replacements.ready_canonical
+
+    def backfilling(snapshot, stages):
+        """Report the second stage as unfinished at the read's own epoch."""
+        pending = Mock(wraps=snapshot)
+        pending.describe.side_effect = lambda streams: [
+            {"stream": uri, "behind": {"reason": "backfilling"} if uri == head else None}
+            for uri in streams
+        ]
+        return resolve(pending, stages)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(replacements, "ready_canonical", backfilling)
+        alone = client.client.timeseries_df(point, value_mode="typed")
+        assert alone["uri"].to_list() == [point, point]
+        assert alone["number"].to_list() == [2., 4.]
+        grouped = client.client.timeseries_df_many([point, ref], value_mode="typed")
+        for uri in (point, ref):
+            assert grouped.filter(grouped["uri"] == uri)["number"].to_list() == [2., 4.]
+
     # Historical reads use the stage that was active at the requested epoch.
     assert values(client, ref, epoch=initial) == [1., 2.]
     assert values(client, ref, epoch=initial, after=manager.core.engine.snapshot(initial).applied) == [1., 2.]

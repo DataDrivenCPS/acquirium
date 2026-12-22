@@ -27,7 +27,7 @@ SCHEMA = pa.schema(
 )
 # Text and coalesced reads return the value column as strings.
 TEXT_SCHEMA = SCHEMA.set(1, pa.field("value", pa.string()))
-# A read of several streams keeps both value columns, so streams of different
+# Typed and grouped reads keep both value columns, so streams of different
 # kinds share one Arrow stream: each row sets ``number`` or ``text``. ``uri``
 # is the URI the caller asked for, not the stage it resolved to.
 LABELLED_SCHEMA = pa.schema(
@@ -47,6 +47,9 @@ class IngestResult:
 
 
 def schema(mode: str) -> pa.Schema:
+    """Return the single-stream wire schema for a resolved read mode."""
+    if mode == "typed":
+        return LABELLED_SCHEMA
     return SCHEMA if mode == "numeric" else TEXT_SCHEMA
 
 
@@ -59,37 +62,32 @@ def _coalesced(numbers, texts) -> pa.Array:
     )
 
 
-def _selected(times, values, texts, mode: str, stream: str) -> pa.RecordBatch:
-    """Reshape an Escapement batch into a read in ``mode``. The engine has
-    already kept only numbers or only text (see ``_VALUES``); "coalesce"
-    returns every reading as text."""
-    if mode == "coalesce":
-        values = _coalesced(values, texts)
-    elif mode == "text":
-        values = texts
-    return pa.RecordBatch.from_arrays(
-        [
-            times.cast(SCHEMA.field("ts").type),
-            values,
-            pa.repeat(pa.scalar(stream, pa.string()), len(times)),
-        ],
-        schema=schema(mode),
-    )
+def _project(rows: pa.RecordBatch, labels: dict[str, list[str]], mode: str, single: str | None):
+    """Project one engine batch, repeating rows for each requested alias.
 
-
-def _labelled(rows: pa.RecordBatch, labels: dict[str, list[str]], mode: str):
-    """Yield an Escapement batch as ``LABELLED_SCHEMA`` batches, its rows
-    under each label of their stream.
-
-    ``labels`` maps each stream of the read to the labels that resolved to
-    it. A stream with several labels repeats its rows under each, so every
-    label gets the rows it would get read alone.
+    Only ordinary single-stream reads use the original single value column
+    and physical URI. Typed reads always use the labelled projection.
     """
-    streams = rows["stream"].cast(pa.string())
+    times = rows["time"].cast(SCHEMA.field("ts").type)
     numbers, texts = rows["number"], rows["text"]
     if mode == "coalesce":
-        numbers, texts = pa.nulls(rows.num_rows, pa.float64()), _coalesced(numbers, texts)
-    times = rows["time"].cast(LABELLED_SCHEMA.field("ts").type)
+        texts = _coalesced(numbers, texts)
+    if single is not None and mode != "typed":
+        values = numbers if mode == "numeric" else texts
+        uris = pa.repeat(pa.scalar(single, pa.string()), len(times))
+        yield pa.RecordBatch.from_arrays([times, values, uris], schema=schema(mode))
+        return
+
+    if mode == "coalesce":
+        numbers = pa.nulls(rows.num_rows, pa.float64())
+    if len(labels) == 1:
+        # A single physical stream needs no lookup, even with several aliases.
+        for label in next(iter(labels.values())):
+            uris = pa.repeat(pa.scalar(label, pa.string()), len(times))
+            yield pa.RecordBatch.from_arrays([times, uris, numbers, texts], schema=LABELLED_SCHEMA)
+        return
+
+    streams = rows["stream"].cast(pa.string())
     # Pass k gives each stream its k-th label; most reads need one pass.
     for k in range(max(len(names) for names in labels.values())):
         names = {stream: own[k] for stream, own in labels.items() if len(own) > k}
@@ -122,13 +120,11 @@ def arrow_readings(rows: pl.DataFrame):
 
 
 # The Escapement value filter behind each read mode. A coalesced read keeps
-# both kinds and stringifies the numbers in ``_selected``.
-_VALUES = {"numeric": "number", "text": "text", "coalesce": None}
+# both kinds and stringifies the numbers in ``_project``.
+_VALUES = {"numeric": "number", "text": "text", "coalesce": None, "typed": None}
 
 
-def _read_range(start, end, limit, order, batch_size, mode):
-    if mode not in {"numeric", "text", "coalesce"}:
-        raise ValueError("mode must be numeric, text or coalesce")
+def _read_range(start, end, limit, order, batch_size):
     if order not in {"asc", "desc"}:
         raise ValueError("order must be asc or desc")
     if limit is not None and (isinstance(limit, bool) or limit < 0):
@@ -244,26 +240,8 @@ class Core:
         The row limit applies after value-mode filtering. Even an empty
         result yields a batch so Arrow readers receive the requested schema.
         """
-        lo, hi = _read_range(start, end, limit, order, batch_size, mode)
-        if snapshot is None:
-            snapshot = self.engine.snapshot()
-
-        def pages():
-            # Escapement filters by value kind before the limit, so one read
-            # returns exactly the rows this mode selects.
-            data = snapshot.read([stream], start=lo, end=hi, limit=limit,
-                                 newest_first=order == "desc", values=_VALUES[mode])
-            found = False
-            with pa.RecordBatchReader.from_stream(data) as reader:
-                for rows in reader:
-                    batch = _selected(rows["time"], rows["number"], rows["text"], mode, stream)
-                    for offset in range(0, batch.num_rows, batch_size):
-                        found = True
-                        yield batch.slice(offset, batch_size)
-            if not found:
-                yield pa.RecordBatch.from_pylist([], schema=schema(mode))
-
-        return pages()
+        return self._pages({stream: (stream, mode)}, start=start, end=end, limit=limit, order=order,
+                           batch_size=batch_size, snapshot=snapshot, single=stream)
 
     def labelled_batches(
         self,
@@ -285,18 +263,24 @@ class Core:
         A label's rows arrive in that order, though the batches of different
         labels may interleave. Even an empty result yields a batch.
         """
-        lo, hi = _read_range(start, end, limit, order, batch_size, "numeric")
+        return self._pages(reads, start=start, end=end, limit=limit,
+                           order=order, batch_size=batch_size, snapshot=snapshot)
+
+    def _pages(self, reads, *, start, end, limit, order, batch_size, snapshot, single=None):
+        """Validate before streaming, then filter before each per-stream limit."""
+        lo, hi = _read_range(start, end, limit, order, batch_size)
+        result_schema = schema(reads[single][1]) if single is not None else LABELLED_SCHEMA
         groups: dict[str, dict[str, list[str]]] = {}
         for label, (stream, mode) in reads.items():
             if mode not in _VALUES:
-                raise ValueError("mode must be numeric, text or coalesce")
+                raise ValueError("mode must be numeric, text, coalesce or typed")
             groups.setdefault(mode, {}).setdefault(stream, []).append(label)
         if snapshot is None:
             snapshot = self.engine.snapshot()
 
         def pages():
             found = False
-            # One scan per value mode, at most three: Escapement filters by
+            # One scan per value mode: Escapement filters by
             # kind before the limit, so each stream gives exactly the rows its
             # mode selects.
             for mode, labels in groups.items():
@@ -304,12 +288,12 @@ class Core:
                                      newest_first=order == "desc", values=_VALUES[mode])
                 with pa.RecordBatchReader.from_stream(data) as reader:
                     for rows in reader:
-                        for batch in _labelled(rows, labels, mode):
+                        for batch in _project(rows, labels, mode, single):
                             for offset in range(0, batch.num_rows, batch_size):
                                 found = True
                                 yield batch.slice(offset, batch_size)
             if not found:
-                yield pa.RecordBatch.from_pylist([], schema=LABELLED_SCHEMA)
+                yield pa.RecordBatch.from_pylist([], schema=result_schema)
 
         return pages()
 

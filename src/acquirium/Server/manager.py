@@ -724,12 +724,8 @@ class Manager:
                          batch_size=10_000, value_mode="default", epoch=None, after=None,
                          view="canonical"):
         """Read one view at one epoch; ``after`` waits for a published request."""
-        def read(snapshot, catalog):
-            stream = self._resolve_at([uri], view, catalog, snapshot=snapshot)[uri]
-            return self.core.batches(stream, start=start, end=end, limit=limit, order=order,
-                                     batch_size=batch_size, snapshot=snapshot,
-                                     mode=self._read_mode(value_mode, catalog, stream))
-        return self._pinned_read(epoch, after, read)
+        return self._pinned_read([uri], view, value_mode, epoch, after, single=True,
+                                 start=start, end=end, limit=limit, order=order, batch_size=batch_size)
 
     def timeseries_batches_many(self, uris, start=None, end=None, limit=None, order="asc",
                                 batch_size=10_000, value_mode="default", epoch=None, after=None,
@@ -744,40 +740,40 @@ class Manager:
         uris = list(dict.fromkeys(uris))
         if not uris:
             raise ValueError("uris must name at least one stream")
-        def read(snapshot, catalog):
-            streams = self._resolve_at(uris, view, catalog, snapshot=snapshot)
-            reads = {uri: (stream, self._read_mode(value_mode, catalog, stream))
-                     for uri, stream in streams.items()}
-            return self.core.labelled_batches(reads, start=start, end=end, limit=limit,
-                                              order=order, batch_size=batch_size,
-                                              snapshot=snapshot)
-        return self._pinned_read(epoch, after, read)
+        return self._pinned_read(uris, view, value_mode, epoch, after, single=False,
+                                 start=start, end=end, limit=limit, order=order, batch_size=batch_size)
 
-    @staticmethod
-    def _read_mode(value_mode, catalog, stream):
-        """The value mode a read of ``stream`` uses: ``default`` follows the
-        stream's kind in the catalog the read resolved against."""
-        mode = normalize_value_mode(value_mode)
-        if mode == "default":
-            mode = normalize_value_kind(catalog["kinds"].get(stream, "numeric"))
-        return mode
-
-    def _pinned_read(self, epoch, after, read):
-        """Run ``read(snapshot, catalog)`` at ``epoch``, or the latest epoch,
-        and return its batches as a generator that has already resolved.
+    def _pinned_read(self, uris, view, value_mode, epoch, after, *, single, **bounds):
+        """Resolve all requested labels and value kinds at the snapshot we read.
 
         ``after`` first waits for that request to publish. Resolution and
         validation run before this returns, so their errors reach HTTP
         before it sends headers; the snapshot lease then belongs to the
         generator until it is exhausted or closed.
         """
+        mode = normalize_value_mode(value_mode)
+
         if after is not None:
+            # The wait returns the receipt's publication epoch. It is only a
+            # lower bound: later corrections must be visible on a latest read.
             self.core.wait_for(after)
             if epoch is not None and epoch < self.core.epochs_of([after])[0]:
                 raise ValueError("epoch precedes the after receipt")
+
         def pinned_batches():
             snapshot = self.core.engine.snapshot(epoch)
-            batches = read(snapshot, self._catalog_at(snapshot))
+            catalog = self._catalog_at(snapshot)
+            streams = self._resolve_at(uris, view, catalog, snapshot=snapshot)
+            reads = {}
+            for uri, stream in streams.items():
+                kind = (normalize_value_kind(catalog["kinds"].get(stream, "numeric"))
+                        if mode == "default" else mode)
+                reads[uri] = (stream, kind)
+            if single and mode != "typed":
+                stream, kind = reads[uris[0]]
+                batches = self.core.batches(stream, mode=kind, snapshot=snapshot, **bounds)
+            else:
+                batches = self.core.labelled_batches(reads, snapshot=snapshot, **bounds)
             yield
             yield from batches
 

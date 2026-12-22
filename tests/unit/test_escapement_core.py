@@ -291,6 +291,10 @@ def test_values_are_stored_as_their_stream_kind(core):
     assert read("text")["value"].to_pylist() == ["Bad"]
     assert read("coalesce")["value"].to_pylist() == ["20.0", "21.5", "Bad", "1.0"]
     assert read("text").schema.field("value").type == pa.string()
+    typed = read("typed")
+    assert typed.schema == LABELLED_SCHEMA
+    assert typed["number"].to_pylist() == [20, 21.5, None, 1.0]
+    assert typed["text"].to_pylist() == [None, None, "Bad", None]
     assert pa.Table.from_batches(list(core.batches("urn:none", mode="text"))).num_rows == 0
 
 
