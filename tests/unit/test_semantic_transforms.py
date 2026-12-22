@@ -232,7 +232,7 @@ def test_app_declaration_rejects_unknown_fields():
         Declaration.from_dict(definition)
 
 
-def test_blocked_evaluator_still_allows_sources_to_publish(tmp_path):
+def test_blocked_evaluator_still_allows_sources_to_publish(tmp_path, monkeypatch):
     import time
 
     started = tmp_path / "refresh-started"
@@ -297,13 +297,26 @@ def test_blocked_evaluator_still_allows_sources_to_publish(tmp_path):
             receipt, = client.insert_timeseries("train", "temperature", [(timestamp, 4)], wait=0)["receipts"]
             wait_until(started.exists)
             assert manager.core.engine.status()["applied"] >= receipt["sequence"]
-            receipt, = client.insert_timeseries("measure", "temperature", [(score_time, 5)], wait=0)["receipts"]
-            wait_until(lambda: manager.core.engine.status()["applied"] >= receipt["sequence"])
-            during_refresh = manager.core.engine.snapshot()
+            receipt, = client.insert_timeseries("measure", "temperature", [(score_time, 5)], wait=2)["receipts"]
+            assert receipt["published"] and receipt["error"] is None
+            cut = client.engine_snapshot()
+            assert cut["evaluated"] < cut["epoch"]
+            ref = str(compute_stream_uri("measure", "temperature"))
+            assert client.client.timeseries_df(ref)["value"].to_list() == [5]
+            assert client.client.timeseries_df(ref, epoch=cut["evaluated"]).is_empty()
+            during_refresh = manager.core.engine.snapshot(cut["epoch"])
+            assert during_refresh.evaluated == cut["evaluated"]
             assert value(during_refresh, fit_ref, timestamp) == 2
             assert value(during_refresh, score_ref, score_time) == 2
             with pytest.raises(TimeoutError):
                 client.wait(receipt, timeout=0)
+            # Bound the normal read barrier without waiting 30 seconds.
+            from functools import partial
+            from escapement import Timeout
+            with monkeypatch.context() as patch:
+                patch.setattr(manager.core, "wait_for", partial(manager.core.wait_for, timeout=0))
+                with pytest.raises(Timeout):
+                    manager.timeseries_batch(ref, after=receipt["sequence"])
         finally:
             released.touch()
 
@@ -526,6 +539,7 @@ def test_activation_failure_and_later_writes_can_be_retried_across_restart(tmp_p
             client.insert_timeseries("halted", "temperature", [(2000, 20)])
             receipt, = client.insert_timeseries("halted", "temperature", [(3000, 30)])["receipts"]
             assert receipt["published"]
+            client.wait(receipt)
             snapshot = manager.core.engine.snapshot()
             assert value(snapshot, output, 1000) == 10
             assert value(snapshot, output, 2000) is None
@@ -598,7 +612,8 @@ def test_scope_output_links_are_owned_and_removed_with_membership(system):
         S223.hasProperty,
         URIRef(f"{output}__point"),
     ) in graph
-    client.insert_timeseries("attached", "temperature", [(1000, 32)])
+    receipt, = client.insert_timeseries("attached", "temperature", [(1000, 32)])["receipts"]
+    client.wait(receipt)
     assert client.stream(output).dataframe()["value"].to_list() == [32]
 
     # Moving the probe moves both the derived property's link and its reading.
