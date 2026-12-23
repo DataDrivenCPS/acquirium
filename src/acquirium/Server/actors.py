@@ -29,9 +29,10 @@ from uuid import uuid4
 
 import polars as pl
 
-from acquirium.actors import Actor, state_directory, validate_actor_name
+from acquirium.actors import Actor, state_directory, validate_actor_name, validate_directory
 from acquirium.Client.streams import Stream
 from acquirium.core import arrow_readings
+from acquirium.internals.atomic_file import sync_directory
 from acquirium.internals.models import compute_stream_uri
 
 log = logging.getLogger(__name__)
@@ -69,8 +70,7 @@ class ActorSupervisor:
 
     def _known(self) -> set[str]:
         """Actors with a state directory: those that have run on this server."""
-        if self.directory.is_symlink() or getattr(self.directory, "is_junction", lambda: False)():
-            raise ValueError(f"Unsafe actor state directory {self.directory}")
+        validate_directory(self.directory)
         if not self.directory.is_dir():
             return set()
         return {path.name for path in self.directory.iterdir() if path.is_dir() or path.is_symlink()}
@@ -140,7 +140,7 @@ class ActorSupervisor:
                      for info in self.children.children("actor")]
         started = {info["name"] for info in processes}
         processes += [{"name": name, "status": f"failed to start: {error}"}
-                      for name, error in self.failures.items() if name not in started]
+                      for name, error in self.failures.copy().items() if name not in started]
         listed = {info["name"] for info in processes}
         processes.extend({"name": name, "status": "stopped"} for name in self._known() - listed)
         return sorted(processes, key=lambda info: info["name"])
@@ -152,6 +152,7 @@ class ActorSupervisor:
         self.core.wait(receipt, derived=False)
         if path.exists():
             shutil.rmtree(state_directory(self.directory, name))
+            sync_directory(self.directory)
 
     def _halt(self, name: str) -> None:
         """Stop an actor's process. One still in a callback after the timeout is killed."""
@@ -169,6 +170,10 @@ class ActorSupervisor:
 
         folder = state_directory(self.directory, actor.name)
         folder.mkdir(parents=True, exist_ok=True)
+        # The folder is the recovery record even for JSON checkpoints.
+        # Make both new directory entries durable before a child can write.
+        sync_directory(self.directory.parent)
+        sync_directory(self.directory)
         path, _, _ = class_file(type(actor))
         inputs = {
             label: str(value) if isinstance(value, Stream) else (value.query_graph, value.selected_view)
