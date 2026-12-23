@@ -157,10 +157,15 @@ class ManagerReads(GraphReads):
     """``GraphReads`` over a ``Manager``, in process: what a query needs to
     resolve its text and run, without the server's HTTP API."""
 
-    def __init__(self, manager):
+    def __init__(self, manager, *, published_only=False):
         self._manager = manager
+        # Configuration planning must not drain the experiment outbox:
+        # publishing queued metadata would change the graph under preview.
+        self._published_only = published_only
 
     def graph_version(self) -> int:
+        if self._published_only:
+            return self._manager.graph_store.graph_status()["source_version"]
         return self._manager.graph_version()
 
     def _resolve_text(self, text, kind, top_k, min_score, context):
@@ -169,7 +174,8 @@ class ManagerReads(GraphReads):
     def sparql_query(self, sparql: str, include_dependencies: bool = True, *, wait_for_fresh: bool = False) -> dict:
         from acquirium.Storage.graph_store import sparql_results_to_rows
 
-        serialized = self._manager.sparql_json(
+        query = self._manager.graph_store.sparql_query_json if self._published_only else self._manager.sparql_json
+        serialized = query(
             sparql, include_dependencies=include_dependencies, wait_for_fresh=wait_for_fresh)
         return sparql_results_to_rows(serialized)
 

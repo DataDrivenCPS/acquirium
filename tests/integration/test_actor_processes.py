@@ -9,6 +9,7 @@ actor and what it printed, and a reload restarts it.
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import time
@@ -107,11 +108,13 @@ def test_reload_starts_restarts_and_removes_actor_processes(tmp_path):
 
         # A dry run reports the removal and changes nothing.
         _configure(config, "counters.py:single")
-        assert client.reload(dry_run=True)["actors"]["removed"] == ["b"]
+        preview = client.reload(dry_run=True)
+        assert preview["actors"]["removed"] == ["b"]
+        assert preview["conflicts"][0]["name"] == "a"
         assert processes().keys() == started.keys()
 
         # Removing b stops its process and deletes its checkpoint; the unchanged a keeps running.
-        result = client.reload()["actors"]
+        result = client.reload(allow_replacement=True)["actors"]
         assert (result["removed"], result["kept"], result["failed"]) == (["b"], ["a"], {})
         assert processes().keys() == {"a"}
         assert processes()["a"]["pid"] == started["a"]["pid"]
@@ -192,11 +195,18 @@ retry = Retry(name="retry")
                                           "--server-port", str(address.port)])
         assert result.exit_code == 1
         assert "probe offline" in result.output and "retry acquirium reload" in result.output
+        document = CliRunner().invoke(cli, ["reload", "--json", "--server-url", address.hostname,
+                                            "--server-port", str(address.port)])
+        assert document.exit_code == 1
+        partial = json.loads(document.stdout)
+        assert not partial["ok"] and "probe offline" in partial["actors"]["failed"]["retry"]
         marker.unlink()
         report = acq.reload()["actors"]
         assert report["kept"] == ["a"] and report["restarted"] == ["retry"] and not report["failed"]
         after = {item["name"]: item for item in acq.client.list_actors()}
         assert after["a"]["pid"] == started["a"]["pid"]
         assert after["retry"]["status"] == "running"
+        status = acq.client.startup_status()
+        assert status["resolved"] and not status["result"]["actors"]["failed"]
     finally:
         aq.shutdown()

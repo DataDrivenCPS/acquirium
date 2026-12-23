@@ -22,6 +22,7 @@ child first writes the encoded bytes durably under
 from __future__ import annotations
 
 from collections.abc import Sequence
+import json
 import logging
 from pathlib import Path
 import shutil
@@ -32,7 +33,7 @@ import polars as pl
 from acquirium.actors import Actor, state_directory, validate_actor_name, validate_directory
 from acquirium.Client.streams import Stream
 from acquirium.core import arrow_readings
-from acquirium.internals.atomic_file import sync_directory
+from acquirium.internals.atomic_file import sync_directory, write_atomic
 from acquirium.internals.models import compute_stream_uri
 
 log = logging.getLogger(__name__)
@@ -81,7 +82,27 @@ class ActorSupervisor:
         return {name: identity for name, identity in self.identities.items()
                 if f"actor:{name}" in alive}
 
-    def reconcile(self, actors: Sequence[Actor], *, dry_run: bool = False) -> dict:
+    def known(self):
+        """Include durable checkpoints even if no child is currently running."""
+        return self._known() | self.identities.keys()
+
+    def running(self):
+        """Only children still alive at the time of this report."""
+        return sorted(self._running())
+
+    def locations(self):
+        """An unreadable record needs the same approval as an unknown owner."""
+        locations = {}
+        for name in self.known():
+            path = state_directory(self.directory, name) / "declaration.json"
+            try:
+                value = json.loads(path.read_text()).get("location")
+            except (OSError, ValueError, AttributeError):
+                value = None
+            locations[name] = value if isinstance(value, str) else None
+        return locations
+
+    def reconcile(self, actors: Sequence[Actor], *, dry_run: bool = False, identities=None, locations=None) -> dict:
         """Run exactly ``actors``: start new ones, restart changed ones, stop the rest.
 
         A stopped actor's checkpoint and stored state are deleted, so adding
@@ -98,7 +119,8 @@ class ActorSupervisor:
                 raise ValueError(f"[[actors]] entries name aq.Actor instances, not {type(actor).__name__}")
             if desired.setdefault(actor.name, actor) is not actor:
                 raise ValueError(f"two actors are named {actor.name!r}")
-        identities = {name: actor.identity() for name, actor in desired.items()}
+        if identities is None:
+            identities = {name: actor.identity() for name, actor in desired.items()}
         running = self._running()
         known = set(self.identities) | set(self.failures) | self._known()
         # Validate every target before stopping any child or clearing a
@@ -120,13 +142,28 @@ class ActorSupervisor:
                 self.failures.pop(name, None)
             for name in sorted(desired.keys() - set(report["kept"])):
                 self._halt(name)
+                folder = state_directory(self.directory, name)
+                new = not folder.exists()
                 try:
                     self._start(desired[name], identities[name])
                 except Exception as error:
+                    # A first setup can fail before writing any checkpoint.
+                    # Its empty directory is not evidence of prior ownership.
+                    if new and folder.exists() and not any(folder.iterdir()):
+                        folder.rmdir()
+                        sync_directory(self.directory)
                     log.error("actor %r failed to start: %s", name, error)
                     self.failures[name] = report["failed"][name] = str(error)
                 else:
                     self.failures.pop(name, None)
+            # Failed replacements keep their last successful owner. A kept
+            # child can move without restarting when explicitly acknowledged.
+            if locations:
+                recorded = self.locations()
+                for name in desired.keys() - report["failed"].keys():
+                    if recorded.get(name) != locations[name]:
+                        folder = state_directory(self.directory, name)
+                        write_atomic(folder / "declaration.json", json.dumps({"location": locations[name]}).encode())
         return report
 
     def status(self) -> list[dict]:

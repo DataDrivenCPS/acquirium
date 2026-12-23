@@ -57,7 +57,11 @@ def _wait_for_configuration(client: Acquirium, deadline: float) -> None:
     while True:
         status = client.client.startup_status()
         if status["installed"]:
-            if status["error"]:
+            if status.get("failure"):
+                from acquirium.views import deployment_error
+
+                _progress("\n".join(deployment_error(status["failure"], startup=True)))
+            elif status["error"]:
                 _progress(f"configuration startup reported an error: {status['error']}")
             return
         if time.monotonic() >= deadline:
