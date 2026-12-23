@@ -1420,8 +1420,13 @@ class Transforms:
             locations[name] = annotation.get("location")
             sources[_source_id(name)] = _output_triples(name, annotation["outputs"])
             report[name] = annotation["report"]
+        from acquirium.Server.catchup import adoption
+
+        instances = {(row["template"], row["key"]): row for row in plan["instances"]}
+        tracking = adoption(self.state, plan, instances)
         before, after = self.graph.project_transform_sources(sources)
-        self.state = {"transforms": declarations, "plan": plan, "locations": locations, "digest": _plan_id(plan)}
+        self.state = {"transforms": declarations, "plan": plan, "locations": locations,
+                      "digest": _plan_id(plan), "instances": instances, **tracking}
         self.report = report
         self._revision = after if revision == before else -1
         self.error = None
@@ -1470,7 +1475,7 @@ class Transforms:
                 or self.graph.graph_status()["source_version"] != revision):
             raise RevisionConflict("metadata or transform plan changed during compilation, retry the request")
 
-    def _install(self, declarations, state, *, redeploy=(), strict=False, verified=None, built=True, locations=None):
+    def _install(self, declarations, state, *, redeploy=(), strict=False, verified=None, installation=None, locations=None):
         """Activate a changed plan and adopt it after the engine publishes it.
 
         ``strict`` refuses a plan that would leave an instance ambiguous,
@@ -1481,6 +1486,7 @@ class Transforms:
             _check_inputs(report)
         with self.lock:
             self._check_candidate(state, revision)
+            receipt = None
             changed = plan != state["plan"]
             catalog_revision, catalog_payload = self.catalog(plan)
             if changed or catalog_revision != self._catalog_revision:
@@ -1491,7 +1497,10 @@ class Transforms:
                 try:
                     # Actors need the published plan and its registrations.
                     # Direct installs also promise completed historical outputs.
-                    self._settle(snapshot=self.core.wait(receipt, built=True) if built else None)
+                    if installation is None:
+                        self._settle(snapshot=self.core.wait(receipt, built=True))
+                    else:
+                        self._settle()
                 except Timeout:
                     # The engine owns the accepted plan. A reload can return its
                     # receipt while graph reconciliation must still report lag.
@@ -1507,6 +1516,35 @@ class Transforms:
                 self.error = None
             else:
                 self._adopt(plan, revision)
+
+            if installation is not None:
+                # Capture the adopted generation while publication is still
+                # serialized. A later replacement cannot become our target.
+                snapshot = self.core.engine.snapshot()
+                sequence = receipt.sequence if receipt else snapshot.applied
+                epoch, = self.core.epochs_of([sequence])
+                generations = self.state["generations"]
+                direct = self.state["changed"] if changed else set()
+                affected = {k: v for k, v in generations.items()
+                            if v != state.get("generations", {}).get(k) and k in self.state["scopes"]}
+                installation.update(epoch=epoch, sequence=sequence, generations=affected,
+                                    published_receipt={"sequence": sequence} if receipt else None,
+                                    changed=sorted(direct & set(installation["kept"])),
+                                    unchanged=sorted(set(installation["kept"]) - direct),
+                                    transforms=[
+                                        dict(name=name, generation=token, epoch=epoch,
+                                             warnings=_warnings(self.report[name]))
+                                        for name, token in sorted(generations.items())
+                                    ])
+
+    def progress(self, epoch, generations, single):
+        """Check deployment identity and maintenance at the same publication."""
+        from acquirium.Server.catchup import progress
+        with self.lock:
+            snapshot = self.core.engine.snapshot()
+            self._settle(snapshot=snapshot)
+            state = self.state
+        return progress(snapshot, state, epoch, generations, single=single)
 
     def refresh(self, *, verified=None):
         """Recompile the adopted declarations when the source graph has changed."""
@@ -1613,7 +1651,7 @@ class Transforms:
             self._settle()
             return {name: self.state["locations"].get(name) for name in self.state["transforms"]}
 
-    def apply(self, transforms, *, dry_run=False, built=True, locations=None, staged=None):
+    def apply(self, transforms, *, dry_run=False, background=False, locations=None, staged=None):
         """Install exactly ``transforms``, as the configuration lists them.
 
         Transforms not listed are removed; listed transforms whose declaration
@@ -1624,7 +1662,11 @@ class Transforms:
         added, removed and kept, and each transform's instance and binding
         changes. If the plan does not publish within the engine wait, the
         accepted plan remains in the engine and is adopted once it publishes.
+        Background installation returns fixed completion targets after
+        publication. Direct calls wait for the historical outputs.
         """
+        if staged is not None and not dry_run:
+            raise ValueError("staged registrations are only valid during preview")
         declarations = self._definitions(transforms)
         with self.lock:
             self._settle()
@@ -1638,9 +1680,12 @@ class Transforms:
         }
         if dry_run:
             return summary | {"transforms": self._preview(declarations, state, declarations, locations=locations, staged=staged, strict=True)}
-        pending = self._install(declarations, state, redeploy=set(declarations), strict=True, built=built, locations=locations)
+        pending = self._install(declarations, state, redeploy=set(declarations), strict=True,
+                                installation=summary if background else None, locations=locations)
         if pending is not None:
             return summary | {"transforms": [], "receipt": {"sequence": pending.sequence}}
+        if background:
+            return summary
         return summary | {"transforms": self._inspect(sorted(declarations))}
 
     def preview(self, transforms):
@@ -1740,6 +1785,7 @@ class Transforms:
             snapshot = self.core.engine.snapshot()
             self._settle(snapshot=snapshot)
             declarations, plan = self.state["transforms"], self.state["plan"]
+            active_plan = self.state.get("digest")
             report, pending, error = self.report, self._pending is not None, self.error
         names = sorted(declarations) if names is None else names
         if not names:
@@ -1762,7 +1808,6 @@ class Transforms:
             name, scope = stream["instance"]
             failures_by_transform.setdefault(name, {})[scope] = stream["behind"]
 
-        active_plan = _plan_id(plan)
         result = []
         for name in names:
             definition, spec = declarations[name], specs[name]

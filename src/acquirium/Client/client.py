@@ -1144,9 +1144,16 @@ class AcquiriumClient(GraphReads):
         _raise_for_status(response)
         return response.json()
 
-    def engine_status(self):
+    def build_progress(self, epoch, generations, *, single=False, timeout=30):
+        """Read the fixed scope and epoch issued with the installation."""
+        response = self._http.post(f"{self.base_url}/observations/build", timeout=timeout,
+                                   json=dict(epoch=epoch, generations=generations, single=single))
+        _raise_for_status(response)
+        return response.json()
+
+    def engine_status(self, *, timeout=30):
         """Read the accepted and applied sequence counters and any engine fault."""
-        response = self._http.get(f"{self.base_url}/engine/status")
+        response = self._http.get(f"{self.base_url}/engine/status", timeout=timeout)
         _raise_for_status(response)
         return response.json()
 

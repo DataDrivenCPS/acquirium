@@ -457,8 +457,14 @@ class Acquirium:
         Moving a declaration requires explicit approval with
         ``allow_replacement=True`` after reviewing the preview conflicts.
         Output registrations can survive a failed plan installation.
+        The result remains a dictionary. After installation use
+        ``result.wait()`` for affected calculations or
+        ``result.transforms[name].wait()`` for all scopes of one transform.
         """
-        return self.client.reload(dry_run=dry_run, allow_replacement=allow_replacement)
+        from .observations import Deployment
+
+        report = self.client.reload(dry_run=dry_run, allow_replacement=allow_replacement)
+        return report if dry_run else Deployment(self.client, report)
 
     def wait(self, receipt: Write | Iterable[Write], *, timeout=30, built=False) -> dict[str, Any]:
         """Wait for one receipt, a write result or an iterable of either.

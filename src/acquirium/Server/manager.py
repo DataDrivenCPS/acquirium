@@ -728,9 +728,9 @@ class Manager:
                 return
         self.transforms.refresh()
 
-    def apply_transforms(self, transforms, *, dry_run=False, built=True, locations=None, staged=None):
+    def apply_transforms(self, transforms, *, dry_run=False, background=False, locations=None, staged=None):
         """Install exactly ``transforms``, the configured set; see ``Transforms.apply``."""
-        result = self.transforms.apply(transforms, dry_run=dry_run, built=built, locations=locations, staged=staged)
+        result = self.transforms.apply(transforms, dry_run=dry_run, background=background, locations=locations, staged=staged)
         if dry_run:
             return result
         # Installing projects new output metadata. Publish the matching query

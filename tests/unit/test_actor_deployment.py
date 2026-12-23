@@ -232,7 +232,7 @@ def test_reload_installs_listed_instances_and_registers_outputs(tmp_path):
     manager.register_actor_outputs.assert_called_once_with([
         {"source_id": f"actor:{name}", "stream_name": "count", "value_kind": "numeric"} for name in ("a", "b")
     ])
-    manager.apply_transforms.assert_called_once_with([], built=False, dry_run=False, locations={}, staged=None)
+    manager.apply_transforms.assert_called_once_with([], background=True, dry_run=False, locations={}, staged=None)
     # The dry run first checks the actors; the real reconcile follows the transforms.
     assert [call.kwargs.get("dry_run", False) for call in actors.reconcile.call_args_list] == [True, False]
 
@@ -419,3 +419,16 @@ def test_preview_and_install_refuse_an_incompatible_actor_unit(tmp_path, monkeyp
             assert manager.graph_store.graph_status()["source_version"] == before
             assert not actors.locations()
             children.start_child.assert_not_called()
+
+
+def test_child_refuses_source_changed_after_parent_planned_start(tmp_path):
+    """A new process must check the source against the parent's captured identity."""
+    from acquirium.actor_runner import _start
+
+    path = actor_file(tmp_path)
+    actor = load_target(f"{path}:single")
+    identity = actor.identity()
+    path.write_text(ACTORS.replace("self.state + 1", "self.state + 2"))
+    with pytest.raises(ValueError, match="changed since the actor was installed"):
+        _start(dict(file=str(path), **{"class": "Counter"}, function=identity["function"],
+                    server_url="127.0.0.1", server_port=1, use_ssl=False))
