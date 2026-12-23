@@ -411,7 +411,7 @@ def migrate(
              "keep the destination reading, or overwrite it with the source reading.",
     )] = ConflictPolicy.FAIL,
 ) -> None:
-    """Copy registered raw readings between two layout 11 Acquirium servers."""
+    """Copy registered raw readings between Acquirium servers using Escapement 0.5."""
     from requests import RequestException
     from acquirium.Client.client import AcquiriumClient
     from acquirium.migration import migrate_readings

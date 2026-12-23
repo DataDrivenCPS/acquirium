@@ -340,8 +340,9 @@ def test_migration_requires_current_layout_before_registration(endpoint):
         client.engine_status.return_value = {
             "layout": 10 if client.address == endpoint else 11, "accepted": 0, "applied": 0, "fault": None,
         }
-    with pytest.raises(ValueError, match=f"{endpoint} must use Escapement layout 11"):
+    with pytest.raises(ValueError, match=f"The {endpoint} server uses an incompatible storage format") as error:
         migration.migrate_readings(source, target, dry_run=False, report=lambda _: None)
+    assert "Both servers must use the Escapement 0.5 storage format." in str(error.value)
     target.begin_migration_import.assert_not_called()
     target.register_streams.assert_not_called()
     target.insert_timeseries_arrow.assert_not_called()

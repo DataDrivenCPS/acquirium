@@ -594,7 +594,10 @@ def migrate_readings(
         for name, client in (("source", source), ("destination", target)):
             status = client.engine_status()
             if status.get("layout") != 11:
-                raise ValueError(f"The {name} must use Escapement layout 11")
+                raise ValueError(
+                    f"The {name} server uses an incompatible storage format. "
+                    "Both servers must use the Escapement 0.5 storage format."
+                )
             if status["accepted"] != status["applied"] or status["fault"]:
                 raise ValueError(f"The {name} has pending or failed writes. Wait for it to drain before migrating")
         # A resumed destination may already have canonical replacements.

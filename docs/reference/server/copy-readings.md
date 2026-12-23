@@ -3,9 +3,10 @@ title: Copy stored readings
 ---
 
 `acquirium migrate` copies registered raw streams between two running
-Acquirium servers using Escapement layout 11. Run the command from the
-destination release. Both servers must support typed stored reads and the
-destination must support import deferral. Earlier layouts are unsupported.
+Acquirium servers that use the Escapement 0.5 storage format. Run the
+command from the destination release. Start with `--dry-run` to check
+compatibility without changing either server. The command cannot upgrade
+[older stores](storage-migrations.md).
 
 ## The command
 
