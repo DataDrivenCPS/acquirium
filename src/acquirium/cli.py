@@ -16,7 +16,7 @@ Subcommands:
   acquirium driver start CONFIG    Submit the config's [[drivers]] to a server.
   acquirium driver list            List drivers running on a server.
   acquirium driver stop --name X   Stop a running driver.
-  acquirium reload [--dry-run]     Install the server config's [[transforms]].
+  acquirium reload [--dry-run]     Install the server config's [[transforms]], or preview them.
   acquirium transform list         List installed transforms and instance status.
   acquirium transform inspect NAME Inspect instances, bindings, settings, and progress.
   acquirium config init [PATH]     Write a starter acquirium.toml.
@@ -454,6 +454,8 @@ def actor_logs(
 @app.command("reload")
 def reload_command(
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Report what installing would change.")] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", help="List every instance, its ranges and what it depends on.")] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Print the raw result document")] = False,
     config: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to acquirium.toml (for server address)")] = None,
     server_url: _ServerUrlOpt = None,
     server_port: _ServerPortOpt = None,
@@ -461,7 +463,11 @@ def reload_command(
     """Install the transforms and actors in the server configuration.
 
     Entries removed from the configuration are uninstalled. Use --dry-run
-    to see the transform, actor, instance, and binding changes before installing.
+    to see, before installing, which instances would be recalculated or
+    retracted and why, over which time ranges and at most how much work,
+    and apart from that, what the instances downstream may recalculate as
+    a result (--verbose lists every instance and range). Nothing is
+    calculated for a dry run.
     """
     import requests
 
@@ -475,12 +481,24 @@ def reload_command(
         typer.echo(f"Could not reach {client.base_url}: {error}", err=True)
         raise typer.Exit(1)
     transforms, actors = result["transforms"], result.get("actors", {})
-    lines = [f"{label}: transform {name}" for label in ("added", "removed") for name in transforms[label]]
+    if as_json:
+        typer.echo(json.dumps(result, indent=2))
+        if actors.get("failed"):
+            raise typer.Exit(1)
+        return
+    if dry_run:
+        from acquirium.views import deployment_preview
+
+        lines = [line for line in deployment_preview(transforms["transforms"], verbose)
+                 if line != "Nothing would change."]
+    else:
+        lines = [f"{label}: transform {name}" for label in ("added", "removed") for name in transforms[label]]
+        for item in transforms["transforms"]:
+            lines += [f"{item['name']}: {change['message']}" for change in item.get("changes", [])]
     lines += [f"{label}: actor {name}" for label in ("added", "removed", "changed", "restarted")
               for name in actors.get(label, [])]
     lines += [f"failed: actor {name}: {error}" for name, error in actors.get("failed", {}).items()]
     for item in transforms["transforms"]:
-        lines += [f"{item['name']}: {change['message']}" for change in item.get("changes", [])]
         lines += [f"{item['name']}: {warning}" for warning in item.get("warnings", [])]
     for line in lines:
         typer.echo(line)

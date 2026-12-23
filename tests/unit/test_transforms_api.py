@@ -6,6 +6,7 @@ import sys
 import pytest
 
 import acquirium as aq
+from acquirium.views import deployment_preview
 from acquirium.transforms import AmbiguousInputs, Declaration, output_reference
 from acquirium.internals.models import compute_stream_uri
 from tests.epoch_helpers import epoch_server
@@ -487,6 +488,21 @@ def test_activity_bounds_select_windows_per_scope_and_show_in_inspection(system)
     assert changes[tank1]["after"] == [MINUTE, None] and changes[tank2]["after"] == [None, MINUTE]
     tank1_work = next(item for item in preview["instances"] if item["scope"] == tank1)["work"]
     assert tank1_work["change"] == "rebound" and tank1_work["output_rows"] >= 1
+    # Each instance says why it changes, with the old and new bound, and
+    # where its output is retracted apart from where it is recalculated.
+    work = {item["scope"]: item for item in preview["instances"] if "work" in item}
+    assert work[tank1]["changes"] == {"active_from": [None, MINUTE]}
+    assert work[tank2]["changes"] == {"active_until": [None, MINUTE]}
+    assert tank1_work["reasons"] == ["activity_changed"]
+    assert (tank1_work["retract"], tank1_work["calculate"]) == ([[0, MINUTE]], [[MINUTE, MINUTE + 1]])
+    assert (work[tank2]["work"]["retract"], work[tank2]["work"]["calculate"]) == ([[MINUTE, MINUTE + 1]], [])
+    shown = "\n".join(deployment_preview([preview], verbose=True))
+    assert f"""  bounded / {tank2}  (rebound)
+    active_until         unbounded → 1970-01-01 00:01
+    Retract              1970-01-01 00:01 – 1970-01-01 00:01:00.000000001
+    Existing output rows 1""" in shown
+    # A running total: where a result changes, it carries on.
+    assert "bounded reads its own output: once a result changes from 1970-01-01, it carries on" in shown
 
     (result,) = install(manager, bounded)
     assert totals() == {tank1: [3.0], tank2: [5.0]}
