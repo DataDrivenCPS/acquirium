@@ -53,12 +53,14 @@ def test_rejected_transition_keeps_the_actor_running(tmp_path):
             if self.attempts == 1:
                 # The saved state adds one row, putting this request over the limit.
                 return aq.Transition(100, {"out": [(i, 100) for i in range(MAX_REQUEST_ROWS)]})
+            if self.attempts == 2:
+                return aq.Transition(101, {"out": [(0, float("nan"))]})
             return aq.Transition(self.state + 1, {"out": [(tick.scheduled_at, self.state + 1)]})
 
     actor = Writer(name="oversized")
     with epoch_server(tmp_path) as (manager, _, client), run_actor(actor, client, tmp_path):
-        # The rejected tick leaves state at zero. The next tick commits one.
-        assert [observed.get(timeout=10) for _ in range(3)] == [0, 0, 1]
+        # The server and client rejections both leave the state at zero.
+        assert [observed.get(timeout=10) for _ in range(4)] == [0, 0, 0, 1]
         output = str(compute_stream_uri(actor.source_id, "out"))
         assert readings(manager.core.engine.snapshot(), output, end=MAX_REQUEST_ROWS) == []
 
@@ -424,3 +426,43 @@ def test_lost_transition_reply_retries_one_payload_then_waits_for_publication(tm
     assert first == retry
     assert client.engine_status.call_count == 2
     client.wait.assert_not_called()
+
+
+def test_clock_jumps_dispatch_only_the_latest_due_tick_in_time_and_name_order(tmp_path, monkeypatch):
+    """Restore a committed tick, skip it after a clock reset, then advance two timers."""
+    from unittest.mock import Mock
+    from acquirium import actor_runner
+
+    class Timers(aq.Actor):
+        timers = {"b": "2s", "a": "2s", "c": "3s"}
+
+        def initial_state(self):
+            raise AssertionError("expected a restored checkpoint")
+
+        def on_timer(self, tick):
+            return aq.Transition(self.state + 1)
+
+    client = Mock()
+    client.actor_checkpoint.return_value = json.dumps({"state": 5, "timers": {"a": 4_000_000_000}})
+    client.actor_commit.return_value = {"published": True}
+    client.engine_snapshot.return_value = {"epoch": 23}
+    runner = actor_runner.ActorRunner(Timers(name="timers"), client, tmp_path / "timers")
+    runner.setup()
+    now = 0
+    jumps = iter([5, 1, 12])
+
+    def advance(_timeout):
+        nonlocal now
+        now = next(jumps, None)
+        if now is None:
+            runner.stop()
+
+    monkeypatch.setattr(actor_runner, "clock_ns", lambda: now * 1_000_000_000)
+    monkeypatch.setattr(runner.wake, "wait", advance)
+    runner.run()
+    calls = client.actor_commit.call_args_list
+    assert [call.args[1] for call in calls] == [
+        "c:3000000000", "b:4000000000", "a:12000000000", "b:12000000000", "c:12000000000",
+    ]
+    assert [json.loads(call.args[2])["state"] for call in calls] == [6, 7, 8, 9, 10]
+    assert client.engine_snapshot.call_count == len(calls)

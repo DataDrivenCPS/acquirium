@@ -97,17 +97,20 @@ def reload(manager, actors, config, *, dry_run=False):
         planned = actors.reconcile(configured, dry_run=True)
         if dry_run:
             return {"transforms": manager.apply_transforms(transforms, dry_run=True), "actors": planned}
-        if configured:
-            # Registering is idempotent; it gives each output its unit and kind.
-            manager.register_actor_outputs([
-                {"source_id": actor.source_id, "stream_name": port, "value_kind": spec.value_kind,
-                 **({"unit": spec.unit} if spec.unit else {}),
-                 **({"quantity_kind": spec.quantity_kind} if spec.quantity_kind else {})}
-                for actor in configured for port, spec in type(actor).outputs.items()
-            ])
-        # Actor setup reads a published epoch. Unrelated historical work
-        # must not prevent the child from restoring its checkpoint.
-        result = manager.apply_transforms(transforms, built=not configured)
+        # Serialize only with snapshot catch-up. Other graph edits can
+        # still invalidate compilation. Release before children call us.
+        with manager.transforms.configuration:
+            if configured:
+                # Registering is idempotent; it gives each output its unit and kind.
+                manager.register_actor_outputs([
+                    {"source_id": actor.source_id, "stream_name": port, "value_kind": spec.value_kind,
+                     **({"unit": spec.unit} if spec.unit else {}),
+                     **({"quantity_kind": spec.quantity_kind} if spec.quantity_kind else {})}
+                    for actor in configured for port, spec in type(actor).outputs.items()
+                ])
+            # Actor setup reads a published epoch. Unrelated historical work
+            # must not prevent the child from restoring its checkpoint.
+            result = manager.apply_transforms(transforms, built=not configured)
         # The new actors can read the new plan's outputs. While its publication
         # is pending, keep the current actors running; retrying the same reload
         # adopts the accepted plan and then reconciles its actors.

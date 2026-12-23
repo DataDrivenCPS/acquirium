@@ -204,6 +204,8 @@ def test_reload_installs_listed_instances_and_registers_outputs(tmp_path):
     path = actor_file(tmp_path)
     config = {"__config_dir": str(tmp_path), "actors": [{"spec": f"{path.name}:counters"}]}
     manager, actors = Mock(), Mock()
+    from threading import RLock
+    manager.transforms.configuration = RLock()
     manager.apply_transforms.return_value = {"added": [], "removed": [], "transforms": []}
     actors.reconcile.return_value = {"added": ["a", "b"]}
     result = deployment.reload(manager, actors, config)
@@ -272,3 +274,59 @@ def test_codec_refuses_missing_corrupt_or_redirected_bytes(tmp_path):
     with pytest.raises(ValueError, match="Unsafe"):
         store.restore(saved)
     assert sibling.read_bytes() == original
+
+
+def test_snapshot_cannot_reinstall_old_plan_between_actor_registration_and_reload(tmp_path, monkeypatch):
+    """An actor tick arriving during compilation must not invalidate the reload."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    monkeypatch.setattr("acquirium.Storage.graph_store.BUNDLED_FILES", ())
+
+    path = actor_file(tmp_path)
+    config = {"__config_dir": str(tmp_path), "actors": [{"spec": f"{path.name}:counters"}]}
+    with epoch_server(tmp_path) as (manager, _, _), ThreadPoolExecutor(1) as pool:
+        compiling, resume = Event(), Event()
+        candidate = manager.transforms._candidate
+
+        def paused(*args, **kwargs):
+            plan = candidate(*args, **kwargs)
+            if not compiling.is_set():
+                compiling.set()
+                assert resume.wait(10)
+            return plan
+
+        monkeypatch.setattr(manager.transforms, "_candidate", paused)
+        actors = Mock()
+        actors.reconcile.return_value = {}
+        installing = pool.submit(deployment.reload, manager, actors, config)
+        try:
+            assert compiling.wait(10)
+            _, current = manager.engine_snapshot(timeout=0)
+        finally:
+            resume.set()
+        assert "receipt" not in installing.result(timeout=10)["transforms"]
+        assert not current
+        assert manager.engine_snapshot(timeout=0)[1]
+
+
+def test_actor_codec_limit_is_validated_and_sent_to_the_child(tmp_path):
+    """Reject bad limits before spawning and pass the exact file limit on setup."""
+    from acquirium.Server.actors import ActorSupervisor
+    from acquirium.Server.config import load_config, positive_setting
+
+    children = Mock()
+    children.children.return_value = []
+    config = tmp_path / "acquirium.toml"
+    config.write_text("[server]\nactor_state_max_bytes = 4096\n")
+    env = {}
+    load_config(config).apply_server_env(env)
+    setting = positive_setting("actor_state_max_bytes", env["ACQUIRIUM_ACTOR_STATE_MAX_BYTES"])
+    for invalid in (0, -1, True, 0.5):
+        with pytest.raises(ValueError, match="actor_state_max_bytes"):
+            ActorSupervisor(Mock(), children, directory=tmp_path, max_state_bytes=invalid)
+    children.start_child.assert_not_called()
+    bag = load_target(f"{actor_file(tmp_path)}:Bag")(name="bag")
+    supervisor = ActorSupervisor(Mock(), children, directory=tmp_path, max_state_bytes=setting)
+    assert not supervisor.reconcile([bag])["failed"]
+    payload = children.start_child.call_args.args[2]
+    assert payload["max_state_bytes"] == 4096
