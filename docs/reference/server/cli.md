@@ -83,6 +83,25 @@ acquirium driver list [--config PATH] [--server-url HOST] [--server-port PORT]
 
 Lists the drivers running on the server, or prints `No drivers running.`
 
+## `acquirium driver inspect`
+
+Run `acquirium driver inspect NAME` to see process details and collection
+and submission activity. Use `acquirium driver logs NAME -n 100 -f` to
+follow the child's log. See [Driver status](../drivers/configuration.md#driver-status).
+
+## `acquirium actor list`
+
+List managed actors, including failed starts and processes that exited.
+Use `acquirium actor logs NAME -n 100 -f` to follow a log.
+
+## `acquirium reload`
+
+Run `acquirium reload --dry-run` to preview the configuration, then
+`acquirium reload` to apply it. A failed actor start exits with code 1.
+Correct the error and repeat the command to retry the failed child.
+See [Actors and timers](../actors.md) for partial changes, checkpoint
+recovery and the effect of removing an actor.
+
 ## `acquirium driver stop`
 
 ```bash

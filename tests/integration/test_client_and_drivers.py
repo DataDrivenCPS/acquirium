@@ -182,6 +182,10 @@ def test_drivers_run_as_child_processes(tmp_path):
 
         frame = _poll(_ingested, timeout=30, message="driver observations")
         assert set(frame["value"].to_list()) == {7.0}
+        health = requests.get(f"{base}/drivers/inspect", params={"name": "counter"}, timeout=10).json()["driver"]
+        assert health["pid"] == pid and health["sources"] == ["counter"]
+        assert health["streams"] == {"total": 1, "active": 1}
+        assert health["activity"]["last_rows"] == 1 and health["activity"]["last_write"]
         # The driver's own logging is kept in its log.
         log = requests.get(f"{base}/drivers/counter/logs", timeout=10).json()["text"]
         assert f"--- started pid {pid}" in log and "Starting driver runner" in log

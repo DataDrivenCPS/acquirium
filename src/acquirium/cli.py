@@ -249,6 +249,24 @@ def driver_list(
         )
 
 
+@driver_app.command("inspect")
+def driver_inspect(
+    name: str, config: Annotated[Optional[Path], typer.Option("--config", "-c")] = None,
+    server_url: _ServerUrlOpt = None, server_port: _ServerPortOpt = None,
+) -> None:
+    """Show one driver's process, sources and latest collection and delivery activity."""
+    import requests
+
+    base = _server_base_url(load_config(config).data, server_url, server_port)
+    try:
+        response = requests.get(f"{base}/drivers/inspect", params={"name": name}, timeout=30)
+        response.raise_for_status()
+    except requests.RequestException as error:
+        typer.echo(f"Could not inspect driver {name}: {error}", err=True)
+        raise typer.Exit(1)
+    typer.echo(json.dumps(response.json()["driver"], indent=2))
+
+
 @driver_app.command("stop")
 def driver_stop(
     name: Annotated[str, typer.Option("--name", help="Driver name as shown by 'acquirium driver list'")],
