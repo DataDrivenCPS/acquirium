@@ -577,3 +577,59 @@ def test_a_boolean_is_sent_as_a_boolean_for_the_server_to_store_by_kind(tmp_path
     # A column of booleans stays a Boolean Arrow column.
     typed = pl.DataFrame({"ts": [ts, ts], "stream_name": ["running", "alarm"], "value": [True, True]})
     assert driver.normalize_observations(typed).schema["value"] == pl.Boolean
+
+
+def test_file_retry_keeps_the_page_and_acknowledged_sources_until_cursor_commit(tmp_path):
+    from acquirium.Drivers.Driver import FileBatch, FileIngestDriver
+
+    class Files(FileIngestDriver):
+        def setup(self):
+            super().setup()
+            for source in ("a", "b"):
+                self.declare("flow", source_id=source)
+
+        def read(self, path, cursor):
+            assert cursor is None
+            return FileBatch(pl.DataFrame({
+                "ts": [datetime(2026, 1, 1, tzinfo=timezone.utc)] * 2, "source_id": ["a", "b"],
+                "stream_name": ["flow"] * 2, "value": [1., float(path.read_text())],
+            }), 1)
+
+    path = tmp_path / "page.csv"
+    path.write_text("2")
+    driver = make_driver(Files, tmp_path, source_id="files", watch_dir=str(tmp_path), glob="*.csv")
+    reply = {"ok": True, "rows_inserted": 1, "receipts": [{"sequence": 1}]}
+    driver.aq.insert_timeseries_arrow.side_effect = [reply, ConnectionError("lost reply"), reply]
+    with pytest.raises(ConnectionError):
+        driver.tick()
+    assert not driver.state.get("cursors", {})
+    activity = driver.health()["activity"]
+    assert activity["last_rows"] == 2 and activity["write_failing"] and not activity["failing"]
+    # The file changes while a replay is pending. The same ID must carry
+    # the original page, and the acknowledged first source must stay done.
+    path.write_text("9")
+    driver.tick()
+    first, lost, retry = driver.aq.insert_timeseries_arrow.call_args_list
+    assert first.args[0] == "a" and lost.args[0] == retry.args[0] == "b"
+    assert lost.kwargs["request_id"] == retry.kwargs["request_id"]
+    assert retry.args[1]["value"].to_pylist() == [2.]
+    assert driver.state.get("cursors") == {str(path): 1}
+    assert not driver.health()["activity"]["write_failing"]
+    reopened = make_driver(Files, tmp_path, source_id="files", watch_dir=str(tmp_path), glob="*.csv")
+    assert reopened.state.get("cursors") == {str(path): 1}
+
+
+def test_poll_retries_unacknowledged_frame_before_sampling_again(tmp_path):
+    driver = make_driver(CollectDriver, tmp_path)
+    driver.collect = MagicMock(side_effect=[driver.collect(), None])
+    reply = {"ok": True, "rows_inserted": 1, "receipts": [{"sequence": 1}]}
+    driver.aq.insert_timeseries_arrow.side_effect = [ConnectionError(), ConnectionError(), reply]
+    for _ in range(2):
+        with pytest.raises(ConnectionError):
+            driver.tick()
+    driver.collect.assert_called_once()
+    driver.tick()
+    calls = driver.aq.insert_timeseries_arrow.call_args_list
+    assert len(calls) == 3 and len({c.kwargs["request_id"] for c in calls}) == 1
+    assert driver.collect.call_count == 2
+    assert driver.health()["activity"]["last_rows"] == 1

@@ -65,6 +65,9 @@ class DriverRunner:
             f"acquirium.driver.{type(self.driver).__name__}"
         )
         self._stop_event = threading.Event()
+        self._health_lock = threading.Lock()
+        self._health = None
+        self.report_health = None
 
     def setup(self) -> None:
         """One-time driver setup.
@@ -145,6 +148,26 @@ class DriverRunner:
                 self.driver.tick()
         except Exception:
             self.logger.exception("tick error")
+        self._send_health()
+
+    def set_health_reporter(self, report):
+        """Connect after the setup reply so no health message can overtake it."""
+        self.report_health = report
+        self.driver._activity_changed = self._send_health
+        self._send_health()
+
+    def _send_health(self):
+        """Serialize changes from the tick loop and the event sender on one pipe."""
+        if self.report_health is None:
+            return
+        try:
+            with self._health_lock:
+                health = self.driver.health()
+                if health != self._health:
+                    self.report_health(health)
+                    self._health = health
+        except Exception:
+            self.logger.debug("health report failed", exc_info=True)
 
 
 def _start(payload: dict) -> DriverRunner:

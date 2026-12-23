@@ -463,13 +463,11 @@ async def _start_config_drivers(supervisor: ChildSupervisor, cfg: dict) -> None:
             continue
         overrides = {k: v for k, v in entry.items() if k not in ("spec", "name")}
         merged_cfg = {**cfg, "driver": {**cfg.get("driver", {}), **overrides}}
-        interval = float(overrides.get("interval", cfg.get("driver", {}).get("interval", 10.0)))
         try:
             info = await asyncio.to_thread(
                 supervisor.start_driver,
                 spec=spec,
                 config=merged_cfg,
-                interval=interval,
                 name=entry.get("name"),
             )
             log.info("Started config driver '%s' (%s)", info["name"], spec)
@@ -1024,6 +1022,15 @@ def stop_driver(req: DriverStopRequest) -> dict[str, Any]:
 def driver_logs(name: str, lines: int = Query(100, ge=0), offset: int | None = Query(None, ge=0)) -> dict[str, Any]:
     """The driver process's log; see ``ChildSupervisor.read_log``."""
     return _child_log("driver", name, lines, offset)
+
+
+@app.get("/drivers/inspect")
+def inspect_driver(name: str) -> dict[str, Any]:
+    """Return the latest activity and source list from this driver's child."""
+    try:
+        return {"ok": True, "driver": app.state.drivers.inspect_driver(name)}
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=error.args[0]) from error
 
 
 @app.get("/drivers/list")
