@@ -15,6 +15,7 @@ from acquirium.Client.explore.core import Query
 from acquirium.Client.explore.expr import AttrProxy
 from acquirium.declarations import CanonicalTransform, Transform, bind_queries
 from acquirium.internals._names import accepts_old_names, new_names
+from acquirium.Client.client import Recomputation
 from acquirium.Client.client import AcquiriumClient, CAPACITY_RETRY_S, DEFAULT_HEALTH_REQUEST_TIMEOUT
 from acquirium.Client.streams import Stream
 from acquirium.Experiments import Point, StudyService
@@ -445,6 +446,78 @@ class Acquirium:
                                                  for declaration in declarations])
         by_name = {report["name"]: report for report in result["transforms"]}
         return [by_name[declaration.name] for declaration in declarations]
+
+    def preview_recompute(self, name: str, scopes: Iterable[str] | None = None,
+                          ranges: Iterable[tuple] | None = None) -> dict[str, Any]:
+        """What :meth:`recompute` would do now. Changes nothing.
+
+        The result has ``transform``, ``ranges``, ``base`` (the epoch it was
+        counted at), ``windows`` (the total) and ``expect``, and per scope in
+        ``instances``:
+
+        - ``requested`` and ``effective``: the ranges merged, and cut to the
+          instance's activity bounds;
+        - ``skipped``: why nothing would be recomputed (it has failed, or
+          the ranges miss its bounds), or ``None``;
+        - ``reevaluated`` and ``windows``: the ranges of windows built now
+          that would be evaluated again, and at most how many;
+        - ``pending`` and ``pending_windows``: those already due (being
+          built, or in another recomputation), evaluated once for all;
+        - ``input_rows`` and ``output_rows``: at most how many stored rows
+          those windows read, and how many output rows they own;
+        - ``sequential``: whether the transform reads its own output, so
+          that evaluation carries on past the ranges while results change;
+        - ``downstream``: the transforms and scopes reading it, at any
+          depth, which are evaluated only where what they read changes;
+        - ``within_limits``: whether the work fits one evaluation pass.
+
+        ::
+
+            preview = aq.preview_recompute("PCAScore", ranges=[(start, end)])
+            aq.recompute("PCAScore", ranges=[(start, end)], expect=preview["expect"]).wait()
+        """
+        return self.client.preview_recompute(name, scopes, ranges)
+
+    def recompute(self, name: str, scopes: Iterable[str] | None = None,
+                  ranges: Iterable[tuple] | None = None, *, request_id: str | None = None,
+                  expect: dict | None = None) -> Recomputation:
+        """Evaluate transform ``name`` again over ``ranges``, whether or not
+        its inputs changed, after its code or environment changed outside
+        the configuration, say. Returns a :class:`Recomputation` with
+        ``status()`` and ``wait(timeout=)``.
+
+        ``scopes`` picks instances, all of them when left out. ``ranges``
+        are ``(start, end)`` pairs of datetimes, ISO strings or nanoseconds,
+        start included and end excluded, either ``None`` for no bound; left
+        out, all history. Ranges are merged and cut to each instance's
+        activity bounds. Readers downstream are evaluated where outputs
+        change, and a transform reading its own output carries on past the
+        ranges while its results change.
+
+        Refused: an unknown transform or scope, an empty list of ranges, a
+        range whose end is not after its start, and a single instance that
+        has failed (retry it with :meth:`retry_engine`, which resumes its
+        work). A failed instance among others is skipped and reported.
+        Pass a preview's ``expect`` to refuse a request that no longer
+        matches it: ``RecomputeSelectionMismatch`` when the request asks for
+        another transform, scopes or ranges than the preview showed,
+        ``RecomputeTargetChanged`` when an instance it named was removed or
+        replaced under the same name, even by an identical one,
+        ``RecomputePreviewStale``,
+        carrying a fresh preview, when the graph or the plan otherwise
+        changed. Resending with the same ``request_id`` returns the same
+        request.
+        """
+        return self.client.recompute(name, scopes, ranges, request_id=request_id, expect=expect)
+
+    def recomputation(self, request_id: str) -> Recomputation:
+        """The :class:`Recomputation` admitted under ``request_id``, from any
+        client and after restarts, to follow or wait for."""
+        return self.client.recomputation(request_id)
+
+    # ------------------------------------------------------------------
+    # STREAM DELETION
+    # ------------------------------------------------------------------
 
     def reload(self, *, dry_run: bool = False, allow_replacement: bool = False) -> dict[str, Any]:
         """Reload configured transforms and actors, or preview with ``dry_run``.
