@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 import json
 import logging
+from math import isfinite
 from pathlib import Path
 import sys
 from threading import Event
@@ -431,6 +432,10 @@ def _prepare(transition: Transition) -> dict:
                 number, text = None, value
             elif type(value) in (int, float):
                 number, text = float(value), None
+                # A non-finite value cannot be sent as JSON. Treat it as
+                # a rejected callback before the transport retry loop.
+                if not isfinite(number):
+                    raise ValueError(f"actor output {port!r} requires a finite number")
                 if type(value) is int and number != value:
                     raise ValueError("integer reading cannot be represented exactly as Float64")
             else:

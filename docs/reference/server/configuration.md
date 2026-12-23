@@ -159,6 +159,13 @@ standalone server start without it builds the embeddings normally; zero-config
 An environment variable has higher precedence compared to the toml variables.
 Check the environment when a config edit appears to have no effect.
 
+## The [[actors]] section
+
+Each `[[actors]]` entry names a declaration with `spec = "file.py:instance"`.
+The server registers the output streams and publishes the transform plan
+before it starts the children. Set `actor_state_max_bytes` under `[server]`
+to limit each encoded state file. See [Actors and timers](../actors.md).
+
 ## The [driver] and [[drivers]] sections
 
 These declare the drivers the server starts; they are documented in the
