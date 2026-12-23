@@ -454,6 +454,10 @@ def actor_logs(
 @app.command("reload")
 def reload_command(
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Report what installing would change.")] = False,
+    allow_replacement: Annotated[bool, typer.Option(
+        "--allow-replacement",
+        help="Replace transforms and actors installed from another configuration entry, for this reload only.",
+    )] = False,
     verbose: Annotated[bool, typer.Option("--verbose", help="List every instance, its ranges and what it depends on.")] = False,
     as_json: Annotated[bool, typer.Option("--json", help="Print the raw result document")] = False,
     config: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to acquirium.toml (for server address)")] = None,
@@ -468,12 +472,26 @@ def reload_command(
     and apart from that, what the instances downstream may recalculate as
     a result (--verbose lists every instance and range). Nothing is
     calculated for a dry run.
+
+    A transform or actor already installed from another file or target is
+    a declaration conflict: the reload is refused and nothing changes.
+    --allow-replacement accepts this reload's replacements.
     """
     import requests
 
+    from acquirium.Client.client import ReloadError
+    from acquirium.views import declaration_conflicts, deployment_error
+
     client = _server_client(config, server_url, server_port)
     try:
-        result = client.reload(dry_run=dry_run)
+        result = client.reload(dry_run=dry_run, allow_replacement=allow_replacement)
+    except ReloadError as error:
+        # The JSON document goes to stdout for --json; the text to stderr.
+        if as_json:
+            typer.echo(json.dumps({"ok": False, **error.report}, indent=2))
+        else:
+            typer.echo("\n".join(deployment_error(error.report)), err=True)
+        raise typer.Exit(1)
     except requests.HTTPError as error:
         typer.echo(f"Reload failed\n{error.detail}", err=True)
         raise typer.Exit(1)
@@ -500,6 +518,8 @@ def reload_command(
     lines += [f"failed: actor {name}: {error}" for name, error in actors.get("failed", {}).items()]
     for item in transforms["transforms"]:
         lines += [f"{item['name']}: {warning}" for warning in item.get("warnings", [])]
+    if result.get("conflicts"):
+        lines += declaration_conflicts(result["conflicts"], accepted=not dry_run)
     for line in lines:
         typer.echo(line)
     if not dry_run and actors.get("failed"):

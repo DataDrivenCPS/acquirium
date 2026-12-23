@@ -108,6 +108,18 @@ def _resolved(query, what):
         )
 
 
+class InputBindingError(ValueError):
+    """A declaration input whose query text could not be resolved.
+
+    ``input`` names it (``for_each`` or ``measurement`` for those
+    selections) and ``expected`` says what resolution needs.
+    """
+
+    def __init__(self, message, *, input, expected=None):
+        super().__init__(message)
+        self.input, self.expected = input, expected
+
+
 def bind_queries(declaration, client):
     """A copy of a transform whose queries resolve their text with ``client``.
 
@@ -118,15 +130,24 @@ def bind_queries(declaration, client):
     ``AcquiriumClient``. Queries that name everything by URI are kept as
     they are.
     """
-    def bound(value):
-        return value.bind(client) if isinstance(value, _query_type()) and value.unresolved else value
+    def bound(label, value):
+        if not (isinstance(value, _query_type()) and value.unresolved):
+            return value
+        try:
+            return value.bind(client)
+        except Exception as error:
+            # Name the input whose text failed, so a reload can say which.
+            raise InputBindingError(
+                f"input {label!r}: {error}", input=label,
+                expected="each text names one class, quantity kind or unit in the server's graph",
+            ) from error
 
     result = copy.copy(declaration)
     if hasattr(result, "bindings"):
-        result.bindings = {label: bound(value) for label, value in result.bindings.items()}
+        result.bindings = {label: bound(label, value) for label, value in result.bindings.items()}
     for attribute in ("for_each", "measurement"):
         if hasattr(result, attribute):
-            setattr(result, attribute, bound(getattr(result, attribute)))
+            setattr(result, attribute, bound(attribute, getattr(result, attribute)))
     return result
 
 

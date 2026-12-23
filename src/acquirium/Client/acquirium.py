@@ -448,15 +448,17 @@ class Acquirium:
         by_name = {report["name"]: report for report in result["transforms"]}
         return [by_name[declaration.name] for declaration in declarations]
 
-    def reload(self, *, dry_run: bool = False) -> dict[str, Any]:
+    def reload(self, *, dry_run: bool = False, allow_replacement: bool = False) -> dict[str, Any]:
         """Reload configured transforms and actors, or preview with ``dry_run``.
 
         A receipt means the plan is pending and actor setup has been deferred.
         After publication, inspect ``result["actors"]["failed"]`` for individual
         setup failures. Retry to start those actors while keeping healthy ones.
+        Moving a declaration requires explicit approval with
+        ``allow_replacement=True`` after reviewing the preview conflicts.
         Output registrations can survive a failed plan installation.
         """
-        return self.client.reload(dry_run=dry_run)
+        return self.client.reload(dry_run=dry_run, allow_replacement=allow_replacement)
 
     def wait(self, receipt: Write | Iterable[Write], *, timeout=30, built=False) -> dict[str, Any]:
         """Wait for one receipt, a write result or an iterable of either.

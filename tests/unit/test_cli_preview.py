@@ -69,7 +69,7 @@ def run(monkeypatch, args):
     class Client:
         base_url = "http://test"
 
-        def reload(self, *, dry_run=False):
+        def reload(self, *, dry_run=False, allow_replacement=False):
             requests.append(dry_run)
             return RESULT
 
