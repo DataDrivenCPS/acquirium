@@ -209,3 +209,73 @@ def test_child_logs_are_copied_to_a_file_that_rotates_and_can_be_followed(tmp_pa
     assert supervisor.read_log("actor", "probe", offset=follow["offset"])["text"] == path.read_text()
     with pytest.raises(KeyError, match="No log for driver 'missing'"):
         supervisor.read_log("driver", "missing")
+
+
+def test_health_pipe_uses_the_original_process_record_after_restart():
+    from concurrent.futures import Future
+    from io import BytesIO
+    from acquirium.Server.children import _await_setup
+
+    supervisor = ChildSupervisor("localhost", 8000)
+    proc = Mock(stdin=BytesIO(), stdout=BytesIO(
+        b'{"ok":true}\n{"health":{"sources":["old"],"activity":{"failing":true}}}\n'
+    ))
+    proc.poll.return_value = None
+    record = dict(name="probe", kind="driver", ready=True, stopping=False, spec="probe:Driver", proc=proc)
+    supervisor._children["probe"] = record
+    ready = Future()
+    _await_setup(record, {}, "probe", ready)
+    ready.result(timeout=1)
+    assert supervisor.inspect_driver("probe")["status"] == "degraded"
+    assert supervisor.drivers_for("old") == [{"name": "probe", "spec": "probe:Driver"}]
+
+    replacement = dict(record, health={"sources": ["new"]})
+    supervisor._children["probe"] = replacement
+    proc.stdout = BytesIO(b'{"ok":true}\n{"health":{"sources":["late"]}}\n')
+    _await_setup(record, {}, "probe", Future())
+    assert supervisor.inspect_driver("probe")["sources"] == ["new"]
+    assert not supervisor.drivers_for("late")
+    proc.poll.return_value = 7
+    assert not supervisor.drivers_for("new")
+    assert supervisor.inspect_driver("probe")["status"] == "failed: exit code 7"
+
+
+def test_noisy_hung_child_reports_health_and_is_killed_at_the_deadline(tmp_path, monkeypatch):
+    """Fill more than a pipe buffer on stderr while the setup reader waits on stdout."""
+    spawn = subprocess.Popen
+    script = """
+import sys
+from time import sleep
+from acquirium.internals.child_process import serve
+class Hung:
+    def __init__(self, payload):
+        for i in range(2000):
+            print('noisy setup', i, 'x' * 64)
+        sys.stdout.flush()
+    def set_health_reporter(self, report):
+        report({'sources':['pump'], 'activity':{'failing':True}})
+    def run(self):
+        sleep(60)
+    def stop(self):
+        pass
+sys.exit(serve(Hung))
+"""
+    def child(_command, **options):
+        return spawn([sys.executable, "-c", script], **options)
+
+    monkeypatch.setattr("acquirium.Server.children.subprocess.Popen", child)
+    supervisor = ChildSupervisor("localhost", 8000, log_directory=tmp_path)
+    try:
+        info = supervisor.start_driver(spec="sample:Hung", config={"driver": {"setup_timeout": 10}})
+        deadline = time.monotonic() + 5
+        while (not supervisor.drivers_for("pump")
+               or "noisy setup 1999" not in supervisor.read_log("driver", "Hung")["text"]):
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        assert supervisor.inspect_driver("Hung")["status"] == "degraded"
+        assert "noisy setup 1999" in supervisor.read_log("driver", "Hung")["text"]
+        stopped = supervisor.stop_driver(info["name"], timeout=0.1)
+        assert stopped == {"name": "Hung", "stopped": False, "error": "shutdown timed out"}
+        assert not supervisor.list_drivers()
+    finally:
+        supervisor.stop_all(timeout=0.2)

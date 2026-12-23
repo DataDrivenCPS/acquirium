@@ -7,10 +7,11 @@ leaks, or blocks cannot take the server down with it.
 
 - **stdin** carries one pickled start payload and then stays open. EOF on
   stdin means "stop": the supervisor closes it to stop the child, and the OS
-  closes it if the supervisor dies, so a child never outlives its server.
+  closes it if the supervisor dies, requesting a cooperative stop after setup.
 - **stdout** carries one JSON status line once setup finishes,
   ``{"ok": true}`` or ``{"ok": false, "error": "..."}``, so setup failures
-  reach whoever started the child. Everything else the child writes to
+  reach whoever started the child. Drivers then send JSON health reports on
+  the same pipe. Everything else the child writes to
   stdout is redirected to stderr.
 - **stderr** is inherited, so child logs land in the server's log.
 """
@@ -80,6 +81,8 @@ def serve(start: Callable[[dict], Runner]) -> int:
     setup_finished.set()
     _report(status, ok=True)
     try:
+        if hasattr(runner, "set_health_reporter"):
+            runner.set_health_reporter(lambda health: _report(status, health=health))
         runner.run()
     except Exception:
         logger.exception("child %s stopped", payload.get("spec"))

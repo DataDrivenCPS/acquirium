@@ -12,7 +12,7 @@ Drivers are configured in the server's configuration file, `acquirium.toml`. The
 | [Event buffering](#event-buffering) | `flush_delay`, `flush_idle`, `flush_rows` |
 | [Connection keys](#connection-keys) | `server_url`, `server_port`, `use_ssl` |
 | [The `spec` value](#the-spec-value) | How a driver class is named |
-| [Driver status](#driver-status) | What `running`, `stopped` and `failed` mean |
+| [Driver status](#driver-status) | Process status and activity |
 
 ```toml
 [driver]
@@ -136,9 +136,23 @@ Note that the server imports the class. The file or module must exist on the mac
 
 | Status | Meaning |
 |---|---|
-| `running` | The tick loop is active. A tick that raised an exception was logged and the loop continued |
+| `running` | The process is alive and has reported no outstanding failure |
+| `degraded` | The child is alive and its latest collection or write attempt failed |
 | `stopped` | The loop ended without an error |
 | `failed: <error>` | The loop ended with an error |
+
+Use `acquirium driver inspect NAME` for the latest activity from the child.
+`last_attempt`, `last_success` and `last_rows` describe source contact.
+`last_write` records admission. `last_error` and `last_write_error` retain the
+most recent errors even after recovery. The flags `failing` and
+`write_failing` clear independently. Activity resets at process start.
+
+Use `acquirium driver logs NAME -f` to follow a log. Each process writes to
+the server log and a file under `logs/drivers/` or `logs/actors/` in the
+data directory. A file rotates at 10 MiB and retains one previous copy.
+The server serializes setup and continues draining health reports separately
+from these logs. Set `setup_timeout` in a driver entry to change the default
+60-second setup deadline. An actor has 120 seconds to restore its state.
 
 A driver whose `setup()` raises is not listed. The start request fails with the error.
 

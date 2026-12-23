@@ -310,6 +310,10 @@ class Driver(ABC):
         the framework flushes accepted observations after this method returns.
         """
 
+    def health(self) -> dict[str, Any]:
+        """Drivers without ingestion have no sources to report by default."""
+        return {}
+
     def _after_setup(self) -> None:
         """Framework hook run after :meth:`setup`; driver authors do not override it."""
 
@@ -369,6 +373,15 @@ class IngestDriver(Driver):
         self._ready: deque[_IngestBatch] = deque()
         self._queued_rows = 0
         self._declaration_lock = threading.Lock()
+        # Remember accepted sources until a multi-source delivery finishes.
+        # Only the sender for this batch writes its progress.
+        self._delivered: dict[str, dict[str, dict]] = {}
+        # Process-local evidence only. Event drivers can acknowledge batches
+        # from another thread even while the runner is idle.
+        self._activity = dict(last_attempt=None, last_success=None, last_write=None,
+                              last_error=None, last_rows=None, failing=False,
+                              last_write_error=None, write_failing=False)
+        self._activity_changed = None
         self._declarations: dict[tuple[str, str], dict[str, Any]] = {}
         self._registered: set[tuple[str, str]] = set()
 
@@ -608,8 +621,6 @@ class IngestDriver(Driver):
         frame (a whole file, say) into requests the server accepts.
         """
 
-        import polars as pl
-
         with timed_debug(logger, "%s.normalize_observations", self.__class__.__name__):
             df = self.normalize_observations(observations)
         if df.is_empty():
@@ -631,26 +642,76 @@ class IngestDriver(Driver):
             ]
 
         total, receipts = 0, []
+        accepted = self._delivered.setdefault(request_id, {}) if request_id and len(batches) > 1 else {}
         for source, payload, source_request_id in batches:
-            # A stable ID lets a request refused for capacity be resent as-is.
-            # Acceptance is durable; a full inbox pushes back with 503.
-            with timed_debug(logger, "%s.submit_observations source=%s rows=%d",
-                             self.__class__.__name__, source, len(payload)):
-                request_id = source_request_id or str(uuid.uuid4())
-                if payload.schema["value"] == pl.Object:
-                    result = self.aq.insert_timeseries_batch(
-                        source, _json_observations(payload), request_id=request_id, wait=0, retry_for=DRIVER_CAPACITY_RETRY_S,
-                    )
-                else:
-                    result = self.aq.insert_timeseries_arrow(
-                        source, payload.to_arrow(), request_id=request_id, wait=0, retry_for=DRIVER_CAPACITY_RETRY_S,
-                    )
-            if not result.get("ok", True):
-                raise RuntimeError(f"observation insertion reported failure: {result!r}")
+            if source not in accepted:
+                try:
+                    reply = self._submit(source, payload, source_request_id or str(uuid.uuid4()))
+                except Exception as error:
+                    self._write_result(error)
+                    raise
+                accepted[source] = reply
+                self._write_result(None)
+            result = accepted[source]
             total += int(result.get("rows_inserted", len(payload)))
             receipts += result["receipts"]
+        self._delivered.pop(request_id, None)
         # Drivers do not wait for publication; client.wait(receipts[-1]) does.
         return {"ok": True, "rows_inserted": total, "receipts": receipts}
+
+    def _submit(self, source, payload, request_id):
+        """Submit one source under its stable key. Return after durable admission."""
+        import polars as pl
+
+        options = dict(request_id=request_id, wait=0, retry_for=DRIVER_CAPACITY_RETRY_S)
+        with timed_debug(logger, "%s.submit_observations source=%s rows=%d",
+                         self.__class__.__name__, source, len(payload)):
+            if payload.schema["value"] == pl.Object:
+                result = self.aq.insert_timeseries_batch(source, _json_observations(payload), **options)
+            else:
+                result = self.aq.insert_timeseries_arrow(source, payload.to_arrow(), **options)
+        if not result.get("ok", True):
+            raise RuntimeError(f"observation insertion reported failure: {result!r}")
+        return result
+
+    def _write_result(self, error):
+        """A failed send may already have reached the server. Keep collection status separate."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._declaration_lock:
+            self._activity["write_failing"] = error is not None
+            if error is None:
+                self._activity["last_write"] = now
+            else:
+                self._activity["last_write_error"] = dict(at=now, kind=type(error).__name__)
+        if self._activity_changed:
+            self._activity_changed()
+
+    def collection_attempt(self):
+        """Mark the start of an actual source operation before it can block."""
+        with self._declaration_lock:
+            self._activity["last_attempt"] = datetime.now(timezone.utc).isoformat()
+        if self._activity_changed:
+            self._activity_changed()
+
+    def collection_result(self, *, rows=None, error=None):
+        """Record contact independently from submission. Keep past errors after recovery."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._declaration_lock:
+            self._activity["failing"] = error is not None
+            if error is None:
+                self._activity.update(last_success=now, last_rows=rows)
+            else:
+                self._activity["last_error"] = dict(at=now, kind=type(error).__name__)
+
+    def health(self) -> dict[str, Any]:
+        """Take one consistent copy of the declared sources and activity."""
+        with self._declaration_lock:
+            sources = {source for source, _ in self._declarations}
+            if self._source_id is not None:
+                sources.add(self._source_id)
+            count = len(self._declarations)
+            return {"sources": sorted(sources), "streams": {"total": count, "active": count},
+                    "activity": self._activity.copy()}
 
     def normalize_observations(self, observations: "pl.DataFrame | None") -> "pl.DataFrame":
         """Build the upload frame with UTC timestamps and preserved value types.
@@ -765,11 +826,33 @@ class PollingIngestDriver(IngestDriver):
         # Retry any batch retained from a previous failed flush before sampling
         # again; a full retry backlog must not prevent the driver recovering.
         self.flush()
-        self.read()
-        observations = self.collect()
+        self._send_collected()
+        self.collection_attempt()
+        try:
+            self.read()
+            observations = self.collect()
+        except Exception as exc:
+            self.collection_result(error=exc)
+            raise
+        # A hook may skip today's poll altogether. A normal return alone
+        # must not clear a prior failure or move the contact time forward.
+        if self._pending or observations is not None:
+            self.collection_result(rows=len(self._pending) + (0 if observations is None else len(observations)))
         if observations is not None:
-            self.insert_observations(observations)
+            self._collected = (observations, str(uuid.uuid4()))
+            self._send_collected()
         self.flush()
+
+    def _send_collected(self) -> None:
+        """Send the frame :meth:`collect` returned, keeping it and its
+        request ID until accepted: a failed send is retried as it was at the
+        next tick, so a lost reply is deduplicated."""
+        collected = getattr(self, "_collected", None)
+        if collected is None:
+            return
+        frame, request_id = collected
+        self.insert_observations(frame, request_id=request_id)
+        self._collected = None
 
     def read(self) -> None:
         """Sample the source, reporting each value with ``self.add(...)``."""
@@ -850,6 +933,10 @@ class FileIngestDriver(IngestDriver):
     def __init__(self, aq: "Acquirium", config: dict) -> None:
         super().__init__(aq, config)
         self._cursors: dict[str, Any] = self.state.get("cursors", {})
+        # A page whose insert failed, by file: (cursor, next cursor,
+        # observations, request ID). Keep the exact page for retries after
+        # a lost reply. A process restart rereads from the saved cursor.
+        self._unsent: dict[str, tuple[Any, Any, Any, str]] = {}
 
     def tick(self) -> None:
         """Read one page from each matching file and checkpoint its cursor."""
@@ -865,22 +952,31 @@ class FileIngestDriver(IngestDriver):
         }):
             key = str(path)
             cursor = self._cursors.get(key)
-            try:
-                batch = self.read(path, cursor)
-                if not isinstance(batch, FileBatch):
-                    raise TypeError(f"{type(self).__name__}.read() must return FileBatch")
-                observations, next_cursor = batch.observations, batch.next_cursor
-                json.dumps(next_cursor)
-            except Exception:
-                logger.exception("%s: failed to read %s", type(self).__name__, path.name)
-                continue
+            unsent = self._unsent.get(key)
+            if unsent is not None and unsent[0] == cursor:
+                _, next_cursor, observations, request_id = unsent
+            else:
+                self.collection_attempt()
+                try:
+                    batch = self.read(path, cursor)
+                    if not isinstance(batch, FileBatch):
+                        raise TypeError(f"{type(self).__name__}.read() must return FileBatch")
+                    observations, next_cursor = batch.observations, batch.next_cursor
+                    json.dumps(next_cursor)
+                    self.collection_result(rows=0 if observations is None else len(observations))
+                except Exception as exc:
+                    self.collection_result(error=exc)
+                    logger.exception("%s: failed to read %s", type(self).__name__, path.name)
+                    continue
+                request_id = str(uuid.uuid4())
             if next_cursor == cursor:
                 continue
 
             # A failed insert leaves the cursor at the start of this page,
-            # so the next tick reads it again.
+            # and the page in _unsent for the next tick.
             if observations is not None and not observations.is_empty():
-                result = self.insert_observations(observations)
+                self._unsent[key] = (cursor, next_cursor, observations, request_id)
+                result = self.insert_observations(observations, request_id=request_id)
                 if not result.get("ok", False):
                     raise RuntimeError(f"observation insertion failed for {path.name}: {result!r}")
                 logger.info(
@@ -888,6 +984,7 @@ class FileIngestDriver(IngestDriver):
                     type(self).__name__, path.name, result.get("rows_inserted", 0),
                 )
 
+            self._unsent.pop(key, None)
             self._cursors[key] = next_cursor
             self.state.set("cursors", self._cursors)
 
