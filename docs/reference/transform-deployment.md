@@ -24,3 +24,11 @@ anchor is at or after the start and strictly before the end. Omit either
 bound to leave that end open. Use `scope_active` to override individual
 bounds by scope URI. Shortening the active period can retract existing
 outputs. A window can still read earlier inputs needed by its calculation.
+
+## Preview changes
+
+Run `acquirium reload --dry-run` to see which instances gain or lose
+outputs, what changed and which downstream calculations may need work.
+Use `--verbose` for individual scopes and time ranges or `--json` for
+the complete report. Preview loads the configured Python modules, so
+keep import-time code free of side effects. It never calls `calculate`.
