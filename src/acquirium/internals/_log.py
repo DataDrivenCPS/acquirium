@@ -40,6 +40,17 @@ def configure_logging(verbose: bool | None = None) -> None:
     logging.getLogger("acquirium").setLevel(level)
 
 
+def progress(items, message):
+    """Report periodic counts while consuming a sized collection once."""
+    start = last = time.monotonic()
+    for index, item in enumerate(items, 1):
+        yield item
+        now = time.monotonic()
+        if now - last >= 5:
+            logging.getLogger("acquirium").info("%s (%d/%d in %.1fs)", message, index, len(items), now - start)
+            last = now
+
+
 class StartupProgress:
     """Log each readiness phase when it starts and report its elapsed time."""
 

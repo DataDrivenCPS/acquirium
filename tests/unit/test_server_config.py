@@ -130,3 +130,28 @@ def test_read_batching_is_automatic(tmp_path):
     config.write_text("[server]\nread_batch_size = 500\n")
     with pytest.raises(ValueError, match="Remove .*read_batch_size"):
         load_config(config)
+
+
+def test_bad_declaration_settings_stop_before_storage(tmp_path, monkeypatch):
+    import asyncio
+    import pytest
+    from acquirium.Server.app import app, lifespan, Manager
+
+    path = tmp_path / "resource.toml"
+    monkeypatch.setenv("ACQUIRIUM_CONFIG", str(path))
+    monkeypatch.setattr(Manager, "from_env", lambda **kw: pytest.fail("opened storage"))
+
+    async def start():
+        async with lifespan(app):
+            pytest.fail("started")
+
+    for table in ("actors", "transforms"):
+        path.write_text(f'[[{table}]]\nspec="missing.py:one"\nbuild_workers=3\n')
+        with pytest.raises(ValueError) as error:
+            asyncio.run(start())
+        assert all(key in str(error.value) for key in
+                   (str(path), table, "missing.py:one", "build_workers", "[server]"))
+    path.write_text('[server]\nbuild_workers=3\n[[actors]]\nspec="missing.py:one"\n')
+    env = {}
+    load_active_config().apply_server_env(env)
+    assert env["ACQUIRIUM_BUILD_WORKERS"] == "3"

@@ -977,10 +977,14 @@ def test_reload_returns_pending_receipt_and_adopts_on_retry(system, monkeypatch)
     manager, http, client = system
     transform = mean("pending-reload", register(system, "pending-reload"))
     actors = Mock()
+    actors.failures = {}
     actors.reconcile.return_value = {}
+    actors.running.return_value, actors.known.return_value, actors.locations.return_value = [], set(), {}
     monkeypatch.setattr(app.state, "actors", actors, raising=False)
-    monkeypatch.setattr(deployment, "load", lambda cfg, reads, section, kinds:
-                        [transform] if section == "transforms" else [])
+    # The configuration lists the transform from one entry.
+    entry = deployment.Configured("transform", transform, "pending.py:mean", "pending.py:mean")
+    monkeypatch.setattr(deployment, "load", lambda cfg, reads, section, kinds, **_:
+                        [entry] if section == "transforms" else [])
     with monkeypatch.context() as patch:
         # Time out only the wait after durable submission. Keep the real queue
         # and let the next snapshot settle the accepted plan.
@@ -989,16 +993,45 @@ def test_reload_returns_pending_receipt_and_adopts_on_retry(system, monkeypatch)
     assert response.status_code == 202, response.text
     # The actors wait for the plan they may read; only the dry run checked them.
     assert response.json()["actors"] == {"pending": True}
-    actors.reconcile.assert_called_once_with([], dry_run=True)
+    actors.reconcile.assert_called_once_with([], dry_run=True, identities={})
     receipt = response.json()["receipt"]
     assert receipt["sequence"] == manager.core.engine.status()["accepted"]
     assert client.wait(receipt, built=True)["plan_current"]
+    # The location became the installed one when the accepted plan published.
+    assert manager.transforms.locations()[transform.name] == "pending.py:mean"
     response = http.post("/reload", json={})
     assert response.status_code == 200, response.text
     assert response.json()["transforms"]["kept"] == [transform.name]
-    actors.reconcile.assert_called_with([])
+    assert response.json()["conflicts"] == []
+    actors.reconcile.assert_called_with([], identities={}, locations={})
     assert manager.core.engine.status()["accepted"] == receipt["sequence"]
     remove(manager, transform.name)
+
+
+def test_a_transform_installed_without_a_location_is_never_attributed_to_a_proposal(system, monkeypatch):
+    from acquirium.Server import deployment
+
+    manager, _, _ = system
+    transform = mean("unrecorded", register(system, "unrecorded"))
+    # Installed directly, as before locations were recorded: no location.
+    manager.apply_transforms([*manager.transforms.state["transforms"].values(), transform])
+    assert manager.transforms.locations()["unrecorded"] is None
+    actors = Mock()
+    actors.running.return_value, actors.known.return_value, actors.locations.return_value = [], set(), {}
+    actors.failures = {}
+    actors.reconcile.return_value = {}
+    entry = deployment.Configured("transform", transform, "mine.py:mean", "mine.py:mean")
+    monkeypatch.setattr(deployment, "load", lambda cfg, reads, section, kinds, **_:
+                        [entry] if section == "transforms" else [])
+    # The proposal does not silently take it over: it is a conflict to acknowledge.
+    with pytest.raises(deployment.DeploymentError) as refused:
+        deployment.reload(manager, actors, {})
+    assert refused.value.conflicts == [
+        {"kind": "transform", "name": "unrecorded", "installed": None, "proposed": "mine.py:mean"}]
+    assert manager.transforms.locations()["unrecorded"] is None
+    deployment.reload(manager, actors, {}, allow_replacement=True)
+    assert manager.transforms.locations() == {"unrecorded": "mine.py:mean"}
+    remove(manager, "unrecorded")
 
 
 def test_compile_releases_semantic_lock_and_refuses_stale_revision(system, monkeypatch):

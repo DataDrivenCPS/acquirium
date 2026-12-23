@@ -214,7 +214,8 @@ class _SelectionSnapshot:
     lock protects the temporary query graph until the context exits.
     """
 
-    def __init__(self, store, revision, desired, published):
+    def __init__(self, store, revision, desired, published, staged):
+        self._staged = staged or {}
         self._store, self.revision = store, revision
         self._owners = desired | published
         self._obsolete = published - desired
@@ -235,22 +236,22 @@ class _SelectionSnapshot:
 
     def sparql_query(self, query, *, wait_for_fresh=False):
         """Query the freshest published view or infer a view for staged data."""
-        if not self._obsolete:
+        if not self._obsolete and not self._staged:
             return self._store.sparql_query(query, wait_for_fresh=True)
         if not self._inferred:
             self._selection_built = True
-            self._store._publish_selection({name: Graph() for name in self._obsolete})
+            self._store._publish_selection(self._staged | {name: Graph() for name in self._obsolete})
             self._inferred, self._query_sources = True, None
         return self._store._query_selection(query)
 
     def query_with_sources(self, query, sources):
         """Query the base graph inferred with only the caller's candidate transform sources."""
-        if not sources and not self._has_published_apps:
+        if not sources and not self._has_published_apps and not self._staged:
             return self._store.sparql_query(query, wait_for_fresh=True)
         if self._query_sources != sources:
             self._selection_built = True
             self._inferred = False
-            self._store._publish_selection({
+            self._store._publish_selection(self._staged | {
                 name: sources[name] if name in sources else Graph() for name in self._owners
             })
             self._query_sources = sources
@@ -498,12 +499,12 @@ class OxigraphGraphStore:
                     None, None, None, NamedNode(str(graph.identifier))), None) is not None
             }
 
-    def selection_snapshot(self, desired):
+    def selection_snapshot(self, desired, staged=None):
         """Capture owners at one revision without copying retained output graphs."""
         self._selection_lock.acquire()
         try:
             with self._lock:
-                return _SelectionSnapshot(self, self._source_version, desired, self.transform_sources())
+                return _SelectionSnapshot(self, self._source_version, desired, self.transform_sources(), staged)
         except BaseException:
             self._selection_lock.release()
             raise
@@ -520,7 +521,9 @@ class OxigraphGraphStore:
             self._ensure_query_cache_current(wait_for_fresh=True)
         with self._lock:
             data = self._merge_source_data({self.source_graph_uri(source) for source in sources})
-            metadata = self.data_graph(METADATA_SOURCE_ID)
+            metadata = sources.get(METADATA_SOURCE_ID)
+            if metadata is None:
+                metadata = self.data_graph(METADATA_SOURCE_ID)
             # The cache is replaced, never changed, so inference may read it unlocked.
             shapes = self._ensure_dependency_cache_current()
         for graph in sources.values():
