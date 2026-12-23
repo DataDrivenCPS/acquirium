@@ -423,6 +423,18 @@ class Acquirium:
         the stage it reads, the binding changes from the installed version,
         and the windows its installation would recompute. Reports come in
         the order the declarations were given.
+
+        Each instance's ``work`` gives the change and every reason for it,
+        the time ranges it recalculates (``calculate``) and those whose
+        stored results it removes (``retract``), upper bounds on the work,
+        and for an instance downstream of a change, the upstream instances
+        that change (``affected_by``). Its ``changes`` hold old and new
+        parameter and activity-bound values; the report's ``fields`` and
+        ``code`` hold the transform-wide ones and the changed definitions.
+        See ``docs/reference/transforms/deploying.md``, "Previewing a
+        change". Installed transforms the change removes or reaches
+        downstream are reported by the server but not returned here;
+        ``acquirium reload --dry-run`` shows them.
         """
         for declaration in declarations:
             if not isinstance(declaration, (Transform, CanonicalTransform)):
