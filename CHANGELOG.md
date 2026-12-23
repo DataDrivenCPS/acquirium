@@ -14,9 +14,9 @@ change in any release.
   `duckdb_memory_limit`. Remove `engine_schema`. Unset `build_workers` inherits
   the live count. See [resource settings](docs/reference/server/configuration.md#resource-settings).
 
-- **Breaking:** Acquirium now requires `escapement-db==0.5.0b2`, which stores
-  DuckDB readings in a layout 11 directory instead of a single file. The migration
-  command only copies readings between layout 11 servers. See
+- **Breaking:** Acquirium now uses Escapement 0.5. If you used an earlier
+  storage format, preserve your existing data and start with a fresh data
+  directory. This release cannot upgrade or copy older stores. See
   [Storage migrations](docs/reference/server/storage-migrations.md).
 - Use `acquirium.to_timestamp()` for scalar timestamps and timestamp columns.
   It replaces `acquirium.timestamp()`.
@@ -34,7 +34,7 @@ change in any release.
   directory and database locations. Startup rejects legacy storage settings
   and legacy DuckDB stores in the data directory.
 - **Breaking:** the `python_pool_size` server setting and
-  `ACQUIRIUM_PYTHON_POOL_SIZE`. `engine_workers` sets the Python worker count.
+  `ACQUIRIUM_PYTHON_POOL_SIZE`. Use `live_workers` and `build_workers` to configure Python workers.
 - The `examples/profiling` and `examples/model_workload` benchmarks, which
   measured the previous engine's Python worker pool. Their recorded results
   link to revision `8ae4694`, which still has them.
