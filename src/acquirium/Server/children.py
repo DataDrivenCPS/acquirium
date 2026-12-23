@@ -2,7 +2,7 @@
 
 Each child is ``python -m <runner module>`` speaking the protocol in
 ``acquirium.internals.child_process``: it reads one pickled payload, imports
-user code, connects back to this server over HTTP, and reports setup on
+user code, connects back to this server over HTTP, and reports setup and subsequent driver health on
 stdout. Closing its stdin asks it to stop. User code therefore runs outside
 the API process, where a hung or crashing callback can be killed.
 
@@ -80,7 +80,7 @@ class ChildSupervisor:
         effective_interval = float(
             interval if interval is not None else driver_section.get("interval", 10.0)
         )
-        if effective_interval <= 0:
+        if not math.isfinite(effective_interval) or effective_interval <= 0:
             raise ValueError("driver interval must be greater than zero")
         return self.start_child(
             name or spec.rsplit(":", 1)[-1], "acquirium.Drivers.runner",
@@ -121,7 +121,10 @@ class ChildSupervisor:
                         target=_copy_log, args=(proc, self.log_path(kind, name)),
                         name=f"{kind}-log", daemon=True,
                     ).start()
-                record = {**details, "name": name, "proc": proc, "ready": False, "stopping": False}
+                # Keep the keys stable while a reader publishes health and
+                # another thread enumerates public fields.
+                record = {**details, "name": name, "proc": proc, "ready": False,
+                          "stopping": False, "health": {}}
                 self._children[name] = record
             payload = {**payload, "server_url": self.server_url,
                        "server_port": self.server_port, "use_ssl": self.use_ssl}
@@ -129,7 +132,7 @@ class ChildSupervisor:
             try:
                 # The setup deadline also covers pipe I/O and a failed child's exit.
                 threading.Thread(
-                    target=_await_setup, args=(proc, payload, f"{kind.capitalize()} '{name}'", ready),
+                    target=_await_setup, args=(record, payload, f"{kind.capitalize()} '{name}'", ready),
                     name=f"{kind}-setup", daemon=True,
                 ).start()
                 try:
@@ -233,6 +236,21 @@ class ChildSupervisor:
     def list_drivers(self) -> list[dict[str, Any]]:
         return self.children("driver")
 
+    def inspect_driver(self, name: str) -> dict[str, Any]:
+        """Include the latest complete health report for a registered driver."""
+        with self._lock:
+            record = self._children.get(name)
+            if not record or record["kind"] != "driver" or not record["ready"] or record["stopping"]:
+                raise KeyError(f"No running driver named '{name}'")
+            return self._public_info(record, inspect=True)
+
+    def drivers_for(self, source_id: str) -> list[dict[str, str]]:
+        """Find live drivers that reported this source, including degraded ones."""
+        with self._lock:
+            return [{"name": r["name"], "spec": r["spec"]} for r in self._children.values()
+                    if r["kind"] == "driver" and r["ready"] and not r["stopping"]
+                    and r["proc"].poll() is None and source_id in r.get("health", {}).get("sources", ())]
+
     def children(self, kind: str) -> list[dict[str, Any]]:
         """The status of each started child of ``kind``, including one that exited."""
         with self._lock:
@@ -269,7 +287,7 @@ class ChildSupervisor:
                 finally:
                     self._forget(record)
 
-    def _public_info(self, record: dict[str, Any]) -> dict[str, Any]:
+    def _public_info(self, record: dict[str, Any], *, inspect=False) -> dict[str, Any]:
         code = record["proc"].poll()
         if code is None:
             status = "running"
@@ -277,28 +295,46 @@ class ChildSupervisor:
             status = "stopped"
         else:
             status = f"failed: exit code {code}"
-        hidden = {"kind", "proc", "ready", "stopping"}
-        return {**{key: value for key, value in record.items() if key not in hidden},
-                "pid": record["proc"].pid, "status": status}
+        hidden = {"kind", "proc", "ready", "stopping", "health"}
+        info = {key: value for key, value in record.items() if key not in hidden}
+        if record["kind"] == "driver":
+            health = record.get("health", {})
+            activity = health.get("activity", {})
+            if code is None and (activity.get("failing") or activity.get("write_failing") or health.get("suspended")):
+                status = "degraded"
+            info.update(activity=activity, streams=health.get("streams"),
+                        suspended=len(health.get("suspended", ())), unit_warnings=len(health.get("unit_conflicts", ())))
+            if inspect:
+                info.update(health)
+        return {**info, "pid": record["proc"].pid, "status": status}
 
 
-def _await_setup(proc: subprocess.Popen, payload: dict, label: str, ready: Future[None]) -> None:
-    """Send the setup payload and deliver the child's one-line reply to the supervisor."""
+def _await_setup(record: dict, payload: dict, label: str, ready: Future[None]) -> None:
+    """Complete setup once, then drain the same pipe for the lifetime of this process."""
+    proc = record["proc"]
     assert proc.stdin is not None and proc.stdout is not None
-    try:
-        with proc.stdout:
+    with proc.stdout:
+        try:
             pickle.dump(payload, proc.stdin)
             proc.stdin.flush()
             line = proc.stdout.readline()
-        status = json.loads(line) if line else {"ok": False, "error": None}
-        if not status["ok"]:
-            code = proc.wait()
-            detail = status["error"] or f"process exited with code {code}"
-            raise RuntimeError(f"{label} failed to start: {detail}")
-    except BaseException as error:
-        ready.set_exception(error)
-    else:
+            status = json.loads(line) if line else {"ok": False}
+            if not status["ok"]:
+                detail = status.get("error") or f"process exited with code {proc.wait()}"
+                raise RuntimeError(f"{label} failed to start: {detail}")
+        except BaseException as error:
+            ready.set_exception(error)
+            return
         ready.set_result(None)
+        for line in proc.stdout:
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(message, dict) and isinstance(message.get("health"), dict):
+                # Replace one immutable report on this specific record. Even
+                # late bytes after a restart cannot reach a replacement PID.
+                record["health"] = message["health"]
 
 
 def _copy_log(proc: subprocess.Popen, path: Path) -> None:
