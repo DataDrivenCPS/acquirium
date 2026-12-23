@@ -42,6 +42,10 @@ and run `acquirium reload` on an existing server. After a tick, read
 The count advances once per successful callback. If several ticks of the
 same timer were missed, the actor runs the newest due tick.
 
+Moving an actor to another file or changing the target in its `spec`
+requires approval. See [Deploying transforms](transform-deployment.md)
+for preview, replacement and retry instructions.
+
 ## Declaration and callbacks
 
 | Interface | Contract |

@@ -885,9 +885,25 @@ def reload_config(request: Reload, response: Response) -> dict[str, Any]:
     return {"ok": not bool(result["actors"].get("failed")), **result}
 
 
+class BuildTarget(BaseModel):
+    epoch: int = Field(ge=0)
+    generations: dict[str, str]
+    single: bool = False
+
+
+@app.post("/observations/build")
+@_engine_errors
+def build_progress(target: BuildTarget):
+    """Check a fixed target without scheduling any new work."""
+    return app.state.manager.transforms.progress(target.epoch, target.generations, target.single)
+
+
 @app.get("/engine/status")
 def engine_status():
+    from importlib.metadata import version
+
     status = app.state.manager.core.engine.status()
+    status["acquirium_version"] = version("acquirium")
     try:
         import resource
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss

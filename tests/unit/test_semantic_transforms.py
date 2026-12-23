@@ -1132,3 +1132,108 @@ def test_recovery_verifies_projection_once_and_repairs_interruption(tmp_path, mo
         assert (URIRef("urn:user"), URIRef("urn:p"), URIRef("urn:plant")) in graph.data_graph("plant")
         assert set(graph.data_graph(source)) == set(expected)
         assert manager.core.engine.snapshot().plan() == plan
+
+
+def test_reload_does_not_wait_for_unrelated_history_or_follow_replacements(tmp_path, monkeypatch):
+    """A blocked worker fences completion but cannot hold up publication."""
+    from time import monotonic, sleep
+
+    from acquirium.Server import deployment
+    from acquirium.Server.actors import ActorSupervisor
+    from acquirium.Server.app import app
+
+    started, release = tmp_path / "started", tmp_path / "release"
+    source = tmp_path / "blocking.py"
+    source.write_text(
+        "from pathlib import Path\nimport time\nimport acquirium as aq\n"
+        "class Block(aq.Transform):\n"
+        "    def calculate(self, inputs, context):\n"
+        f"        Path({str(started)!r}).touch()\n"
+        "        deadline = time.monotonic() + 60\n"
+        f"        while not Path({str(release)!r}).exists():\n"
+        "            if time.monotonic() > deadline: raise RuntimeError('worker not released')\n"
+        "            time.sleep(.02)\n"
+        "        return {'mean': inputs['input']['value'].mean()}\n")
+    configured = []
+
+    def entries(cfg, reads, section, kinds, **options):
+        return [deployment.Configured("transform", item, item.name, item.name)
+                for item in configured] if section == "transforms" else []
+
+    monkeypatch.setattr(deployment, "load", entries)
+    data = tmp_path / "data"
+    with epoch_server(data) as system:
+        manager, _, client = system
+        monkeypatch.setattr(app.state, "actors", ActorSupervisor(manager.core, Mock(children=Mock(return_value=[])), directory=data), raising=False)
+        wet, dry = register(system, "wet"), register(system, "dry")
+        client.insert_timeseries("wet", "temperature", [(1000, 7)])
+        slow = declare("slow", {"input": stream_input(wet)}, {"mean": Output()},
+                       captured(source, "Block"), scope="urn:tank")
+        configured.append(mean("current", dry))
+        current = client.reload()
+        assert current.wait(timeout=30, interval=.05)["state"] == "caught_up"
+        configured.append(slow)
+        try:
+            first = client.reload()
+            assert first.added == ["slow"] and first.installed and first.receipt["sequence"]
+            deadline = monotonic() + 20
+            while not started.exists():
+                assert monotonic() < deadline
+                sleep(.02)
+            assert first.status()["state"] == "building"
+            with pytest.raises(TimeoutError):
+                first.wait(timeout=0)
+            # An unchanged plan and later source writes never advance the
+            # first target. A new transform has no historical inputs here.
+            assert client.reload().wait(timeout=0)["state"] == "caught_up"
+            configured.append(mean("independent", dry))
+            second = client.reload()
+            assert second.unchanged == ["current", "slow"]
+            # Even an empty new instance needs an initial build pass.
+            # An already built transform, however, can return now.
+            assert current.wait(timeout=0)["state"] == "caught_up"
+            assert first.transforms["current"].wait(timeout=0)["state"] == "caught_up"
+            assert second.status()["state"] in {"evaluating", "building", "caught_up"}
+            assert first.status()["state"] == "building"
+            client.insert_timeseries("dry", "temperature", [(2000, 9)], wait=0)
+            assert first.status()["target"] == first.epoch
+        finally:
+            release.touch()
+        assert first.wait(timeout=30, interval=.05)["state"] == "caught_up"
+        assert second.wait(timeout=30, interval=.05)["state"] == "caught_up"
+        configured[1] = mean("slow", wet)
+        replacement = client.reload()
+        assert replacement.changed == ["slow"]
+        assert first.status()["state"] == "superseded"
+        assert first.transforms["slow"].wait()["state"] == "superseded"
+        assert replacement.wait(timeout=30, interval=.05)["state"] == "caught_up"
+
+    with epoch_server(data) as (_, _, reopened):
+        # No deployment registry. A new process cannot attest old generations.
+        assert reopened.client.build_progress(replacement.epoch, replacement.generations)["state"] == "superseded"
+
+
+def test_disjoint_temporal_edits_on_published_plan(system):
+    from acquirium.Client.observations import Deployment
+
+    manager, _, acq = system
+    ref = register(system, "directions")
+    acq.insert_timeseries("directions", "temperature", [(1000, 7), (3000, 8)])
+    selection = Selection("SELECT ?scope ?stream WHERE { VALUES ?scope { <urn:east> <urn:west> } "
+                          f"BIND(<{ref}> AS ?stream) }}", scope="scope")
+
+    def install(bounds):
+        """Use the real publication and adoption path with an explicit declaration."""
+        item = declare("directions", {"input": selection}, {"mean": Output()},
+                       captured(transform_calculations.__file__, "Mean"), scope=selection,
+                       scope_active=bounds)
+        return Deployment(acq.client, dict(transforms=manager.apply_transforms([item], background=True)))
+
+    install({}).wait(timeout=15, interval=.05)
+    east = {"urn:east": {"active_from": 2000}}
+    first = install(east)
+    second = install({**east, "urn:west": {"active_until": 2000}})
+    assert first.wait(timeout=15, interval=.05)["state"] == "caught_up"
+    assert second.wait(timeout=15, interval=.05)["state"] == "caught_up"
+    install({})
+    assert first.status()["state"] == second.status()["state"] == "superseded"
