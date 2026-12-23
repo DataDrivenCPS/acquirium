@@ -32,6 +32,8 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Iterator, Optional
 
+import click
+from typer.core import TyperCommand
 import typer
 
 from acquirium.Server.config import (
@@ -364,6 +366,162 @@ def _read_transforms(client, name: str | None = None) -> dict:
     except (requests.RequestException, ValueError) as error:
         typer.echo(f"Could not inspect transforms at {client.base_url}: {error}", err=True)
         raise typer.Exit(1)
+
+
+def _stream_call(client, call, *args, **kwargs):
+    """Run a server request, exiting with the server's message on failure."""
+    import requests
+
+    try:
+        return call(*args, **kwargs)
+    except (ValueError, requests.HTTPError) as error:
+        typer.echo(f"Error: {getattr(error, 'detail', error)}", err=True)
+        raise typer.Exit(1)
+    except requests.RequestException as error:
+        typer.echo(f"Could not reach the server at {client.base_url}: {error}", err=True)
+        raise typer.Exit(1)
+
+
+def _recompute_status(client, status: dict, as_json: bool) -> None:
+    from acquirium.views import recompute_status
+
+    typer.echo(json.dumps(status, indent=2) if as_json else "\n".join(recompute_status(status)))
+    if status["state"] == "failed":
+        raise typer.Exit(1)
+
+
+class _RangePairs(TyperCommand):
+    """A command whose ``--range`` takes two values each time it is given:
+    Typer cannot declare a repeated option of pairs, which click can."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        for param in self.params:
+            if param.name == "range_":
+                param.nargs = 2
+                param.type = click.Tuple([str, str])
+
+
+@transform_app.command("recompute", cls=_RangePairs)
+def transform_recompute(
+    name: Annotated[str, typer.Argument(help="Installed transform name, as shown by 'transform list'")],
+    scope: Annotated[Optional[list[str]], typer.Option(
+        "--scope", help="Scope to recompute; repeat for several. Default: every instance.")] = None,
+    range_: Annotated[Optional[list[str]], typer.Option(
+        "--range", metavar="START END",
+        help="ISO datetimes or nanoseconds, start included and end excluded; '-' for no bound. "
+             "Repeat for several. Default: all history.")] = None,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Show the preview only.")] = False,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Recompute without asking.")] = False,
+    wait: Annotated[bool, typer.Option("--wait", help="Wait for it to finish and show the result.")] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", help="List every instance, its ranges and what it depends on.")] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Print raw result documents")] = False,
+    config: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to acquirium.toml (for server address)")] = None,
+    server_url: _ServerUrlOpt = None,
+    server_port: _ServerPortOpt = None,
+) -> None:
+    """Evaluate a transform's windows again over time ranges, whether or not
+    their inputs changed: after its code or environment changed, say.
+
+    Shows what would be evaluated, then asks: the windows evaluated again,
+    and apart from them what the transforms downstream may evaluate where
+    the results change (--verbose lists every instance and range). If the graph or the transforms
+    change while you read the preview, the new preview is shown and asked
+    again; if an instance it showed was removed or replaced, nothing is
+    recomputed. Prints the request ID; `transform recompute-status ID` follows it,
+    and --wait waits here. Downstream transforms recalculate where outputs
+    change.
+    """
+    import uuid
+
+    from acquirium.Client.client import RecomputePreviewStale
+    from acquirium.views import recompute_preview
+
+    if dry_run and yes:
+        typer.echo("Pass --dry-run or --yes, not both.", err=True)
+        raise typer.Exit(2)
+    ranges = _recompute_ranges(range_)
+    client = _server_client(config, server_url, server_port)
+    # One ID for every confirmation of this run: a resend after a lost
+    # reply returns the same request instead of starting another.
+    request_id = uuid.uuid4().hex
+    if not yes:
+        preview = _stream_call(client, client.preview_recompute, name, scope, ranges)
+        while True:
+            typer.echo(json.dumps(preview, indent=2) if as_json else "\n".join(recompute_preview(preview, verbose)))
+            if dry_run:
+                return
+            if not typer.confirm("\nRecompute these windows?", default=False):
+                typer.echo("Nothing was recomputed.")
+                return
+            try:
+                handle = client.recompute(name, scope, ranges, request_id=request_id,
+                                          expect=preview["expect"])
+                break
+            except RecomputePreviewStale as stale:
+                typer.echo("\nThe graph or the transforms changed since this preview. Review it again:\n")
+                preview = stale.preview
+            except Exception as error:
+                typer.echo(f"Error: {getattr(error, 'detail', error)}", err=True)
+                raise typer.Exit(1)
+    else:
+        handle = _stream_call(client, client.recompute, name, scope, ranges, request_id=request_id)
+    if not wait:
+        status = handle.status()
+        if as_json:
+            typer.echo(json.dumps(status, indent=2))
+        else:
+            typer.echo(f"Recomputation {request_id} admitted. Follow it with "
+                       f"`acquirium transform recompute-status {request_id}`.")
+        return
+    _recompute_wait(client, handle, as_json)
+
+
+def _recompute_ranges(pairs) -> Optional[list[tuple]]:
+    """``--range`` pairs as ``(start, end)``, ``-`` for no bound and integers
+    as nanoseconds."""
+    if not pairs:
+        return None
+
+    def bound(text):
+        if text == "-":
+            return None
+        return int(text) if text.lstrip("-").isdigit() else text
+    return [(bound(start), bound(end)) for start, end in pairs]
+
+
+def _recompute_wait(client, handle, as_json: bool) -> None:
+    from acquirium.Client.client import RecomputationFailed
+
+    try:
+        status = handle.wait()
+    except RecomputationFailed as failed:
+        _recompute_status(client, failed.status, as_json)
+        return
+    except KeyboardInterrupt:
+        typer.echo(f"\nStopped waiting; the recomputation goes on. "
+                   f"`acquirium transform recompute-status {handle.request_id}` follows it.")
+        return
+    _recompute_status(client, status, as_json)
+
+
+@transform_app.command("recompute-status")
+def transform_recompute_status(
+    request_id: Annotated[str, typer.Argument(help="The request ID `transform recompute` printed")],
+    wait: Annotated[bool, typer.Option("--wait", help="Wait for it to finish.")] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Print the raw result document")] = False,
+    config: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to acquirium.toml (for server address)")] = None,
+    server_url: _ServerUrlOpt = None,
+    server_port: _ServerPortOpt = None,
+) -> None:
+    """Show a recomputation's progress: per scope, the windows done, the
+    ranges left, and anything superseded, skipped or held by a failure."""
+    client = _server_client(config, server_url, server_port)
+    handle = _stream_call(client, client.recomputation, request_id)
+    if wait:
+        _recompute_wait(client, handle, as_json)
+        return
+    _recompute_status(client, _stream_call(client, handle.status), as_json)
 
 
 @transform_app.command("list")
