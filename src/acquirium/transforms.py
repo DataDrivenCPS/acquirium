@@ -40,6 +40,7 @@ import logging
 from uuid import uuid4
 from pathlib import Path
 from threading import RLock
+from time import monotonic
 from typing import Any, Mapping
 
 from acquirium.transform_spec import (
@@ -615,6 +616,9 @@ class Transforms:
     def __init__(self, core, graph, catalog, *, converter=None, lock=None):
         self.core, self.graph, self.converter = core, graph, converter
         self.lock = lock if lock is not None else RLock()
+        # A snapshot that notices new actor outputs must let their install
+        # finish before it tries recompiling the previous declarations.
+        self.configuration = RLock()
         self.catalog = catalog
         self._catalog_revision = None
         self._revision = -1
@@ -1262,18 +1266,24 @@ class Transforms:
         revision = self.graph.graph_status()["source_version"]
         if self._pending is None and self._revision >= revision:
             return True
-        if not self.lock.acquire(timeout=timeout):
+        deadline = monotonic() + timeout
+        if not self.configuration.acquire(timeout=timeout):
             return False
         try:
-            if self._pending is None and self._revision >= revision:
-                return True
+            if not self.lock.acquire(timeout=max(0, deadline - monotonic())):
+                return False
+            try:
+                if self._pending is None and self._revision >= revision:
+                    return True
+            finally:
+                self.lock.release()
+            try:
+                self.refresh()
+            except Exception:
+                return False
+            return self._revision >= revision
         finally:
-            self.lock.release()
-        try:
-            self.refresh()
-        except Exception:
-            return False
-        return self._revision >= revision
+            self.configuration.release()
 
     def reflects_revision(self, revision):
         """Whether the adopted plan was compiled for the requested graph view."""

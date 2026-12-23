@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path, PureWindowsPath
+import stat
 from typing import Any, Generic, TypeVar
 
 import polars as pl
@@ -29,16 +30,23 @@ def validate_actor_name(name: str) -> None:
         raise ValueError("actor name must be a safe directory name using letters, digits, _, ., or -")
 
 
+def validate_directory(directory: Path) -> None:
+    """Allow a missing folder, never a file, symlink or Windows junction."""
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
+        return
+    if (not stat.S_ISDIR(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError(f"Unsafe actor state directory {directory}")
+
+
 def state_directory(root: Path, name: str) -> Path:
-    """Reject redirected or aliased state paths, including names recovered at startup."""
+    """Check both components before accessing a configured or recovered actor."""
     validate_actor_name(name)
+    validate_directory(root)
     path = root / name
-    for directory in (root, path):
-        if (directory.is_symlink() or getattr(directory, "is_junction", lambda: False)()
-                or (directory.exists() and not directory.is_dir())):
-            raise ValueError(f"Unsafe actor state directory {directory}")
-    if path.resolve().parent != root.resolve():
-        raise ValueError(f"Unsafe actor state directory {path}")
+    validate_directory(path)
     return path
 
 
