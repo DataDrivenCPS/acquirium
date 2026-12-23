@@ -1,9 +1,9 @@
-"""Capture a transform class and the code it imports as an installable identity.
+"""Capture a transform class and the code it imports as an executable bundle.
 
-A calculation's identity is the whole file that defines its class, the local
-modules that file imports, and the versions of the installed distributions
-it imports. Editing any captured file, or upgrading a pinned distribution,
-makes a new identity, and installing it recomputes the transform's history.
+The bundle is the whole file that defines the class, the local modules that
+file imports, and the names of the installed distributions it imports. A
+worker runs exactly these bytes, and the server checks their digests before
+it installs them.
 
 Imports are read from the file's syntax tree, so every ``import`` statement
 counts, including those inside methods and the ``__main__`` block:
@@ -16,8 +16,13 @@ counts, including those inside methods and the ``__main__`` block:
   followed the same way;
 - any other installed distribution has its version pinned.
 
-An import the tree cannot show, such as ``importlib.import_module(name)``,
-is not captured and fails on the worker unless the module is installed.
+``importlib.import_module("name")`` with a literal name counts as an import.
+One with a computed name cannot be followed: ``acquirium.fingerprint``
+refuses the transform when its calculation reaches such a call.
+
+The bundle is what a worker runs. Which edits recompute a transform's
+history is decided by its fingerprint (``acquirium.fingerprint``), which
+tracks only the definitions the transform reaches.
 """
 
 from __future__ import annotations
@@ -79,7 +84,7 @@ def positional_parameters(function, what) -> list[str]:
 
 
 def capture(cls, *, sequential: bool = False) -> PythonFunction:
-    """Identify class ``cls`` by its file, its name, and the code it imports.
+    """Bundle class ``cls`` with its file, its name, and the code it imports.
 
     ``sequential`` records whether the class's calculation reads its earlier
     results; the caller decides it from the method signature. Raises
@@ -136,10 +141,19 @@ def _imports(path, tree):
 def _imported(tree, package, file):
     """Every module ``tree`` imports, with relative names resolved in ``package``.
 
-    ``from a import b`` lists ``a`` and the candidate submodule ``a.b``.
+    ``from a import b`` lists ``a`` and the candidate submodule ``a.b``. A
+    call to ``importlib.import_module`` or ``__import__`` with a string
+    literal counts as an import of that module; with a computed name it
+    cannot be followed, and fingerprinting refuses it.
     """
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
+        if isinstance(node, ast.Call) and node.args:
+            function, first = node.func, node.args[0]
+            name = function.attr if isinstance(function, ast.Attribute) else getattr(function, "id", None)
+            if (name in ("import_module", "__import__") and isinstance(first, ast.Constant)
+                    and isinstance(first.value, str)):
+                yield first.value
+        elif isinstance(node, ast.Import):
             yield from (alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             if node.level:
