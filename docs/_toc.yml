@@ -53,6 +53,7 @@ chapters:
     - file: reference/query/writing.md
     - file: reference/query/traversal.md
   - file: reference/actors.md
+  - file: reference/transform-deployment.md
   - file: reference/drivers/_index.md
     sections:
     - file: reference/drivers/base-classes.md

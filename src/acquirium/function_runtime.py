@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from functools import cache
 from hashlib import sha256
 from importlib import metadata
 from importlib.abc import Loader, MetaPathFinder
@@ -10,22 +11,37 @@ from importlib.util import spec_from_loader
 from pathlib import Path
 import sys
 
-from acquirium import functions
+
+@cache
+def _execution_digest():
+    """Cover package initialization and transitive worker imports.
+
+    Root exports eagerly load the client and server adapters. Until these
+    imports are isolated, include all installed Python sources except the
+    CLI entry point. Workers and servers run immutable installs.
+    """
+    root = Path(__file__).parent
+    digest = sha256()
+    for path in sorted(root.rglob("*.py")):
+        if path == root / "cli.py":
+            continue
+        digest.update(path.relative_to(root).as_posix().encode() + b"\0")
+        digest.update(sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
 
 
 def runtime_manifest(dependencies=()):
     """Identify the interpreter, adapters, and distributions the worker must use."""
     distributions = {}
-    for name in sorted(set(dependencies) | {"acquirium", "polars", "pyarrow"}):
+    for name in sorted(set(dependencies) | {"polars", "pyarrow"}):
         try:
             distributions[name] = metadata.version(name)
         except metadata.PackageNotFoundError as error:
             raise ValueError(f"calculation dependency {name!r} is not installed") from error
-    adapter = Path(functions.__file__).read_bytes()
-    loader = Path(__file__).read_bytes()
     return {
         "interpreter": [sys.implementation.name, *sys.version_info[:3]],
-        "adapter": sha256(adapter + loader).hexdigest(),
+        "adapter": _execution_digest(),
         "distributions": distributions,
     }
 
@@ -80,6 +96,8 @@ def load_calculation(namespace, source, path, entrypoint, window, ports, roles, 
     instances declared there with ``aq.Query()`` leave their text unresolved
     until the server installs them.
     """
+    from acquirium import functions
+
     actual = runtime_manifest(manifest["distributions"])
     if actual != manifest:
         changed = ", ".join(key for key in manifest if manifest[key] != actual[key])
