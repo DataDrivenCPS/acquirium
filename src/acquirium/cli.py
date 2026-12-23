@@ -453,6 +453,8 @@ def actor_logs(
 
 @app.command("reload")
 def reload_command(
+    wait: Annotated[bool, typer.Option("--wait", help="Wait for affected calculations.")] = False,
+    timeout: Annotated[Optional[float], typer.Option("--timeout", help="Seconds to wait for calculations.")] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Report what installing would change.")] = False,
     allow_replacement: Annotated[bool, typer.Option(
         "--allow-replacement",
@@ -479,9 +481,14 @@ def reload_command(
     """
     import requests
 
+    import math
     from acquirium.Client.client import ReloadError
     from acquirium.views import declaration_conflicts, deployment_error
 
+    if wait and dry_run:
+        raise typer.BadParameter("--wait cannot be used with --dry-run")
+    if timeout is not None and (not wait or not math.isfinite(timeout) or timeout < 0):
+        raise typer.BadParameter("--timeout requires --wait and a nonnegative finite delay")
     client = _server_client(config, server_url, server_port)
     try:
         result = client.reload(dry_run=dry_run, allow_replacement=allow_replacement)
@@ -499,6 +506,21 @@ def reload_command(
         typer.echo(f"Could not reach {client.base_url}: {error}", err=True)
         raise typer.Exit(1)
     transforms, actors = result["transforms"], result.get("actors", {})
+    if wait:
+        from acquirium.Client.observations import Deployment
+
+        try:
+            progress = Deployment(client, result).wait(timeout)
+        except (TimeoutError, requests.RequestException) as error:
+            progress = dict(state="timeout" if isinstance(error, TimeoutError) else "unavailable",
+                            error=str(error))
+        result["catch_up"] = progress
+        if progress["state"] != "caught_up":
+            typer.echo(json.dumps(result if as_json else progress, indent=2))
+            if not as_json:
+                for name, error in actors.get("failed", {}).items():
+                    typer.echo(f"Actor {name} failed: {error}. Fix setup and retry acquirium reload.", err=True)
+            raise typer.Exit(1)
     if as_json:
         typer.echo(json.dumps(result, indent=2))
         if actors.get("failed"):
@@ -529,7 +551,8 @@ def reload_command(
         typer.echo(f"Accepted receipt {result['receipt']['sequence']}. "
                    "Retry reload after publication to apply the actor configuration.")
     elif not dry_run:
-        typer.echo("Installed.")
+        milestone = "caught up" if wait else "builds continue in the background"
+        typer.echo(f"Installed at epoch {transforms['epoch']}, {milestone}.")
     elif not lines:
         typer.echo("Nothing would change.")
 

@@ -124,7 +124,9 @@ def test_semantic_python_chain_repairs_the_discovered_outputs(tmp_path):
         lowered.write_text((DIRECTORY / "tank_calculations.py").read_text().replace("THRESHOLD = 27.0", "THRESHOLD = 22.0"))
         configure(tmp_path, f"{lowered}:transforms")
         # The same names now come from another file: acknowledge the replacement.
-        assert client.reload(allow_replacement=True)["transforms"]["kept"] == sorted([ALARM, HOTTEST, MEAN])
+        installed = client.reload(allow_replacement=True)
+        assert installed["transforms"]["kept"] == sorted([ALARM, HOTTEST, MEAN])
+        assert installed.wait(timeout=30, interval=.05)["state"] == "caught_up"
         assert_outputs(client, {ALARM_STREAM: [(0, 23), (10, 22.5)]})
     finally:
         aq.shutdown()

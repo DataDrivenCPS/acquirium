@@ -243,3 +243,54 @@ def test_scope_move_reports_removed_outputs_and_reuses_runtime(tmp_path, monkeyp
         assert items["urn:second"]["work"]["change"] == "new"
         assert "urn:first" in "\n".join(deployment_preview([report], verbose=True))
         assert manager.core.engine.snapshot().plan() == before
+
+
+def test_cold_worker_loads_replacement_when_unrelated_import_disappears(tmp_path, monkeypatch):
+    """An unchanged calculation still has to import its whole file at worker startup."""
+    import subprocess
+    import sys
+    from acquirium.transforms import Transforms
+
+    source = tmp_path / "sensors.py"
+    body = """import acquirium as aq
+class Cleaning(aq.Transform):
+    def calculate(self, inputs, context):
+        return {"out": 2.0}
+"""
+    source.write_text(body + "\nimport pytest\ndef unrelated():\n    return pytest.__version__\n")
+
+    def sensor():
+        return declare("clean", {"raw": stream_input("urn:raw")}, {"out": Output()},
+                       captured(source, "Cleaning"))
+
+    compiler = Transforms(None, None, None)
+    original = sensor()
+    function, wrappers, runtime, code, _ = compiler._function(original, None, None)
+    previous = {"definition": {"function": function}, "annotations": {"runtime": runtime, "code": code}}
+    assert "pytest" in original.function.dependencies and "pytest" not in runtime["distributions"]
+
+    # An unrelated edit would normally preserve the old wrapper. The
+    # original module still imports pytest on every fresh worker, though.
+    source.write_text(body)
+    current = sensor()
+    kept = compiler._function(current, original, previous, redeploy=True)
+    assert kept[0] == function and not kept[1]
+    installed = function_runtime.metadata.version
+
+    def upgraded(name):
+        if name == "pytest":
+            raise function_runtime.metadata.PackageNotFoundError(name)
+        return "999" if name == "acquirium" else installed(name)
+
+    monkeypatch.setattr(function_runtime.metadata, "version", upgraded)
+    new, modules, _, fingerprint, bundle = compiler._function(current, original, previous, redeploy=True)
+    assert new != function and bundle == current.function
+    assert fingerprint["fingerprint"] == code["fingerprint"]
+    worker = """import sys
+sys.modules['pytest'] = None
+exec(sys.stdin.buffer.read())
+assert callable(__acquirium_calculate)
+"""
+    old = subprocess.run([sys.executable, "-c", worker], input=wrappers[0][-1], capture_output=True)
+    assert old.returncode and b"pytest" in old.stderr
+    subprocess.run([sys.executable, "-c", worker], input=modules[0][-1], check=True)

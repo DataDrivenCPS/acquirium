@@ -57,3 +57,32 @@ to reconcile actors. A failed actor leaves the installed transforms and
 healthy children running. Fix the reported error and run the command again.
 The CLI exits with code 1 on a failed start, including in JSON mode. In
 Python, check `result["actors"]["failed"]` after publication.
+
+## Wait for affected calculations
+
+Reload returns once the transform plan is published and the server has
+attempted to start the actors. Historical calculations may still be running.
+Use `acquirium reload --wait --timeout 60` to wait up to a minute for
+the affected scopes and their downstream readers. In Python, keep the
+deployment returned by the original call.
+
+```python
+deployment = acq.reload()
+if not deployment.installed:
+    print("Retry reload after publication", deployment.receipt)
+elif deployment["actors"]["failed"]:
+    print("Check actor setup", deployment["actors"]["failed"])
+else:
+    print(deployment.wait(timeout=60))
+```
+
+The target stays fixed as new data arrives. An unchanged reload has no new
+work. To wait for every scope of a particular transform at the installation
+epoch, use `deployment.transforms[name].wait(timeout=60)`.
+A blocked calculation returns `blocked` with the upstream causes. Removal
+returns `removed`. Replacing affected scopes or restarting the server can
+invalidate the target and return `superseded`. An unrelated edit leaves
+the original target valid.
+
+A timeout leaves server work running. Call `deployment.status()` to check
+again or wait on the same deployment. A timeout of zero checks once.

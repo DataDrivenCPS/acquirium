@@ -385,7 +385,7 @@ def reload(manager, actors, config, *, dry_run=False, allow_replacement=False, c
                     result = _guarded(
                         manager.apply_transforms, [entry.item for entry in transforms],
                         configured=transforms, directory=directory, config_file=config_file,
-                        changes=changes, locations=locations, dry_run=dry_run, staged=staged, built=False,
+                        changes=changes, locations=locations, dry_run=dry_run, staged=staged, background=True,
                     )
                 except DeploymentError:
                     if changes:
