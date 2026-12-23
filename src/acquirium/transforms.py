@@ -679,6 +679,107 @@ def _failure_status(failure):
     return reason if reason in {"backfilling", "activating"} else "stale"
 
 
+# Escapement's reasons, in its order (``Engine.preview``).
+REASONS = ("function_changed", "window_changed", "roles_changed", "parameters_changed",
+           "outputs_changed", "bindings_changed", "activity_changed")
+
+
+def _declared(template):
+    return None if template is None else Declaration.from_dict(template["annotations"]["transform"])
+
+
+def _wrapper_changes(old, new):
+    """What changed in the generated wrapper between two templates of one
+    transform, as preview reasons.
+
+    The wrapper embeds the window, the input roles and the output kinds
+    beside the calculation, so Escapement reports ``function_changed``
+    whenever any of them changes. Only a new calculation fingerprint or
+    runtime is a change of function here; the others are named for what
+    they are.
+    """
+    if old is None or new is None:
+        return set()
+    was, now = _declared(old), _declared(new)
+    found = set()
+    old_code, new_code = old["annotations"].get("code"), new["annotations"].get("code")
+    if (old_code is None or new_code is None or old_code["fingerprint"] != new_code["fingerprint"]
+            or old["annotations"]["runtime"] != new["annotations"]["runtime"]):
+        found.add("function_changed")
+    if was.window.to_dict() != now.window.to_dict():
+        found.add("window_changed")
+    if _roles(was) != _roles(now):
+        found.add("roles_changed")
+    if was.outputs != now.outputs:
+        found.add("outputs_changed")
+    return found
+
+
+def _reasons(reasons, wrapper):
+    """Escapement's reasons for one instance, with ``function_changed``
+    replaced by what changed in the wrapper. If the wrapper's change has no
+    other explanation, ``function_changed`` stays."""
+    found = set(reasons)
+    if "function_changed" in found:
+        found.discard("function_changed")
+        found |= wrapper or {"function_changed"}
+    return [reason for reason in REASONS if reason in found]
+
+
+def _code_changes(old, new):
+    """How a transform's calculation changed: the tracked definitions whose
+    digests differ, as ``"file → name"``, the pinned versions that differ,
+    the runtime parts that differ, and why any module is tracked whole."""
+    if new is None:
+        return None
+    was = (old or {}).get("annotations", {})
+    now = new["annotations"]
+    old_code, new_code = was.get("code") or {"definitions": {}}, now["code"]
+    changed = []
+    # A new transform has no earlier definitions to compare with.
+    for file in sorted(old_code["definitions"].keys() | new_code["definitions"].keys()) if old else ():
+        a, b = old_code["definitions"].get(file, {}), new_code["definitions"].get(file, {})
+        for name in sorted(a.keys() | b.keys()):
+            if a.get(name) != b.get(name):
+                note = "" if name in a and name in b else " (now used)" if name in b else " (no longer used)"
+                changed.append(f"{file} → {name}{note}")
+    old_runtime, new_runtime = was.get("runtime") or {"distributions": {}}, now["runtime"]
+    versions = {
+        name: [old_runtime["distributions"].get(name), new_runtime["distributions"].get(name)]
+        for name in sorted(old_runtime["distributions"].keys() | new_runtime["distributions"].keys())
+        if old_runtime["distributions"].get(name) != new_runtime["distributions"].get(name)
+    }
+    runtime = [key for key in ("interpreter", "adapter") if old and old_runtime.get(key) != new_runtime.get(key)]
+    return {"fingerprint": new_code["fingerprint"], "changed": changed, "distributions": versions,
+            "runtime": runtime, "widened": new_code["widened"]}
+
+
+def _field_changes(old, new):
+    """The transform-wide declaration fields that differ, as ``[before, after]``."""
+    if old is None or new is None:
+        return {}
+    was, now = old["annotations"]["transform"], new["annotations"]["transform"]
+    return {key: [was.get(key), now.get(key)] for key in ("window", "inputs", "outputs")
+            if was.get(key) != now.get(key)}
+
+
+def _instance_changes(old, new):
+    """An instance's parameters and activity bounds that differ, as
+    ``[before, after]``; parameters by name."""
+    if old is None or new is None:
+        return {}
+    changes = {}
+    parameters = {key: [old["parameters"].get(key), new["parameters"].get(key)]
+                  for key in sorted(old["parameters"].keys() | new["parameters"].keys())
+                  if old["parameters"].get(key) != new["parameters"].get(key)}
+    if parameters:
+        changes["parameters"] = parameters
+    for key in ("active_from", "active_until"):
+        if old.get(key) != new.get(key):
+            changes[key] = [old.get(key), new.get(key)]
+    return changes
+
+
 class RevisionConflict(ValueError):
     """A graph or plan change invalidated the compiler's inputs before publication."""
 
@@ -1255,7 +1356,7 @@ class Transforms:
             sources[_source_id(name)] = _output_triples(name, annotation["outputs"])
             report[name] = annotation["report"]
         before, after = self.graph.project_transform_sources(sources)
-        self.state = {"transforms": declarations, "plan": plan}
+        self.state = {"transforms": declarations, "plan": plan, "digest": _plan_id(plan)}
         self.report = report
         self._revision = after if revision == before else -1
         self.error = None
@@ -1464,22 +1565,64 @@ class Transforms:
             return self._previews(plan, report, names)
 
     def _previews(self, plan, report, names):
+        """Per transform, what activating ``plan`` would do: Escapement's
+        preview of each instance, with the reasons stated in Acquirium's
+        terms and the old and new values behind them.
+
+        The comparison is with the plan published at the preview's base
+        epoch, the one Escapement counted against. Besides ``names``, the
+        result covers every transform the activation removes, changes or
+        exposes to a change upstream.
+        """
         preview = self.core.engine.preview(plan)
+        base = self.core.engine.snapshot(preview["base"]).plan()
         work = {}
         for (template_id, key), counts in preview["instances"].items():
             work.setdefault(template_id, {})[key] = counts
+        before = {row["id"]: row for row in base["templates"]}
+        after = {row["id"]: row for row in plan["templates"]}
+        rows = {"before": {(row["template"], row["key"]): row for row in base["instances"]},
+                "after": {(row["template"], row["key"]): row for row in plan["instances"]}}
+        touched = set(names) | {
+            template_id for template_id, items in work.items()
+            if any(item["change"] != "unchanged" or item["may_change"] for item in items.values())
+        }
         result = []
-        for name in sorted(names):
-            instances = [
-                {**item, **({"work": work[name][item["scope"]]} if item["scope"] in work.get(name, {}) else {})}
-                for item in report[name]["instances"]
-            ]
+        candidate = _plan_id(plan)
+        active = self.state.get("digest") or _plan_id(self.state["plan"])
+        for name in sorted(touched):
+            old, new = before.get(name), after.get(name)
+            wrapper = _wrapper_changes(old, new)
+            counts = work.get(name, {})
+            # A surviving transform can lose scopes. Preserve waiting and
+            # ambiguous rows and include every old output being retracted.
+            items = list(report[name]["instances"]) if name in report else []
+            missing = counts.keys() - {item["scope"] for item in items}
+            items.extend({"scope": key, "status": "removed", "inputs": {}} for key in sorted(missing))
+            instances = []
+            for item in items:
+                scope = item["scope"]
+                entry = dict(item)
+                if scope in counts:
+                    found = dict(counts[scope])
+                    found["reasons"] = _reasons(found["reasons"], wrapper)
+                    found["affected_by"] = [{"transform": t, "scope": k} for t, k in found["affected_by"]]
+                    entry["work"] = found
+                    entry["changes"] = _instance_changes(rows["before"].get((name, scope)),
+                                                         rows["after"].get((name, scope)))
+                    # The streams its work writes or retracts, by port: the
+                    # new plan's, or a removed instance's old ones.
+                    row = rows["after"].get((name, scope)) or rows["before"].get((name, scope)) or {}
+                    entry["outputs"] = dict(row.get("outputs", {}))
+                instances.append(entry)
             result.append({
-                "name": name, "dry_run": True, "plan": _plan_id(plan),
-                "active_plan": _plan_id(self.state["plan"]), "epoch": preview["base"],
-                "warnings": _warnings(report[name]),
-                "changes": binding_changes(self.report.get(name), report[name]),
-                "within_limits": all(counts["within_limits"] for counts in work.get(name, {}).values()),
+                "name": name, "dry_run": True, "plan": candidate,
+                "active_plan": active, "epoch": preview["base"],
+                "warnings": _warnings(report[name]) if name in report else [],
+                "changes": binding_changes(self.report.get(name), report.get(name)),
+                "fields": _field_changes(old, new),
+                "code": _code_changes(old, new) if "function_changed" in wrapper or old is None else None,
+                "within_limits": all(item["within_limits"] for item in counts.values()),
                 "instances": instances,
             })
         return result
