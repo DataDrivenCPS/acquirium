@@ -1,6 +1,7 @@
 from typing import Optional, Iterator, Iterable, Any, Mapping, TYPE_CHECKING
 from datetime import datetime
 import json
+from collections import Counter
 import time
 import uuid
 import warnings
@@ -98,6 +99,158 @@ def _arrow_batches(response) -> Iterator[pl.DataFrame]:
         raise RuntimeError("could not read timeseries Arrow response") from e
 
 
+class RecomputePreviewStale(HTTPError):
+    """The graph or the transform plan changed since the preview a
+    recomputation was confirmed from: its scopes might now resolve to other
+    instances. ``preview`` is a fresh one to confirm instead."""
+
+    code = "recompute_preview_stale"
+
+    def __init__(self, *args, detail: dict, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.preview = detail.get("preview")
+
+
+class RecomputeSelectionMismatch(HTTPError):
+    """A recomputation was confirmed with a preview of another selection:
+    another transform, other scopes or other ranges. Nothing was admitted;
+    preview the selection you mean to submit and confirm that."""
+
+    code = "recompute_selection_mismatch"
+
+
+class RecomputeTargetChanged(HTTPError):
+    """An instance the preview named was removed, or replaced under the same
+    name, before the recomputation was confirmed. Nothing was admitted;
+    preview again to see what is installed now."""
+
+    code = "recompute_target_changed"
+
+
+class RecomputationFailed(RuntimeError):
+    """A recomputation stopped with work a failure holds back: an instance
+    it names failed, or one upstream of it. Retry the failed instance once
+    its cause is fixed (``retry_engine``); the work then resumes on its own.
+    ``request_id`` and ``status`` say which and how far it got."""
+
+    def __init__(self, request_id: str, status: dict):
+        held = [f"{i['transform']}/{i['scope']}" for i in status["instances"] if i["state"] == "failed"]
+        super().__init__(
+            f"recomputation {request_id} is held by failures at {', '.join(held)}: "
+            f"{_progress(status)}; retry the failed instances to resume it")
+        self.request_id = request_id
+        self.status = status
+
+
+class RecomputationTimeout(TimeoutError):
+    """A wait for a recomputation ran out. The work goes on: wait again, or
+    look it up later with ``recomputation(request_id)``."""
+
+    def __init__(self, request_id: str, status: dict | None):
+        detail = _progress(status) if status is not None else "no observation received"
+        super().__init__(f"wait for recomputation {request_id} timed out: {detail}; "
+                         "server processing continues")
+        self.request_id = request_id
+        self.status = status
+
+
+def _progress(status: dict) -> str:
+    """How many windows a recomputation has evaluated, and at most how many
+    are left."""
+    counts = [i.get("windows") or {} for i in status["instances"]]
+    done = sum(c.get("evaluated", 0) for c in counts)
+    left = [c.get("remaining") for c in counts]
+    states = Counter(i["state"] for i in status["instances"])
+    parts = " ".join(f"{state}={n}" for state, n in sorted(states.items()))
+    rest = "more" if None in left else f"at most {sum(left)}"
+    return f"{done} windows evaluated, {rest} left ({parts})"
+
+
+class ProgressReport(dict):
+    """A single observation. Full instance details remain available by key."""
+
+    def __repr__(self):
+        if not self["instances"] and self["state"] == "admitted":
+            return f"Recomputation {self['request_id']} admitted, sequence {self['sequence']}"
+        held = sum(bool(row.get("held_by")) for row in self["instances"])
+        return (f"Recomputation {self['request_id']} at epoch {self['epoch']} — {self['state']} "
+                f"{_progress(self)}, {held} held")
+
+
+class Recomputation:
+    """A recomputation the server admitted, by its request ID. Its progress
+    is kept on the server, so a new handle (``recomputation(request_id)``)
+    picks it up again from anywhere, after a restart included."""
+
+    def __init__(self, client: "AcquiriumClient", request_id: str, observation=None):
+        self.client = client
+        self.request_id = request_id
+        # Keep the initial text only. A wide response can describe thousands
+        # of instances and should be released when this call returns.
+        self._summary = repr(ProgressReport(observation)) if observation else None
+
+    def __repr__(self):
+        return self._summary or f"Recomputation({self.request_id!r})"
+
+    def status(self) -> dict:
+        """Its progress now: ``state`` is ``admitted``, ``pending``,
+        ``complete`` or ``failed``, and each of ``instances`` has its
+        ``transform``, ``scope``, ``state`` (``pending``, ``complete``,
+        ``paused``, ``superseded``, ``skipped`` or ``failed``), the anchor ranges
+        ``requested``, ``completed``, ``remaining`` and ``superseded``,
+        ``windows`` (``evaluated``, the windows that ran for the request,
+        exact and fixed once it is finished, and ``remaining``, at most how
+        many are left), and a ``reason`` for a skip or supersession."""
+        return self.client._recompute_status(self.request_id)
+
+    def wait(self, timeout: float | None = None) -> dict:
+        """Wait until every requested window is evaluated and published (or
+        superseded, or skipped), and return the final status.
+
+        Raises ``RecomputationFailed`` when only work a failure holds is
+        left, and ``RecomputationTimeout`` once ``timeout`` seconds pass; the
+        work goes on either way. ``None`` waits as long as it takes.
+        """
+        from .observations import deadline_for
+
+        deadline = deadline_for(timeout)
+        status = None
+        while True:
+            options = {}
+            wait = 0 if timeout == 0 else 30
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                # Leave room to deliver the long-poll response.
+                wait = min(wait, left / 2)
+                options["timeout"] = left
+            try:
+                status = self.client._recompute_status(self.request_id, wait=wait, **options)
+            except requests.Timeout as exc:
+                if deadline is None:
+                    raise
+                raise RecomputationTimeout(self.request_id, status) from exc
+            if deadline is not None and time.monotonic() > deadline:
+                break
+            if status["state"] == "complete":
+                return status
+            if status["state"] == "failed":
+                raise RecomputationFailed(self.request_id, status)
+            if timeout == 0:
+                break
+        raise RecomputationTimeout(self.request_id, status)
+
+
+def _recompute_body(name, scopes, ranges):
+    """Validate selections before serializing one-shot iterables."""
+    from acquirium.internals.ranges import ranges_ns
+
+    if isinstance(scopes, (str, bytes)):
+        raise ValueError("scopes must be a collection of scope names")
+    return {"name": name, "scopes": None if scopes is None else list(scopes), "ranges": ranges_ns(ranges)}
+
+
 class ReloadError(HTTPError):
     """A reload that did not install the configuration.
 
@@ -135,6 +288,13 @@ def _raise_for_status(response: requests.Response) -> None:
         report = parsed.get("detail", parsed)
         if isinstance(report, dict) and report.get("error") in ReloadError.codes:
             raise ReloadError(detail=report, response=response, request=response.request)
+        if isinstance(report, dict):
+            for kind in (RecomputePreviewStale, RecomputeSelectionMismatch, RecomputeTargetChanged):
+                if report.get("error") == kind.code:
+                    options = {"detail": report} if kind is RecomputePreviewStale else {}
+                    error = kind(report["message"], response=response, request=response.request, **options)
+                    error.detail = report["message"]
+                    raise error
         detail = str(report)
     except ValueError:
         pass
@@ -793,6 +953,39 @@ class AcquiriumClient(GraphReads):
         response = self._http.get(f"{self.base_url}/startup", timeout=30)
         _raise_for_status(response)
         return response.json()
+
+    def preview_recompute(self, name: str, scopes: Iterable[str] | None = None,
+                          ranges: Iterable[tuple] | None = None) -> dict:
+        """What recomputing transform ``name`` would do, changing nothing;
+        see ``Acquirium.preview_recompute``."""
+        response = self._http.post(f"{self.base_url}/transforms/recompute/preview",
+                                   json=_recompute_body(name, scopes, ranges), timeout=None)
+        _raise_for_status(response)
+        return response.json()
+
+    def recompute(self, name: str, scopes: Iterable[str] | None = None,
+                  ranges: Iterable[tuple] | None = None, *, request_id: str | None = None,
+                  expect: dict | None = None) -> Recomputation:
+        """Admit a recomputation of transform ``name`` and return its handle;
+        see ``Acquirium.recompute``."""
+        if request_id is None:
+            request_id = uuid.uuid4().hex
+        elif not request_id:
+            raise ValueError("request_id must not be empty")
+        body = {**_recompute_body(name, scopes, ranges), "request_id": request_id, "expect": expect}
+        response = self._http.post(f"{self.base_url}/transforms/recompute", json=body, timeout=60)
+        _raise_for_status(response)
+        return Recomputation(self, request_id, response.json())
+
+    def recomputation(self, request_id: str) -> Recomputation:
+        """The handle of a recomputation admitted earlier, by its request ID."""
+        return Recomputation(self, request_id, self._recompute_status(request_id))
+
+    def _recompute_status(self, request_id: str, wait: float = 0, *, timeout=None) -> dict:
+        response = self._http.get(f"{self.base_url}/transforms/recompute/{quote(request_id, safe='')}",
+                                  params={"wait": wait}, timeout=wait + 60 if timeout is None else timeout)
+        _raise_for_status(response)
+        return ProgressReport(response.json())
 
     def reload(self, *, dry_run: bool = False, allow_replacement: bool = False) -> dict:
         """Reload configured transforms and actors, reporting pending plans and failed child starts."""

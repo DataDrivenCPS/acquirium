@@ -1629,6 +1629,10 @@ class Transforms:
             raise ValueError(f"two declarations are named {', '.join(map(repr, duplicates))}")
         return dict(zip(names, definitions))
 
+    def plan_digest(self):
+        """The digest captured at adoption, including the initial empty state."""
+        return self.state.get("digest") or _plan_id(self.state["plan"])
+
     def installed(self):
         """``(names, pending)``: the adopted transforms, and whether a plan
         accepted after them still awaits publication.
