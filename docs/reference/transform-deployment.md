@@ -32,3 +32,28 @@ outputs, what changed and which downstream calculations may need work.
 Use `--verbose` for individual scopes and time ranges or `--json` for
 the complete report. Preview loads the configured Python modules, so
 keep import-time code free of side effects. It never calls `calculate`.
+
+## Install a configuration
+
+List module-level instances or lists of instances in the server configuration.
+
+```toml
+[[transforms]]
+spec = "sensors.py:cleaning"
+
+[[actors]]
+spec = "training.py:trainer"
+```
+
+Preview includes the proposed actor outputs when resolving transform inputs.
+If a name moves to another file or target, check the old and proposed locations
+before accepting that reload with `acquirium reload --allow-replacement`.
+The same check applies when the original location is unknown. Removing an
+actor deletes its checkpoint.
+
+Run `acquirium reload` to install. Registrations can survive a compilation
+failure. If the server returns an admission receipt, retry after publication
+to reconcile actors. A failed actor leaves the installed transforms and
+healthy children running. Fix the reported error and run the command again.
+The CLI exits with code 1 on a failed start, including in JSON mode. In
+Python, check `result["actors"]["failed"]` after publication.

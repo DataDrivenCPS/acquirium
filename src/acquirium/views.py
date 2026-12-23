@@ -402,3 +402,78 @@ def _reason(reason, report, item, changes, explained):
                                   f"{', '.join(change['after']) or 'nothing'}") for change in found] \
             or [("Bindings changed", "")]
     return [(_REASON_LABEL.get(reason, reason), "")]
+
+
+def declaration_conflicts(conflicts: list[dict], *, accepted: bool = False) -> list[str]:
+    """Each declaration conflict with its installed and proposed locations,
+    then how to accept them, or, once ``accepted``, that they were."""
+    if not conflicts:
+        return []
+    lines = ["Declaration conflicts"]
+    for item in conflicts:
+        lines += ["", f"  {item['kind'].capitalize():<12} {item['name']}",
+                  f"  {'Installed':<12} {item['installed'] or '(not recorded: installed before locations were kept)'}",
+                  f"  {'Proposed':<12} {item['proposed']}"]
+    if accepted:
+        lines += ["", "Replaced as acknowledged with --allow-replacement."]
+    else:
+        lines += ["", "To accept these replacements, run:", "  acquirium reload --allow-replacement"]
+    return lines
+
+
+_STAGES = {
+    "rejected": "Nothing was changed.",
+    "failed": "Changes had begun when it stopped.",
+}
+
+
+def deployment_error(report: dict, *, startup: bool = False) -> list[str]:
+    """A reload error (``deployment.DeploymentError.report``): what failed,
+    the declaration at fault with its entry, line and remedy, what had
+    changed, and what is installed and running now. ``startup`` words it
+    for the configuration a server installs as it starts."""
+    stage = report.get("stage", "failed")
+    if startup:
+        lines = ["The server started without installing its configuration. "
+                 + ("Its previously installed transforms were recovered." if stage == "rejected"
+                    else "Changes had begun when it stopped.")]
+    else:
+        lines = [f"Reload {'rejected' if stage == 'rejected' else 'failed'}. {_STAGES.get(stage, '')}".rstrip()]
+    if report.get("conflicts"):
+        lines += [""] + declaration_conflicts(report["conflicts"])
+    else:
+        lines += ["", report.get("message", "")]
+    declaration = report.get("declaration") or {}
+    if declaration:
+        lines.append("")
+        lines.append(_line(f"{str(declaration.get('kind') or 'entry').capitalize()}",
+                           declaration.get("name") or "(name unknown)"))
+        for label, key in (("Entry", "location"), ("Config", "config")):
+            if declaration.get(key):
+                lines.append(_line(f"{label}", declaration[key]))
+        if declaration.get("line") is not None:
+            code = f": {declaration['code']}" if declaration.get("code") else ""
+            lines.append(_line("Line", f"{declaration.get('file') or ''}:{declaration['line']}{code}"))
+        for label, key in (("Input", "input"), ("Scope", "scope"), ("Error", "error"),
+                           ("Expected", "expected"), ("Remedy", "remedy")):
+            if declaration.get(key):
+                lines.append(_line(f"{label}", declaration[key]))
+    if report.get("changes"):
+        lines += ["", "Changed before it stopped"] + [f"  - {change}" for change in report["changes"]]
+    if report.get("deployment"):
+        lines += [""] + deployment_state(report["deployment"])
+    return lines
+
+
+def deployment_state(state: dict) -> list[str]:
+    """The installed transforms and the running and stopped actors."""
+    transforms = ", ".join(state.get("transforms", ())) or "none"
+    if state.get("pending"):
+        transforms += " (a newer plan awaits publication)"
+    actors = state.get("actors", {})
+    lines = ["Installed now", _line("Transforms", transforms),
+             _line("Actors running", ", ".join(actors.get("running", ())) or "none")]
+    if actors.get("stopped"):
+        lines.append(_line("Actors stopped", ", ".join(actors["stopped"])
+                           + " (checkpoints and timers kept)"))
+    return lines

@@ -26,9 +26,11 @@ toml file. URLs and ``urn:`` IRIs are passed through unchanged.
 from __future__ import annotations
 
 import importlib
+import importlib.machinery
 import importlib.util
 import logging
 from collections.abc import MutableMapping
+from contextlib import contextmanager
 from hashlib import sha256
 import json
 import os
@@ -43,45 +45,116 @@ from acquirium.Storage.ledger import is_postgres
 _logger = logging.getLogger("acquirium.config")
 
 
+def split_spec(spec: str, *, base_dir: Path | None = None) -> tuple[str, str, Path | None]:
+    """Split a ``module_or_file:target`` spec into ``(module part, target, file)``.
+
+    ``file`` is the absolute, symlink-resolved path when the spec names a
+    file, and None for a module. A spec names a file when its module part
+    contains a slash, ends in ``.py`` or exists relative to the working
+    directory. A relative file resolves against ``base_dir``, or the
+    working directory: server entries resolve against their config
+    directory, CLI file specs against the caller's working directory.
+    ``load_target`` and ``declaration_location`` share this rule, so a
+    location always names the file that was loaded.
+    """
+    if ":" not in spec:
+        raise ValueError(f"spec must be module_or_file:target, got {spec!r}")
+    module_part, target_name = spec.rsplit(":", 1)
+    file_path = Path(module_part)
+    if not ("/" in module_part or file_path.suffix == ".py" or file_path.exists()):
+        return module_part, target_name, None
+    if not file_path.is_absolute():
+        file_path = (base_dir or Path.cwd()) / file_path
+    return module_part, target_name, file_path.resolve()
+
+
+def declaration_location(spec: str, *, base_dir: Path) -> str:
+    """The canonical ``file.py:target`` text naming where a configured
+    declaration comes from, as deployment records it.
+
+    Equivalent spellings of one file give one location: ``./a/b.py``,
+    ``a//b.py``, an absolute path and a path through a symlink all resolve
+    to the same file. A file inside ``base_dir``, the configuration's
+    directory, is written relative to it with forward slashes, so moving
+    the whole deployment directory keeps every location; a file outside it
+    keeps its absolute path. A module spec keeps its dotted name. The
+    location identifies the configuration entry, not the calculation: it
+    plays no part in a transform's fingerprint (``acquirium.fingerprint``).
+    """
+    module_part, target_name, file_path = split_spec(spec, base_dir=base_dir)
+    if file_path is None:
+        return f"{module_part}:{target_name}"
+    try:
+        shown = file_path.relative_to(Path(base_dir).resolve()).as_posix()
+    except ValueError:
+        shown = file_path.as_posix()
+    return f"{shown}:{target_name}"
+
+
+# Declaration files and the modules beside them.
+#
+# A file spec runs as a top-level module named by its stem, from a directory
+# appended to ``sys.path``, so its sibling imports work and it never shadows
+# an installed module. A process has one module of each name, so two
+# configured files with one stem, ``fletcher/cleaning.py`` and
+# ``mete/cleaning.py``, take turns at the name ``cleaning``: the file loaded
+# last is the one ``import cleaning`` and ``sys.modules`` give. Nothing
+# installed depends on that name afterwards. A transform's code reaches its
+# workers as the captured files themselves (``acquirium.capture``), and a
+# loaded declaration's functions keep the module they were defined in.
+#
+# ``_DIRECTORIES`` holds the directory of every declaration file loaded: a
+# module from one of them is declaration code, which another declaration
+# file may take the name of; any other module with the name is installed
+# code, which it may not.
+_DIRECTORIES: set[Path] = set()
+
+
+def _declared(module) -> bool:
+    """Whether ``module``, a module or a spec, comes from a file in a
+    declaration directory rather than from an installed package."""
+    if isinstance(module, importlib.machinery.ModuleSpec):
+        origin = module.origin if module.has_location else None
+    else:
+        origin = getattr(module, "__file__", None)
+    return isinstance(origin, str) and Path(origin).resolve().parent in _DIRECTORIES
+
+
 def load_target(spec: str, *, base_dir: Path | None = None, reload_modules: bool = True) -> object:
     """Load a configured target from a ``module_or_file:target`` spec.
 
     Transforms, drivers and WaterTAP model functions are all loaded here.
     A relative file resolves against ``base_dir``, or the working directory.
 
-    A file spec imports by its stem, without shadowing an installed module
-    or reusing a same-named file from another directory, and runs the file
-    again on every call, so a reload sees it as it is now. A module spec
-    that is already imported runs again too, unless ``reload_modules`` is
-    false: drivers name built-in modules whose classes must stay the same
+    A file spec imports by its stem and runs the file again on every call,
+    so a reload sees it as it is now. The stem may be one another
+    declaration file used, which this file then takes over, but not an
+    installed module's, which it would shadow. While the file runs, the
+    modules beside it are the ones its imports get (``_beside``). A module
+    spec that is already imported runs again too, unless ``reload_modules``
+    is false: drivers name built-in modules whose classes must stay the same
     objects. The modules a target imports in turn are not reloaded.
     """
-    if ":" not in spec:
-        raise ValueError(f"spec must be module_or_file:target, got {spec!r}")
-    module_part, target_name = spec.rsplit(":", 1)
-    file_path = Path(module_part)
-    is_file = "/" in module_part or file_path.suffix == ".py" or file_path.exists()
-    if is_file:
-        # Server entries resolve against their config directory; CLI file
-        # specs use the caller's working directory when no base is supplied.
-        if not file_path.is_absolute():
-            file_path = ((base_dir or Path.cwd()) / file_path).resolve()
+    module_part, target_name, file_path = split_spec(spec, base_dir=base_dir)
+    if file_path is not None:
         if not file_path.is_file():
             raise ValueError(f"file not found: {module_part}")
         module_name = file_path.stem
         if not module_name.isidentifier():
             raise ValueError(f"file name must be a Python module name: {file_path.name}")
-        # A file stem must identify this file, without shadowing installed
-        # modules or reusing a same-named file from another directory.
+        # A file stem must identify this file or another declaration file,
+        # never an installed module this file would shadow.
         importlib.invalidate_caches()
         try:
             found = importlib.util.find_spec(module_name)
         except (ImportError, ValueError):
             found = False
         origin = getattr(found, "origin", None)
-        if found is not None and (origin is None or Path(origin).resolve() != file_path):
+        if (found is not None and (origin is None or Path(origin).resolve() != file_path)
+                and not (found and _declared(found))):
             raise ValueError(f"file {file_path} would import as {module_name!r}, which is already "
                              f"{origin or 'another module'}; rename the file or install it as a package")
+        _DIRECTORIES.add(file_path.parent)
         module_dir = str(file_path.parent)
         if module_dir not in sys.path:
             # Appended, so transform directories never shadow installed modules.
@@ -113,7 +186,8 @@ def _run_file(name, path):
     previous = sys.modules.get(name)
     sys.modules[name] = module
     try:
-        exec(compile(path.read_bytes(), str(path), "exec"), module.__dict__)
+        with _beside(path.parent):
+            exec(compile(path.read_bytes(), str(path), "exec"), module.__dict__)
     except BaseException:
         if previous is None:
             sys.modules.pop(name, None)
@@ -121,6 +195,86 @@ def _run_file(name, path):
             sys.modules[name] = previous
         raise
     return module
+
+
+class _Beside:
+    """A finder for the modules beside a declaration file while it runs:
+    each top-level name in ``names`` is found in ``directory``, unless an
+    installed module has it."""
+
+    def __init__(self, directory, names):
+        self.directory, self.names = str(directory), names
+
+    def find_spec(self, fullname, path=None, target=None):
+        if path is not None or fullname not in self.names:
+            return None
+        elsewhere = importlib.machinery.PathFinder.find_spec(fullname)
+        if elsewhere is not None and not _declared(elsewhere):
+            return None
+        return importlib.machinery.PathFinder.find_spec(fullname, [self.directory])
+
+
+@contextmanager
+def _beside(directory):
+    """While a declaration file runs, its imports of the modules beside it
+    get those modules, as its workers' captured bundle does, and not
+    same-named modules beside another declaration file.
+
+    Such a module already imported is set aside for the run, so the import
+    finds this directory's; if the run imports this directory's, it takes
+    the name, as the file takes its stem, and otherwise the one set aside
+    comes back. Installed modules are never displaced.
+    """
+    names = {child.stem if child.suffix == ".py" else child.name for child in directory.iterdir()
+             if (child.suffix == ".py" and child.stem.isidentifier())
+             or (child.is_dir() and (child / "__init__.py").is_file() and child.name.isidentifier())}
+    aside = {}
+    for name in names:
+        module = sys.modules.get(name)
+        if module is not None and _declared(module) and Path(module.__file__).resolve().parent != directory:
+            aside[name] = sys.modules.pop(name)
+    finder = _Beside(directory, names)
+    sys.meta_path.insert(0, finder)
+    try:
+        yield
+    finally:
+        sys.meta_path.remove(finder)
+        for name, module in aside.items():
+            sys.modules.setdefault(name, module)
+
+
+@contextmanager
+def declaration_imports():
+    """Undo, on exit, what loading declarations did to the import state,
+    unless ``keep()`` was called: a reload that installs nothing, such as
+    a dry run or one refused for a conflict, leaves the running
+    declarations' modules as the names ``sys.modules`` gives.
+
+    Yields ``keep``. Restores the ``sys.modules`` entries that a
+    declaration module took or added, drops the declaration directories
+    appended to ``sys.path`` and forgets those first seen. Modules of installed packages
+    imported meanwhile stay: they are the same whoever imports them.
+    """
+    modules, path, directories = dict(sys.modules), list(sys.path), set(_DIRECTORIES)
+    kept = []
+    try:
+        yield lambda: kept.append(True)
+    finally:
+        if not kept:
+            for name, module in list(sys.modules.items()):
+                before = modules.get(name)
+                if module is before or not (_declared(module) or (before is not None and _declared(before))):
+                    continue
+                if before is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = before
+            for name, module in modules.items():
+                if name not in sys.modules and _declared(module):
+                    sys.modules[name] = module
+            added = {str(directory) for directory in _DIRECTORIES - directories}
+            sys.path[:] = [entry for entry in sys.path if entry in path or entry not in added]
+            _DIRECTORIES.intersection_update(directories)
 
 
 _SERVER_ENV_MAP: dict[str, str] = {
