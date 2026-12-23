@@ -55,8 +55,11 @@ def class_file(cls) -> tuple[Path, bytes, ast.Module]:
     try:
         file = inspect.getsourcefile(cls)
     except TypeError:
-        # A module loaded without registering in sys.modules: its methods
-        # still name the file they were compiled from.
+        file = None
+    # Another declaration of the same stem can now own sys.modules.
+    # Methods keep the filename they were actually compiled from.
+    module = sys.modules.get(cls.__module__)
+    if not file or getattr(module, name, None) is not cls:
         files = {value.__code__.co_filename for value in vars(cls).values()
                  if isinstance(value, types.FunctionType)}
         file = files.pop() if len(files) == 1 else None
