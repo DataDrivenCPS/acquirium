@@ -4,10 +4,12 @@ title: Storage migrations
 
 ## Escapement readings
 
-Escapement 0.5.0b2 requires a layout 11 directory. Earlier layouts cannot
-be opened, upgraded or copied with this release. Preserve incompatible
-stores separately and start with fresh storage. To move readings between
-layout 11 servers, use [`acquirium migrate`](copy-readings.md).
+If your readings use an older storage format, keep the original data
+directory intact and start Acquirium with a fresh directory. This release
+cannot open, upgrade or copy those readings.
+
+When both servers use the Escapement 0.5 storage format, you can
+[copy stored readings](copy-readings.md) with `acquirium migrate`.
 
 ## SQL schemas
 
