@@ -103,6 +103,9 @@ to link probes to the tank model):
 spec = "temperature_transforms.py:by_tank"
 ```
 
+Run `uv run --locked python run.py` in `examples/soft_sensors` to watch
+the two means change when a probe moves to another tank.
+
 Acquirium creates a `mean` stream and a `peak` stream for each tank.
 `FixedBucket("1m")` divides each instance's readings into half-open minutes—a
 reading exactly at 10:01:00 belongs to the second bucket—and stamps each result
