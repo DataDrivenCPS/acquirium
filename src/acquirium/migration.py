@@ -457,14 +457,29 @@ def _write_batch(target: AcquiriumClient, registration: _Registration, batch: pl
                 sleep(0.1)
 
 
-def _copy_range(source, target, uri, registration, window, update, *, empty, on_conflict):
+def _verify_chunk(target, uri, rows, *, allow_gaps=False):
+    """Check retained values. Only an interrupted write may still have gaps."""
+    bounds = _Window(rows["ts"][0], rows["ts"][-1], len(rows))
+    # Fail on any differing value during recovery. A missing key will be
+    # picked up by the next inspection. Normal readback requires every key.
+    policy = "fail" if allow_gaps else "overwrite"
+    with closing(_compare(None, target, uri, bounds, retained=rows, on_conflict=policy)) as checks:
+        unresolved = sum(len(check.writes) for check in checks)
+    if unresolved and not allow_gaps:
+        raise RuntimeError(
+            f"Verification failed for {uri}: {unresolved} of {len(rows)} readings "
+            "are still missing or different"
+        )
+
+
+def _copy_range(source, target, uri, registration, window, update, *, empty, on_conflict, expected):
     """Copy one planned range and verify at most ten request batches at a time.
 
     The source stays stationary. The initial destination read remains pinned
     while separate reads verify each published chunk. Destination-only rows
     never enter the buffer, even across a large gap between source readings.
     """
-    expected, writes = [], []
+    writes = []
     total = buffered = 0
 
     def flush():
@@ -475,15 +490,7 @@ def _copy_range(source, target, uri, registration, window, update, *, empty, on_
             # request limit. Waiting on its final receipt covers every
             # earlier request without serializing admission on publication.
             _write_batch(target, registration, pl.concat(writes))
-        bounds = _Window(rows["ts"][0], rows["ts"][-1], len(rows))
-        with closing(_compare(None, target, uri, bounds, retained=rows,
-                              on_conflict="overwrite")) as checks:
-            unresolved = sum(len(check.writes) for check in checks)
-        if unresolved:
-            raise RuntimeError(
-                f"Verification failed for {uri}: {unresolved} of {len(rows)} readings "
-                "are still missing or different"
-            )
+        _verify_chunk(target, uri, rows)
         expected.clear()
         writes.clear()
 
@@ -517,7 +524,7 @@ def _copy_range(source, target, uri, registration, window, update, *, empty, on_
 def _copy_stream(
     source: AcquiriumClient, target: AcquiriumClient, uri: str, registration: _Registration,
     checked: _Inspection | None, source_count: int, label: str, progress: Callable[[str], None],
-    *, on_conflict: str,
+    *, on_conflict: str, expected: list[pl.DataFrame],
 ) -> int:
     """Copy and verify one physical stream once it has been inspected.
 
@@ -541,7 +548,7 @@ def _copy_stream(
         for window in (None,) if windows is None else windows:
             total += _copy_range(
                 source, target, uri, registration, window, lambda n: update(total + n),
-                empty=checked is None, on_conflict=on_conflict,
+                empty=checked is None, on_conflict=on_conflict, expected=expected,
             )
     if total != source_count:
         raise RuntimeError(f"Source reading count changed during migration for {uri}")
@@ -643,12 +650,21 @@ def migrate_readings(
         stream = f"{registration.source_id}/{registration.stream_name}"
         label = f"({index}/{len(source_streams)}) {stream}"
         checked = inspected.get(uri)
-        conflicts = checked.conflicts if checked is not None else 0
+        conflicts = None
         attempts = 0
+        # One bounded chunk survives a lost admission or verification reply.
+        # Its expected values already include any pre-existing kept conflicts.
+        expected: list[pl.DataFrame] = []
 
         def copy():
             nonlocal attempts, checked, conflicts
             attempts += 1
+            if expected:
+                if on_conflict == "keep":
+                    # Replanning would silently keep a corrupt new value. Check
+                    # every present key first. Missing keys remain gaps to fill.
+                    _verify_chunk(target_client, uri, pl.concat(expected), allow_gaps=True)
+                expected.clear()
             if attempts > 1 or not preflight:
                 # Without a global preflight the stream plans its own copy.
                 # After a failure the attempt may have published some
@@ -662,12 +678,13 @@ def migrate_readings(
                     verb = "Checking" if attempts == 1 else "Rechecking"
                     with _progress(notify, f"{verb} {label}") as update:
                         checked = _inspect(source_client, target_client, uri, update, on_conflict=on_conflict)
-                    if attempts == 1:
-                        # A retry after partial overwrites finds fewer; report what the run found.
-                        conflicts = checked.conflicts
+            # Count the first completed inspection, even if the initial read
+            # failed. Partial overwrites can reduce the count on later retries.
+            if conflicts is None:
+                conflicts = checked.conflicts if checked is not None else 0
             return _copy_stream(
                 source_client, target_client, uri, registration,
-                checked, source_info[uri].row_count, label, notify, on_conflict=on_conflict,
+                checked, source_info[uri].row_count, label, notify, on_conflict=on_conflict, expected=expected,
             )
         actual = retry(f"Copying {label}", copy)
         return stream, actual, conflicts
