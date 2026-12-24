@@ -76,7 +76,7 @@ def _value(value):
     return "unset" if value is None else repr(value) if isinstance(value, str) else str(value)
 
 
-def deployment_preview(transforms: list[dict], verbose: bool = False) -> list[str]:
+def deployment_preview(transforms: list[dict], verbose: bool = False, *, empty=True) -> list[str]:
     """The deployment preview: a count of every instance the reports
     cover by how the activation changes it, then the shared impact layout
     (``_impact``), with each changed transform's reasons.
@@ -97,7 +97,7 @@ def deployment_preview(transforms: list[dict], verbose: bool = False) -> list[st
             counts[key] = counts.get(key, 0) + 1
     rows = _deployment_rows(transforms)
     if not any(row["kind"] or row["may_change"] for row in rows):
-        return ["Nothing would change."]
+        return ["Nothing would change."] if empty else []
     order = ("new", "redefined", "rebound", "removed", "potentially affected downstream", "waiting", "unchanged")
     lines = ["Deployment preview", "  " + " · ".join(f"{counts[key]} {key}" for key in order if counts.get(key))]
     reports = {report["name"]: report for report in transforms}

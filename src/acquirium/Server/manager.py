@@ -133,6 +133,12 @@ class Manager:
             if type(build_workers) is not int or build_workers <= 0:
                 raise ValueError("build_workers must be a positive integer")
             engine_overrides["build_workers"] = build_workers
+        self.resources = {
+            "live_workers": {"value": live_workers, "default": live_workers == 2},
+            "build_workers": {"value": build_workers or live_workers, "default": build_workers is None},
+            "duckdb_memory_limit": {"value": duckdb_memory_limit, "default": duckdb_memory_limit is None},
+            "max_pending_requests": {"value": max_pending_requests, "default": max_pending_requests == 100_000},
+        }
         if recreate:
             # Recreate erases the default directory before Engine.open can
             # reject an older layout. Check the catalog without starting a

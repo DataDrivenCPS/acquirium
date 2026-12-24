@@ -245,7 +245,9 @@ def test_native_warm_worker_failure_is_isolated_and_retryable(tmp_path, monkeypa
         assert_outputs(client, before)
         assert client.stream(SOURCE, "a2").dataframe()["value"].to_list() == [20]
         assert client.inspect_transform(MEAN)["transform"]["status"] == "failed"
-        assert client.inspect_transform(ALARM)["transform"]["status"] == "stale"
+        alarm = client.inspect_transform(ALARM)["transform"]
+        assert alarm["status"] == "held" and alarm["stale"]
+        assert {row["reason"] for row in alarm["failures"].values()} == {"held"}
 
         again, = client.insert_timeseries(SOURCE, "a2", correction, request_id="blocked")["receipts"]
         assert again["sequence"] == receipt["sequence"]
