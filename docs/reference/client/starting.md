@@ -185,3 +185,11 @@ http://127.0.0.1:50737
 - `Acquirium.client`: the lower-level HTTP client that the methods on these pages call. It has a few methods with no counterpart on `Acquirium`, such as `sparql_query` (see [Graph](graph.md#reading-the-graph)).
 - `Acquirium.study`: the entry point for experiments, with `define`, `get` and `all`. See the [experiment reference](../experiments/_index.md).
 - `Acquirium.insert_batch_rows` (`int`): the value given to the constructor. It can be changed at any time.
+
+## Version checks
+
+Run `acquirium --version` to check the local installation offline. The client
+reads the server version from the first response carrying the version header.
+A mismatch produces one warning per session and leaves requests enabled.
+Skipping the initial health check defers this comparison. A missing header
+leaves the server version unknown.

@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 import requests
 
-from acquirium.Client.client import AcquiriumClient
+from acquirium.Client.client import AcquiriumClient, Recomputation, RecomputationTimeout
 from acquirium.Client.observations import Deployment
 from acquirium.Server.catchup import adoption, progress
 from acquirium import cli
@@ -55,7 +55,7 @@ def report(client):
         generations={"mean": "g"}, transforms=[dict(name="mean", generation="g", epoch=5)])))
 
 
-@pytest.mark.parametrize("method", ["deployment", "transform"])
+@pytest.mark.parametrize("method", ["deployment", "transform", "recompute"])
 def test_late_success_never_satisfies_a_deadline(monkeypatch, method):
     client = AcquiriumClient()
     client._http.close()
@@ -65,20 +65,22 @@ def test_late_success_never_satisfies_a_deadline(monkeypatch, method):
     def late(*args, **kwargs):
         now[0] += 5
         response = Mock(status_code=200)
-        response.json.return_value = dict(state="caught_up", instances=[])
+        response.json.return_value = dict(state="complete" if method == "recompute" else "caught_up", instances=[])
         return response
-    call = client._http.post
+    call = client._http.get if method == "recompute" else client._http.post
     call.side_effect = late
     deployment = report(client)
-    item = deployment if method == "deployment" else deployment.transforms["mean"]
-    with pytest.raises(TimeoutError):
+    item = {"deployment": deployment, "transform": deployment.transforms["mean"],
+            "recompute": Recomputation(client, "r")}[method]
+    with pytest.raises(RecomputationTimeout if method == "recompute" else TimeoutError):
         item.wait(timeout=1)
     assert call.call_args.kwargs["timeout"] <= 1
     for bad in (-1, float("inf"), float("nan")):
         with pytest.raises(ValueError):
             item.wait(timeout=bad)
-    assert item.wait(timeout=5)["state"] == "caught_up"
-    assert item.wait(timeout=None)["state"] == "caught_up"
+    expected = "complete" if method == "recompute" else "caught_up"
+    assert item.wait(timeout=5)["state"] == expected
+    assert item.wait(timeout=None)["state"] == expected
 
 
 def test_wait_budget_shrinks_and_transport_failures_remain_distinct(monkeypatch):

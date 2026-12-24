@@ -71,6 +71,13 @@ def test_config_installs_the_sine_driver_and_python_threshold(tmp_path):
         else:
             pytest.fail("driver and Python threshold did not publish a full cycle")
         assert (tmp_path / "batch-count").read_text() == "2"
+        driver, = client.drivers.values()
+        assert driver.last_attempt and driver.last_success and driver.last_write
+        sample = client.status()
+        assert sample.exit_code(check=True) == 0, sample
+        assert sample.drivers[0]["activity"]["last_write"] >= driver.last_write
+        assert "spec" not in sample.drivers[0]
+        assert driver.status().last_write >= driver.last_write
 
         instance, = client.inspect_transform("high-wave")["transform"]["instances"]
         output = client.stream(instance["outputs"]["high"])

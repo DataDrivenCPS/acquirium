@@ -630,6 +630,11 @@ class Acquirium:
         return self.client.delete_timeseries(source_id, stream_name, timestamps, request_id=request_id,
                                              wait=wait, timeout=timeout, retry_for=retry_for)
 
+    def status(self):
+        """Sample server progress, memory, operational issues and unavailable sections."""
+        from acquirium.operations import status
+        return status(self.client)
+
     @property
     def drivers(self):
         """Read the current driver handles keyed by supervised name."""

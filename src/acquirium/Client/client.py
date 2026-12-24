@@ -425,6 +425,58 @@ def _base_url(server_url: str, server_port: int, use_ssl: bool) -> str:
     return server_url.rstrip("/")
 
 
+def get_json(client, path, **options):
+    """Read a server document and preserve HTTP and transport failures."""
+    response = client._http.get(client.base_url + path, timeout=30, **options)
+    _raise_for_status(response)
+    return response.json()
+
+
+class VersionMismatchWarning(UserWarning):
+    """The client and the server run different Acquirium package versions."""
+
+
+# Each client session decides when to warn (once), so show every warning it emits.
+warnings.filterwarnings("always", category=VersionMismatchWarning)
+
+
+class _ServerVersion:
+    """The server's Acquirium version, as its responses name it, compared with
+    this client's once per client session; see `docs/reference/client/starting.md`,
+    "Version checks".
+
+    ``observe`` is a response hook: it reads the ``X-Acquirium-Version``
+    header of responses the client receives anyway, so the check adds no
+    request, and a skipped health check only moves it to the first request.
+    A response without the header leaves the version unknown and warns
+    about nothing. The first version seen is kept; a difference warns once,
+    on stderr through ``warnings``, so JSON on stdout stays clean.
+    """
+
+    def __init__(self, base_url: str):
+        from acquirium.internals.versions import acquirium_version
+
+        self.base_url = base_url
+        self.client = acquirium_version()
+        self.server: str | None = None
+
+    def observe(self, response, *args, **kwargs):
+        from acquirium.internals.versions import VERSION_HEADER
+
+        if self.server is None:
+            version = response.headers.get(VERSION_HEADER)
+            if version:
+                self.server = version
+                if self.client is not None and version != self.client:
+                    warnings.warn(
+                        f"Acquirium {self.client} here differs from Acquirium {version} on the server "
+                        f"at {self.base_url}. Operations continue; install matching versions on both "
+                        "ends to rely on behavior tested together.",
+                        VersionMismatchWarning, stacklevel=2,
+                    )
+        return response
+
+
 @accepts_old_names
 class AcquiriumClient(GraphReads):
     # 127.0.0.1 rather than "localhost": the server listens on IPv4 only, and
@@ -446,6 +498,8 @@ class AcquiriumClient(GraphReads):
         # Bare requests.get/post open a new connection per call, which paid the
         # connect cost (and the ::1 miss above) on every request.
         self._http = requests.Session()
+        self._server_version = _ServerVersion(self.base_url)
+        self._http.hooks["response"].append(self._server_version.observe)
         if token:
             host = urlsplit(self.base_url).hostname or ""
             if self.base_url.startswith("http://") and host not in _LOOPBACK_HOSTS:
@@ -458,6 +512,13 @@ class AcquiriumClient(GraphReads):
         self._namespaces_cache: dict[str, str] | None = None
 
     @property
+    def server_version(self) -> str | None:
+        """The server's Acquirium version from the responses seen so far, or
+        None while unknown: before the first response, or from a server
+        that does not report it."""
+        return self._server_version.server
+
+    @property
     def address(self) -> str:
         """The HTTP(S) address of the server this client uses."""
         return self.base_url
@@ -466,6 +527,8 @@ class AcquiriumClient(GraphReads):
         """Open a separate HTTP session for a worker using the same request headers."""
         client = AcquiriumClient(self.address)
         client._http.headers.update(self._http.headers)
+        client._server_version = self._server_version
+        client._http.hooks["response"] = [self._server_version.observe]
         return client
 
     # These intentionally thin methods are transport only. The public client
@@ -1002,12 +1065,6 @@ class AcquiriumClient(GraphReads):
             data["property_uri"] = property_uri
         response = self._http.post(url, params=data)
         response.raise_for_status()
-        return response.json()
-
-    def get_json(self, path, **options):
-        """Read a server document and preserve HTTP and transport failures."""
-        response = self._http.get(self.base_url + path, timeout=30, **options)
-        _raise_for_status(response)
         return response.json()
 
     def observation(self, path, **params):

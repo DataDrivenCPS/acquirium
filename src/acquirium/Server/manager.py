@@ -158,6 +158,15 @@ class Manager:
             if type(count) is not int or count <= 0:
                 raise ValueError(f"{name} must be a positive integer")
             engine_overrides[key] = count
+        self.resources = {
+            "live_workers": {"value": live_workers, "default": live_workers == 2},
+            "build_workers": {"value": build_workers or live_workers, "default": build_workers is None},
+            "evaluation_row_budget": {"value": evaluation_row_budget or 500_000,
+                                      "default": evaluation_row_budget is None},
+            "duckdb_memory_limit": {"value": duckdb_memory_limit, "default": duckdb_memory_limit is None},
+            "epoch_requests": {"value": epoch_requests, "default": epoch_requests == 128},
+            "max_pending_requests": {"value": max_pending_requests, "default": max_pending_requests == 100_000},
+        }
         if recreate:
             # Recreate erases the default directory before Engine.open can
             # reject an older layout. Check the catalog without starting a

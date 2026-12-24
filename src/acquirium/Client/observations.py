@@ -190,4 +190,5 @@ class DriverHandle:
 
 def drivers(client):
     """One explicit read of the supervised drivers."""
-    return {row["name"]: DriverHandle(client, row) for row in client.get_json("/drivers/list")["drivers"]}
+    from .client import get_json
+    return {row["name"]: DriverHandle(client, row) for row in get_json(client, "/drivers/list")["drivers"]}
