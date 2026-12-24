@@ -232,7 +232,7 @@ def test_conflict_policy_inspects_each_stream_as_its_copy_starts(tmp_path, monke
         events.append(("inspect", uri))
         return migration._Inspection(total=2, matched=1, windows=None, conflicts=1, pending=0)
 
-    def copy_stream(_source, _target, uri, _registration, checked, _count, _label, _progress, *, on_conflict):
+    def copy_stream(_source, _target, uri, _registration, checked, _count, _label, _progress, *, on_conflict, expected):
         assert on_conflict == policy and checked.conflicts == 1
         events.append(("copy", uri))
         return 1
@@ -298,7 +298,7 @@ def test_verification_chunks_bound_writes_and_check_new_keys_under_keep(monkeypa
 
     def copy():
         return migration._copy_range(source, target, "urn:probe", registration, None, lambda n: None,
-                                     empty=True, on_conflict="keep")
+                                     empty=True, on_conflict="keep", expected=[])
 
     if corrupt:
         with pytest.raises(RuntimeError, match="Verification failed"):
@@ -346,3 +346,49 @@ def test_migration_requires_current_layout_before_registration(endpoint):
     target.begin_migration_import.assert_not_called()
     target.register_streams.assert_not_called()
     target.insert_timeseries_arrow.assert_not_called()
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_keep_retries_verify_new_keys_against_the_original_chunk(monkeypatch, corrupt):
+    """A disconnect cannot turn a wrong new reading into a kept conflict."""
+    monkeypatch.setattr(migration, "_RETRY_DELAY_S", 0)
+    source, target = Mock(), Mock()
+    uri = str(compute_stream_uri("gateway", "flow"))
+    for client in (source, target):
+        client.engine_status.return_value = {"layout": 11, "accepted": 0, "applied": 0, "fault": None}
+        client.sparql_query.return_value = {
+            "columns": ["uri", "source_id", "stream_name", "value_kind"],
+            "rows": [[uri, "gateway", "flow", "numeric"]],
+        }
+    source.timeseries_info_batch.return_value = {uri: TimeseriesInfo(row_count=3)}
+    target.timeseries_exists_batch.return_value = {uri}
+    rows = pl.DataFrame({
+        "ts": pl.Series([1, 2, 3], dtype=pl.Datetime("ns", "UTC")),
+        "number": [1., 2., 3.], "text": pl.Series([None] * 3, dtype=pl.String),
+    })
+    source.timeseries_batches.side_effect = lambda *args, **kwargs: rows.iter_slices()
+    target.insert_timeseries_arrow.return_value = {"receipts": [{"published": True}]}
+    # The first inspection drops. The successful inspection and copy both
+    # see a pre-existing conflict between two gaps. Then readback drops.
+    kept = rows.slice(1, 1).with_columns(number=pl.lit(20.))
+    actual = rows.with_columns(number=pl.Series([10. if corrupt else 1., 20., 3.]))
+    target.timeseries_batches.side_effect = [
+        ConnectionError("inspection"), kept.iter_slices(), kept.iter_slices(),
+        ConnectionError("readback"), actual.iter_slices(), actual.iter_slices(),
+    ]
+    report = []
+
+    def copy():
+        migration.migrate_readings(source, target, dry_run=False, report=report.append,
+                                   on_conflict="keep", retries=2)
+
+    if corrupt:
+        with pytest.raises(ValueError, match="Destination readings differ.*at 1 UTC"):
+            copy()
+        target.finish_migration_import.assert_not_called()
+    else:
+        copy()
+        assert "Verified 2 readings in 1 destination streams." in report
+        assert "Kept 1 conflicting destination readings in total." in report
+        target.finish_migration_import.assert_called_once()
+    target.insert_timeseries_arrow.assert_called_once()
