@@ -120,6 +120,63 @@ class ReloadError(HTTPError):
         self.conflicts = list(detail.get("conflicts") or ())
 
 
+class StreamUnavailableError(HTTPError):
+    """The server refused a write or registration because a deletion holds
+    some of its streams (HTTP 409). ``streams`` lists them, each with
+    ``source_id``, ``stream_name``, ``stream_uri``, ``status`` and the
+    deletion's ``request_id``; ``revision`` is the lifecycle revision the
+    refusal was made at. Nothing in the request was accepted."""
+
+    code = "stream_unavailable"
+
+    def __init__(self, *args, detail: dict, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.streams = list(detail.get("streams", ()))
+        self.revision = int(detail.get("revision", 0))
+
+
+class StreamDeletedError(StreamUnavailableError):
+    """Definitive: these streams were deleted and stay suspended until
+    undelete. A driver drops their rows and resends the rest."""
+
+    code = "stream_deleted"
+
+
+class StreamDeletingError(StreamUnavailableError):
+    """Temporary: a deletion of these streams is under way or failed and
+    awaits a retry. Resend the same request later and discard nothing."""
+
+    code = "stream_deleting"
+
+
+class DeletionPreviewStale(HTTPError):
+    """The graph or the transform plan changed since the preview a deletion
+    was confirmed from. ``preview`` is a fresh one to confirm instead."""
+
+    code = "deletion_preview_stale"
+
+    def __init__(self, *args, detail: dict, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.preview = detail.get("preview")
+
+
+class StreamIdentityChanged(HTTPError):
+    """The stream is no longer the one the request saw; nothing changed."""
+
+    code = "stream_identity_changed"
+
+
+class StaleLifecycleRequest(HTTPError):
+    """An undelete named a deletion that is not the stream's current one."""
+
+    code = "stale_lifecycle_request"
+
+
+_LIFECYCLE_ERRORS = {cls.code: cls for cls in (
+    StreamDeletedError, StreamDeletingError, DeletionPreviewStale, StreamIdentityChanged,
+    StaleLifecycleRequest)}
+
+
 def _raise_for_status(response: requests.Response) -> None:
     """Like response.raise_for_status(), but enriches the HTTPError message with the
     response body. For FastAPI servers this extracts the 'detail' field so the caller
@@ -129,22 +186,38 @@ def _raise_for_status(response: requests.Response) -> None:
     if response.status_code < 400:
         return
     detail = response.text
+    structured = None
     try:
         parsed = response.json()
-        report = parsed.get("detail", parsed)
-        if isinstance(report, dict) and report.get("error") in ReloadError.codes:
-            raise ReloadError(detail=report, response=response, request=response.request)
-        detail = str(report)
+        structured = parsed.get("detail") if isinstance(parsed, dict) else None
+        if isinstance(structured, dict) and structured.get("error") in ReloadError.codes:
+            raise ReloadError(detail=structured, response=response, request=response.request)
+        if isinstance(structured, dict) and "message" in structured:
+            detail = structured["message"]
+        else:
+            detail = str(parsed.get("detail", parsed))
     except ValueError:
         pass
-    error = HTTPError(
-        f"{response.status_code} error for {response.url}; response body: {detail}",
-        response=response,
-        request=response.request,
-    )
+    message = f"{response.status_code} error for {response.url}; response body: {detail}"
+    cls = _LIFECYCLE_ERRORS.get(structured.get("error")) if isinstance(structured, dict) else None
+    if cls is None:
+        error = HTTPError(message, response=response, request=response.request)
+    elif cls in (StreamIdentityChanged, StaleLifecycleRequest):
+        error = cls(message, response=response, request=response.request)
+    else:
+        error = cls(message, response=response, request=response.request, detail=structured)
     # The server's message alone, for callers such as the CLI that print it.
     error.detail = detail
     raise error
+
+
+def _error_code(response: requests.Response) -> str | None:
+    """The ``error`` code of a structured error body, if any."""
+    try:
+        detail = response.json().get("detail")
+    except (ValueError, AttributeError):
+        return None
+    return detail.get("error") if isinstance(detail, dict) else None
 
 
 #: RDF serialisations Acquirium accepts, keyed by file suffix.
@@ -779,6 +852,47 @@ class AcquiriumClient(GraphReads):
         _raise_for_status(response)
         return response.json()
 
+    def preview_stream_deletion(self, stream: str | None = None, *, source_id: str | None = None,
+                                stream_name: str | None = None) -> dict:
+        """What deleting one stream would do, changing nothing; see
+        ``Acquirium.preview_stream_deletion``."""
+        response = self._http.post(f"{self.base_url}/streams/delete/preview", json={
+            "stream": stream, "source_id": source_id, "stream_name": stream_name}, timeout=None)
+        _raise_for_status(response)
+        return response.json()
+
+    def delete_stream(self, stream: str | None = None, *, source_id: str | None = None,
+                      stream_name: str | None = None, request_id: str | None = None,
+                      expect: dict | None = None) -> dict:
+        """Delete one source stream and return its deletion record; see
+        ``Acquirium.delete_stream``."""
+        response = self._http.post(f"{self.base_url}/streams/delete", json={
+            "stream": stream, "source_id": source_id, "stream_name": stream_name,
+            "request_id": uuid.uuid4().hex if request_id is None else request_id, "expect": expect}, timeout=None)
+        _raise_for_status(response)
+        return response.json()
+
+    def undelete_stream(self, stream: str | None = None, *, source_id: str | None = None,
+                        stream_name: str | None = None, deletion: str | None = None,
+                        request_id: str | None = None) -> dict:
+        """Lift a completed deletion's suspension; see ``Acquirium.undelete_stream``."""
+        response = self._http.post(f"{self.base_url}/streams/undelete", json={
+            "stream": stream, "source_id": source_id, "stream_name": stream_name,
+            "deletion": deletion, "request_id": uuid.uuid4().hex if request_id is None else request_id}, timeout=60)
+        _raise_for_status(response)
+        return response.json()
+
+    def deleted_streams(self, source_id: str | None = None, *, since: int | None = None) -> dict:
+        """``{"revision": n, "streams": [...]}``: deletions not undeleted.
+        With ``since``, also ``changed``: every record written after that
+        lifecycle revision, of any status."""
+        params = {"source_id": source_id} if source_id is not None else {}
+        if since is not None:
+            params["since"] = since
+        response = self._http.get(f"{self.base_url}/streams/deleted", params=params, timeout=30)
+        _raise_for_status(response)
+        return response.json()
+
     def preview_transforms(self, definitions: list[dict]) -> dict:
         """Preview compiled declarations beside the installed transforms, changing nothing."""
         response = self._http.post(
@@ -1080,7 +1194,11 @@ class AcquiriumClient(GraphReads):
         deadline = time.monotonic() + retry_for
         while True:
             response = self._http.post(f"{self.base_url}{path}", **kwargs)
-            if response.status_code != 503 or time.monotonic() >= deadline:
+            # A stream being deleted is refused only until the deletion
+            # finishes, so it is resent like a full inbox.
+            retry = response.status_code == 503 or (
+                response.status_code == 409 and _error_code(response) == StreamDeletingError.code)
+            if not retry or time.monotonic() >= deadline:
                 _raise_for_status(response)
                 return response
             delay = float(response.headers.get("Retry-After", 1))

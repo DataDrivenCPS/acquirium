@@ -477,3 +477,69 @@ def deployment_state(state: dict) -> list[str]:
         lines.append(_line("Actors stopped", ", ".join(actors["stopped"])
                            + " (checkpoints and timers kept)"))
     return lines
+
+
+def deletion_preview(preview: dict, verbose: bool = False) -> list[str]:
+    """The stream deletion preview (``preview_stream_deletion``): the stream
+    and its readings, what leaves the graph and what stays, the replacement
+    stages and drivers involved, then the transform impact in the layout of
+    ``deployment_preview``, with each instance under ``verbose``."""
+    stream, readings, graph = preview["stream"], preview["readings"], preview["graph"]
+    name = f"{stream['source_id']}/{stream['stream_name']}"
+    engine = (f"engine stream {stream['engine_id']}" if stream["engine_id"] is not None
+              else "never written")
+    lines = [f"Delete stream {name}", _line("Stream", f"{stream['stream_uri']}  ({engine})")]
+    if readings["row_count"]:
+        lines.append(_line("Readings", f"{readings['row_count']:,} from {readings['earliest']} "
+                                       f"to {readings['latest']}"))
+    else:
+        lines.append(_line("Readings", "none"))
+    if not stream["registered"]:
+        lines.append(_line("Registration", "already gone from the graph"))
+    deletion = preview.get("deletion")
+    if deletion is not None:
+        status = deletion["status"].capitalize()
+        detail = f": {deletion['error']}" if deletion.get("error") else ""
+        lines.append(_line("Status", f"{status}{detail}; deleting again resumes it"))
+    lines.append(_line("Graph", f"removes {len(graph['remove'])} triple(s): the registration and its links"))
+    for point in graph["points"]:
+        if point["removed"]:
+            lines.append(_line("  Removes", f"{point['uri']} (its generated point)"))
+            continue
+        keeps = []
+        if not point["generated"]:
+            keeps.append("plant property")
+        if point["shared_with"]:
+            keeps.append(f"{len(point['shared_with'])} other stream(s)")
+        if point["referenced_by"]:
+            keeps.append(f"referenced by {len(point['referenced_by'])} node(s)")
+        lines.append(_line("  Keeps", f"{point['uri']} ({', '.join(keeps)})"))
+    if preview["canonical"]:
+        chain = " → ".join(f"{stage['transform']}.{stage['port']}" for stage in preview["canonical"])
+        lines.append(_line("Replacements", f"raw stream → {chain}; only the raw stream is deleted"))
+    drivers = preview["drivers"]
+    if drivers:
+        lines.append(_line("Drivers", ", ".join(driver["name"] for driver in drivers)
+                           + " report this source and will skip the stream"))
+    lines += ["", "Transform impact"]
+    impact = deployment_preview(preview["transforms"], verbose) if preview["transforms"] \
+        else ["Nothing would change."]
+    lines += ["  " + line if line else line for line in impact]
+    lines += ["", preview["notice"]]
+    return lines
+
+
+def deleted_streams(records: list[dict]) -> list[str]:
+    """``stream list --deleted``: each deletion's status, stream, time,
+    drivers and error."""
+    if not records:
+        return ["No deleted streams."]
+    lines = []
+    for record in records:
+        when_text = record["deleted_at"] or record["requested_at"]
+        drivers = ", ".join(driver["name"] for driver in record.get("drivers", ())) or "-"
+        lines.append(f"{record['status'].capitalize():<9} {record['source_id']}/{record['stream_name']}  "
+                     f"{when_text}  drivers={drivers}  request={record['request_id']}")
+        if record.get("error"):
+            lines.append(f"          error: {record['error']}")
+    return lines

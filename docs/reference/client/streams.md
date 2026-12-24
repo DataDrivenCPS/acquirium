@@ -401,3 +401,42 @@ shape: (2, 2)
 │ 2026-01-01 02:00:00 UTC ┆ 3.5   │
 └─────────────────────────┴───────┘
 ```
+
+## Retire a source stream
+
+Preview the graph edits, current readings, dependent calculations and affected
+drivers before deleting a stream. Keep the confirmation and a unique request
+ID if you need to retry after losing the response.
+
+```python
+target = dict(source_id="plant", stream_name="supply")
+preview = client.preview_stream_deletion(**target)
+print(preview)
+# After reviewing the impact
+record = client.delete_stream(**target, expect=preview["expect"],
+                              request_id="plant-supply-retirement-1")
+```
+
+Use `acquirium stream delete supply --source plant --dry-run --verbose`
+to inspect the same impact. A changed graph or plan requires a fresh review.
+A deletion blocks registration and writes, drains admitted writes, removes
+registration, reconciles dependent transforms and retires the physical stream.
+An interrupted operation remains blocked and can resume after restart.
+Check `client.deleted_streams()` for outstanding work and failures.
+
+For an actor output, remove the port from the declaration and successfully
+reload first. Stopping the child leaves its ownership in force. Transform
+outputs and experiment streams also have to be retired through their owners.
+
+To permit registration again, call
+`client.undelete_stream(**target, deletion=record["request_id"])`. The old
+readings remain visible only to retained historical snapshots. Undelete
+restores no data or metadata. Drivers resume collection on their next
+refresh and skipped readings leave a gap.
+
+A driver keeps completed source replies and excluded streams while retrying
+a delivery. If a full request was accepted but its reply was lost, deleting
+a stream can change the retry into a smaller request with a new ID. Surviving
+readings may then overwrite corrections at the same timestamps. Pause delivery
+and resolve uncertain writes before correcting those keys. File drivers
+restart from the saved cursor and can also replay unacknowledged pages.

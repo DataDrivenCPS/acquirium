@@ -50,7 +50,7 @@ from acquirium.declarations import bind_queries
 from acquirium.registration import ManagerReads
 
 log = logging.getLogger(__name__)
-_reloading = Lock()
+reload_lock = Lock()
 
 KINDS = {"transforms": "transform", "actors": "actor"}
 
@@ -326,7 +326,7 @@ def reload(manager, actors, config, *, dry_run=False, allow_replacement=False, c
     # Loading runs the configured files; a reload that installs nothing
     # puts the import state back, so the running declarations' modules
     # keep their names (Server.config.declaration_imports).
-    with _reloading, declaration_imports() as keep:
+    with reload_lock, declaration_imports() as keep:
         changes = []
         configured = None
         try:
@@ -399,6 +399,7 @@ def reload(manager, actors, config, *, dry_run=False, allow_replacement=False, c
             changes.append("installed the configured transforms")
             reconciled = actors.reconcile(items, identities=identities,
                                           locations={entry.name: entry.location for entry in actor_entries})
+            manager.deletions.install_actor_outputs(outputs)
             return {"transforms": result, "actors": reconciled, "conflicts": found}
         except DeploymentError as error:
             error.deployment = state(manager, actors, configured)
