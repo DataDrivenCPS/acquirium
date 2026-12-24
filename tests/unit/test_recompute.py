@@ -491,3 +491,22 @@ def test_target_lookup_filters_unrelated_history_at_the_engine(system, monkeypat
     monkeypatch.setattr(manager.core, "engine", proxy)
     assert set(manager.recomputations._targets(name, scopes)) == set(scopes)
     pinned.plan_versions.assert_called_once_with(template=name)
+
+
+def test_failed_recomputation_can_be_reattached_and_retried_after_restart(tmp_path, classes):
+    data = tmp_path / "data"
+    classes.shift(0)
+    with epoch_server(data) as (manager, _, client):
+        _, name, (scope, _) = deployed(manager, client, classes, "rc-restart")
+        classes.shift("invalid")
+        handle = client.recompute(name, scopes=[scope], request_id="repair-restart")
+        with pytest.raises(RecomputationFailed) as failed:
+            handle.wait(timeout=30)
+        sequence = failed.value.status["sequence"]
+
+    classes.shift(2)
+    with epoch_server(data) as (_, _, client):
+        resumed = client.recomputation("repair-restart")
+        assert resumed.status()["sequence"] == sequence
+        client.retry_engine()
+        assert resumed.wait(timeout=30)["state"] == "complete"

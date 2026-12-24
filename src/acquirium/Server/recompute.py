@@ -160,14 +160,14 @@ class Recomputations:
         """The instances of transform ``name`` in the adopted plan, those of
         ``scopes`` or all of them. Raises ``LookupError`` for a transform with
         no instance, or a scope it does not have."""
-        keys = {key for template, key in self.m.transforms.state["instances"] if template == name}
-        if not keys:
-            raise LookupError(f"transform {name!r} has no installed instance to recompute")
+        instances = self.m.transforms.state["instances"]
         if scopes is None:
-            return [(name, key) for key in sorted(keys)]
+            scopes = sorted(key for template, key in instances if template == name)
+            if not scopes:
+                raise LookupError(f"transform {name!r} has no installed instance to recompute")
         if not scopes:
             raise ValueError("no scopes were given: leave scopes out to recompute every instance")
-        missing = [scope for scope in scopes if scope not in keys]
+        missing = [scope for scope in scopes if (name, scope) not in instances]
         if missing:
             raise LookupError(f"transform {name!r} has no instance for scope(s) {missing}")
         return [(name, scope) for scope in scopes]
