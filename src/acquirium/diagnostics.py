@@ -269,7 +269,7 @@ def _component_lines(server, *, scrubbed=False):
     lines = []
     transforms = server.get("transforms")
     if isinstance(transforms, dict):
-        lines.append(_row("Transforms", f"unknown ({transforms['unavailable']})"))
+        lines.append(_row("Transforms", f"unknown ({clean(transforms['unavailable'])})"))
     else:
         summary = _counts(item["status"] for item in transforms) or "none installed"
         lines.append(_row("Transforms", f"{len(transforms)}: {summary}" if transforms else summary))
@@ -289,7 +289,7 @@ def _component_lines(server, *, scrubbed=False):
         lines.append(_row("Actors", "unknown"))
     drivers = server.get("drivers")
     if isinstance(drivers, dict):
-        lines.append(_row("Drivers", f"unknown ({drivers['unavailable']})"))
+        lines.append(_row("Drivers", f"unknown ({clean(drivers['unavailable'])})"))
     else:
         summary = _counts(_driver_state(item) for item in drivers)
         lines.append(_row("Drivers", f"{len(drivers)}: {summary}" if drivers else "none running"))
@@ -380,9 +380,13 @@ _CONNECTION = re.compile(
     r"\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqps?|mqtts?|tcp|ssl|wss?|"
     r"jdbc:[a-z]+|odbc|timescale(?:db)?)://\S+", re.IGNORECASE)
 _USERINFO = re.compile(r"\b([a-z][a-z0-9+.-]*://)[^/\s@]*@", re.IGNORECASE)
+# Exceptions can contain JSON or repr(dict) as well as key=value pairs.
+# A quoted value can contain escaped delimiters, or end at the truncation
+# boundary. In the latter case redact the rest of the line.
 _SECRET = re.compile(
-    r"\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|user(?:name)?|"
-    r"dsn|dbname|host)\s*[=:]\s*(\"[^\"]*\"|'[^']*'|\S+)", re.IGNORECASE)
+    r"""\b(password|passwd|pwd|secret|(?:access[_-]?|refresh[_-]?)?token|api[_-]?key|"""
+    r"""access[_-]?key|private[_-]?key|user(?:name)?|dsn|dbname|host)["']?\s*[=:]\s*"""
+    r"""(?:"(?:\\.|[^"\\])*(?:"|\\?$)|'(?:\\.|[^'\\])*(?:'|\\?$)|\S+)""", re.IGNORECASE)
 _BEARER = re.compile(r"\b(Bearer|Basic)\s+\S+", re.IGNORECASE)
 _TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?")
 _NUMBER = re.compile(r"(?<![\w:/.#-])[-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?(?![\w:/.#-])")
@@ -460,7 +464,7 @@ def _markdown(document: dict) -> str:
             lines.append("")
         startup = server.get("startup") or {}
         lines += ["### Server and deployment status", "",
-                  f"- Health: ok", f"- Startup: {_startup_line(startup)}",
+                  f"- Health: ok", f"- Startup: {scrub(_startup_line(startup))}",
                   f"- Engine: {scrub(_engine_line(server.get('engine'))) if server.get('engine') else 'unknown'}"]
         failure = startup.get("failure")
         if failure and not startup.get("resolved"):
