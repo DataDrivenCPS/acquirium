@@ -110,6 +110,21 @@ def test_a_running_driver_skips_a_deleted_stream_and_resumes_after_undelete(tmp_
         _poll(lambda: rows(gone) > 0, timeout=30, message="stream reported again after undelete")
         resumed = time.monotonic()
         _poll(lambda: driver()["status"] == "running", timeout=30, message="driver running again")
+        # Stop the child before the next deletion. Its replacement has
+        # no process-local suspension list and must learn the block at setup.
+        requests.post(f"{base}/drivers/stop", json={"name": "pair"}, timeout=45).raise_for_status()
+        again = client.delete_stream(source_id="pair", stream_name="gone")
+        kept_count = rows(kept)
+        requests.post(f"{base}/drivers/start", json={
+            "name": "pair", "spec": f"{tmp_path / 'pair_driver.py'}:Pair", "interval": 0.2,
+            "config": {"__config_dir": str(tmp_path), "server": {"data_dir": str(tmp_path / "data")}},
+        }, timeout=90).raise_for_status()
+        _poll(lambda: driver()["status"] == "degraded" and rows(kept) > kept_count,
+              timeout=30, message="restarted driver respects existing deletion")
+        assert rows(gone) == 0
+        client.undelete_stream(source_id="pair", stream_name="gone", deletion=again["request_id"])
+        _poll(lambda: rows(gone) > 0, timeout=30, message="restarted driver resumes")
+
         print(f"\npreview {previewed - started:.3f}s, delete {deleted - previewed:.3f}s, "
               f"driver degraded after {degraded - deleted:.3f}s, "
               f"reporting resumed {resumed - undeleted:.3f}s after undelete")

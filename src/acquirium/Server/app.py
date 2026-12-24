@@ -523,7 +523,7 @@ async def lifespan(app: FastAPI):
     # has run (see reconcile).
     actors = ActorSupervisor(m.core, supervisor, directory=m.data_dir)
     m.deletions.drivers = supervisor.drivers_for
-    m.deletions.recover_in_background()
+    recovery = m.deletions.recover_in_background()
     app.state.actors = actors
 
     # Once the server answers /health, start configured drivers, then install
@@ -576,6 +576,8 @@ async def lifespan(app: FastAPI):
             await asyncio.to_thread(supervisor.stop_all)
         except Exception:
             log.exception("Error stopping drivers and actors during shutdown")
+        # Recovery uses the ledger and engine until the last journal update.
+        await asyncio.to_thread(recovery.join)
         try:
             m.close()
         except Exception:
