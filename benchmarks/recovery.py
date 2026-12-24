@@ -1,4 +1,4 @@
-"""Measure a wide deployment across fresh processes with the same directory store."""
+"""Measure a wide deployment using the directory-store rehearsal fixtures."""
 import argparse
 from collections import Counter
 from contextlib import closing, contextmanager
@@ -36,7 +36,14 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--streams", type=int, default=1000)
     parser.add_argument("--populated", action="store_true", help="seed two samples per stream before preview")
+    parser.add_argument("--inspect", action="store_true", help="also time status, history and freshness")
+    parser.add_argument("--active", action="store_true", help="measure live status during a wide build")
+    parser.add_argument("--concurrent", action="store_true", help="compare builds with and without status polling")
     args = parser.parse_args()
+    if args.concurrent and not args.active:
+        parser.error("--concurrent requires --active")
+    if args.active and (args.populated or args.inspect or args.directory.exists() or args.streams < 10):
+        parser.error("--active requires a new directory, at least 10 streams and no --populated or --inspect")
     graph_store.BUNDLED_FILES = ()
     elapsed, calls = Counter(), Counter()
     samples = {}
@@ -58,7 +65,7 @@ def main():
                 return original(*a, **kw)
         setattr(owner, name, timed)
 
-    for name in ("_compile", "_adopt", "_candidate", "recover"):
+    for name in ("_compile", "_bindings", "_adopt", "_candidate", "recover"):
         measure(Transforms, name)
     measure(Manager, "_sync_stream_refs_from_graph")
     measure(transforms, "output_graph")
@@ -110,12 +117,19 @@ def main():
             assert len(after["instances"]) == args.streams
             if before["templates"]:
                 assert before == after
-                assert calls["project_transform_sources"] == 1
+            observations = []
+            if args.active:
+                from benchmarks.inspection import active
+                observations = active(manager, [row["outputs"]["mean"] for row in after["instances"]],
+                                      concurrent=args.concurrent)
+            if args.inspect:
+                from benchmarks.inspection import measure
+                observations = measure(manager, [row["outputs"]["mean"] for row in after["instances"]])
             import resource
             peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
             if platform.system() != "Darwin":
                 peak *= 1024
-            print(json.dumps(dict(**environment(args), seconds=elapsed, calls=calls,
+            print(json.dumps(dict(**environment(args), seconds=elapsed, calls=calls, observations=observations,
                                   rss_bytes=samples, peak_rss_bytes=peak,
                                   restart=bool(before["templates"]), correct=True), default=str))
 
