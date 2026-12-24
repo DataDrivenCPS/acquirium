@@ -321,3 +321,22 @@ def test_doctor_reads_one_sample_and_only_the_requested_target(fake):
     for output in (diagnostics.report(target), json.dumps(diagnostics.report_document(target))):
         assert "clean" in output
         assert all(secret not in output for secret in ("config.py", "example.org", "private_key"))
+
+
+def test_report_scrubs_quoted_credentials_and_unavailable_components_in_both_formats():
+    reason = 'reading 123.45 failed\nsecond line with private data'
+    document = {
+        "generated_at": "now",
+        "client": dict.fromkeys(("acquirium", "escapement", "python", "implementation", "os", "machine"), "test"),
+        "server": {"reachable": True, "startup": {"unavailable": reason},
+                   "drivers": {"unavailable": reason}, "transforms": {"unavailable": reason}},
+        "target": {"kind": "driver", "name": "demo", "error": (
+            r"""{"token": "private token", "api_key": "escaped \"private value"} """
+            """{'password': 'private password'} access_token=private_token"""
+        )},
+    }
+    for report in (diagnostics.report(document), json.dumps(diagnostics.report_document(document))):
+        assert "private" not in report
+        assert "123.45" not in report and "second line" not in report
+        assert "reading <n> failed" in report
+        assert "token=<redacted>" in report and "password=<redacted>" in report
