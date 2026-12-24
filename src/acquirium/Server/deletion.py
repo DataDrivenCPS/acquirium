@@ -42,10 +42,9 @@ rechecks them under the semantic lock and refuses a stale confirmation.
 """
 from __future__ import annotations
 
-import logging
 import json
+import logging
 from pathlib import Path
-from acquirium.internals.atomic_file import write_atomic
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -54,6 +53,7 @@ from typing import Any, Callable
 from escapement import NotFound, Receipt, Refused
 from rdflib import Graph, URIRef
 
+from acquirium.internals.atomic_file import write_atomic
 from acquirium.internals.models import compute_stream_uri, looks_like_uri
 from acquirium.replacements import annotation
 from acquirium.Storage.graph_registry import (
@@ -102,7 +102,7 @@ class StaleLifecycleRequest(Exception):
 
 
 class OwnedStream(ValueError):
-    """The stream belongs to a transform or an experiment, which retire it themselves."""
+    """An installed declaration or experiment controls this stream."""
 
 
 def _now() -> datetime:
@@ -172,7 +172,7 @@ class Deletions:
                 + ", ".join(f"--source {source!r}" for source, _, _ in matches))
         raise LookupError(f"no registered or deleted stream named {stream!r}")
 
-    def install_actor_outputs(self, outputs):
+    def install_actor_outputs(self, outputs, failed):
         """Keep installed ports across child failure, stopped actors and restart.
 
         The graph keeps registrations after declaration removal. Only an
@@ -181,12 +181,17 @@ class Deletions:
         installed = {}
         for row in outputs:
             installed.setdefault(row["source_id"], []).append(row["stream_name"])
+        # A failed replacement has not released the previous declaration.
+        # Protect newly configured ports too, even when setup failed.
+        for name in failed:
+            source = f"actor:{name}"
+            installed[source] = sorted(set(installed.get(source, ())) | set(self.actor_outputs.get(source, ())))
         if installed != self.actor_outputs:
             write_atomic(self.ownership, json.dumps(installed, sort_keys=True).encode())
             self.actor_outputs = installed
 
     def _refuse_owned(self, source_id: str, stream_name: str, ref: str) -> None:
-        """Refuse transform outputs and experiment streams, naming the owner."""
+        """Refuse owned streams and name the declaration or experiment."""
         if stream_name in self.actor_outputs.get(source_id, ()):
             raise OwnedStream(
                 f"{stream_name!r} is an output of actor {source_id.removeprefix('actor:')!r}. "

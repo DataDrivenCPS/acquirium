@@ -358,9 +358,9 @@ class ActorRunner:
     def _commit(self, request_id: str, saved: str, rows: dict) -> bool:
         """Submit the output rows and checkpoint together and wait for publication.
 
-        A rejected request (HTTP 4xx) is logged and dropped; an unreachable
-        server or a full inbox is retried with the same request ID until the
-        runner stops.
+        Retry transport failures with the same ID. If a later refusal
+        leaves an earlier attempt uncertain, restore the published
+        checkpoint before the next callback or any side-file cleanup.
         """
         receipt = None
         uncertain = False

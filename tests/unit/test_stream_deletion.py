@@ -676,3 +676,17 @@ def test_empty_request_id_cannot_become_a_fresh_lifecycle_operation(system):
         client.undelete_stream(**target, request_id="")
     assert refused.value.response.status_code == 422
     assert client.delete_stream(**target) == deleted
+
+
+def test_restart_recovers_block_and_retry_alias_on_each_ledger(experiment_ledger):
+    from acquirium.Storage.stream_lifecycle import StreamLifecycle
+
+    lifecycle = StreamLifecycle(experiment_ledger)
+    record = lifecycle.begin(request_id="original", stream_uri="urn:blocked", source_id="site",
+                             stream_name="probe", engine_id=7)
+    lifecycle.remember("joined", record)
+    reopened = StreamLifecycle(experiment_ledger)
+    assert reopened.get("joined") == record
+    with pytest.raises(StreamDeleting):
+        with reopened.admitting(["urn:blocked", "urn:other"]):
+            pytest.fail("admitted a request containing a blocked stream")
