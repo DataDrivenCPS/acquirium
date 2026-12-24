@@ -1,4 +1,4 @@
-"""Transform and canonical transform classes: a class defines a calculation, an instance installs it.
+"""Transform declarations bind a calculation class to plant measurements.
 
 A subclass of ``aq.Transform`` names the input labels it consumes, the outputs
 it publishes, its window, and defines ``calculate``. An instance
@@ -14,9 +14,10 @@ the scope, the measurement point, the units, and each query alias. The server
 runs those queries again whenever the graph changes, so new equipment gains an
 instance without a reload.
 
-Instances are installed by listing them in the configuration's
-``[[transforms]]`` entries; ``client.preview`` checks one against the live
-graph without installing it.
+Only the configuration's ``[[transforms]]`` entries install instances.
+``client.preview`` checks the impact of installing them. In a trial, only
+the binding fields go to the server. The class runs on the client or,
+with locally supplied frames, without a server at all.
 """
 
 from __future__ import annotations
@@ -33,6 +34,12 @@ from acquirium.capture import capture, positional_parameters
 from acquirium.internals.timestamps import time_ns
 
 _WINDOWS = (Pointwise, FixedBucket, Rolling)
+
+
+def _check_window(cls):
+    """Require a declared window even when a notebook skips construction."""
+    if not isinstance(cls.window, _WINDOWS):
+        raise TypeError(f"{cls.__name__}.window is aq.Pointwise(), aq.FixedBucket(...) or aq.Rolling(...)")
 
 
 def _check_batch(cls):
@@ -126,9 +133,9 @@ def bind_queries(declaration, client):
     Queries declared with ``aq.Query()`` keep texts such as ``"pump"``
     unresolved (see ``Query.bind``). The server calls this with its
     in-process ``ManagerReads`` for each configured declaration before
-    compiling it, and ``client.preview`` calls it with the caller's
-    ``AcquiriumClient``. Queries that name everything by URI are kept as
-    they are.
+    compiling it. Preview, scope discovery and stored trials use the
+    caller's ``AcquiriumClient``. Queries that name everything by URI
+    are kept as they are.
     """
     def bound(label, value):
         if not (isinstance(value, _query_type()) and value.unresolved):
@@ -268,7 +275,11 @@ def _labels(value, what):
 
 
 class Transform:
-    """A calculation class; each instance installs it once.
+    """A calculation class whose instances supply bindings and defaults.
+
+    Use the class method ``simulate`` on local frames. Pass a bound
+    instance to ``client.simulate`` for stored inputs or ``client.preview``
+    for the impact of installing it.
 
     Subclasses set these class attributes and define ``calculate``:
 
@@ -315,12 +326,9 @@ class Transform:
     outputs: Mapping[str, Output] = {}
     window = None
 
-    def __init__(self, *, name, inputs, for_each=None, parameters=None, scope_parameters=None,
-                 active_from=None, active_until=None, scope_active=None):
-        cls = type(self)
-        if cls is Transform:
-            raise TypeError("subclass aq.Transform and define calculate()")
-        _check_name(cls, name)
+    @classmethod
+    def _check_inputs(cls, name, inputs):
+        """Check the class and input labels before binding queries or local frames."""
         labels = _labels(cls.inputs, f"{cls.__name__}.inputs")
         collections = _labels(cls.collection_inputs, f"{cls.__name__}.collection_inputs")
         if set(labels) & set(collections):
@@ -332,21 +340,51 @@ class Transform:
             for port, spec in cls.outputs.items()
         ):
             raise TypeError(f"{cls.__name__}.outputs maps port names to aq.Output()")
-        if not isinstance(cls.window, _WINDOWS):
-            raise TypeError(f"{cls.__name__}.window is aq.Pointwise(), aq.FixedBucket(...) or aq.Rolling(...)")
+        _check_window(cls)
         if hasattr(cls, "freshness"):
             raise ValueError(f"Remove {cls.__name__}.freshness. All transforms follow input publication.")
-        parameters = {} if parameters is None else parameters
-        scope_parameters = {} if scope_parameters is None else scope_parameters
-        _check_parameters(cls.__name__, parameters, scope_parameters)
         if not isinstance(inputs, Mapping):
-            raise TypeError(f"{name}: inputs= maps input labels to queries, streams or outputs")
+            raise TypeError(f"{name}: inputs= requires a mapping keyed by the declared input labels")
         declared = set(labels) | set(collections)
         if set(inputs) != declared:
             missing, unknown = sorted(declared - set(inputs)), sorted(set(inputs) - declared)
             detail = "; ".join(part for part in (
                 f"missing {missing}" if missing else "", f"unknown {unknown}" if unknown else "") if part)
             raise ValueError(f"{name}: inputs= binds exactly the declared labels ({detail})")
+
+    @classmethod
+    def _sequential(cls):
+        """Validate the calculation signature without capturing source files."""
+        _check_batch(cls)
+        parameters = positional_parameters(getattr(cls, "calculate", None), f"{cls.__name__}.calculate")
+        if len(parameters) not in (3, 4) or (len(parameters) == 4 and parameters[3] != "previous"):
+            raise ValueError(
+                f"{cls.__name__}.calculate must take (self, inputs, context), "
+                "or (self, inputs, context, previous) to run sequentially"
+            )
+        return len(parameters) == 4
+
+    @classmethod
+    def simulate(cls, *, inputs, scope=None, parameters=None, ranges=None):
+        """Run independent windows locally on pandas or Polars frames.
+
+        Supply every label in calculation units, including any history or
+        look-ahead. Half-open ranges select anchors. Returns a Polars frame
+        per port. No client, graph or deployable source file is required.
+        """
+        from acquirium.simulation import offline
+        return offline(cls, inputs, scope, parameters, ranges)
+
+    def __init__(self, *, name, inputs, for_each=None, parameters=None, scope_parameters=None,
+                 active_from=None, active_until=None, scope_active=None):
+        cls = type(self)
+        if cls is Transform:
+            raise TypeError("subclass aq.Transform and define calculate()")
+        _check_name(cls, name)
+        cls._check_inputs(name, inputs)
+        parameters = {} if parameters is None else parameters
+        scope_parameters = {} if scope_parameters is None else scope_parameters
+        _check_parameters(cls.__name__, parameters, scope_parameters)
         if for_each is not None and not isinstance(for_each, _query_type()):
             raise TypeError(f"{name}: for_each= is a query such as aq.Query().entity(...)")
         self.name = name
@@ -395,13 +433,12 @@ class Transform:
     def declaration(self) -> Declaration:
         """Compile to the server's declaration form."""
         cls = type(self)
-        _check_batch(cls)
-        parameters = positional_parameters(getattr(cls, "calculate", None), f"{cls.__name__}.calculate")
-        if len(parameters) not in (3, 4) or (len(parameters) == 4 and parameters[3] != "previous"):
-            raise ValueError(
-                f"{cls.__name__}.calculate must take (self, inputs, context), "
-                "or (self, inputs, context, previous) to run sequentially"
-            )
+        sequential = cls._sequential()
+        return Declaration(**self._binding_fields(), function=capture(cls, sequential=sequential))
+
+    def _binding_fields(self):
+        """Compile scope and role selections without inspecting source files."""
+        cls = type(self)
         scope, scope_alias, attach = None, None, False
         if self.for_each is not None:
             scope, scope_alias, attach = _scope_selection(self.for_each, f"{self.name}: for_each")
@@ -417,9 +454,9 @@ class Transform:
                 selections[label] = _query_selection(value, what, scope_alias=scope_alias, exclude_transform=self.name)
             else:
                 raise TypeError(f"{what} must be a query, a stream, or a transform's output(port)")
-        return Declaration(
+        return dict(
             name=self.name, inputs=selections, outputs=dict(cls.outputs),
-            function=capture(cls, sequential=len(parameters) == 4), window=cls.window,
+            window=cls.window,
             scope=scope, collections=tuple(cls.collection_inputs),
             parameters=self.parameters, scope_parameters=self.scope_parameters, attach=attach,
             active_from=self.active_from, active_until=self.active_until,
@@ -453,13 +490,30 @@ class CanonicalTransform:
 
     window = None
 
+    @classmethod
+    def _check_calculation(cls):
+        """Validate the canonical method without requiring a source file."""
+        _check_window(cls)
+        _check_batch(cls)
+        parameters = positional_parameters(getattr(cls, "calculate", None), f"{cls.__name__}.calculate")
+        if len(parameters) != 3:
+            raise ValueError(f"{cls.__name__}.calculate must take (self, readings, context)")
+
+    @classmethod
+    def simulate(cls, *, inputs, scope=None, parameters=None, ranges=None):
+        """Run on a local 'measurement' frame already in calculation units.
+
+        The cleaned output frame is returned on the 'canonical' port.
+        """
+        from acquirium.simulation import offline
+        return offline(cls, inputs, scope, parameters, ranges)
+
     def __init__(self, *, name, measurement, parameters=None, scope_parameters=None, unit=None):
         cls = type(self)
         if cls is CanonicalTransform:
             raise TypeError("subclass aq.CanonicalTransform and define calculate()")
         _check_name(cls, name)
-        if not isinstance(cls.window, _WINDOWS):
-            raise TypeError(f"{cls.__name__}.window is aq.Pointwise(), aq.FixedBucket(...) or aq.Rolling(...)")
+        _check_window(cls)
         parameters = {} if parameters is None else parameters
         scope_parameters = {} if scope_parameters is None else scope_parameters
         _check_parameters(cls.__name__, parameters, scope_parameters)
@@ -500,10 +554,11 @@ class CanonicalTransform:
         replaces its one input, with one instance per measurement matched or
         per upstream instance."""
         cls = type(self)
-        _check_batch(cls)
-        parameters = positional_parameters(getattr(cls, "calculate", None), f"{cls.__name__}.calculate")
-        if len(parameters) != 3:
-            raise ValueError(f"{cls.__name__}.calculate must take (self, readings, context)")
+        cls._check_calculation()
+        return Declaration(**self._binding_fields(), function=capture(cls))
+
+    def _binding_fields(self):
+        """Compile the replacement selection, including its target unit."""
         if isinstance(self.measurement, OutputRef):
             selection = replace(self.measurement.selection(self.name, CANONICAL_INPUT), target_unit=self.unit)
         else:
@@ -516,9 +571,9 @@ class CanonicalTransform:
                 self.measurement, f"{self.name}: measurement", scope_alias=None,
                 exclude_transform=self.name, target_unit=self.unit, scope_measurement=True,
             )
-        return Declaration(
+        return dict(
             name=self.name, inputs={CANONICAL_INPUT: selection},
             outputs={CANONICAL_PORT: Replacement(of=CANONICAL_INPUT, unit=self.unit)},
-            function=capture(cls), window=cls.window,
+            window=type(self).window,
             parameters=self.parameters, scope_parameters=self.scope_parameters,
         )
