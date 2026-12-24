@@ -24,6 +24,7 @@ import uuid
 
 from acquirium import views
 from acquirium.Server.recompute import RecomputePreviewStale, RecomputeSelectionMismatch, RecomputeTargetChanged
+from acquirium.Server import simulation
 from acquirium.Server import deployment
 from acquirium.Server.config import load_active_config, positive_setting
 from acquirium.Server.actors import ActorSupervisor, commit_transition, load_checkpoint
@@ -892,6 +893,41 @@ def reload_config(request: Reload, response: Response) -> dict[str, Any]:
 
 
 AnchorRanges = list[tuple[int | str | None, int | str | None]]
+
+
+class ScopeRequest(BaseModel):
+    """An installed name or just the binding fields of a local declaration."""
+
+    model_config = {"extra": "forbid"}
+    transform: str | dict
+    ready_only: bool = False
+
+
+class SimulationRequest(BaseModel):
+    """The input read for one local trial. Parameter overrides stay local."""
+
+    model_config = {"extra": "forbid"}
+    transform: dict
+    baseline: str | None = None
+    scope: str | None = None
+    ranges: AnchorRanges | None = None
+
+
+@app.post("/transforms/scopes")
+@_engine_errors
+def transform_scopes(request: ScopeRequest):
+    """List scopes by binding readiness, including waiting scopes by default."""
+    return simulation.scopes(app.state.manager.transforms, request.transform, request.ready_only)
+
+
+@app.post("/transforms/simulation")
+@_engine_errors
+def simulation_inputs(request: SimulationRequest):
+    """Resolve one proposal and stream its physical inputs from one snapshot."""
+    return _arrow_response(simulation.batches(
+        app.state.manager.transforms, request.transform, request.scope, request.ranges,
+        app.state.read_batch_size, request.baseline,
+    ))
 
 
 class RecomputeRequest(BaseModel):

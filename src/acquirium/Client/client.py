@@ -2,6 +2,7 @@ from typing import Optional, Iterator, Iterable, Any, Mapping, TYPE_CHECKING
 from datetime import datetime
 import json
 from collections import Counter
+from contextlib import contextmanager
 import time
 import uuid
 import warnings
@@ -939,6 +940,27 @@ class AcquiriumClient(GraphReads):
         )
         _raise_for_status(response)
         return response.json()
+
+    def transform_scopes(self, transform, ready_only):
+        """Read an installed report or resolve a proposal without publishing it."""
+        response = self._http.post(
+            f"{self.base_url}/transforms/scopes",
+            json={"transform": transform, "ready_only": ready_only}, timeout=None,
+        )
+        _raise_for_status(response)
+        return response.json()
+
+    @contextmanager
+    def _simulation(self, transform, scope, ranges, baseline):
+        """Close the HTTP stream on failure too, releasing the server's lease."""
+        body = {"transform": transform, "scope": scope, "ranges": ranges, "baseline": baseline}
+        with self._http.post(f"{self.base_url}/transforms/simulation", json=body,
+                             stream=True, timeout=None) as response:
+            _raise_for_status(response)
+            with ipc.open_stream(response.raw) as reader:
+                yield reader
+            # As in _arrow_frame, drain the HTTP terminator for keep-alive.
+            response.raw.read()
 
     def preview_transforms(self, definitions: list[dict]) -> dict:
         """Preview compiled declarations beside the installed transforms, changing nothing."""

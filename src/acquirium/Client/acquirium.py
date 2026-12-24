@@ -414,6 +414,33 @@ class Acquirium:
         streams = [new_names(stream) for stream in streams]
         self.client.register_streams(streams)
 
+    def scopes(self, transform: Transform | CanonicalTransform | str, *, ready_only=False) -> list[str]:
+        """Resolve scopes for a local proposal or an installed name.
+
+        With ready_only, omit missing and ambiguous input bindings. A paused,
+        failed or backfilling calculation may still have ready bindings.
+        """
+        from acquirium.simulation import proposal_for
+
+        if not isinstance(transform, str):
+            transform = proposal_for(self.client, transform).to_dict()
+        return self.client.transform_scopes(transform, ready_only)
+
+    def simulate(self, transform: Transform | CanonicalTransform, *, scope=None, ranges=None,
+                 parameters=None, compare: bool | str = False) -> dict[str, pl.DataFrame]:
+        """Calculate one scope locally against a single read-only server snapshot.
+
+        Omit scope only for a unique match. As for recompute, ranges select
+        anchors. Each window gets its whole input span. Parameter overrides
+        apply after scope defaults, just for this call. Returns one Polars
+        frame per port. With compare=True or an installed name, include
+        stored values from the same snapshot and classify differences by
+        timestamp. Warn about incomplete history without waiting for it.
+        Stops at the first calculation error.
+        """
+        from acquirium.simulation import stored
+        return stored(self.client, transform, scope, parameters, ranges, compare)
+
     def preview(self, *declarations: Transform | CanonicalTransform) -> list[dict[str, Any]]:
         """Report what installing ``declarations`` beside the installed transforms would do.
 
