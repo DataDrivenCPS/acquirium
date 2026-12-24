@@ -40,6 +40,7 @@ temperature of *every* tank, use the graph to find the matching streams.
 | Find sensors by equipment, location or units | [Explore a model](how-to/explore-a-model.md) and [build a query](reference/query/building.md) |
 | Collect readings continuously | [Write a driver](tutorials/advanced/writing-a-driver.md) |
 | Keep a calculation current after late data | [Define a transform](how-to/write-soft-sensors.md) |
+| Monitor a model as readings arrive | [Compare scores and follow a live actor](how-to/from-analysis-to-monitoring.md) |
 | Run on a timer and remember state | [Define an actor](reference/actors.md) |
 | Compare repeated runs of a model | [Record experiments](how-to/record-experiments.md) |
 | Diagnose a running server | [Follow a deployment](how-to/observe.md) and [interpret status](reference/server/cli.md#acquirium-status) |

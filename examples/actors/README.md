@@ -14,9 +14,9 @@ The server reads [acquirium.toml](acquirium.toml) in this folder. It starts
 process. Each file defines an `aq.Actor` class and the instance its
 `[[actors]]` entry names.
 
-From another terminal in this folder, `uv run acquirium actor list` shows
-each actor process and `uv run acquirium actor logs turbidity-alarm -f` follows one's
-output. If an actor crashes, `uv run acquirium reload` restarts it.
+From another terminal in this folder, `uv run --locked acquirium actor list` shows
+each actor process and `uv run --locked acquirium actor logs turbidity-alarm -f` follows one's
+output. If an actor crashes, `uv run --locked acquirium reload` restarts it.
 The membrane file also defines the prediction transform, which its `[[transforms]]` entry
 installs after the server registers the fitting actor's output.
 
