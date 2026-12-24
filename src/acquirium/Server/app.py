@@ -18,7 +18,7 @@ import pyoxigraph as ox
 from urllib.parse import quote, unquote
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 from datetime import datetime
 import uuid
 
@@ -117,6 +117,9 @@ class ExperimentVariableRequest(BaseModel):
     role: str
     kind: str
     metadata: dict[str, Any] = Field(default_factory=dict)
+    # Operation control, never stored: whether a unit correction may relabel
+    # recorded observations.
+    relabel: StrictBool = False
 class ExperimentStartRequest(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 class ExperimentObservationRequest(BaseModel):
@@ -200,7 +203,8 @@ def sync_experiment_metadata():
     return app.state.manager.experiments.sync_metadata_graph()
 
 def declare_experiment_variable(template_id: str, request: ExperimentVariableRequest):
-    return app.state.manager.experiments.declare(template_id, request.label, request.role, request.kind, request.metadata)
+    return app.state.manager.experiments.declare(template_id, request.label, request.role, request.kind,
+                                                 request.metadata, relabel=request.relabel)
 
 def declare_experiment_variables(template_id: str, request: list[ExperimentVariableRequest]):
     return app.state.manager.experiments.declare_batch(template_id, [item.model_dump() for item in request])
@@ -1109,6 +1113,33 @@ def inspect_driver(name: str) -> dict[str, Any]:
         return {"ok": True, "driver": app.state.drivers.inspect_driver(name)}
     except KeyError as error:
         raise HTTPException(status_code=404, detail=error.args[0]) from error
+
+
+class UnitCorrection(BaseModel):
+    node: str
+    unit: str | None
+    # Operation control, never stored.
+    relabel: StrictBool = False
+
+
+@app.post("/units/correct")
+def correct_unit(request: UnitCorrection) -> dict[str, Any]:
+    """Correct the unit of a stream, or of a property and the streams that
+    read it; ``unit: null`` clears it. 409 ``unit_relabel_required`` when
+    streams whose unit changes have stored readings and ``relabel`` is
+    false; 400 for a correction the graph does not allow. Nothing is
+    written on either. 404 ``unit_target_without_streams`` for a node
+    that is neither a stream nor a property with streams."""
+    from acquirium.Server.units import NoStreams, RelabelRequired
+
+    try:
+        return {"ok": True, **app.state.manager.correct_unit(request.node, request.unit, relabel=request.relabel)}
+    except RelabelRequired as error:
+        raise HTTPException(status_code=409, detail={"error": "unit_relabel_required", "message": str(error)})
+    except NoStreams as error:
+        raise HTTPException(status_code=404, detail={"error": "unit_target_without_streams", "message": str(error)})
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
 
 
 @app.get("/drivers/list")

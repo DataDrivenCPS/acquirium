@@ -239,6 +239,7 @@ class Manager:
                 self.experiments = ExperimentStore(
                     self.ledger, graph_store=graph, resolve=self._resolve_experiment_metadata,
                     metadata_lock=semantic_lock, on_metadata_published=self._refresh_experiment_transforms,
+                    units_compatible=lambda a, b: self.get_conversion_factors(a, b)["compatible"],
                 )
         except BaseException:
             if hasattr(self, "ledger"):
@@ -1064,7 +1065,8 @@ class Manager:
         concurrent registration or install from planning against a graph
         half written by this one. One resync makes the new references
         visible to ingest before this returns, and one reconcile recompiles
-        the transforms that read them. Returns ``{"warnings": [...], **reconcile}``.
+        the transforms that read them. Reports warnings, whether anything
+        changed, retained unit corrections and any reconciliation error.
         """
         return self._register_streams(streams)
 
@@ -1105,7 +1107,8 @@ class Manager:
         from acquirium.registration import Registrar
 
         streams = self._check_registration(streams)
-        writes, warnings = Registrar(self, published_only=actor_outputs).plan(streams)
+        registrar = Registrar(self, published_only=actor_outputs)
+        writes, warnings = registrar.plan(streams)
         for source_id, change in writes:
             with self._editing_source(source_id):
                 graph_uri = self.graph_store.source_graph_uri(source_id)
@@ -1115,7 +1118,22 @@ class Manager:
                     self.graph_store.sparql_update(change, graph_uri=graph_uri)
         if writes:
             self._sync_stream_refs_from_graph()
-        return {"warnings": warnings, "changed": bool(writes)} if actor_outputs else {"warnings": warnings}
+        return {"warnings": warnings, "changed": bool(writes), "unit_conflicts": registrar.unit_conflicts}
+
+    @semantic_update
+    def correct_unit(self, node: str, unit: str | None, *, relabel: bool = False) -> dict[str, Any]:
+        """Correct the unit of a stream or of a property and its streams;
+        see ``acquirium.Server.units``. Runs under the transforms lock, and
+        the recompile after it recalculates transforms whose input
+        conversion changed."""
+        from acquirium.Server import units
+
+        result = units.correct(self, node, unit, relabel=relabel)
+        if result["changed"]:
+            logger.info("unit of <%s> corrected from %s to %s for %d stream(s), %d with stored readings",
+                        result["target"], result["before"] or "no unit", result["after"] or "no unit",
+                        len(result["streams"]), result["recorded"])
+        return result
 
     # ----- stream deletion (see acquirium.Server.deletion) -----
 

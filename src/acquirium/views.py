@@ -543,3 +543,40 @@ def deleted_streams(records: list[dict]) -> list[str]:
         if record.get("error"):
             lines.append(f"          error: {record['error']}")
     return lines
+
+
+def driver_inspection(driver: dict) -> list[str]:
+    """``driver inspect``: a running driver, its sources, each stream whose
+    corrected unit its declaration contradicts, and each deleted stream it
+    skips, with how to resume it."""
+    counts = driver.get("streams") or {}
+    lines = [f"{driver['name']}  {driver['status']}",
+             _line("Spec", driver["spec"]),
+             _line("Started", driver["started_at"]),
+             _line("Sources", ", ".join(driver.get("sources", ())) or "-")]
+    for key, value in sorted((driver.get("activity") or {}).items()):
+        lines.append(_line(key.replace("_", " ").capitalize(), value))
+    if counts:
+        lines.append(_line("Streams", f"{counts['active']} active of {counts['total']} declared"))
+    conflicts = driver.get("unit_conflicts") or []
+    if conflicts:
+        lines += ["", "Corrected units kept (readings still collected)"]
+        for stream in conflicts:
+            lines.append(f"  {stream['source_id']}/{stream['stream_name']}")
+            lines.append(_line("  Driver supplies", f"<{stream['supplied']}>" if stream["supplied"] else "no unit"))
+            lines.append(_line("  Server keeps", f"<{stream['retained']}>" if stream["retained"] else "no unit"))
+        lines += ["  Update the driver's declaration to match, or correct the unit again with "
+                  "Acquirium.correct_unit.", ""]
+    suspended = driver.get("suspended") or []
+    if not suspended:
+        lines.append(_line("Suspended", "none"))
+        return lines
+    lines += ["", "Suspended streams"]
+    for stream in suspended:
+        lines.append(f"  {stream['source_id']}/{stream['stream_name']}")
+        lines.append(_line("  Reason", f"{stream['reason']} on the server (deletion {stream['request_id']})"))
+        lines.append(_line("  Since", stream["since"]))
+        lines.append(_line("  Skipped", f"{stream['skipped']:,} reading(s), not replayed"))
+    lines += ["", "To report a stream again: acquirium stream undelete STREAM --source SOURCE",
+              "It starts empty; skipped readings stay missing."]
+    return lines

@@ -214,6 +214,8 @@ class StreamLifecycle:
         self.revision = max((record.revision for record in self._records.values()), default=0)
         self._cond = threading.Condition()
         self._inflight: Counter[str] = Counter()
+        # Streams a unit correction holds: their writes wait (``holding``).
+        self._held: Counter[str] = Counter()
 
     # ----- reads -----
 
@@ -298,6 +300,9 @@ class StreamLifecycle:
         request (or refused it), so ``drain`` covers it."""
         refs = set(refs)
         with self._cond:
+            # A unit correction is deciding whether these streams have
+            # readings: this write comes after it.
+            self._cond.wait_for(lambda: not any(self._held[ref] > 0 for ref in refs))
             refusal = self._refusal(refs)
             if refusal is not None:
                 raise refusal
@@ -307,6 +312,28 @@ class StreamLifecycle:
         finally:
             with self._cond:
                 self._inflight.subtract(refs)
+                self._cond.notify_all()
+
+    @contextmanager
+    def holding(self, refs: Iterable[str], timeout: float = 30.0) -> Iterator[None]:
+        """Hold writes of ``refs`` for the duration of the context: writes
+        that start meanwhile wait, and writes already admitted reach the
+        engine before the context is entered. A unit correction checks for
+        stored readings and writes the graph inside it, so a concurrent first
+        reading is either seen by the check or written after the correction.
+        Raises ``TimeoutError`` if admitted writes do not finish in time.
+        """
+        refs = set(refs)
+        with self._cond:
+            self._held.update(refs)
+        try:
+            with self._cond:
+                if not self._cond.wait_for(lambda: all(self._inflight[ref] <= 0 for ref in refs), timeout):
+                    raise TimeoutError(f"writes to {len(refs)} stream(s) did not finish within {timeout:g} s")
+            yield
+        finally:
+            with self._cond:
+                self._held.subtract(refs)
                 self._cond.notify_all()
 
     def check_registration(self, refs: Iterable[str]) -> None:

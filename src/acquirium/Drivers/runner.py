@@ -148,6 +148,10 @@ class DriverRunner:
             return
         self.source_version = source_version
         try:
+            self.driver._graph_changed()
+        except Exception:
+            self.logger.exception("rechecking unit conflicts failed")
+        try:
             self.driver.on_graph_change()
         except Exception:
             self.logger.exception("on_graph_change error")
