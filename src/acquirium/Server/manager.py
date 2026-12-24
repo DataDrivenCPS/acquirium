@@ -827,13 +827,12 @@ class Manager:
 
     def _read_snapshot(self, epoch, after):
         """Wait for live evaluation, then enforce the requested historical cut."""
-        if after is None:
-            return self.core.engine.snapshot(epoch)
-        current = self.core.wait_for(after)
-        if epoch is None:
-            return current
-        if epoch < self.core.epochs_of([after])[0]:
-            raise ValueError("epoch precedes the after receipt")
+        if after is not None:
+            # The receipt sets a lower bound. Its evaluation snapshot may
+            # predate a correction already visible to an unpinned reader.
+            self.core.wait_for(after)
+            if epoch is not None and epoch < self.core.epochs_of([after])[0]:
+                raise ValueError("epoch precedes the after receipt")
         return self.core.engine.snapshot(epoch)
 
     def _pinned_read(self, uris, view, value_mode, epoch, after, *, single, **bounds):
