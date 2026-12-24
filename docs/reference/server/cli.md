@@ -432,8 +432,9 @@ naming both `--transform` and `--driver` exits with status 2.
 The report is generated on your machine, and nothing is sent anywhere. It
 selects its fields explicitly instead of copying server documents. Free text
 such as error messages keeps only its first line. Connection strings,
-credentials in URLs, `password=`-style values and authorization headers are
-removed, and standalone numbers, which may be readings, become `<n>`.
+credentials in URLs, common secret fields such as `password` and `access_token`
+in assignments and quoted dictionaries, and authorization headers are
+removed. Standalone numbers, which may be readings, become `<n>`.
 Identifiers and timestamps keep their digits. Read the report before you
 share it.
 

@@ -57,6 +57,10 @@ Each worker retains up to ten request
 batches of expected rows plus reader buffers. This bounds row count, while
 memory also depends on text size. After publication the copier verifies
 each chunk by timestamp, value and kind, including values kept under `keep`.
+During automatic retries, the copier retains the expected chunk so a wrong
+new value cannot be mistaken for an existing conflict. This buffer is local
+to the running command. A new invocation compares against the destination
+as it stands when that invocation starts.
 
 The destination defers the first Parquet seal of source spans until every
 stream has been verified and live evaluation has caught up. An interruption

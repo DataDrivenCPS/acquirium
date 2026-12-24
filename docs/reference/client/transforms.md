@@ -151,7 +151,9 @@ The `failures` map includes outputs that are **behind**, even during normal
 backfill. Check the reason and frontier for the output you need. A false
 `plan_current` means the published plan has yet to catch up with the graph.
 The receipt sets a lower bound. A read with `after=receipt["sequence"]`
-also waits for live evaluation. A later unpinned read may see newer data.
+also waits for live evaluation. Without an explicit `epoch`, the read selects
+the latest snapshot after the wait, including corrections published since
+that receipt.
 To compare an input and its derived output, take both epochs from the
 same snapshot. Read the input at `evaluated` and the output at `epoch`.
 Check `failures` for the affected scope first.
