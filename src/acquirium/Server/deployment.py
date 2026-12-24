@@ -399,7 +399,7 @@ def reload(manager, actors, config, *, dry_run=False, allow_replacement=False, c
             changes.append("installed the configured transforms")
             reconciled = actors.reconcile(items, identities=identities,
                                           locations={entry.name: entry.location for entry in actor_entries})
-            manager.deletions.install_actor_outputs(outputs)
+            manager.deletions.install_actor_outputs(outputs, reconciled.get("failed", {}))
             return {"transforms": result, "actors": reconciled, "conflicts": found}
         except DeploymentError as error:
             error.deployment = state(manager, actors, configured)

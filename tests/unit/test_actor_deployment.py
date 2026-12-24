@@ -500,3 +500,42 @@ def test_lost_actor_reply_then_deletion_restores_the_published_checkpoint(tmp_pa
                 stream_name=["count", "other"], ts=[2, 2], number=[4.0, 5.0], text=[None, None]))
         assert client.client.actor_checkpoint("a") == saved
         assert output(manager, "a", "other") == []
+
+
+def test_retirement_drains_an_actor_transition_validated_before_the_block(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from acquirium.Storage.stream_lifecycle import StreamDeleting
+
+    with epoch_server(tmp_path) as (manager, _, client):
+        client.register_streams([dict(source_id="actor:a", stream_name="count", value_kind="numeric")])
+        rows = dict(stream_name=["count"], ts=[0], number=[1.0], text=[None])
+        validate, drain = manager._validate_refs, manager.lifecycle.drain
+        ready, release, blocked = Event(), Event(), Event()
+
+        def wait_after_validation(*args):
+            result = validate(*args)
+            ready.set()
+            assert release.wait(15)
+            return result
+
+        def signal_drain(*args, **kwargs):
+            blocked.set()
+            return drain(*args, **kwargs)
+
+        monkeypatch.setattr(manager, "_validate_refs", wait_after_validation)
+        monkeypatch.setattr(manager.lifecycle, "drain", signal_drain)
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(commit_transition, manager, "a", "early", "first", rows)
+            try:
+                assert ready.wait(10)
+                deletion = pool.submit(manager.delete_stream, source_id="actor:a", stream_name="count")
+                assert blocked.wait(10) and not deletion.done()
+                with pytest.raises(StreamDeleting):
+                    commit_transition(manager, "a", "late", "second", rows)
+            finally:
+                release.set()
+            first.result(timeout=10)
+            assert deletion.result(timeout=30)["status"] == "deleted"
+        assert output(manager, "a", "count") == []
+        assert client.client.actor_checkpoint("a") == "first"
