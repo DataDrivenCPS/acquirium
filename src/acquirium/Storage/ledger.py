@@ -30,6 +30,8 @@ def sql_timestamp(value: datetime | str) -> datetime:
 # Dropped by ``recreate``, dependents first.
 LEDGER_TABLES = (
     "acquirium_logs",
+    "stream_deletion_aliases",
+    "stream_deletions",
     "experiment_observation_accepted",
     "experiment_recordings",
     "experiment_metadata_outbox",

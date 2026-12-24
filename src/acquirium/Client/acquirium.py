@@ -22,6 +22,16 @@ from acquirium.Experiments import Point, StudyService
 from acquirium.internals.models import MAX_REQUEST_ROWS, compute_stream_uri
 
 
+class StreamDeletionFailed(RuntimeError):
+    """A stream deletion stopped at a step it could not finish. ``record``
+    holds the step and the ``error``; delete the stream again to resume."""
+
+    def __init__(self, record: dict):
+        super().__init__(f"deleting {record['source_id']}/{record['stream_name']} failed after "
+                         f"step {record['step']!r}: {record['error']}")
+        self.record = record
+
+
 def _dt_to_iso(v: "str | datetime | None") -> "str | None":
     if v is None:
         return None
@@ -499,6 +509,86 @@ class Acquirium:
         """One installed transform's status, declaration, and instances: each
         one's scope, what its inputs matched, its output streams, and any failure."""
         return self.client.inspect_transform(name)
+
+    # ------------------------------------------------------------------
+    # STREAM DELETION
+    # ------------------------------------------------------------------
+
+    def preview_stream_deletion(self, stream: str | None = None, *, source_id: str | None = None,
+                                stream_name: str | None = None) -> dict[str, Any]:
+        """What deleting one source stream would do. Changes nothing.
+
+        Name the stream with ``source_id`` and ``stream_name``, or with
+        ``stream``: its reference URI, a point URI linked only to it, or a
+        stream name that only one stream has (an ambiguous name is refused
+        with the sources to choose from). The result has:
+
+        - ``stream``: source, name, reference URI and Escapement ``engine_id``;
+        - ``readings``: ``row_count``, ``earliest`` and ``latest``;
+        - ``graph``: the triples that would go, and each linked point with
+          whether it is removed or kept (and what keeps it);
+        - ``canonical``: replacement stages that read through the stream;
+        - ``transforms``: per affected transform, its binding changes,
+          instances left waiting for an input, and the anchor ranges it
+          would ``calculate`` and ``retract`` (as ``preview_transforms``);
+        - ``drivers``: running drivers that report the stream's source;
+        - ``expect``: what ``delete_stream(expect=...)`` checks.
+
+        ::
+
+            preview = aq.preview_stream_deletion(source_id="lab", stream_name="temp-01")
+            aq.delete_stream(source_id="lab", stream_name="temp-01", expect=preview["expect"])
+        """
+        return self.client.preview_stream_deletion(stream, source_id=source_id, stream_name=stream_name)
+
+    def delete_stream(self, stream: str | None = None, *, source_id: str | None = None,
+                      stream_name: str | None = None, request_id: str | None = None,
+                      expect: dict | None = None) -> dict[str, Any]:
+        """Delete one source stream: its registration and its readings.
+
+        Current queries lose the stream at once and its name is free: a new
+        registration and write start an empty stream. Snapshots taken before
+        keep the old readings until retention expires, then the storage is
+        reclaimed. Dependent transforms rebind, wait for an input, or lose
+        outputs, as after any graph change. Writes and registrations of the
+        stream are refused until :meth:`undelete_stream`, so drivers stop
+        reporting it.
+
+        An installed actor output, transform output or experiment stream is refused, naming
+        its owner; nothing changes. Pass a preview's ``expect`` to refuse a
+        deletion of anything other than what the preview showed: a changed
+        graph or plan raises ``DeletionPreviewStale`` with a fresh
+        ``preview``, another stream under the name ``StreamIdentityChanged``.
+        Resending with the same nonempty ``request_id`` returns the same record,
+        even if the first call joined a deletion under another ID. Use
+        the returned record's ID when lifting the suspension.
+
+        Returns the deletion record, ``status`` ``"deleted"``. A step that
+        cannot finish raises ``StreamDeletionFailed`` with the record; the
+        stream stays blocked, and calling this again resumes it.
+        """
+        record = self.client.delete_stream(stream, source_id=source_id, stream_name=stream_name,
+                                           request_id=request_id, expect=expect)
+        if record["status"] == "failed":
+            raise StreamDeletionFailed(record)
+        return record
+
+    def undelete_stream(self, stream: str | None = None, *, source_id: str | None = None,
+                        stream_name: str | None = None, deletion: str | None = None,
+                        request_id: str | None = None) -> dict[str, Any]:
+        """Let the stream be registered and written again after a completed
+        deletion. Restores nothing: the next write starts an empty stream.
+        ``deletion`` (a record's ``request_id``) refuses the call if the
+        stream's current deletion is another one. Supply a nonempty
+        ``request_id`` to retry the same operation."""
+        return self.client.undelete_stream(stream, source_id=source_id, stream_name=stream_name,
+                                           deletion=deletion, request_id=request_id)
+
+    def deleted_streams(self, source_id: str | None = None) -> list[dict[str, Any]]:
+        """Streams being deleted, whose deletion failed, or deleted and not
+        undeleted, with ``status``, ``error``, times and the drivers that
+        report their source."""
+        return self.client.deleted_streams(source_id)["streams"]
 
     # ------------------------------------------------------------------
     # LOGGING API (plant-level convenience methods)

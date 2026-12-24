@@ -106,6 +106,26 @@ def _closure_triples(graph: Graph) -> frozenset:
 
 # The update operations that can take triples out of a graph. A keyword that
 # only appears inside a literal costs a needless prune, never a missed one.
+def update_inserted_terms(update: str) -> set:
+    """The terms an update's ``INSERT DATA`` and ``INSERT`` templates name
+    outright, in any graph. A template variable can stand for anything its
+    ``WHERE`` finds, and ``LOAD`` for anything it reads; neither shows here."""
+    from rdflib.plugins.sparql import prepareUpdate
+
+    terms = set()
+    for request in prepareUpdate(update).algebra:
+        clause = request if request.name == "InsertData" else request.get("insert") if request.name == "Modify" else None
+        if not hasattr(clause, "get"):
+            # No insert at all: rdflib leaves a DELETE ... WHERE's insert
+            # empty, not a clause.
+            continue
+        triples = list(clause.get("triples") or ())
+        for graph_triples in (clause.get("quads") or {}).values():
+            triples += graph_triples
+        terms.update(term for triple in triples for term in triple)
+    return terms
+
+
 _REMOVING_UPDATE = re.compile(r"\b(DELETE|CLEAR|DROP|MOVE|COPY)\b", re.IGNORECASE)
 
 
@@ -1183,6 +1203,80 @@ class OxigraphGraphStore:
         with self._lock:
             return scan_documents(self.source_dataset.store._inner, subjects)
 
+    def stream_registration(self, reference: str) -> dict[str, Any]:
+        """What deleting one stream reference removes from the data graphs,
+        and what it leaves, read from asserted quads without inference.
+
+        Looks up only quads with the reference, or a point linked to it, as
+        subject, or the reference as the object of a link, through the
+        store's indexes; nothing is traversed. Returns:
+
+        - ``remove``: the quads to delete, ``(graph, s, p, o)`` as rdflib
+          terms: every triple about the reference node, every
+          ``hasExternalReference`` link to it, and every triple about its
+          generated point (``<reference>__point``) when nothing else uses
+          that point;
+        - ``points``: each point linked to the reference, with ``generated``,
+          ``removed``, and the other references (``shared_with``) or
+          subjects (``referenced_by``) that keep it.
+
+        A plant property linked to the stream keeps its own triples; only
+        the link goes.
+        """
+        ref = NamedNode(reference)
+        generated = f"{reference}__point"
+        with self._lock:
+            store = self.source_dataset.store._inner
+
+            def data_quads(subject=None, predicate=None, obj=None):
+                return [quad for quad in store.quads_for_pattern(subject, predicate, obj, None)
+                        if isinstance(quad.graph_name, NamedNode)
+                        and self._is_registered_data_graph_uri(URIRef(quad.graph_name.value))]
+
+            remove = data_quads(ref)
+            links = data_quads(None, NamedNode(str(HAS_EXTERNAL_REFERENCE)), ref)
+            remove += links
+            points = []
+            for point in dict.fromkeys(quad.subject for quad in links):
+                others = sorted({quad.object.value for quad in data_quads(point, NamedNode(str(HAS_EXTERNAL_REFERENCE)))
+                                 if quad.object != ref})
+                users = sorted({quad.subject.value for quad in data_quads(None, None, point)
+                                if quad.subject != point})
+                own = isinstance(point, NamedNode) and point.value == generated
+                removed = own and not others and not users
+                if removed:
+                    remove += data_quads(point)
+                points.append({"uri": point.value, "generated": own, "removed": removed,
+                               "shared_with": others, "referenced_by": users})
+            found = list(dict.fromkeys(remove))
+        return {
+            "remove": [(URIRef(quad.graph_name.value), from_ox(quad.subject), from_ox(quad.predicate),
+                        from_ox(quad.object)) for quad in found],
+            "points": points,
+        }
+
+    def remove_quads(self, quads) -> int:
+        """Delete ``(graph, s, p, o)`` quads from data graphs as one source
+        change, then prune metadata left without a subject. Quads already
+        gone are skipped, so a repeated removal changes nothing. Returns how
+        many were removed."""
+        from oxrdflib.store import to_ox
+
+        removed = 0
+        with self._lock, timed_debug(_logger, "remove_quads"):
+            store = self.source_dataset.store._inner
+            for graph, subject, predicate, obj in quads:
+                if not self._is_registered_data_graph_uri(graph):
+                    raise ValueError(f"graph is not a registered data input: {graph}")
+                quad = ox.Quad(to_ox(subject), to_ox(predicate), to_ox(obj), NamedNode(str(graph)))
+                if quad in store:
+                    store.remove(quad)
+                    removed += 1
+            if removed:
+                self._prune_orphan_metadata()
+                self._finalize_source_write(affects_closure=False)
+        return removed
+
     def metadata_triples(self, subjects, *, graph_uri):
         """Read asserted declaration semantics without waiting for inference."""
         from acquirium.Metadata import scan_subject_triples
@@ -1295,12 +1389,16 @@ class OxigraphGraphStore:
             graph = self._source_graph_with_dependencies() if include_dependencies else self._source_data_graph()
             return graph.serialize(format=fmt)
 
-    def insert_graph(self, content: str | bytes | Graph, *, format: str = "turtle", replace: bool = False, graph_uri: URIRef | None = None) -> dict[str, int | bool]:
+    def insert_graph(self, content: str | bytes | Graph, *, format: str = "turtle", replace: bool = False,
+                     graph_uri: URIRef | None = None,
+                     check: Callable[[Graph], None] | None = None) -> dict[str, int | bool]:
         """Parse incoming graph data and merge (or replace) into one data graph.
         format: turtle | n3 | xml | trix
 
         ``graph_uri`` must be one of the graph registry's data inputs. Omitting
         it preserves the legacy behavior of writing the plant graph.
+        ``check`` sees the parsed triples before anything is written, and
+        refuses the whole insert by raising.
         """
 
         fmt = (format or "turtle").lower()
@@ -1319,6 +1417,8 @@ class OxigraphGraphStore:
                 else:
                     incoming.parse(data=content, format=fmt)
         _logger.debug("insert_graph: %d incoming triples (replace=%s)", len(incoming), replace)
+        if check is not None:
+            check(incoming)
 
         # Parsing stays outside the lock: `incoming` is thread-local and this is
         # the expensive part of the call.
