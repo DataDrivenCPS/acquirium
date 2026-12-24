@@ -1,4 +1,4 @@
-"""Fit membrane permeability in an actor and apply it in a separate app."""
+"""Fit membrane permeability in an actor and apply it in a separate transform."""
 
 import pandas as pd
 import polars as pl

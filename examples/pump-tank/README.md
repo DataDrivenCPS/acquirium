@@ -60,5 +60,5 @@ creates a new run.
 
 - [Recording guide](../../docs/how-to/record-experiments.md): recipes for saving and reading results.
 - [Compare runs with formulas](../../docs/how-to/compare-experiment-runs.md): one row per run and formulas.
-- [API reference](../../docs/reference/experiments.md): methods grouped by task.
+- [API reference](../../docs/reference/experiments/_index.md): methods grouped by task.
 - [Experiments explained](../../docs/explanation/experiments.md): Studies, runs, variables, and recordings.

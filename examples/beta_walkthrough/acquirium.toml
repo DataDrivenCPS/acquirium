@@ -1,0 +1,8 @@
+[server]
+data_dir = ".acquirium"
+exact_only = true
+
+[[drivers]]
+spec = "level_driver.py:TankLevelDriver"
+source_id = "demo-tank"
+interval = 1.0
