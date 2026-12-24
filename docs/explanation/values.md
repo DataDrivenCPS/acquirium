@@ -19,13 +19,12 @@ It decides where a value goes:
 - In a numeric stream, a value that can be read as a number is stored as a number. This includes text such as "13.0", for example from a CSV file. Any other text is stored as text.
 - In a text stream, every value is stored as text, numbers included.
 - A boolean is stored as the number `1.0` or `0.0` in a numeric stream, and as the text "True" or "False" in a text stream.
-- Missing and blank values are dropped on ingest. Numeric streams also drop non-finite numbers.
+- An insert skips missing values (`None`) and blank strings. It also skips text such as `"NaN"` or `"inf"` when writing a numeric stream.
 
 You do not have to give the value kind.
-A stream registered without `value_kind` holds text until it receives its first number.
-From then on it is a numeric stream.
+A stream registered without `value_kind` is numeric.
 
-Pass `"value_kind": "text"` or `"value_kind": "numeric"` to `register_streams()` to set the kind yourself.
+Pass `"value_kind": "text"` to `register_streams()` for a stream whose values are text.
 This is useful for a status stream that carries "1" next to "ON" and should stay text.
 
 **Note:** The value kind applies to the values inserted after it is set.
@@ -33,8 +32,8 @@ Values that are already stored are not moved to the other column.
 
 ## Choosing what is read
 
-The stream below is registered without a value kind.
-It becomes numeric with its first value, so "13.0" is stored as a number and "Bad" is stored as text.
+The stream below is registered without a value kind, so it is numeric:
+"13.0" is stored as a number and "Bad" is stored as text.
 
 ```python
 from datetime import datetime, timezone
@@ -66,17 +65,21 @@ shape: (3, 2)
 └─────────────────────────┴───────┘
 ```
 
-By default a read follows the value kind of the stream.
-The stream is numeric, so the numbers are returned and the row that holds "Bad" is skipped.
+By default a read follows the stream's value kind at the selected epoch.
+The current stream is numeric, so the default read returns only the numbers.
 
 `value_mode` changes which values are read:
 
 - `"default"` follows the value kind of the stream.
 - `"numeric"` returns only the rows that hold a number.
 - `"text"` returns only the rows that hold a text.
-- `"coalesce"` returns every value as text.
-- `"typed"` keeps numbers and text in separate columns. A stored string such as
-  `"007"` stays a string. The mode preserves the values after ingest and view selection.
+- `"coalesce"` returns every value as text, so nothing is left out.
+
+Use `flow.dataframe(value_mode="typed")` to export every reading at one
+snapshot. The columns are UTC nanosecond `time`, nullable Float64 `number`
+and nullable String `text`. Each row sets exactly one value column, so
+numeric 1.0 and text "1.0" remain distinct. Empty results retain this schema.
+The Arrow response also identifies the stream with `uri` and names time `ts`.
 
 For the stream above:
 
@@ -103,12 +106,6 @@ shape: (4, 2)
 │ 2026-08-08 10:15:00 UTC ┆ 14.0  │
 └─────────────────────────┴───────┘
 ```
-
-With `flow.dataframe(value_mode="typed")`, the columns are `time`, `number`
-and `text`. At 10:10 the number is null and the text is `"Bad"`. The other
-three rows have numbers and null text. For an exact export of a physical
-stage use the [typed client read](../reference/server/http-api.md#post-timeseries)
-with `view="stored"`. Query layouts can still apply casts and unit conversions.
 
 `value_mode` is also a parameter of `dataframe()` and `data()` of a query.
 Note that the wide table of a query leaves out the rows that have no value in any column.
@@ -138,7 +135,7 @@ shape: (4, 2)
 ┌─────────────────────────┬───────────────────┐
 │ time                    ┆ data__pump-status │
 │ ---                     ┆ ---               │
-│ datetime[ns, UTC]       ┆ str               │
+│ datetime[μs, UTC]       ┆ str               │
 ╞═════════════════════════╪═══════════════════╡
 │ 2026-08-08 10:00:00 UTC ┆ ON                │
 │ 2026-08-08 10:05:00 UTC ┆ 1                 │
@@ -158,7 +155,7 @@ shape: (4, 3)
 ┌─────────────────────────┬───────────────────┬────────────────────────┐
 │ time                    ┆ data__pump-status ┆ data__pump-status_text │
 │ ---                     ┆ ---               ┆ ---                    │
-│ datetime[ns, UTC]       ┆ f64               ┆ str                    │
+│ datetime[μs, UTC]       ┆ f64               ┆ str                    │
 ╞═════════════════════════╪═══════════════════╪════════════════════════╡
 │ 2026-08-08 10:00:00 UTC ┆ null              ┆ ON                     │
 │ 2026-08-08 10:05:00 UTC ┆ 1.0               ┆ null                   │

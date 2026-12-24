@@ -16,9 +16,9 @@ The server holds three things:
 - the timeseries store, with the rows of the streams,
 - the indexes of the text matcher.
 
-It also coordinates drivers and transforms.
+It also supervises [actor processes](../reference/actors.md), drivers and transforms.
 Each driver runs in its own process and talks to the server like a client (see [How drivers work](drivers.md)).
-Escapement runs calculations in two Python worker pools. Live workers evaluate new writes and build workers process historical data (see [resource settings](../reference/server/configuration.md#resource-settings)).
+The server compiles plans and Escapement runs calculations in two Python worker pools: `live_workers` bring derived values up to each write, and `build_workers` run backfills and recomputation in the background (see [resource settings](../reference/server/configuration.md#resource-settings)).
 
 Be aware that only one server can use a data folder.
 A second server on the same folder does not start, because the graph store can be opened by one process only.
@@ -51,14 +51,15 @@ Both are the same server and store the data the same way.
 
 ## The data folder
 
-The default data folder holds the following stores. You can set separate paths in the server configuration.
+Everything the server stores is in one folder, `.acquirium` by default:
 
 ```text
 .acquirium/
   .oxigraph/           the graph store
   .ontoenv/            the catalog of the loaded ontologies
-  escapement/          the readings catalog, native data and Parquet segments
-  experiments.duckdb   the experiment ledger and logbook
+  escapement/              the time-series engine store (readings, plans, modules, catalogs)
+  experiments.duckdb     the experiment and logbook ledger
+  actor-state/         actor checkpoint files and runtime metadata
   drivers/             the state files of the drivers
   embedding_cache/     the embeddings of the text matcher
   .runtime/            the log and lock files of a server started by aq.init()
@@ -69,14 +70,17 @@ The default data folder holds the following stores. You can set separate paths i
 `acquirium clear` erases the data of the folder and keeps the embeddings, because they take long to build and do not depend on your data.
 It refuses to run while a server is using the folder.
 
-## The timeseries store
+## The time-series store
 
-Escapement stores the latest numeric or text value for each stream and
-timestamp, plus retained history. It publishes source writes before
-evaluating derived outputs. See [Publication and evaluation](../reference/client/timeseries.md#publication-and-evaluation)
-for reading at a consistent epoch. PostgreSQL can host the experiment ledger.
-Readings require an Escapement directory. See [Storage migrations](../reference/server/storage-migrations.md)
-before opening an earlier installation.
+[Escapement](escapement-core.md) stores readings, the durable write queue, published
+epochs, transform plans, captured Python modules, and stream catalogs. Set `engine_path` to a
+directory for the DuckDB catalog and Parquet files.
+
+The separate SQL ledger stores experiment records and logbook entries.
+Set `experiments_path` to a PostgreSQL URL to host this ledger in PostgreSQL. The graph
+stores live registrations and logbook links.
+[Storage upgrades and backups](../reference/server/storage-migrations.md#backup-and-restore)
+covers local files and PostgreSQL.
 
 ## The graph store
 
@@ -128,20 +132,13 @@ See [the text matcher](text-resolution.md) for how a match is made.
 
 ## What happens at startup
 
-The server opens the graph, readings and experiment stores and prepares
-the text matcher. On every start it reads Escapement's published plan.
-It compares the actual generated output graphs with the annotations in
-that plan. Missing, damaged and obsolete outputs are repaired before
-indexing stream references. User graphs remain under their original owners.
+The server does these in order:
 
-The server resolves bindings again. It can reuse the verification while
-the adopted plan and graph revision are unchanged. Pending admissions
-settle through their receipts before reconciliation uses the new state.
-No verification marker survives a restart.
-
-Once the server answers requests, it starts configured drivers, then
-installs the configured transforms. Recovery does not depend on a successful
-configuration reload.
+- It opens the graph, engine, and experiment ledger. On a new data directory it loads the bundled ontologies into the graph.
+- It builds the indexes of the text matcher.
+- It reads the published plan, verifies generated metadata and repairs interrupted graph changes before indexing stream references. A malformed stream URI can prevent startup.
+- It starts answering requests. The health endpoint can respond while installation is in progress.
+- It starts configured drivers, then applies the transform and actor configuration. Check [installation outcomes](../reference/transforms/deploying.md#installation-outcomes) before enabling writers.
 
 ## Next
 

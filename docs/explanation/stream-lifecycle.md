@@ -32,12 +32,12 @@ This is why an insert only needs the `source_id` and the `stream_name`, and why 
 The stream is a node with its two names:
 
 ```text
-acq:d19c4dbc-0ecd-5223-819c-dd7caba3f790 ref:storedAt acq:TimescaleDB
+acq:d19c4dbc-0ecd-5223-819c-dd7caba3f790 ref:storedAt acq:Escapement
 acq:d19c4dbc-0ecd-5223-819c-dd7caba3f790 acq:refName 'P1-mechanical-power'
 acq:d19c4dbc-0ecd-5223-819c-dd7caba3f790 acq:sourceId 'csv-data'
 ```
 
-**Note:** `acq:TimescaleDB` is the name of the timeseries store in the graph. It is the same when the data is stored in DuckDB.
+`acq:Escapement` identifies Acquirium’s readings store.
 
 A stream is always linked to a property, because queries find streams through properties.
 
@@ -82,10 +82,10 @@ The rules for the metadata that moves are in the [streams reference](../referenc
 Note that registration only adds.
 Registering a connected stream again without `property_uri` keeps the connection.
 
-## Registration and the streams table
+## Registration and storage
 
 The graph is where streams are defined.
-For fast checks the server also keeps a `streams` table next to the timeseries data, with one row per stream: `stream_uri`, `property_uri`, `source_id`, `stream_name` and `value_kind`.
+The server builds a lookup from RDF registrations and refreshes it when the graph changes. Escapement uses the stream URI as its storage key.
 The table is filled from the graph after every graph insert, and again when the server starts.
 
 An insert is checked against this table.
@@ -114,12 +114,14 @@ An insert goes through these steps in the server:
 - Rows are identified by stream and timestamp. A row that already exists is overwritten.
 - The rows of one request are written in one transaction.
 
-When the `value_kind` was not given, the stream becomes numeric when it receives its first numeric value.
-Until then its values are read as text:
+When the `value_kind` was not given, the stream is numeric.
+A numeric stream keeps a value that is not a number, such as a fault code, as text:
 
 ```python
-acq.insert_timeseries("lab", "feed-temp", [(datetime(2026, 1, 1, 0, tzinfo=timezone.utc), "n/a")])
-acq.insert_timeseries("lab", "feed-temp", [(datetime(2026, 1, 1, 1, tzinfo=timezone.utc), 21.5)])
+acq.insert_timeseries("lab", "feed-temp", [
+    (datetime(2026, 1, 1, 0, tzinfo=timezone.utc), "n/a"),
+    (datetime(2026, 1, 1, 1, tzinfo=timezone.utc), 21.5),
+])
 
 acq.stream("lab", "feed-temp").dataframe()
 ```
@@ -134,8 +136,10 @@ shape: (1, 2)
 └─────────────────────────┴───────┘
 ```
 
-The text value is still stored.
-The default numeric read skips it. Use `value_mode="typed"` to keep both kinds or `"coalesce"` to read everything as text (see [Values](values.md)).
+The default read returns only numbers. The `"n/a"` is available through
+`dataframe(value_mode="text")`, and `value_mode="coalesce"` returns every
+reading as text. Declare `value_kind="text"` for a stream whose values are
+text. See [Values](values.md) for the read modes.
 
 Since rows are overwritten by stream and timestamp, running an import twice does not duplicate anything.
 `replace=True` goes further and makes the stream contain exactly the rows of the call (see [1 - Inserting Data](../tutorials/inserting-data.md#inserting-the-same-data-twice)).
@@ -154,11 +158,110 @@ A query follows the same links in the other direction:
 A property without a stream gives metadata but no data.
 `acq.query().property(has_stream=False)` lists such properties.
 
-## Streams written by apps
+## Streams written by transforms
 
-The outputs of an app are streams as well.
-The server registers them when the app is deployed, with `derived:<app name>` as the `source_id`, and queries find them like any other stream.
-See [Apps](apps.md).
+The outputs of a transform are streams as well.
+The server registers them when the transform is installed, with `derived:<transform name>` as the `source_id`, and queries find them like any other stream.
+See [Transforms](transforms.md).
+
+## Deleting a stream
+
+The lab logger reports temperature and flow. You want to retire the
+temperature probe and keep measuring flow.
+
+1. Remove `feed-temp` from the logger and restart it. Check for buffered
+   deliveries and other producers that could still send temperature.
+2. Preview the graph edits, readings and dependent calculations.
+3. Confirm after reviewing the impact.
+
+```sh
+acquirium stream delete feed-temp --source lab --dry-run
+acquirium stream delete feed-temp --source lab
+```
+
+```text
+Stop temperature first → delete → temperature stays gone
+Keep collecting it     → delete → next delivery can recreate temperature
+```
+
+Flow continues in either case. To remove individual readings, use
+`delete_timeseries` instead.
+
+In Python, save the preview and a unique ID before confirming.
+
+```python
+target = dict(source_id="lab", stream_name="feed-temp")
+preview = acq.preview_stream_deletion(**target)
+print(preview)
+# After reviewing the impact
+acq.delete_stream(**target, expect=preview["expect"], request_id="lab-retire-1")
+```
+
+### What a deletion removes
+
+- **The registration.** The stream node, the `ref:hasExternalReference` link to it, and its generated property when no other stream or node uses that property.
+  A plant property keeps everything except the link, and so do other streams on it.
+- **Current readings.** Current queries return nothing for the stream, and the name is free again: a new registration and write start an empty stream.
+- **Bindings.** Installed transforms are recompiled as after any graph change.
+  An instance that still has inputs recalculates, one left without a required input waits, and a scope that disappears loses its outputs.
+  Transform declarations stay, so registering the stream again binds it again.
+
+A snapshot taken before the deletion still reads the old readings, until the server's retention expires.
+Then ordinary storage maintenance reclaims the space.
+
+Only source streams can be deleted. A configured actor protects its outputs even while its process is stopped. Remove the port and successfully reload before retiring that output.
+A transform output is refused, naming the transform to change or remove, and so is a stream recorded by an experiment.
+With a canonical replacement installed, the preview shows the stages that read through the stream, and the deletion removes the stream it names, never a replacement.
+
+### Naming the stream
+
+A stream is named by its `source_id` and `stream_name` (`--source` in the CLI), by its `stream_uri`, or by a point URI linked to that stream alone.
+A bare `stream_name` is enough when only one source has it.
+When several sources have that name, the call fails and lists them, rather than guessing.
+
+### Confirming what was previewed
+
+A preview records the stream's identity, the graph revision and the transform plan it was computed from (`expect`).
+Nothing is locked while you read it.
+On confirmation the server checks all three again:
+
+- If the graph or the plan changed, the CLI shows the new preview and asks again; `delete_stream()` raises `DeletionPreviewStale` with the new one.
+- If the name now belongs to another stream, the deletion is refused (`StreamIdentityChanged`).
+- New readings do not count as a change.
+
+Without `expect` (`--yes`), the deletion uses the impact at that moment.
+
+### Writes during and after a deletion
+
+Acquirium drains accepted writes before retiring the readings. New writes
+and registrations during deletion receive HTTP 409. Drivers retry the whole
+batch, so a busy channel can briefly delay other channels in that batch.
+
+Once deletion finishes, a driver can register the name again automatically.
+A direct client must register before writing. The new stream starts empty,
+but a buffered delivery can include older timestamps.
+
+### Graph edits that name a deleted stream
+
+While deletion is in progress, Acquirium rejects graph edits that would
+restore the registration. After completion, importing the mapping again
+can recreate the stream.
+
+### Interrupted deletions
+
+If the server stops during deletion, it resumes the operation on startup.
+A failed step keeps writes blocked. Check `acquirium stream list --deleted`
+for the failed step's error and the request ID.
+
+If you lose the reply, retry the confirmed deletion with its original ID.
+
+```sh
+acquirium stream delete feed-temp --source lab --yes --request-id "$REQUEST_ID"
+```
+
+The CLI prints the ID before sending the request. Reusing it returns the
+completed result or resumes the unfinished deletion. A new request could
+delete a replacement stream.
 
 ## Next
 
