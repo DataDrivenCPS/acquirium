@@ -1,157 +1,103 @@
 ---
-title: How drivers work
+title: Drivers
 ---
 
-In this article we'll describe what happens inside the server when a driver runs: who calls its methods, where the values wait before they are inserted, what a driver remembers, and what happens on errors and restarts.
+Plant data comes from heterogeneous sources: a SCADA historian, a lab
+spreadsheet dropped into a folder every morning, an MQTT broker, a process
+simulation, a single instrument on a serial line.
+They differ in three ways that matter to us.
 
-To write and start a driver, see [Writing a driver](../tutorials/advanced/writing-a-driver.md).
-The classes, methods and config keys are in the [driver reference](../reference/drivers/_index.md).
+- **Pull or push.** Some sources have to be polled (a historian, a file
+  directory, a simulation), others push readings to you when they feel like it
+  (a broker, a callback-based SDK).
+- **Shape.** Some deliver one reading at a time, others a whole frame per
+  visit; some name streams by column, others by topic or tag.
+- **Continuity.** Ingestion is not a one-off import.
+  A plant produces data as long as it runs, so the process reading it has to
+  keep running too, survive restarts, and pick up where it left off.
 
-## What the driver does and what the server does
+We could ask every source to be adapted to a common format and then imported.
+Instead, we accept the differences and put a small piece of code, a driver,
+between each source and the server.
+A driver knows one source: how to reach it, which streams it produces, and
+how to turn what it reads into `(stream, timestamp, value)` observations.
+Everything that is the same for every source, scheduling, registration,
+batching, insertion, state and shutdown, is owned by the platform, so a
+driver stays small and the platform can run many of them side by side.
 
-Plant data comes from sources that behave differently: a historian that has to be asked, a broker that pushes values, a folder where files appear.
-A driver is the code that knows one source: how to reach it, which streams it has and how to read their values.
+This split is also what ties data to meaning.
+A driver declares its streams against points in the semantic model, so the
+moment a reading arrives it is already attached to the equipment, the unit
+and the quantity it describes, and every query in this documentation can find
+it.
 
-Everything else is the same for every source, so the server does it: calling the driver on an interval, registering the streams, inserting the values in batches, saving the state and stopping the driver.
-This keeps a driver short, and the server can run many drivers next to each other.
+## Drivers and the engine
 
-The design follows [sMAP](https://pythonhosted.org/Smap/en/2.0/tutorial.html), where a driver is also a small class per source that is listed in a config file.
+Event drivers buffer samples until the [first flush limit](../reference/drivers/configuration.md#event-buffering).
+The sender waits for admission while callbacks continue to collect samples.
+Each sample keeps its original timestamp. Until admission a crash can lose
+buffered readings, so use a replayable source when loss is unacceptable.
 
-## Where a driver runs
+The [Escapement inbox](escapement-core.md#writes) holds accepted writes.
+A source publication makes the readings visible. Derived calculations
+can finish later, including during long rebuilds.
 
-The server starts each driver in its own process.
-The driver talks to the server with the same client a script uses, available as `self.aq`.
-An error or a slow read in one driver does not stop the server or the other drivers.
+The loops meet at three points:
 
-- The drivers listed under `[[drivers]]` in the `acquirium.toml` of the server are started when the server is ready, one after another.
-- `acquirium driver start` sends the drivers of a config file to a running server.
+- **Acceptance hands over responsibility.** Until a write is accepted, the
+  reading is held by its source or by the driver. Afterwards the server holds
+  it, through crashes and restarts. A source that can redeliver, such as an
+  MQTT broker, is therefore acknowledged at acceptance, never on receipt.
+- **A full inbox pushes back.** The inbox holds `max_pending_requests`
+  accepted writes (100,000 by default). If publication falls that far behind,
+  inserts get 503, and drivers keep their rows and retry.
+- **They share a store.** Admission and publication commit to the same database,
+  so heavy publication can also lengthen the acceptance round trip.
 
-Note that the server only remembers the drivers of its own `acquirium.toml`.
-A driver added with `acquirium driver start` has to be started again after the server restarts.
+Between the source and publication, a reading is in one of these places:
 
-The child imports the driver class on the server host, so that host must have the driver file and its dependencies.
-Startup waits for the child to report the result of setup, up to `[driver] setup_timeout` (60 seconds by default).
+| Stage | Held by | Survives |
+|---|---|---|
+| Not yet accepted, from a broker | the broker, until acknowledged | a driver crash; a broker restart only if the broker persists its queues |
+| Not yet accepted, from a polled source | the driver's memory | nothing, though it is held only from the read until its insert is accepted |
+| Accepted, not yet published | the inbox | a server crash or restart; it is processed at the next start |
+| Published | the store | a server crash or restart; recovery from storage loss requires a backup |
 
-## The calls the server makes
+Drivers run as children of the server, so a server restart stops them too.
+Accepted writes wait in the inbox, but while the drivers are down a broker
+has to queue what arrives, and its own limits decide how much it keeps. See
+[MQTT driver settings](../reference/drivers/built-in-drivers.md#mqttingestdriver).
 
-The server calls `setup()` once, registers the declared streams, and then calls `tick()` immediately and after every `interval` seconds.
-The base classes implement `tick()` for you:
+## Deleted streams
 
-- `PollingIngestDriver`: calls your `read()`, then inserts the values you added.
-- `EventIngestDriver` sends callback observations in the background. Each tick also flushes any partial batch.
-- `FileIngestDriver`: finds the files of the folder, calls your `read()` for each file, and inserts what it returns.
+When a user deletes a stream a driver reports ([Deleting a stream](stream-lifecycle.md#deleting-a-stream)), the server refuses that stream's writes.
+Every driver that inherits `IngestDriver` (polling, event and file drivers) handles it the same way:
 
-The drivers are set up one at a time, so two drivers do not write to the graph at the same moment during `setup()`.
-The full order of calls is in the [hooks reference](../reference/drivers/hooks.md#order-of-calls).
+- A request with rows of a deleted stream is refused as a whole, naming the deleted streams.
+  The driver suspends them, removes their rows and sends the rest under a new request ID derived from the old one.
+- Callbacks registered with `when_accepted()`, broker acknowledgements and a file driver's cursor advance only once the rest is accepted.
+  A request left with no rows counts as accepted, so the driver moves on.
+- While a stream is suspended, `add()` drops its readings and counts them, and registration skips it.
+- A stream still being deleted, a network error or any other failure keeps the rows, and the driver sends them again. Only a definitive deletion drops rows.
+- Once rows are dropped from a request, every resend of it drops them too, under the same request ID, even if the stream was undeleted in between. A file page or a frame from `collect()` whose insert failed is sent again as it was, not read again. A part already accepted for one source is not sent again when another source's part failed.
 
-The server also checks if the graph has changed, every 10 seconds or every `interval` when that is longer, and calls `on_graph_change()` when it has.
-This is useful for a driver that reads its streams from the plant model.
+The driver reads the server's deletions at setup, and again whenever the `stream_lifecycle` revision of `GET /graph_version` moves.
+It checks that revision with the graph, every [`graph_poll_interval`](../reference/drivers/configuration.md#keys-read-for-every-driver) seconds: by default 10, or the tick interval of a driver that ticks less often.
+After `acquirium stream undelete` it registers the stream again and reports it, without restarting.
+The readings it skipped in between are not replayed.
 
-## Buffering
+A driver can miss a deletion entirely, when the stream is deleted and undeleted between two checks.
+It then registers the stream again at its next check, or as soon as an insert fails, and readings it read in between go to the new stream: it never decided to drop them.
+The same holds after a driver restart: decisions live with the pending request in memory, so a broker's redelivered messages and a page read again start over.
 
-`add()` places the timestamp and value in the driver's memory.
-Polling drivers send the observations at the end of a tick.
-Event drivers send them when a batch fills, the oldest observation reaches
-its deadline, or the stream goes quiet. See [event buffering](../reference/drivers/configuration.md#event-buffering).
+`acquirium driver list` shows such a driver as `degraded`, and `acquirium driver inspect NAME` lists the suspended streams.
 
-While the sender waits, the next batch can fill and its timer keeps running.
-The deadline controls when a batch is ready. Delivery, durable admission
-and publication all take additional time. Use `when_accepted()` to acknowledge
-replayable messages after admission.
+Start with [File ingestion driver](../tutorials/advanced/writing-a-driver.md) to write one.
+The [driver reference](../reference/drivers/_index.md) lists hooks and configuration.
 
-Streams are registered the same way.
-`declare()` only records the stream, and the new declarations are registered together before the next insert.
-
-Note that the buffer holds at most 100,000 rows.
-When the server cannot be reached for a long time and the buffer is full, `add()` raises `DriverBufferFull`.
-
-## State
-
-Every driver has `self.state`, a small key-value store that is saved to a JSON file after each change.
-The file is in the `drivers` folder of the data folder.
-
-For instance, this driver counts its reads:
-
-```python
-import random
-
-import acquirium as aq
-
-
-class TankDriver(aq.PollingIngestDriver):
-    def setup(self):
-        self.source_id = "tank"
-        self.declare("level", unit="m", label="Tank level")
-        self.reads = self.state.get("reads", 0)
-
-    def read(self):
-        self.reads += 1
-        self.state.set("reads", self.reads)
-        if self.reads == 3:
-            raise RuntimeError("the sensor did not answer")
-        self.add("level", 2.0 + random.random())
-```
-
-After the server was stopped, `.acquirium/drivers/TankDriver.json` contained:
-
-```text
-{
-  "reads": 12
-}
-```
-
-When the server started again, the driver continued from 13.
-
-`FileIngestDriver` uses the state to remember how far each file was read.
-The position of a file is saved after its rows are inserted.
-If the driver stops between the two, the same rows are read again after the restart.
-This does not create duplicates, because a row with the same stream and timestamp overwrites the old one.
-
-Be aware that the buffer is not part of the state.
-It is sent when the driver stops normally, but it is lost when the process is killed.
-
-## Errors
-
-The third read of the driver above raises an error.
-The error is printed in the terminal of the server, and the driver tries again on the next interval:
-
-```text
-ERROR acquirium.driver.TankDriver tick error
-Traceback (most recent call last):
-  ...
-  File ".../tank_driver.py", line 16, in read
-    raise RuntimeError("the sensor did not answer")
-RuntimeError: the sensor did not answer
-```
-
-`acquirium driver list` still shows the driver as `running`.
-
-The other cases are handled as follows:
-
-- An error in `setup()`: the driver is not started, and the start request reports the error.
-- A failed buffered insert keeps its request ID and its place in the queue. The next flush retries it first.
-- A file that cannot be read by a `FileIngestDriver`: the error is logged and the other files are still read.
-- A driver process that ends with an error: `acquirium driver list` shows it as `failed`. It is not started again automatically.
-
-## Stopping and restarting
-
-`acquirium driver stop` ends the loop of the driver, calls its `stop()` and sends the rows still in the buffer.
-Stopping the server with Ctrl+C does the same for every driver:
-
-```text
-INFO acquirium.driver.supervis Stopped driver 'TankDriver'
-INFO:     Application shutdown complete.
-```
-
-The server refuses new driver starts during shutdown. Drivers share 10 seconds
-to finish before the server kills any that are still running.
-Run the server without `--reload` to use managed drivers.
-
-After a restart `setup()` runs again and the streams are registered again.
-Registering a stream that already exists does not change its data, so a driver can be restarted at any time.
-
-## Next
-
-- [The stream lifecycle](stream-lifecycle.md) explains what registering a stream and inserting a row do in the server.
-- [Driver status](../reference/drivers/configuration.md#driver-status) lists the states shown by `acquirium driver list`.
-- [Persistent state](../reference/drivers/state.md) describes `self.state`.
+A driver keeps completed source replies and excluded streams while retrying
+a delivery. If a full request was accepted but its reply was lost, deleting
+a stream can change the retry into a smaller request with a new ID. Surviving
+readings may then overwrite corrections at the same timestamps. Pause delivery
+and resolve uncertain writes before correcting those keys. File drivers
+restart from the saved cursor and can also replay unacknowledged pages.

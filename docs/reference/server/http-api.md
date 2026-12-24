@@ -4,12 +4,15 @@ title: HTTP API
 
 This is a reference for the HTTP endpoints the acquirium server exposes
 (default `http://127.0.0.1:8000`).
-The Python client covers all of these; use the raw endpoints when scripting
-against the server directly.
+For Python examples, start with the [client reference](../client/_index.md).
+Use these endpoints when scripting against the server directly.
 
-Timestamps are ISO 8601 strings (e.g. `2026-01-01T00:00:00Z`). Errors return
-HTTP 400 with a JSON body `{"detail": "<message>"}`. Unknown drivers, apps,
-and experiment runs return 404.
+Timestamps are ISO 8601 strings (e.g. `2026-01-01T00:00:00Z`). Errors usually return
+`{"detail": "<message>"}`. Some operations return structured details with an error code. A bad request returns 400. Unknown
+drivers, transforms, and experiment runs return 404. On the readings, engine and
+experiment endpoints, a server that is busy or cannot reach its database
+returns 503 with `Retry-After`, which the Python client retries, and a server
+fault returns 500.
 
 The server does not check who sends a request. To require an access token,
 place a reverse proxy in front of it. The Python client sends its `token` as
@@ -23,48 +26,35 @@ the header `Authorization: Bearer <token>`.
 
 Returns `{"ok": true}` when the server is running.
 
-Health precedes driver setup and installation of the configured transforms
-and actors. Use `GET /startup` to check the initial attempt.
+Configured drivers and transforms may still be starting when this endpoint answers.
+[`GET /drivers/list`](#get-driverslist) lists drivers, and
+[`GET /transforms`](#transforms) reports transform status.
 
-### `GET /startup`
+Every response carries `X-Acquirium-Version`, the server's Acquirium
+package version. A client compares it with its own once per session and
+warns when they differ; see [Starting](../client/starting.md#version-checks).
 
-`installed` becomes true when startup finishes its attempt. Check `error`
-and `failure` for startup errors. The `deployment` field describes the current
-transforms and actor processes. The `result` field records the most recent
-installation response. A successful retry sets `resolved` after a startup error.
+### `GET /diagnostics`
 
-### `POST /reload`
+Returns `versions`, `environment`, `storage`, `resources` and one
+`observation` in the format of `GET /status`. The top-level `memory` and
+`engine` fields come from this same sample. `storage.layout` identifies
+the format the engine opened. Check compatibility with the destination
+release's [dry run](copy-readings.md) before copying data.
 
-Send `{"dry_run": true}` to preview or `{}` to install. The response includes
-`transforms`, `actors` and `conflicts`. Review any location changes before
-sending `{"allow_replacement": true}` to approve them for one reload.
+### `GET /status`
 
-- HTTP 202 includes the accepted plan receipt and leaves current actors
-  running. Retry after publication to finish the installation.
-- HTTP 200 can include setup failures in `actors.failed` alongside successful
-  changes. In that case `ok` is false. Healthy actors keep running.
-- HTTP 400 indicates invalid configuration. HTTP 409 indicates an
-  unapproved replacement. HTTP 500 can indicate a partial installation.
-  Check `detail.stage` and `detail.changes` before retrying.
-
-See [Deploying transforms](../transform-deployment.md) for the Python and
-CLI interfaces and [Actors and timers](../actors.md) for checkpoint behavior.
-
-### `POST /observations/build`
-
-After publication, send the returned `transforms.epoch` and
-`transforms.generations` as `epoch` and `generations`. This checks only the
-affected scopes and their readers. For all scopes of one transform, send
-`single: true` with that name and its generation from the transform summary.
-Poll while `state` is `evaluating` or `building`. Only `caught_up` means the
-target is complete. Inspect `blockers` for `blocked`. A `removed` or
-`superseded` target is no longer valid.
+Returns `observed_at`, `reachable`, `uptime`, `engine`, `memory`, `startup`,
+`actors`, `drivers`, `transforms`, `issues`, `errors` and `unavailable`.
+A failed component leaves a null section and an explanation in
+`unavailable`. The other sections remain usable. See
+[operational checks](cli.md#acquirium-status) for exit codes.
 
 ### `GET /graph_version`
 
-Returns the store-owned source-data generation and the state of the derived
-query cache.
-Set `fresh=true` to wait for the query cache to reflect preceding graph edits.
+Returns the store-owned source-data generation, the state of the derived
+query cache, and `stream_lifecycle`, the revision of the stream deletions,
+which moves at every deletion step and undelete.
 The cache is fresh when `published_version` equals `source_version` and
 `is_current` is true.
 
@@ -73,7 +63,8 @@ The cache is fresh when `published_version` equals `source_version` and
   "source_version": 42,
   "published_version": 41,
   "is_current": false,
-  "rebuild_in_progress": true
+  "rebuild_in_progress": true,
+  "stream_lifecycle": 3
 }
 ```
 
@@ -97,7 +88,7 @@ Returns the current state of the semantic embedding indexes.
 `state` is one of `"idle"`, `"building"`, `"ready"`, or `"error"`.
 
 `semantic` is `false` when the server runs with
-[`exact_only`](configuration.md#exact-only-matching): both indexes still
+[`exact_only`](configuration.md): both indexes still
 build and report `"ready"`, but they answer exact matches only.
 
 ---
@@ -119,9 +110,14 @@ Insert or replace an RDF graph.
 }
 ```
 
-`format` accepts `turtle`, `n3`, `xml`, `trig`, `nquads`. `source_id` is required: use the reserved `plant` source for the shared plant model, otherwise use the owning driver or app source ID. `replace: true` replaces only that owner's graph.
+`format` accepts `turtle`, `n3`, `xml`, `trig`, `nquads`. `source_id` is required: use the reserved `plant` source for the shared plant model, otherwise use the owning driver or transform source ID. `replace: true` replaces only that owner's graph.
 
 **Response** `{"ok": true, "embedding_ready": true}`
+
+The RDF write commits before the server reconciles installed transforms. If transform
+reconciliation fails, this endpoint and `/sparql_update` return success for the
+graph write and include `transform_reconciliation_error`. The server retains the
+published plan and reports the error in transform status while the graph is repaired.
 
 ### `GET /export_graph`
 
@@ -187,7 +183,11 @@ Use HTTP `Accept` to select a response serialization. The default is `applicatio
   "head": {"vars": ["s", "p", "o"]},
   "results": {
     "bindings": [
-      {"s": {"type": "uri", "value": "urn:example#foo"}, ...}
+      {
+        "s": {"type": "uri", "value": "urn:example#foo"},
+        "p": {"type": "uri", "value": "http://www.w3.org/2000/01/rdf-schema#label"},
+        "o": {"type": "literal", "value": "Feed pump"}
+      }
     ]
   }
 }
@@ -233,25 +233,15 @@ Execute a SPARQL UPDATE against one owned data graph. `/sparql` is read-only; th
 | `update` | yes | SPARQL UPDATE (`INSERT`/`DELETE`) statement |
 | `source_id` | yes | Owner of the data graph to update; use the reserved `plant` for the shared plant model |
 
-The update is scoped to that owner's graph, so it cannot touch the plant model or another source's triples unless `source_id` names it. Drivers and apps use their own `sparql_update()` helper, which supplies the owner for them. The client's `insert_metadata()` is one such update, sent with the reserved `metadata` source; there is no separate endpoint for it.
+The update is scoped to that owner's graph, so it cannot touch the plant model or another source's triples unless `source_id` names it. Drivers and transforms use their own `sparql_update()` helper, which supplies the owner for them. The client's `insert_metadata()` is one such update, sent with the reserved `metadata` source; there is no separate endpoint for it.
 
 The server compares the graph's `owl:imports` and `owl:Ontology` triples before and after the update and recomputes the ontology closure only when they changed. After the update it removes, from the `metadata` source graph, every triple whose subject or URI object no longer appears in any other graph.
 
 **Response** `{"ok": true, ...}`
 
----
-
-## Timeseries ingestion
-
 ### `POST /streams/register`
 
-Registers a batch of source streams and their graph metadata. The body is a
-JSON list of registrations with the fields `Acquirium.register_streams()`
-takes. Values are plain JSON. A value that needs an RDF type is a JSON-LD
-value object: `{"@id": iri}` for a URI, `{"@value": text, "@type": datatype}`
-for a typed literal or a date, and `{"@value": text}` or
-`{"@value": text, "@language": tag}` for text that must stay a literal. The
-keys of `properties` are predicate IRIs.
+Register streams, as the client's `register_streams()` does; it is the only way a stream reference enters the graph. The body is a JSON list of registrations with the fields `register_streams()` takes. Values are plain JSON. A value that needs an RDF type is a JSON-LD value object: `{"@id": iri}` for a URI, `{"@value": text, "@type": datatype}` for a typed literal or a date, and `{"@value": text}` or `{"@value": text, "@language": tag}` for text that must stay a literal. The keys of `properties` are predicate IRIs.
 
 ```json
 [
@@ -265,66 +255,124 @@ keys of `properties` are predicate IRIs.
 ]
 ```
 
-Validation conflicts return HTTP 400 before graph writes. A successful
-response includes `ok`, `warnings`, `changed` and `unit_conflicts`. Each conflict
-identifies the source and stream, the supplied unit and the retained unit.
-The server preserves an explicit correction across registration. A batch
-containing a blocked stream returns 409 without registering any streams.
+The server reads the graph and checks the whole call before it writes anything, so a conflict, such as a unit that cannot be converted to the property's, returns 400 and writes nothing. It then writes the stream triples and their metadata, makes the new streams visible to inserts, and recompiles installed transforms once.
 
-### Stream deletion
+**Response** `{"ok": true, "warnings": [...], "changed": bool, "unit_conflicts": [...]}`. `warnings` lists what was not applied, such as text that matched no unit or a value a property kept. `changed` says whether the graph needed a write. `unit_conflicts` lists the streams whose unit was corrected with [`POST /units/correct`](#post-unitscorrect) and whose registration gave another unit: each has `source_id`, `stream_name`, `supplied` and `retained` (the kept unit, `null` after a clear). Those streams keep the corrected unit and are registered otherwise. A transform reconciliation failure adds `transform_reconciliation_error`, as for `/insert_graph`.
 
-Send a JSON object with `source_id` and `stream_name` to
-`POST /streams/delete/preview`. Review the physical readings, graph edits,
-affected calculations and drivers. To confirm, send the same fields with
-the returned `expect` and a unique, nonempty `request_id` to
-`POST /streams/delete`. A stale preview returns 409. Retry a lost reply with
-the original ID. Inspect the returned status for an interrupted step.
+A call naming a deleted stream, or one being deleted, returns 409 and registers nothing; see [deleted streams](#deleted-streams). So do `/insert_graph` and `/sparql_update` when the triples they insert name such a stream or its generated property.
 
-`GET /streams/deleted` lists outstanding deletions. Filter by `source_id` or
-supply `since` with an earlier lifecycle revision to include changes since
-that revision. To release a name, send its source, stream name, original
-deletion ID as `deletion`, and a new `request_id` to `POST /streams/undelete`.
-See [retiring a stream](../client/streams.md#retire-a-source-stream) for
-ownership restrictions and recovery.
+### Deleted streams
 
-### `POST /insert_timeseries`
-
-Insert observations for one or more streams. Request body is a JSON array; a single-stream insert is a one-element list.
-
-**Request body**
+A deleted stream refuses writes (`/insert_timeseries`, `/insert_timeseries_arrow`, `/delete_timeseries`) and registration with HTTP 409 and a structured body.
+Nothing in the request is accepted.
 
 ```json
-[
-  {
-    "source_id": "plant-historian",
-    "stream_name": "TI-101",
-    "request_id": "ti-101-20260101-0000",
-    "replace": false,
-    "values": [
-      ["2026-01-01T00:00:00Z", 21.5],
-      ["2026-01-01T00:01:00Z", "Manual Control"]
+{
+  "detail": {
+    "error": "stream_deleted",
+    "message": "deleted streams cannot be written or registered until undeleted: lab/feed-temp",
+    "revision": 7,
+    "streams": [
+      {"source_id": "lab", "stream_name": "feed-temp",
+       "stream_uri": "urn:acquirium#48888c81-…", "status": "deleted", "request_id": "0d6c…"}
     ]
   }
-]
+}
 ```
 
-| Field | Required | Description |
-| --- | --- | --- |
-| `source_id` | yes | Registered datasource identifier |
-| `stream_name` | yes | Source-local stream name |
-| `replace` | no (default `false`) | Replace this stream with exactly the supplied rows; an empty `values` list clears it. The replacement and clear share one request |
-| `request_id` | yes | Stable identifier within a source. Reuse with the same payload after a lost reply |
-| `values` | yes | List of `[timestamp, value]` pairs |
+`error` is `stream_deleted` when at least one listed stream is deleted, and `stream_deleting` when they are all still being deleted.
+Send a `stream_deleting` request again later, unchanged.
+After `stream_deleted`, leave out the listed streams' rows and send the rest under a new request ID; that is what drivers do.
+`revision` is the lifecycle revision the refusal was made at.
 
-**Response** includes `ok`, `rows_inserted` and `receipts`. Each group sharing a source and request ID receives a receipt with its sequence, acceptance, publication and any error. The query parameter `wait` defaults to 30 seconds for source publication. Use zero to return after durable admission.
+### `POST /streams/delete/preview`
 
-### `POST /insert_timeseries_arrow`
+What deleting a stream would do, changing nothing. The body names the stream: `{"source_id": ..., "stream_name": ...}`, or `{"stream": ...}` with a stream URI, a point URI linked to one stream, or a name only one source has. An ambiguous name returns 400 listing the sources.
 
-High-throughput insert via Apache Arrow IPC stream. The request body is a binary Arrow stream with columns `source_id`, `stream_name`, `ts`, and `value`. Rows are partitioned by `source_id` and dispatched in bulk.
+**Response** `stream` (URI, source, name, engine ID, whether registered), `readings` (`row_count`, `earliest`, `latest`), `deletion` (an earlier deletion of it, if any), `graph` (`remove`: the triples; `points`: each property and whether it is removed or kept, and why), `canonical` (replacement stages reading through it), `transforms` (a [deployment preview](#transforms)), `drivers`, `notice`, and `expect`. A transform output returns 400 naming the transform.
 
-**Content-Type** `application/vnd.apache.arrow.stream`
+### `POST /streams/delete`
 
-Supply the `X-Acquirium-Request-Id` header. The response and `wait` parameter follow the JSON insert contract.
+Delete a stream. The body names it as for the preview, with optional `request_id` and `expect` (the preview's). A request ID already used returns that deletion's record.
+
+**Response** the deletion record: `request_id`, `stream_uri`, `source_id`, `stream_name`, `status` (`deleted` or `failed`), `step`, `engine_id`, `error`, `requested_at`, `deleted_at`. A `failed` deletion keeps the stream blocked; the same call resumes it.
+
+409 `deletion_preview_stale` means the graph or plan changed since `expect`, and carries the new `preview`. 409 `stream_identity_changed` means the name belongs to another stream than the one previewed.
+
+### `POST /streams/undelete`
+
+Lift a completed deletion. The body names the stream, with optional `deletion` (the deletion's request ID; 409 `stale_lifecycle_request` when it is no longer the current one) and `request_id`, which makes a resend return the same result.
+
+### `GET /streams/deleted`
+
+`{"revision": n, "streams": [...]}`: the deleting, failed and deleted streams, as records with their `drivers`. `source_id=` limits the list to one source. `since=<revision>` adds `changed`: every deletion record written after that revision, undeleted ones included, which drivers use to register again streams a deletion they missed took out of the graph. `GET /graph_version` reports the same `stream_lifecycle` revision, so drivers poll it to notice deletions and undeletes.
+
+---
+
+## Readings and epoch engine
+
+| Endpoint | Contract |
+| --- | --- |
+| `POST /resolve_storage_keys` | Resolve property and stream URIs at an optional epoch. Ambiguous properties fail |
+| `POST /stream_views` | `{uris: [...], epoch: optional}` returns the epoch and each reference's `current` and `raw` streams, with unit metadata when available |
+| `POST /sparql_snapshot` | Resolve SPARQL bindings and stream views at one published epoch |
+| `POST /insert_timeseries` | JSON list of `{source_id, stream_name, request_id, values, replace: false}`; items sharing a `request_id` form one atomic request, and `replace` makes that stream hold exactly `values` |
+| `POST /insert_timeseries_arrow` | Arrow `source_id, stream_name, ts, value`; required `X-Acquirium-Request-Id` |
+| `POST /delete_timeseries` | `{source_id, stream_name, timestamps: [UTC-ns], request_id}` |
+| `GET /timeseries` | [Read one stream](#get-timeseries) as Arrow |
+| `POST /timeseries` | [Read a group](#post-timeseries) at one epoch |
+| `POST /timeseries_info` | `{uris: [...], view: "canonical", epoch: optional, after: optional}` to counts and UTC bounds after the supplied sequence |
+| `POST /timeseries_exists` | Same read selectors; returns `{uris: [...]}` with rows present |
+| `GET /engine/status` | Admission, publication and evaluation progress, backlog, faults and process information |
+| `GET /engine/snapshot` | Published epoch, applied sequence, complete active plan, per-operator failures. Returns once the plan reflects the metadata graph as of the request; while a transform install is under way it waits up to 30 s, and `plan_current` is `false` if the plan is still behind |
+| `POST /engine/retry` | Request another attempt for failed operators |
+| `PUT /engine/migration` | Begin or resume deferring the first seal of source spans across restarts |
+| `DELETE /engine/migration` | Wait for evaluation and release the deferral after verification |
+
+[The migration command](copy-readings.md) manages both requests. Neither
+takes a body. Both return 409 if a different source import is active.
+Releasing the deferral lets background storage maintenance proceed.
+
+Timeseries reads accept `view="canonical"` (the last canonical stage) or `"raw"`
+(the chain's original input). The internal `"stored"` view reads the
+requested physical stream as is.
+`GET /timeseries` uses query parameters. `/resolve_storage_keys`,
+`/timeseries_info`, and `/timeseries_exists` accept `view` and `epoch` in their
+JSON bodies. Resolution, counts, and readings use the selected epoch. Without
+an explicit epoch, `/timeseries` captures the current one after waiting for
+`after`, if supplied. An explicit epoch must include that receipt. See
+[canonical measurements](../transforms/outputs.md#canonical-measurements) and
+[historical stream metadata](../../explanation/escapement-core.md#historical-stream-metadata).
+
+`POST /sparql_snapshot` accepts `query`, `include_dependencies` (default
+`true`), and `stream_columns`, the SPARQL result columns containing stream
+URIs. It returns `query` with `columns` and `rows`, and `views` with `epoch`,
+`streams`, and `raw_units`. HTTP 409 means the published plan has yet to catch
+up to the graph. The Python client uses this endpoint for ordinary queries
+that create a `DataObject`.
+
+JSON values contain timestamp/value pairs. Integer timestamps are UTC nanoseconds;
+strings must be an ISO 8601 date such as `2026-01-01`, optionally followed by `T` or a space and a time to minutes, seconds, or up to nine fractional digits, and optionally an offset such as `Z`, `+02:00` or `-0530`. A timestamp without an offset is interpreted as UTC. A request with any other string is rejected with HTTP 400 and nothing is written. Values are numbers or text,
+each stored as its stream's `value_kind` ([values](../../explanation/values.md));
+null, blank and non-finite values are dropped. Arrow timestamps must be timezone-aware. Duplicate keys keep the last
+row before submission to the engine; source/request IDs and normalized payloads identify
+retries within the bounded retry window.
+
+JSON rows sharing a source/request ID commit as one request. Different sources
+or IDs commit independently. Ingestion's `wait` query parameter is a nonnegative
+publication timeout in seconds (default 30, zero for immediate durable admission).
+Responses include database-scoped receipt sequences and `accepted`/`published`
+state. `rows_inserted` counts normalized observations after missing values
+are dropped and duplicate keys are collapsed. Failed or timed-out computation
+after admission remains accepted/pending;
+inspect the receipt and engine status before retrying with the same identity.
+Admission capacity rejection returns HTTP 503 with `Retry-After: 1`.
+
+`GET /engine/status` reports the published epoch, admitted and applied
+request sequences, current backlog, retention point, and any engine fault.
+`process.peak_rss_bytes` reports the server process's peak resident memory
+where available. `GET /engine/snapshot` reports the plan and stream failures
+at the captured epoch.
 
 ### `GET /engine/snapshot`
 
@@ -392,29 +440,6 @@ for page in client.timeseries_batches(uris[0], value_mode="typed", view="stored"
 `timeseries_df(uri, ...)` and `timeseries_batches(uri, ...)` use GET.
 All three methods use half-open ranges. In contrast, the higher-level
 `Stream.dataframe(end=...)` includes the entire final microsecond.
-
-### `POST /timeseries_info`
-
-Return metadata for a list of stream URIs in one request. This is what makes a `DataObject` able to report its row count and time range without fetching any values.
-
-**Request body** `{"uris": ["urn:acquirium#399ce39c-...", ...]}`
-
-**Response** a map of URI → stream info:
-
-```json
-{
-  "urn:acquirium#399ce39c-...": {
-    "table": "timeseries",
-    "row_count": 5892,
-    "earliest": "2026-08-05T16:28:39.137381+00:00",
-    "latest": "2026-08-07T22:53:38.669786+00:00"
-  }
-}
-```
-
-A stream that was never written to reports `row_count: 0` with null bounds.
-
----
 
 ## Semantic resolution
 
@@ -515,11 +540,19 @@ Resolve both sides of a conversion together and return a *convertible* pair. Can
 
 ```json
 {
-  "from":    {"uri": ".../PSI", "label": "Psi", "symbol": "psi", "multiplier": 6894.757293168362, "offset": 0.0, ...},
-  "to":      {"uri": ".../BAR", "label": "Bar", "symbol": "bar", "multiplier": 100000.0,          "offset": 0.0, ...},
-  "factors": {"from_uri": ".../PSI", "to_uri": ".../BAR",
-              "from_multiplier": 6894.757293168362, "from_offset": 0.0,
-              "to_multiplier": 100000.0, "to_offset": 0.0, "compatible": true}
+  "from": {
+    "uri": "http://qudt.org/vocab/unit/PSI", "label": "Psi", "symbol": "psi",
+    "multiplier": 6894.757293168362, "offset": 0.0
+  },
+  "to": {
+    "uri": "http://qudt.org/vocab/unit/BAR", "label": "Bar", "symbol": "bar",
+    "multiplier": 100000.0, "offset": 0.0
+  },
+  "factors": {
+    "from_uri": "http://qudt.org/vocab/unit/PSI", "to_uri": "http://qudt.org/vocab/unit/BAR",
+    "from_multiplier": 6894.757293168362, "from_offset": 0.0,
+    "to_multiplier": 100000.0, "to_offset": 0.0, "compatible": true
+  }
 }
 ```
 
@@ -602,7 +635,9 @@ ordinary grouped timeseries endpoint with typed values at the callback epoch.
 
 ## Drivers
 
-See the [driver reference](../drivers/_index.md) for what a driver is and how it is configured.
+`GET /drivers/{name}/logs` reads the process log by line count or byte offset.
+
+The `acquirium driver` CLI group is a thin wrapper over these endpoints. See the [driver reference](../drivers/_index.md) for what a driver is and how it is configured.
 
 ### `POST /drivers/start`
 
@@ -633,17 +668,17 @@ The driver's `setup()` runs before this returns, so a slow setup means a slow re
 
 ### `POST /drivers/stop`
 
-Signal a driver to stop, then give the child process up to 10 seconds to finish its tick and run its shutdown hooks.
+Signal a driver to stop, wait up to 10 seconds for the current tick, run its `stop()`, flush what is buffered, then end its process.
 
 **Request body** `{"name": "ro-skid"}`
 
 **Response** `{"ok": true, "name": "ro-skid", "stopped": true}`
 
-`stopped: false` with an `error` means the driver did not exit within the window and the server killed the child process. An unknown name returns 404.
+`stopped: false` with an `error` means the driver did not exit within the window and its process was killed anyway. An unknown name returns 404.
 
 ### `GET /drivers/list`
 
-List the drivers running on this server. Takes no parameters.
+List the drivers running on this server. Takes no parameters. Each driver has `streams` (`active` and `total` declared), `suspended`, the number of its streams that are deleted, and `unit_warnings`, the number of its streams that keep a corrected unit the driver's declaration contradicts. Those streams are still collected and count as active.
 
 **Response**
 
@@ -663,23 +698,11 @@ List the drivers running on this server. Takes no parameters.
 }
 ```
 
-A running child with a collection or submission failure or suspended streams
-is `degraded`. The `suspended` count excludes streams that keep a corrected
-unit. Those streams count toward `unit_warnings` and continue collecting.
-An exited child is `stopped` or `failed: exit code <code>`.
+`status` is `running`, `degraded` while some of its streams are deleted, `stopped`, or `failed: exit code <code>`. A unit warning does not make a driver `degraded`.
 
 ### `GET /drivers/inspect`
 
-Pass the driver `name` to retrieve process details, declared sources, stream
-counts and the latest [activity report](../drivers/configuration.md#driver-status).
-The `suspended` list includes each deletion ID and skipped row count.
-The `unit_conflicts` list reports supplied and retained units.
-An unknown driver returns 404.
-
-### `GET /drivers/{name}/logs`
-
-Pass `lines` to read a tail or `offset` to resume at a byte position.
-The response includes `text` and the next `offset`. A missing log returns 404.
+`?name=NAME`: one running driver, as in the list, with `sources`, `suspended`: each deleted stream it skips with `source_id`, `stream_name`, `reason`, `since`, the deletion's `request_id` and `skipped`, the readings it dropped, and `unit_conflicts`: each stream that keeps a corrected unit, with `source_id`, `stream_name`, `supplied` and `retained`. A unit conflict clears when the driver registers the stream with the corrected unit, or without one. A running driver registers its conflicting streams again after the graph changes, so a later correction to the driver's unit also clears it. An unknown name returns 404. Health lives in the driver process and starts again when it restarts.
 
 ---
 
@@ -722,9 +745,13 @@ observation response.
 `POST /experiments/runs/{run_id}/record` accepts a JSON array of discriminated
 entries for values, artifact bytes or digests, sample rows, and existing stream
 intervals. It returns ordered observation receipts and owned sample stream URIs.
-Registration, samples, revisions, artifact ownership, observations, and resolved
-graph intent commit together. Invalid entries reject the whole SQL batch.
-See [batch recording forms](../experiments/_index.md).
+Acquirium validates the batch before admitting samples. The ledger commits
+observations, artifact ownership, and graph update intent together. Sample
+receipts may precede publication.
+
+Send `X-Acquirium-Recording-Id` to retry the recording under the same
+idempotency key. The samples in the batch share one engine receipt and publish
+together. See [recording values](../experiments/recording.md).
 
 `POST /experiments/metadata/sync` takes `{}` and returns
 `{"ok": true, "unpublished": []}` after delivering the durable outbox and
@@ -732,73 +759,68 @@ completing scheduled declaration upgrades. `unpublished` is an always-empty
 compatibility field. Delivery and document-read failures propagate; the server
 does not rebuild acknowledged metadata from SQL. Restore missing authoritative
 graphs with their matching backup. The Python interface synchronizes
-automatically. See [storage migration and recovery](storage-migrations.md).
+automatically. See [storage upgrades and backups](storage-migrations.md).
 
-## Apps
+## Transforms
 
-An app definition is the JSON built by `Deployment.from_class`: its name,
-importable entrypoint, executable digest, output declarations, parameters, and
-window and scheduling attributes. See the [app reference](../apps/_index.md) for the
-complete schema.
+- `GET /transforms` returns summaries with integer `instances` and `instance_statuses` counts. Optional `name` filters the list.
+- `POST /observations/build` checks `epoch` and `generations` from the install report. For one summary, send its target epoch, the name mapped to its generation and `single: true`.
+- `GET /observations/transforms/{name}` accepts `kind=history` or `kind=activity`, optional `scope`, exclusive `after` epoch and `limit` (1–256).
+- `GET /observations/versions` accepts `stream`, optional `epoch`, `after`, `start`, `end` (UTC nanoseconds) and row `limit` (1–10,000).
+- `GET /transforms/{name}` inspects one installed transform: its declaration and each instance's bindings and outputs. Filter with `status` or `scope`, and omit the declaration with `definition=false`.
+- `POST /transforms/scopes` returns the scope identifiers of an installed name or proposal. See [simulation reads](#simulation-reads).
+- `POST /transforms/simulation` streams one scope's inputs and optional stored results to the client. See [simulation reads](#simulation-reads).
+- `POST /transforms/preview` reports what installing `{"transforms": [...]}`, a list of compiled declarations, beside the installed transforms would do, for those transforms and every installed one the change removes or reaches downstream. The fields are described in [Previewing a change](../transforms/deploying.md#previewing-a-change). It calculates and installs nothing, and answers 400 with the error when a declaration fails. `client.preview` compiles `aq.Transform` and `aq.CanonicalTransform` instances into this form.
+- `POST /reload` reads the server's configuration file again and installs its `[[transforms]]` and `[[actors]]`. Check `actors.failed` for individual setup failures after plan publication. See [installation outcomes](../transforms/deploying.md#installation-outcomes). After installation the transform report includes the publication epoch, sequence, published_receipt when a request was needed, and generations for affected builds. A 202 response carries a pending receipt. Retry after publication to reconcile actors. With `{"dry_run": true}` it reports the changes instead, with `conflicts`. `{"allow_replacement": true}` accepts this reload's declaration conflicts. A refused reload answers with `detail` holding the report: `error` (`declaration_conflict` 409, `duplicate_declaration` 400, `invalid_declaration` 400, `deployment_failed` 500), `message`, `stage` (`rejected`: nothing changed; `failed`: changes had begun), `declaration` (the failing entry: `kind`, `name`, `spec`, `location`, `config`, `file`, `line`, `code`, `error`, `input`, `scope`, `expected`, `remedy`), `conflicts` (each `kind`, `name`, `installed`, `proposed`; `installed` is `null` when not recorded), `changes` and `deployment` (`transforms`, `pending`, `actors` `running` and `stopped`). See [When a reload is refused](../transforms/deploying.md#when-a-reload-is-refused).
+- `POST /transforms/recompute/preview` reports what recomputing `{"name", "scopes", "ranges"}` would do per scope, with an `expect` to confirm it. Each scope's `potential` is what it may evaluate past its ranges (a transform that reads its own output), and `downstream` lists every reader the recomputation reaches, each once, with its `potential` (`anchors`, `windows`, `input_rows`, `uncertain`), `sequential`, `earliest` and `via`. `windows` totals the direct work and `potential_windows` the rest; potential work runs only where results change. `scopes` and `ranges` (pairs of nanoseconds or ISO text, `null` for an open end) default to every scope and all history. It evaluates nothing.
+- `POST /transforms/recompute` admits the same selection with an optional `request_id` and `expect`, and returns its status. 409 `recompute_selection_mismatch` refuses it when its transform, scopes or ranges differ from those `expect` was previewed for, after both are normalized (scopes sorted, overlapping or touching ranges merged); 409 `recompute_target_changed` refuses it when an instance `expect` named was removed or replaced under the same name, even by an identical definition; otherwise 409 `recompute_preview_stale` carries a fresh `preview` when the graph or the plan changed since `expect`. Nothing is admitted on any of them. Without `expect` the selection is admitted as sent. Unknown transforms and scopes, empty or reversed ranges and a failed instance named alone answer 400.
+- `GET /transforms/recompute/{request_id}?wait=SECONDS` returns a recomputation's progress: `state` (`admitted`, `pending`, `complete` or `failed`) and per instance its `state`, requested, completed, remaining and superseded ranges, `windows` (`evaluated`, exact and fixed once the instance is complete, and `remaining`, at most that many left, `null` when it cannot be estimated) and `reason`. `wait` (at most 30) first waits for it to finish.
+- `POST /transforms/{name}/pause?wait=SECONDS` pauses every scope of a transform and returns `{"transform", "state", "since"}` once the pause is stored: `state` is `pausing` while work that was evaluating it publishes, then `paused`, and `since` is the epoch that paused it. `wait` (at most 30) first waits for `paused`. Pausing a paused transform changes nothing. An unknown transform answers 404.
+- `GET /transforms/{name}/pause?wait=SECONDS` returns the same status, `running` when not paused; `wait` waits while it is `pausing`.
+- `POST /transforms/{name}/resume` resumes a paused transform once the resume is stored and returns its status, without waiting for the catch-up. Resuming a running transform changes nothing; an unknown transform answers 404.
+- `GET /transforms` and `GET /transforms/{name}` report a paused transform with status `pausing` or `paused` (`failed` still wins), `paused: {"state", "since"}`, and its instances `paused`; a transform held behind one lists it in `paused_upstream`, and so do its held instances.
+- `GET /startup` returns `installed`, `error`, `failure`, `resolved` and the current `deployment`. Check `failed_drivers` when present. An attempt can finish with `installed: true` and an error. See [installation outcomes](../transforms/deploying.md#installation-outcomes).
 
-### `GET /apps`
+See the [transform reference](../transforms/_index.md) for declaration fields.
+The server reports `pending` while a transform activation is publishing.
 
-List every stored deployment, including apps whose query has no matches or
-whose latest plan failed. Each summary contains `name`, `entrypoint`,
-`grouping`, `status`, `binding_count`, `binding_statuses`, `graph_revision`,
-`plan_current`, and `error`.
+### Simulation reads
 
-**Response** `{"ok": true, "apps": [...]}`
+`POST /transforms/scopes` takes `{"transform": ..., "ready_only": false}`.
+`transform` is an installed name or the binding fields of a compiled
+declaration (the declaration with `function` omitted). The response is a
+JSON list of scope identifiers. Set `ready_only` to true to omit scopes
+with waiting or ambiguous bindings, regardless of execution progress.
 
-### `GET /apps/{name}`
+`POST /transforms/simulation` accepts the following JSON fields.
+[`client.simulate`](../client/transforms.md#simulate) builds the request.
 
-Return the same summary for one deployment plus its stored `definition`,
-normalized `output_schemas`, and latest compiled `bindings`. This endpoint
-only reads the current state; it does not import code, refresh the plan, or run
-a transform. An unknown name returns 404.
-
-**Response** `{"ok": true, "app": {...}}`
-
-### `PUT /apps/{name}`
-
-Validate and deploy an app definition. The definition's `name` must match the
-path. Redeploying the same name selects the new immutable definition.
-
-**Response** `{"ok": true, "name": "...", "status": "deployed"}`
-
-### `POST /apps/check`
-
-Compile an app, read its retained inputs, and run its transform without saving
-the deployment, outputs, progress, or revisions. The request body is an app
-definition.
-
-| Query parameter | Description |
+| Field | Meaning |
 | --- | --- |
-| `limit` | Keep only the first N returned rows from each output |
-| `search_path` | Server-side directory used to import an otherwise unavailable app module |
+| `transform` | Binding fields of the proposed declaration, without code |
+| `scope` | One scope identifier, optional for a unique match |
+| `ranges` | Optional half-open anchor pairs in UTC nanoseconds or ISO text, `null` for an open end |
+| `baseline` | Optional installed name to read at the same scope |
 
-**Response** `{"ok": true, "app": "...", "graph_revision": 1, "bindings": [...]}`
+An unknown baseline, missing instance or unresolved scope returns 400. A
+graph revision change during binding resolution returns 409. Neither
+endpoint installs anything or asks a worker to run.
 
-### `DELETE /apps/{name}`
+The response is one Arrow IPC stream. The first, empty batch carries
+schema metadata `simulation`, a JSON object with the published `epoch`,
+`scope`, resolved `parameters`, input `bindings` and effective `ranges`.
+The optional `baseline` gives the name, output streams and port kinds.
+Its `incomplete_from`, if present, is the first potentially incomplete
+anchor in nanoseconds or `null` when no anchor is current.
 
-Remove a deployment and forget its progress and pending work. Retained derived
-history is not deleted. An unknown name returns 404.
-
-**Response** `{"ok": true, "name": "...", "status": "removed"}`
-
-### `POST /apps/{name}/reprocess`
-
-Schedule a retained interval for recomputation. `start` and `end` are required
-ISO 8601 query parameters. An unknown app returns 404; an invalid interval
-returns 400.
-
-**Response** `{"ok": true, "name": "...", "status": "reprocessing", "bindings": 3}`
-
-### `GET /materialization/dag`
-
-Return the active materialization graph as nodes and links, including the
-dependencies between bindings and their current execution state.
-
+The next batches carry physical input readings, ending with an empty
+batch. When requested a second section carries stored output readings,
+also terminated by an empty batch. Both use `stream` (string), `time`
+(UTC nanoseconds), `value` (float64) and `text` (string). A section
+covers disjoint successive time slices without splitting an instant.
+One snapshot supplies both sections and is released when the stream
+finishes or closes. Parameter overrides, calculation and comparison
+happen in the calling Python process.
 
 ## Complete metadata documents
 
@@ -809,3 +831,5 @@ Python values, preserving dates, null positions, and empty containers. User JSON
 inside the `metadata` namespace retains arbitrary string keys. This endpoint
 reads asserted source documents independently of inference and delivers pending
 experiment metadata writes first. Unknown subjects have empty documents.
+
+`POST /metadata/asserted` accepts the same subject list and returns the property values and their asserting sources.

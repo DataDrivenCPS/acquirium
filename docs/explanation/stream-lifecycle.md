@@ -32,12 +32,12 @@ This is why an insert only needs the `source_id` and the `stream_name`, and why 
 The stream is a node with its two names:
 
 ```text
-acq:d19c4dbc-0ecd-5223-819c-dd7caba3f790 ref:storedAt acq:TimescaleDB
+acq:d19c4dbc-0ecd-5223-819c-dd7caba3f790 ref:storedAt acq:Escapement
 acq:d19c4dbc-0ecd-5223-819c-dd7caba3f790 acq:refName 'P1-mechanical-power'
 acq:d19c4dbc-0ecd-5223-819c-dd7caba3f790 acq:sourceId 'csv-data'
 ```
 
-**Note:** `acq:TimescaleDB` is the name of the timeseries store in the graph. It is the same when the data is stored in DuckDB.
+`acq:Escapement` identifies Acquirium’s readings store.
 
 A stream is always linked to a property, because queries find streams through properties.
 
@@ -82,10 +82,10 @@ The rules for the metadata that moves are in the [streams reference](../referenc
 Note that registration only adds.
 Registering a connected stream again without `property_uri` keeps the connection.
 
-## Registration and the streams table
+## Registration and storage
 
 The graph is where streams are defined.
-For fast checks the server also keeps a `streams` table next to the timeseries data, with one row per stream: `stream_uri`, `property_uri`, `source_id`, `stream_name` and `value_kind`.
+The server builds a lookup from RDF registrations and refreshes it when the graph changes. Escapement uses the stream URI as its storage key.
 The table is filled from the graph after every graph insert, and again when the server starts.
 
 An insert is checked against this table.
@@ -114,12 +114,14 @@ An insert goes through these steps in the server:
 - Rows are identified by stream and timestamp. A row that already exists is overwritten.
 - The rows of one request are written in one transaction.
 
-When the `value_kind` was not given, the stream becomes numeric when it receives its first numeric value.
-Until then its values are read as text:
+When the `value_kind` was not given, the stream is numeric.
+A numeric stream keeps a value that is not a number, such as a fault code, as text:
 
 ```python
-acq.insert_timeseries("lab", "feed-temp", [(datetime(2026, 1, 1, 0, tzinfo=timezone.utc), "n/a")])
-acq.insert_timeseries("lab", "feed-temp", [(datetime(2026, 1, 1, 1, tzinfo=timezone.utc), 21.5)])
+acq.insert_timeseries("lab", "feed-temp", [
+    (datetime(2026, 1, 1, 0, tzinfo=timezone.utc), "n/a"),
+    (datetime(2026, 1, 1, 1, tzinfo=timezone.utc), 21.5),
+])
 
 acq.stream("lab", "feed-temp").dataframe()
 ```
@@ -134,8 +136,10 @@ shape: (1, 2)
 └─────────────────────────┴───────┘
 ```
 
-The text value is still stored.
-The default numeric read skips it. Use `value_mode="typed"` to keep both kinds or `"coalesce"` to read everything as text (see [Values](values.md)).
+The default read returns only numbers. The `"n/a"` is available through
+`dataframe(value_mode="text")`, and `value_mode="coalesce"` returns every
+reading as text. Declare `value_kind="text"` for a stream whose values are
+text. See [Values](values.md) for the read modes.
 
 Since rows are overwritten by stream and timestamp, running an import twice does not duplicate anything.
 `replace=True` goes further and makes the stream contain exactly the rows of the call (see [1 - Inserting Data](../tutorials/inserting-data.md#inserting-the-same-data-twice)).
@@ -154,11 +158,125 @@ A query follows the same links in the other direction:
 A property without a stream gives metadata but no data.
 `acq.query().property(has_stream=False)` lists such properties.
 
-## Streams written by apps
+## Streams written by transforms
 
-The outputs of an app are streams as well.
-The server registers them when the app is deployed, with `derived:<app name>` as the `source_id`, and queries find them like any other stream.
-See [Apps](apps.md).
+The outputs of a transform are streams as well.
+The server registers them when the transform is installed, with `derived:<transform name>` as the `source_id`, and queries find them like any other stream.
+See [Transforms](transforms.md).
+
+## Deleting a stream
+
+Deleting a stream removes it from the graph and from current queries in one operation.
+It is meant for a stream that should no longer exist, such as a sensor that was replaced or a test stream.
+To remove some readings, delete those rows instead (`delete_timeseries`).
+
+```bash
+acquirium stream delete feed-temp --source lab
+```
+
+The command first shows what the deletion would do, changing nothing, and then asks:
+
+```text
+Delete stream lab/feed-temp
+  Stream               urn:acquirium#48888c81-b720-5259-82b0-6d3a15ab213d  (engine stream 12)
+  Readings             8,640 from 2026-01-01T00:00:00.000000000+00:00 to 2026-01-30T23:55:00.000000000+00:00
+  Graph                removes 7 triple(s): the registration and its links
+    Removes            acq:48888c81-b720-5259-82b0-6d3a15ab213d__point (its generated point)
+  Drivers              lab-logger report this source and will skip the stream
+
+Transform impact
+  Deployment preview
+    1 removed
+
+  Summary
+    Direct               1 transform, 1 instance: no windows to calculate
+    Retract              1 range in 1 instance, 720 stored output rows
+    Earliest             2026-01-01
+
+  Direct
+    feed-mean            removed
+                         retracts 1 range from 2026-01-01 (720 stored rows)
+                         1 output stream (mean)
+
+Observations a driver skips while the stream is deleted leave a permanent gap: undelete starts an empty stream and replays nothing.
+
+Delete this stream? [y/N]:
+```
+
+The transform impact has the layout of a deployment preview: the work the deletion schedules directly, here a retraction, and apart, what readers downstream may recalculate where their inputs change, with the same warnings.
+`--verbose` lists every instance and range.
+`--dry-run` stops after the preview, and `--yes` deletes without asking.
+From Python, `preview_stream_deletion()` returns the same preview as a dictionary and `delete_stream()` deletes:
+
+```python
+preview = acq.preview_stream_deletion(source_id="lab", stream_name="feed-temp")
+acq.delete_stream(source_id="lab", stream_name="feed-temp", expect=preview["expect"])
+```
+
+### What a deletion removes
+
+- **The registration.** The stream node, the `ref:hasExternalReference` link to it, and its generated property when no other stream or node uses that property.
+  A plant property keeps everything except the link, and so do other streams on it.
+- **Current readings.** Current queries return nothing for the stream, and the name is free again: a new registration and write start an empty stream.
+- **Bindings.** Installed transforms are recompiled as after any graph change.
+  An instance that still has inputs recalculates, one left without a required input waits, and a scope that disappears loses its outputs.
+  Transform declarations stay, so registering the stream again binds it again.
+
+A snapshot taken before the deletion still reads the old readings, until the server's retention expires.
+Then ordinary storage maintenance reclaims the space.
+Nothing is restored by undelete.
+
+Only source streams can be deleted. A configured actor protects its outputs even while its process is stopped. Remove the port and successfully reload before retiring that output.
+A transform output is refused, naming the transform to change or remove, and so is a stream recorded by an experiment.
+With a canonical replacement installed, the preview shows the stages that read through the stream, and the deletion removes the stream it names, never a replacement.
+
+### Naming the stream
+
+A stream is named by its `source_id` and `stream_name` (`--source` in the CLI), by its `stream_uri`, or by a point URI linked to that stream alone.
+A bare `stream_name` is enough when only one source has it.
+When several sources have that name, the call fails and lists them, rather than guessing.
+
+### Confirming what was previewed
+
+A preview records the stream's identity, the graph revision and the transform plan it was computed from (`expect`).
+Nothing is locked while you read it.
+On confirmation the server checks all three again:
+
+- If the graph or the plan changed, the CLI shows the new preview and asks again; `delete_stream()` raises `DeletionPreviewStale` with the new one.
+- If the name now belongs to another stream, the deletion is refused (`StreamIdentityChanged`).
+- New readings do not count as a change.
+
+Without `expect` (`--yes`), the deletion uses the impact at that moment.
+
+### Writes during and after a deletion
+
+The deletion blocks the stream before it changes anything.
+A write accepted before the block lands first and is deleted with the rest.
+Later writes and registrations of the stream are refused with HTTP 409:
+
+- `stream_deleting` while the deletion is under way. Drivers send the request again later, unchanged.
+- `stream_deleted` once it completed. Drivers drop that stream's rows, send the rest of the request, and stop reporting the stream (see [How drivers work](drivers.md#deleted-streams)).
+
+The suspension outlives restarts.
+`acquirium stream list --deleted` lists deleted streams, and `acquirium stream undelete NAME` lifts the suspension.
+Running drivers then register the stream again on their next check, and it starts empty.
+
+### Graph edits that name a deleted stream
+
+`insert_graph` and `sparql_update` refuse, with the same 409 and writing nothing, an import or an update whose inserted triples name a deleted stream or its generated property, or one being deleted.
+This catches a model exported before the deletion and imported again.
+Removals pass.
+An update can still put the registration back through a template variable its `WHERE` binds; running `acquirium stream delete` again removes it.
+
+### Interrupted deletions
+
+A deletion records itself before its first step, then removes the registration, recompiles the transforms and retires the readings.
+If the server stops in between, the stream stays blocked, and the deletion resumes when the server starts again.
+A step that fails leaves the deletion `Failed` with the reason in `stream list --deleted`.
+Running the same `stream delete` command resumes it, against the stream it started with.
+
+A deletion request carries an ID, and resending it returns the same result.
+It never deletes a newer stream that reused the name, even after an undelete.
 
 ## Next
 

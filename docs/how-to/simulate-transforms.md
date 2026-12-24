@@ -1,0 +1,200 @@
+---
+title: Try a transform before deployment
+---
+
+Suppose you want to change how many principal components a building's
+anomaly detector keeps. You need to see the scores, especially around a
+known fault. Run the proposed Python calculation locally with `simulate`.
+You can use your own frames or read from Acquirium. Neither trial installs
+a transform, writes readings or runs downstream calculations.
+
+The snippets below run in order from `examples/building_pca` in a checkout.
+Activate the [checkout environment](../getting-started.md#install)
+first. Save the Python blocks in order as one script in that directory.
+
+## Develop on local frames
+
+Start with the example's [PCA class](https://github.com/DataDrivenCPS/acquirium/blob/main/examples/building_pca/declarations.py)
+or define an independent transform in a notebook cell. A class can run
+without a client, graph, database or deployment.
+
+```python
+import pandas as pd
+import polars as pl
+import acquirium as aq
+
+from declarations import PCAScore, SOURCE, score
+from readings import readings
+
+times, signals = readings()
+start = pd.Timestamp("2025-09-01", tz="UTC").value
+end = pd.Timestamp("2025-10-02", tz="UTC").value
+keep = (times >= start) & (times < end)
+df = pl.DataFrame({"time": times[keep], **{
+    str(aq.Stream.from_source(SOURCE, name)): values[keep]
+    for name, values in signals.items()
+}})
+day = [("2025-10-01", "2025-10-02")]
+local = PCAScore.simulate(
+    inputs={"sensors": df}, parameters={"components": 2}, ranges=day,
+)
+print(local["score"])
+```
+
+The wide frame has one column per sensor. Use the units the calculation
+expects. The first score needs September's training data, even though
+`ranges` asks for only October 1. Its hourly grid produces 24 rows.
+With less history the calculation receives what is available and can
+return `None` for an unreliable score. See
+[local inputs](../reference/transforms/transform-class.md#offline-simulation)
+for pandas indexes, long frames and independent sensor clocks.
+
+## Discover scopes and try stored readings
+
+Start a disposable server. Give it the same training period and the
+same four sensors as the local calculation. A temporary configuration
+points to the example's declarations without changing the checkout.
+
+```python
+import json
+from pathlib import Path
+import tempfile
+
+scratch = tempfile.TemporaryDirectory()
+config = Path(scratch.name) / "acquirium.toml"
+spec = str(Path("declarations.py").resolve()) + ":transforms"
+config.write_text(f"[[transforms]]\nspec = {json.dumps(spec)}\n")
+client = aq.init(config, data_dir=scratch.name, exact_only=True)
+client.register_streams([
+    dict(source_id=SOURCE, stream_name=name, property_uri=f"urn:building-pca:{name}",
+         value_kind="numeric", data_source=SOURCE)
+    for name in signals
+])
+client.insert_graph_file("metadata.ttl", source_id="building-pca-layout")
+batch = {name: list(zip(times[keep].tolist(), values[keep].tolist()))
+         for name, values in signals.items()}
+result = client.insert_timeseries_batch(SOURCE, batch)
+client.wait(result["receipts"][-1], built=True, timeout=120)
+```
+
+The declaration `score` binds the sensors by building. Use the proposed
+instance to check what would match, or an installed name to inspect its
+bindings. A ready scope has all required inputs. Its stored results might
+still be catching up.
+
+```python
+print(client.scopes(score))
+print(client.scopes("building-pca-score", ready_only=True))
+(building,) = client.scopes(score, ready_only=True)
+trial = client.simulate(score, scope=building, ranges=day)
+assert trial["score"].equals(local["score"])
+```
+
+If several scopes match, iterate explicitly. Each call takes a fresh
+snapshot. You can also loop over parameter values.
+
+```python
+for site in client.scopes(score, ready_only=True):
+    for k in (1, 2, 3):
+        result = client.simulate(score, scope=site, ranges=day,
+                                 parameters={"components": k})
+        print(site, k, result["score"]["value"].mean())
+```
+
+An override lasts for one call. It leaves other declaration and scope
+parameters in effect. Only local code runs. The client reads successive
+batches and reuses overlapping history. Allow memory for a window's data,
+the calculation's temporary arrays, the input batches and all returned rows.
+When comparing, allow for the selected stored results and alignment too.
+
+## Compare with the installed calculation
+
+With `compare=True`, Acquirium uses the installed transform with the same
+name and scope. To compare a differently named candidate, pass the installed
+name, here `compare="building-pca-score"`.
+
+```python
+changes = client.simulate(
+    score, scope=building, ranges=day, parameters={"components": 1}, compare=True,
+)["score"]
+print(changes.filter(pl.col("status") != "unchanged"))
+```
+
+At 13:00 UTC, an hour after the meter fails, the score rises from about
+1.57 to 1.99 with one component. Check quiet hours too. At midnight it
+rises from 0.01 to 1.19, so an alarm threshold of 1 would already fire
+before the fault.
+
+The stored scores come from the same snapshot as the sensor readings.
+If a warning says some scores may be incomplete, inspect
+`client.inspect_transform(score.name)` before interpreting additions or
+removals. Comparison uses what is stored immediately. See
+[comparison frames](../reference/client/transforms.md#comparison-frames).
+
+## Isolate a failing window
+
+Try passing the text `"two"` where NumPy expects an integer. Python
+reports the original error inside `calculate`, with a note naming the
+transform, scope, first failing anchor in UTC and an exact range to copy.
+
+```python
+try:
+    client.simulate(score, scope=building, ranges=day,
+                    parameters={"components": "two"})
+except TypeError as error:
+    print(error.__notes__[-1])
+```
+
+No later windows run and no partial frames are returned. Correct the
+parameter and rerun just the anchor from the note.
+
+```python
+one = [(1759276800000000000, 1759276800000000001)]
+fixed = client.simulate(score, scope=building, ranges=one,
+                        parameters={"components": 2})
+assert fixed["score"].equals(local["score"].head(1))
+```
+
+The one-nanosecond interval still reads the full 30 days. On a live
+server, another call can see new corrections. For an exact replay after
+inputs change, keep the original input frames and rerun offline.
+
+## Preview and deploy the chosen model
+
+Move a notebook class to a top-level definition in a Python file. Put
+the chosen parameters on the instance. Simulation overrides are never
+saved. The example keeps two components on `score` in `declarations.py`.
+
+```python
+(report,) = client.preview(score)
+print(report["warnings"])
+for instance in report["instances"]:
+    print(instance["scope"], instance.get("work"))
+aq.shutdown()
+scratch.cleanup()
+```
+
+For the real installation, include the chosen instance in the server's
+configuration alongside the other transforms you want to keep. The example
+already lists `declarations.py:transforms`, which contains `score`.
+A reload removes transforms omitted from the configuration.
+
+```toml
+[[transforms]]
+spec = "declarations.py:transforms"
+```
+
+Run `acquirium reload --dry-run` against that server. Review the bindings,
+retractions and potential downstream work. Once satisfied, run
+`acquirium reload` to install the configured plan. Agreement over a day
+does not change how deployment checks code identity.
+
+| Operation | Which calculation runs? | Published effect |
+| --- | --- | --- |
+| `PCAScore.simulate` or `client.simulate` | Proposed class in your process | None |
+| `client.preview` or `acquirium reload --dry-run` | No calculation | None |
+| `acquirium reload` | Configured calculations affected by the change | Installs the plan and updates affected results |
+| `client.recompute` | Installed calculation for the selected history | Replaces results and can update downstream transforms |
+
+See [installing and repairing transforms](check-deploy-transforms.md) for
+progress and recovery after deployment.

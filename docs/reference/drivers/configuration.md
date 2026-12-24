@@ -8,11 +8,11 @@ Drivers are configured in the server's configuration file, `acquirium.toml`. The
 |---|---|
 | [How the tables are combined](#how-the-tables-are-combined) | What a driver sees in `self.config` |
 | [Keys of a `[[drivers]]` entry](#keys-of-a-drivers-entry) | `spec`, `name` |
-| [Keys read for every driver](#keys-read-for-every-driver) | `interval`, `graph_poll_interval`, `driver_id`, `insert_batch_rows` |
+| [Keys read for every driver](#keys-read-for-every-driver) | `interval`, `setup_timeout`, `graph_poll_interval`, `driver_id`, `insert_batch_rows` |
 | [Event buffering](#event-buffering) | `flush_delay`, `flush_idle`, `flush_rows` |
 | [Connection keys](#connection-keys) | `server_url`, `server_port`, `use_ssl` |
 | [The `spec` value](#the-spec-value) | How a driver class is named |
-| [Driver status](#driver-status) | Process status and activity |
+| [Driver status](#driver-status) | What `running`, `stopped` and `failed` mean |
 
 ```toml
 [driver]
@@ -61,6 +61,7 @@ These keys can be set in `[driver]` or in a `[[drivers]]` entry.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `interval` | `float` | `10.0` | Seconds between ticks. Event drivers also send buffered observations between ticks. Must be greater than zero |
+| `setup_timeout` | `float` | `60.0` | Seconds to wait for child setup. Must be positive and finite |
 | `graph_poll_interval` | `float` | the larger of `interval` and `10.0` | Seconds between two checks for a change of the graph. See [`on_graph_change`](hooks.md#driveron_graph_change). Must be greater than zero |
 | `driver_id` | `str` | none | Name of the driver's [state file](state.md). Without it the file is named after the class |
 | `insert_batch_rows` | `int` | `10000` | Largest number of rows per request of `self.aq.insert_timeseries_batch`. It does not change `add` or `insert_observations` |
@@ -115,7 +116,7 @@ These keys are read from the `[driver]` table only.
 | `server_port` | `int` | the port the server listens on | Port of the server |
 | `use_ssl` | `bool` | `false` | Use `https` |
 
-The server uses them as the address its drivers connect back to. The commands `acquirium driver ...` and `acquirium app ...` use them as the address of the server. When they are not set, `[server] host` and `port` are used, and port `8000` when neither is set. See [the server CLI reference](../server/cli.md).
+The server uses them as the address its drivers connect back to. The commands `acquirium driver ...` and `acquirium transform ...` use them as the address of the server. When they are not set, `[server] host` and `port` are used, and port `8000` when neither is set. See [the server CLI reference](../server/cli.md).
 
 ## The `spec` value
 
@@ -128,6 +129,8 @@ The server uses them as the address its drivers connect back to. The commands `a
 
 A value is read as a file when the part before the colon contains `/`, ends with `.py`, or is an existing path. The class must be a subclass of [`Driver`](base-classes.md#driver).
 
+A file is imported under its name without `.py`, as `[[transforms]]` files are, so the name must be a valid Python module name, such as `tank_driver.py`. A file named like an installed module is refused; rename it. A file with the same name as a configuration file in another directory loads, and its imports of the modules beside it get its own directory's modules.
+
 Note that the server imports the class. The file or module must exist on the machine where the server runs.
 
 ## Driver status
@@ -136,29 +139,17 @@ Note that the server imports the class. The file or module must exist on the mac
 
 | Status | Meaning |
 |---|---|
-| `running` | The process is alive and has reported no outstanding failure |
-| `degraded` | The child is alive and its latest collection or write attempt failed |
+| `running` | The tick loop is active. A tick that raised an exception was logged and the loop continued |
 | `stopped` | The loop ended without an error |
 | `failed: <error>` | The loop ended with an error |
 
-A suspended stream appears with its deletion ID and number of skipped rows.
-A unit warning means the server kept a [corrected unit](../../explanation/units.md#drivers-that-disagree).
-Collection continues with the supplied values. Check the sensor settings and
-update the declaration if needed. Use `--json` for the complete report.
+`acquirium driver list` adds a note for a driver whose declared unit contradicts a corrected unit (see [Units](../../explanation/units.md#drivers-that-disagree)). Such a driver stays `running`, and its readings are collected as sent. `acquirium driver inspect NAME` lists each stream with the unit the driver supplies and the unit the server keeps.
 
-Use `acquirium driver inspect NAME` for the latest activity from the child.
-`last_attempt`, `last_success` and `last_rows` describe source contact.
-`last_write` records admission. `last_error` and `last_write_error` retain the
-most recent errors even after recovery. The flags `failing` and
-`write_failing` clear independently. Activity resets at process start.
+A child enters the driver list after setup succeeds. The start request reports
+setup failures. On timeout the supervisor terminates and reaps the child.
 
-Use `acquirium driver logs NAME -f` to follow a log. Each process writes to
-the server log and a file under `logs/drivers/` or `logs/actors/` in the
-data directory. A file rotates at 10 MiB and retains one previous copy.
-The server serializes setup and continues draining health reports separately
-from these logs. Set `setup_timeout` in a driver entry to change the default
-60-second setup deadline. An actor has 120 seconds to restore its state.
-
-A driver whose `setup()` raises is not listed. The start request fails with the error.
-
-Stopping a driver ends its loop, calls [`stop()`](hooks.md#driverstop) and sends the buffered rows. A driver that has not finished after 10 seconds is ended by the server.
+During an orderly shutdown the server asks running drivers to end their loops,
+call [`stop()`](hooks.md#driverstop), and send buffered rows. After 10 seconds
+the server terminates any child still running. If the server process exits
+during setup, the child exits when its control pipe closes. After setup, a
+closed pipe requests cooperative shutdown.
