@@ -114,6 +114,8 @@ by_tank = TankSummary(name="tank-temperature-summary", for_each=tanks, inputs={"
 spec = "temperature_apps.py:by_tank"
 ```
 
+Run `uv run --locked python run.py` in `examples/soft_sensors` to watch
+the two means change when a probe moves to another tank.
 See [registering streams](../reference/client/streams.md#acquiriumregister_streams)
 to connect probes to properties in the tank model.
 

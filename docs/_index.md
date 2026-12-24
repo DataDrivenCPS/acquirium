@@ -49,6 +49,7 @@ temperature of *every* tank, use the graph to find the matching streams.
 ## Soft sensors
 
 - [Build your first soft sensor](tutorials/advanced/first-soft-sensor.md) by detecting high readings on a live signal.
+- [Build a turbidity alarm pipeline](tutorials/turbidity.md) and trace how late samples change the alarm.
 - [Write a soft sensor](how-to/write-soft-sensors.md) using your own streams, windows, and parameters.
 
 ## Get help and contribute

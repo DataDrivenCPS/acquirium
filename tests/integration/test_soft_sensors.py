@@ -6,6 +6,7 @@ transforms, as a deployment would, and changes them with ``client.reload()``.
 
 import json
 import os
+from pathlib import Path
 import time
 
 import polars as pl
@@ -13,17 +14,13 @@ import pytest
 
 import acquirium as aq
 from acquirium.transforms import output_reference
-from tests.fixtures.transforms.tank_calculations import (
-    ALARM,
-    DIRECTORY,
-    HOTTEST,
-    MEAN,
-    PLANT,
-    SOURCE,
-    TANK_A,
-    TANK_B,
-    register,
-)
+from examples.soft_sensors.declarations import ALARM, HOTTEST, MEAN, SOURCE
+from examples.soft_sensors.run import register
+
+DIRECTORY = Path(__file__).resolve().parents[2] / "examples" / "soft_sensors"
+PLANT = "urn:soft-sensors:plant"
+TANK_A = "urn:soft-sensors:tank-a"
+TANK_B = "urn:soft-sensors:tank-b"
 
 pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("separate_server")]
 SECOND = 1_000_000_000
@@ -59,7 +56,7 @@ def assert_outputs(client, expected, *, epoch=None):
 
 
 def test_semantic_python_chain_repairs_the_discovered_outputs(tmp_path):
-    config = configure(tmp_path, DIRECTORY / "tank_calculations.py:transforms")
+    config = configure(tmp_path, DIRECTORY / "declarations.py:transforms")
     client = aq.init(config, timeout=180)
     try:
         # The configured tank means, plant maximum and alarm have no instances
@@ -120,8 +117,8 @@ def test_semantic_python_chain_repairs_the_discovered_outputs(tmp_path):
         })
         # Lowering the alarm threshold, in a copy of the file, also evaluates
         # previously published windows.
-        lowered = tmp_path / "lowered_tank_calculations.py"
-        lowered.write_text((DIRECTORY / "tank_calculations.py").read_text().replace("THRESHOLD = 27.0", "THRESHOLD = 22.0"))
+        lowered = tmp_path / "lowered_declarations.py"
+        lowered.write_text((DIRECTORY / "declarations.py").read_text().replace("THRESHOLD = 27.0", "THRESHOLD = 22.0"))
         configure(tmp_path, f"{lowered}:transforms")
         # The same names now come from another file: acknowledge the replacement.
         installed = client.reload(allow_replacement=True)
@@ -210,7 +207,7 @@ def test_native_warm_worker_failure_is_isolated_and_retryable(tmp_path, monkeypa
     module = tmp_path / "soft_sensor_calculations.py"
     module.write_text(
         "import soft_sensor_test_dependency\n"
-        + (DIRECTORY / "tank_calculations.py").read_text().replace(
+        + (DIRECTORY / "declarations.py").read_text().replace(
             "        return {\"mean\": inputs",
             "        soft_sensor_test_dependency.check()\n        return {\"mean\": inputs",
         )
