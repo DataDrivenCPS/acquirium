@@ -630,15 +630,61 @@ class Acquirium:
         return self.client.delete_timeseries(source_id, stream_name, timestamps, request_id=request_id,
                                              wait=wait, timeout=timeout, retry_for=retry_for)
 
-    def list_transforms(self) -> dict[str, Any]:
-        """Every installed transform with its status, warnings, and instances,
-        including instances that are waiting for a match or have an ambiguous input."""
-        return self.client.list_transforms()
+    @property
+    def drivers(self):
+        """Read the current driver handles keyed by supervised name."""
+        from .observations import drivers
+        return drivers(self.client)
 
-    def inspect_transform(self, name: str) -> dict[str, Any]:
+
+    def freshness(self, streams, *, view="canonical"):
+        """Read event time and age for selected Stream objects or URIs at one snapshot."""
+        from .streams import freshness
+        return freshness(self.client, streams, view)
+
+
+    def pause(self, name: str, *, wait: bool | float = False) -> dict[str, Any]:
+        """Stop evaluating transform ``name``, every scope of it, until
+        :meth:`resume`. Returns ``{"transform", "state", "since"}`` once the
+        pause is applied and stored: ``state`` is ``"pausing"`` while work
+        that was evaluating it publishes, then ``"paused"``; ``since`` is
+        the epoch that paused it.
+
+        ``wait=True`` returns only once it is ``"paused"``; a number waits
+        at most that many seconds. Writes go on being accepted while
+        paused. The transform's scopes fall behind, and transforms reading
+        it wait behind it, as :meth:`list_transforms` shows. Reloads,
+        redefinitions and new scopes keep the pause, and so does a server
+        restart; removing the transform from the configuration ends it.
+        Pausing a paused transform changes nothing. An unknown transform is
+        refused.
+
+        ::
+
+            aq.pause("PCAScore", wait=True)
+            ...  # maintenance on what it reads
+            aq.resume("PCAScore")
+        """
+        return self.client.pause(name, wait=wait)
+
+
+    def resume(self, name: str) -> dict[str, Any]:
+        """Evaluate a paused transform again, from where it stopped through
+        every write made meanwhile, and its readers after it. Returns once
+        the resume is applied, without waiting for that work. Resuming a
+        running transform changes nothing."""
+        return self.client.resume(name)
+
+
+    def list_transforms(self) -> dict[str, Any]:
+        """One name-following handle per installed transform at this observation."""
+        from .observations import handles
+        return handles(self.client, self.client.list_transforms()["transforms"])
+
+    def inspect_transform(self, name: str, *, status=None, scope=None) -> dict[str, Any]:
         """One installed transform's status, declaration, and instances: each
         one's scope, what its inputs matched, its output streams, and any failure."""
-        return self.client.inspect_transform(name)
+        return self.client.inspect_transform(name, status=status, scope=scope)
 
     # ------------------------------------------------------------------
     # STREAM DELETION

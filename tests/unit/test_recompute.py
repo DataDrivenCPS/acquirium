@@ -510,3 +510,33 @@ def test_failed_recomputation_can_be_reattached_and_retried_after_restart(tmp_pa
         assert resumed.status()["sequence"] == sequence
         client.retry_engine()
         assert resumed.wait(timeout=30)["state"] == "complete"
+
+
+def test_retire_and_rebind_one_scope_during_paused_recomputation(system):
+    """The old request cannot cross a deletion into a replacement binding."""
+    manager, client, module = system
+    plant, name, (first, second) = deployed(manager, client, module, "pause-delete")
+    module.shift(10)
+    client.pause(name, wait=True)
+    request = client.recompute(name)
+    manager.core.wait_for(manager.core.engine.status()["accepted"])
+    assert [row["state"] for row in request.status()["instances"]] == ["paused", "paused"]
+
+    target = dict(source_id=plant.source, stream_name="t1")
+    deletion = client.delete_stream(**target)
+    manager.transforms.catch_up()
+    manager.core.wait_for(manager.core.engine.status()["accepted"])
+    assert [row["state"] for row in request.status()["instances"]] == ["superseded", "paused"]
+    client.undelete_stream(**target, deletion=deletion["request_id"])
+    client.register_streams([dict(**target, property_uri=f"{plant.ns}p1", unit=NTU, quantity_kind=TURBIDITY)])
+    plant.write("t1", [(0, 99.0)])
+    plant.write("t2", [(HOUR, 12.0)])
+    assert means(plant, name, second) == [5.0, 6.0, 7.0]
+
+    client.resume(name)
+    finished = request.wait(timeout=30)["instances"]
+    assert [(row["scope"], row["state"], row["windows"]["evaluated"]) for row in finished] == [
+        (first, "superseded", 0), (second, "complete", 3)]
+    manager.core.wait_for(manager.core.engine.status()["accepted"], built=True)
+    assert means(plant, name, first) == [109.0]
+    assert means(plant, name, second) == [15.0, 22.0, 17.0]

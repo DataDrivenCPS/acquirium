@@ -79,6 +79,26 @@ class Stream:
         )
         return samples_frame(frame)
 
+    def latest_timestamp(self, *, view="canonical"):
+        """Last stored event time in UTC, or None for an empty stream."""
+        if self._client is None:
+            raise RuntimeError("this stream handle is not bound to a client")
+        return freshness(self._client, [self], view)[self.stream_uri].latest
+
+    def age(self, *, view="canonical"):
+        """Signed duration since the latest event, or None for an empty stream."""
+        if self._client is None:
+            raise RuntimeError("this stream handle is not bound to a client")
+        return freshness(self._client, [self], view)[self.stream_uri].age
+
+    def history(self, *, start=None, end=None, after=None, limit=1000, epoch=None):
+        """Retained physical reading versions in [start, end), ordered by time and since."""
+        if self._client is None:
+            raise RuntimeError("this stream handle is not bound to a client")
+        return self._client.observation("versions", stream=self.stream_uri,
+                                        start=time_ns(start), end=time_ns(end),
+                                        after=after, limit=limit, epoch=epoch)
+
     def insert_metadata(self, values: Any, *, relabel: bool = False) -> dict[str, Any]:
         """Attach metadata to the stream: ``{key: value}``.
 
@@ -132,3 +152,28 @@ class StreamInterval:
 
     def __repr__(self) -> str:
         return f"<StreamInterval {self.stream_uri} [{self.start.isoformat()}, {self.end.isoformat()}]>"
+
+
+@dataclass(frozen=True)
+class Freshness:
+    """Event time and signed age at one shared UTC observation time."""
+
+    observed_at: datetime
+    latest: datetime | None
+
+    @property
+    def age(self):
+        """Empty streams have no age. A clock ahead gives a negative duration."""
+        return None if self.latest is None else self.observed_at - self.latest
+
+
+def freshness(client, streams, view):
+    """Resolve all selected streams in one snapshot. Respect outstanding writes."""
+    from datetime import timezone
+
+    streams = list(streams)
+    after = max((s._after or 0 for s in streams if isinstance(s, Stream)), default=0)
+    info = client.timeseries_info_batch(list(dict.fromkeys(map(str, streams))), view=view,
+                                        **({"after": after} if after else {}))
+    now = datetime.now(timezone.utc)
+    return {uri: Freshness(now, row.latest) for uri, row in info.items()}

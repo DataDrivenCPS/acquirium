@@ -414,7 +414,7 @@ def test_preview_reports_bindings_and_repair_work_without_installing(system):
     work = tank1(report)["work"]
     assert (work["windows"], work["input_rows"], work["output_rows"]) == (1, 2, 0)
     assert [change["change"] for change in report["changes"]] == ["added"] * 3
-    assert client.list_transforms()["transforms"] == []
+    assert client.list_transforms() == {}
     assert not list(manager.graph_store.data_graph("derived:preview"))
 
     install(manager, transform)

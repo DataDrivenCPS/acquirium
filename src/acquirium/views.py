@@ -673,3 +673,134 @@ def driver_inspection(driver: dict) -> list[str]:
     lines += ["", "To report a stream again: acquirium stream undelete STREAM --source SOURCE",
               "It starts empty; skipped readings stay missing."]
     return lines
+
+
+_STATUS = {"active": "Current", "activating": "Activating", "backfilling": "Backfilling",
+           "stale": "Waiting", "held": "Held", "failed": "Failed", "pending": "Activating",
+           "waiting": "Unmatched", "ambiguous": "Unmatched", "paused": "Paused"}
+_CURRENT = float("inf")
+
+
+class Progress:
+    """When this viewer last saw each instance's frontier advance.
+
+    Escapement records the first unbuilt anchor of an instance that is
+    behind, but not when it last moved, so the viewer compares successive
+    snapshots itself. The first sight of an instance is a baseline with no
+    progress to report. A later snapshot whose frontier is further on, or
+    that finds the instance current, records the moment. A new version of
+    the instance, or a frontier that moves back (a correction or a
+    redefinition reopened earlier windows), starts a new baseline. Nothing
+    is stored outside the viewer.
+    """
+
+    def __init__(self):
+        self._seen = {}
+
+    def observe(self, key, version, position, now):
+        """Record ``position`` for instance ``key`` at ``now`` (seconds,
+        any monotonic clock) and return when it last advanced, or None."""
+        seen = self._seen.get(key)
+        if seen is None or seen[0] != version or position < seen[1]:
+            self._seen[key] = (version, position, None)
+            return None
+        advanced = now if position > seen[1] else seen[2]
+        self._seen[key] = (version, position, advanced)
+        return advanced
+
+
+def _position(failure):
+    """An instance's place in its build: its frontier while behind, with
+    nothing built first, and past every frontier once current."""
+    if failure is None:
+        return _CURRENT
+    frontier = failure.get("frontier")
+    return float("-inf") if frontier is None else frontier
+
+
+def summary_table(transforms):
+    """One line per installation, including scopes without runnable bindings."""
+    states = ["active", "activating", "backfilling", "held", "failed", "paused", "waiting", "ambiguous", "pending"]
+    rows = [["Transform", "Instances", "Current", "Activating", "Building", "Held", "Failed",
+             "Paused", "Unmatched", "Ambiguous", "Pending"]]
+    for item in transforms:
+        counts = item["instance_statuses"]
+        rows.append([item["name"], f"{item['instances']:,}", *(f"{counts.get(k, 0):,}" for k in states)])
+    widths = [max(map(len, column)) for column in zip(*rows)]
+    lines = ["  ".join(cell.rjust(width) if i else cell.ljust(width)
+                       for i, (cell, width) in enumerate(zip(row, widths))) for row in rows]
+    for item in transforms:
+        if pause := item.get("paused"):
+            lines.append(f"{item['name']}  {pause['state']}  {pause['state'].title()} since epoch {pause['since']}")
+        if upstream := item.get("paused_upstream"):
+            lines.append(f"{item['name']}  Waiting on paused: {', '.join(upstream)}")
+        if item.get("error"):
+            lines.append(f"{item['name']} — {item['error']}")
+    return lines
+
+
+def transform_status(transforms: list[dict], progress: Progress, now: float, *,
+                     interval: float = 2.0, bounds: bool = False) -> list[str]:
+    """One frame of ``acquirium transform list --watch``, or of ``inspect
+    --watch`` with ``bounds`` to show each instance's activity bounds.
+
+    ``transforms`` are inspection documents read at one snapshot. Each
+    instance shows its status, the first window not yet built when it is
+    behind, and how long ago this viewer saw it advance. Failures and the
+    instances holding others back follow the table.
+    """
+    if transforms and "instance_statuses" in transforms[0]:
+        return [f"Acquirium — Transform status    Refreshing every {interval:g}s", "",
+                *summary_table(transforms), "", "Ctrl+C to exit"]
+    rows, notes, counts = [], [], {}
+    for transform in transforms:
+        pause = transform.get("paused")
+        if pause:
+            notes.append(f"  {transform['name']} is {pause['state']} since epoch {pause['since']}: "
+                         "nothing of it is evaluated until it is resumed")
+        for item in transform["instances"]:
+            scope = item["scope"]
+            status = _STATUS.get(item["status"], item["status"].title())
+            if pause and item["status"] not in ("failed", "waiting", "ambiguous"):
+                # Current or behind, it is evaluated no further while paused.
+                status = "Paused"
+            failure = item.get("failure")
+            key = (transform["name"], scope)
+            moved = None
+            if "id" in item:
+                moved = progress.observe(key, item.get("version"), _position(failure), now)
+            frontier = failure.get("frontier") if failure else None
+            next_window = when(frontier) if failure and frontier is not None else "—"
+            row = [transform["name"], "" if scope == transform["name"] else scope, status, next_window,
+                   "—" if moved is None else f"{now - moved:.0f}s ago"]
+            if bounds:
+                row.insert(3, span(item.get("active_from"), item.get("active_until"))
+                           if "active_from" in item or "active_until" in item else "all")
+            rows.append(row)
+            counts[status] = counts.get(status, 0) + 1
+            name = _name(transform["name"], scope)
+            if failure and failure.get("reason") == "held":
+                upstream = set(item.get("paused_upstream", ()))
+                held = ", ".join(_name(*by) + (" (paused)" if by[0] in upstream else "")
+                                 for by in failure.get("by", []))
+                notes.append(f"  {name} waits on {held}")
+            if failure and "message" in failure:
+                windows = ", ".join(span(*w) for w in failure.get("windows", []))
+                notes.append(f"  {name} failed{f' at {windows}' if windows else ''}: {failure['message']}")
+        if transform.get("error") and not any("message" in (i.get("failure") or {}) for i in transform["instances"]):
+            notes.append(f"  {transform['name']}: {transform['error']}")
+    header = ["Transform", "Scope", "Status", "Next window", "Progress"]
+    if bounds:
+        header.insert(3, "Active")
+    widths = [max(len(str(row[i])) for row in [header, *rows]) for i in range(len(header))]
+    table = ["  ".join(str(cell).ljust(width) for cell, width in zip(row, widths)).rstrip()
+             for row in [header, *rows]]
+    order = ("Current", "Activating", "Backfilling", "Waiting", "Held", "Paused", "Failed", "Unmatched")
+    summary = " · ".join(f"{counts[status]} {status.lower()}" for status in order if counts.get(status))
+    title = "Acquirium — Transform status"
+    lines = [f"{title}{f'Refreshing every {interval:g}s':>{max(len(table[0]) - len(title), 24)}}", "", *table]
+    if not rows:
+        lines.append("No transforms installed.")
+    lines += ["", summary] if summary else []
+    lines += ["", *notes] if notes else []
+    return lines + ["", "Ctrl+C to exit"]

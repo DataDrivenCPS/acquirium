@@ -727,11 +727,14 @@ class AcquiriumClient(GraphReads):
         ) as response:
             yield from _arrow_batches(response)
 
-    def timeseries_info_batch(self, uris: list[str], *, view="canonical", epoch: int | None = None) -> dict:
-        """Fetch counts and bounds for multiple URIs at one published epoch."""
+    def timeseries_info_batch(self, uris: list[str], *, view="canonical", epoch: int | None = None,
+                              after: int | None = None) -> dict:
+        """Fetch counts and bounds at one epoch, optionally after a receipt."""
         from acquirium.internals.models import TimeseriesInfo
         url = f"{self.base_url}/timeseries_info"
         body = {"uris": uris, "view": view}
+        if after is not None:
+            body["after"] = after
         if epoch is not None:
             body["epoch"] = epoch
         response = self._http.post(url, json=body)
@@ -1001,17 +1004,76 @@ class AcquiriumClient(GraphReads):
         response.raise_for_status()
         return response.json()
 
-    def list_transforms(self) -> dict:
-        """Read summaries of every installed transform from the server."""
-        response = self._http.get(f"{self.base_url}/transforms", timeout=30)
+    def get_json(self, path, **options):
+        """Read a server document and preserve HTTP and transport failures."""
+        response = self._http.get(self.base_url + path, timeout=30, **options)
         _raise_for_status(response)
         return response.json()
 
-    def inspect_transform(self, name: str) -> dict:
+    def observation(self, path, **params):
+        """Read an explicit observation, preserving transport errors as such."""
+        response = self._http.get(f"{self.base_url}/observations/{path}", timeout=30,
+                                  params={k: v for k, v in params.items() if v is not None})
+        _raise_for_status(response)
+        return response.json()
+
+
+    def pause(self, name: str, *, wait: bool | float = False) -> dict:
+        """Pause transform ``name`` and return its pause status; see
+        ``Acquirium.pause``."""
+        from math import isfinite
+        path = f"{self.base_url}/transforms/{quote(name, safe='')}/pause"
+        if not isinstance(wait, bool) and (not isfinite(wait) or wait < 0):
+            raise ValueError("wait must be finite and nonnegative")
+        deadline = None if isinstance(wait, bool) else time.monotonic() + float(wait)
+
+        def left() -> float:
+            # The server waits at most 30 seconds a call; a longer wait asks
+            # again, reading the status, so no further request is admitted.
+            if wait is False:
+                return 0.0
+            return 30.0 if deadline is None else max(0.0, min(30.0, deadline - time.monotonic()))
+
+        response = self._http.post(path, params={"wait": left()}, timeout=left() + 60)
+        _raise_for_status(response)
+        status = response.json()
+        while wait is not False and status["state"] == "pausing" and left() > 0:
+            response = self._http.get(path, params={"wait": left()}, timeout=left() + 60)
+            _raise_for_status(response)
+            status = response.json()
+        return status
+
+
+    def resume(self, name: str) -> dict:
+        """Resume transform ``name`` and return its pause status; see
+        ``Acquirium.resume``."""
+        response = self._http.post(f"{self.base_url}/transforms/{quote(name, safe='')}/resume",
+                                   timeout=60)
+        _raise_for_status(response)
+        return response.json()
+
+
+    def pause_status(self, name: str) -> dict:
+        """Whether transform ``name`` is ``running``, ``pausing`` or
+        ``paused``."""
+        response = self._http.get(f"{self.base_url}/transforms/{quote(name, safe='')}/pause",
+                                  timeout=60)
+        _raise_for_status(response)
+        return response.json()
+
+
+    def list_transforms(self, name=None) -> dict:
+        """Read summaries of every installed transform from the server."""
+        response = self._http.get(f"{self.base_url}/transforms", params={"name": name} if name else {}, timeout=30)
+        _raise_for_status(response)
+        return response.json()
+
+    def inspect_transform(self, name: str, *, status=None, scope=None, definition=True) -> dict:
         """Read declared schemas and the latest binding status for a transform."""
         from urllib.parse import quote
         response = self._http.get(
-            f"{self.base_url}/transforms/{quote(name, safe='')}", timeout=30
+            f"{self.base_url}/transforms/{quote(name, safe='')}", timeout=30,
+            params={k: v for k, v in dict(status=status, scope=scope, definition=definition).items() if v is not None}
         )
         _raise_for_status(response)
         return response.json()

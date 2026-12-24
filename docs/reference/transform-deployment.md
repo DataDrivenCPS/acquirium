@@ -118,3 +118,36 @@ leaves work running. Reuse the same ID and selection for the same request.
 A changed plan can invalidate confirmation even after a successful admission.
 Reattach by ID to check the original work. Review a fresh preview before
 requesting different work.
+
+## Inspect and pause calculations
+
+`client.list_transforms()` returns a mapping from installed names to handles.
+Use `handle.summary` for the counts already fetched. Printing a handle never
+refreshes it. Use `handle.status()` to follow the same name after a reload,
+or `handle.instances(status="failed")` for detailed bindings of failed scopes.
+A deployment wait continues to follow its original installation target.
+
+```python
+handle = client.list_transforms()["score"]
+print(handle.summary["instance_statuses"])
+print(handle.history(limit=16))
+print(handle.activity(limit=16))
+```
+
+History records plan changes. Activity records retained evaluation passes.
+A missing pass note cannot establish whether a calculation succeeded.
+Use the returned page boundary for the next request. Stream history shows
+physical versions for that stream lifetime. Use `client.freshness(streams)`
+to read event times and signed ages together. A successful poll can still
+return old readings.
+
+`client.pause("score")` waits for the pause to apply. Work already running
+can still publish. Pass `wait=True` to wait until quiescent, or a nonnegative
+number of seconds to bound that additional wait. A pause covers every scope,
+survives reload and restart, and ends on removal. Source writes continue.
+`client.resume("score")` allows the backlog and dependent calculations to
+catch up. Neither operation cancels a running calculation.
+
+Use `acquirium transform list --watch` for counts and
+`acquirium transform inspect score --watch` for details. Ctrl+C stops the
+local viewer. The next session starts a fresh progress estimate.
