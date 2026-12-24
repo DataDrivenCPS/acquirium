@@ -166,7 +166,33 @@ class Acquirium:
             source_id=source_id,
         )
 
-    def insert_metadata(self, uri: "str | URIRef | Stream", values: Mapping[str, Any]) -> dict[str, Any]:
+    def correct_unit(self, target: "str | URIRef | Stream", unit: str | None, *,
+                     relabel: bool = False) -> dict[str, Any]:
+        """Correct the unit a stream's readings are read in; ``None`` clears it.
+
+        ``target`` is a stream handle or reference URI, which corrects that
+        stream alone, or a property URI, which corrects the unit of every
+        stream that reads the property's unit. Stored values never change:
+        a correction says how they are read, for their whole history and
+        future readings. A stream with stored readings needs
+        ``relabel=True``; without it ``UnitRelabelRequired`` is raised and
+        nothing changes. An equivalent unit changes nothing.
+
+        Transforms reading the stream recalculate where the conversion of
+        their input changes. A driver that registers the stream again with
+        another unit keeps collecting, and the correction stays; its status
+        names the stream. To read values in another unit, convert at query
+        time instead; to keep converted values, use a canonical transform.
+        See ``docs/explanation/units.md``, "Correcting a unit".
+
+        Returns ``changed``, ``target`` (the node written), ``streams``,
+        ``before``, ``after`` and ``recorded`` (streams with stored readings).
+        """
+        node = target.stream_uri if isinstance(target, Stream) else str(target)
+        return self.client.correct_unit(node, unit, relabel=relabel)
+
+    def insert_metadata(self, uri: "str | URIRef | Stream", values: Mapping[str, Any], *,
+                        relabel: bool = False) -> dict[str, Any]:
         """Attach metadata to one node (entity or measurement) by URI or CURIE.
 
         A stream handle from ``aq.stream()`` is accepted in place of the URI:
@@ -189,10 +215,14 @@ class Acquirium:
 
         Writing a key replaces its previous value; ``None`` removes it. Keys
         not mentioned stay. Metadata lives as long as the node does.
+
+        ``unit`` on a measurement with streams is a unit correction (see
+        ``correct_unit``): on a stream handle it corrects that stream alone,
+        and streams with stored readings need ``relabel=True``.
         """
         if isinstance(uri, Stream):
-            uri = self.client.stream_property(uri.stream_uri)
-        return self.client.insert_metadata({str(uri): values})
+            return Stream(uri.stream_uri, self.client).insert_metadata(values, relabel=relabel)
+        return self.client.insert_metadata({str(uri): values}, relabel=relabel)
 
     def sparql_update(self, update: str, *, source_id: str) -> dict[str, Any]:
         """Execute a SPARQL update against one explicitly owned data graph.
@@ -388,7 +418,7 @@ class Acquirium:
     def register_streams(
         self,
         streams: Iterable[dict[str, Any]],
-    ) -> None:
+    ) -> dict[str, Any]:
         """Declare one or more streams' semantic metadata in one graph insert.
 
         Each stream item is a dictionary with these commonly used keys:
@@ -419,7 +449,7 @@ class Acquirium:
         ``ref_name`` is deprecated.
         """
         streams = [new_names(stream) for stream in streams]
-        self.client.register_streams(streams)
+        return self.client.register_streams(streams)
 
     def preview(self, *declarations: Transform | CanonicalTransform) -> list[dict[str, Any]]:
         """Report what installing ``declarations`` beside the installed transforms would do.
@@ -539,7 +569,7 @@ class Acquirium:
                       expect: dict | None = None) -> dict[str, Any]:
         """Delete one source stream: its registration and its readings.
 
-        Current queries lose the stream at once and its name is free: a new
+        Current queries lose the stream. After undelete, a new
         registration and write start an empty stream. Snapshots taken before
         keep the old readings until retention expires, then the storage is
         reclaimed. Dependent transforms rebind, wait for an input, or lose

@@ -72,9 +72,15 @@ When `property_uri` already has metadata in the graph, the values in the call ar
 - A `quantity_kind`, `medium`, `substance` or `data_source` that differs from the property's raises `ValueError`, and nothing is written.
 - A `unit` that differs is accepted when the two units can be converted into each other. It is then recorded as the unit the stream's values are stored in, and the property keeps its own unit. A unit that cannot be converted raises `ValueError`.
 
+A stream whose unit was corrected with [`correct_unit`](metadata.md#acquiriumcorrect_unit) keeps the corrected unit. A `unit` that differs from it is not written: the call warns with a `UserWarning` and lists the stream in `unit_conflicts`. The stream is registered otherwise, and its readings are accepted as sent. See [Units](../../explanation/units.md#drivers-that-disagree).
+
 **Returns**
 
-`None`.
+A `dict`:
+
+- `changed` (`bool`): whether the graph needed any write.
+- `warnings` (`list[str]`): the warnings also emitted as `UserWarning`.
+- `unit_conflicts` (`list[dict]`): one entry per stream that keeps a corrected unit, with `source_id`, `stream_name`, `supplied` (the unit URI given) and `retained` (the unit URI kept, or `None` when the unit was cleared).
 
 **Raises**
 
@@ -322,14 +328,17 @@ shape: (1, 2)
 ## `Stream.insert_metadata`
 
 ```python
-Stream.insert_metadata(values)
+Stream.insert_metadata(values, *, relabel=False)
 ```
 
 Attaches metadata to the stream. It is written on the property of the stream, with the rules of [`Acquirium.insert_metadata`](metadata.md#acquiriuminsert_metadata). `acq.insert_metadata(stream, values)` does the same.
 
+`unit` is the exception: it corrects the unit of this stream alone, as [`Acquirium.correct_unit`](metadata.md#acquiriumcorrect_unit) does, and other streams on the same property keep theirs.
+
 **Parameters**
 
 - `values` (`dict`): the keys and values to write.
+- `relabel` (`bool`, default `False`): allow a `unit` correction of a stream that has stored readings. It applies to this call only.
 
 **Returns**
 
@@ -338,6 +347,7 @@ A `dict`, as [`Acquirium.insert_metadata`](metadata.md#acquiriuminsert_metadata)
 **Raises**
 
 - `ValueError`: when the stream is not registered, or when it is connected to several properties. In the second case pass the URI of one property to `Acquirium.insert_metadata`.
+- `UnitRelabelRequired`: when `unit` changes the unit of a stream with stored readings and `relabel` is not `True`. Nothing is written.
 
 **Example**
 

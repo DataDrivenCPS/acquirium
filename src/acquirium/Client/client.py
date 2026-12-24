@@ -97,6 +97,13 @@ def _arrow_batches(response) -> Iterator[pl.DataFrame]:
         raise RuntimeError("could not read timeseries Arrow response") from e
 
 
+class UnitRelabelRequired(HTTPError):
+    """A unit correction of streams with stored readings, without
+    ``relabel=True``. Nothing was changed."""
+
+    code = "unit_relabel_required"
+
+
 class ReloadError(HTTPError):
     """A reload that did not install the configuration.
 
@@ -174,7 +181,7 @@ class StaleLifecycleRequest(HTTPError):
 
 _LIFECYCLE_ERRORS = {cls.code: cls for cls in (
     StreamDeletedError, StreamDeletingError, DeletionPreviewStale, StreamIdentityChanged,
-    StaleLifecycleRequest)}
+    StaleLifecycleRequest, UnitRelabelRequired)}
 
 
 def _raise_for_status(response: requests.Response) -> None:
@@ -202,7 +209,7 @@ def _raise_for_status(response: requests.Response) -> None:
     cls = _LIFECYCLE_ERRORS.get(structured.get("error")) if isinstance(structured, dict) else None
     if cls is None:
         error = HTTPError(message, response=response, request=response.request)
-    elif cls in (StreamIdentityChanged, StaleLifecycleRequest):
+    elif cls in (StreamIdentityChanged, StaleLifecycleRequest, UnitRelabelRequired):
         error = cls(message, response=response, request=response.request)
     else:
         error = cls(message, response=response, request=response.request, detail=structured)
@@ -953,7 +960,7 @@ class AcquiriumClient(GraphReads):
     def register_streams(
         self,
         streams: Iterable[dict[str, Any]],
-    ) -> None:
+    ) -> dict[str, Any]:
         """Declare one or more streams' semantic metadata in one server request.
 
         Each stream item is a dictionary with these commonly used keys:
@@ -1021,8 +1028,10 @@ class AcquiriumClient(GraphReads):
             if response.status_code == 400:
                 raise ValueError(error.detail) from None
             raise
-        for message in response.json().get("warnings", []):
+        result = response.json()
+        for message in result.get("warnings", []):
             warnings.warn(message, stacklevel=2)
+        return result
 
 
 
@@ -1062,17 +1071,40 @@ class AcquiriumClient(GraphReads):
         return roles
 
 
-    def insert_metadata(self, records: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    def correct_unit(self, node: str, unit: str | None, *, relabel: bool = False) -> dict[str, Any]:
+        """Correct the unit of a stream (its reference URI), or of a property
+        and every stream that reads its unit; ``None`` clears it.
+
+        Stored values are never changed: the correction says how they are
+        read. Streams with stored readings need ``relabel=True``, or
+        ``UnitRelabelRequired`` is raised and nothing changes. Returns the
+        server's result: ``changed``, ``target``, ``streams``, ``before``,
+        ``after`` and ``recorded``. See ``docs/explanation/units.md``,
+        "Correcting a unit".
+        """
+        if not isinstance(relabel, bool):
+            raise TypeError("relabel must be True or False")
+        response = self._http.post(f"{self.base_url}/units/correct",
+                                   json={"node": self.node_uri(node), "unit": None if unit is None else str(unit),
+                                         "relabel": relabel}, timeout=60)
+        _raise_for_status(response)
+        return response.json()
+
+    def insert_metadata(self, records: Mapping[str, Mapping[str, Any]], *, relabel: bool = False) -> dict[str, Any]:
         """Write value maps on nodes: ``{node_uri: {key: value}}``.
+
+        A ``unit`` on a measurement point with streams is a unit correction
+        (``correct_unit``): it needs ``relabel=True`` when those streams have
+        stored readings, and it is applied before the other keys.
 
         See :mod:`acquirium.Client.metadata` for what a value map may hold.
         Subjects may be CURIEs. Every subject must already exist in a data
         graph; text on a URI-valued built-in is resolved. A URI-looking
         string is written as a URI when it falls under a namespace the
         server binds, else as text; pass a ``URIRef`` to write a URI
-        regardless. Writes land in the
-        reserved metadata source graph as one SPARQL update, so each key is
-        replaced atomically and nothing outside that graph is touched.
+        regardless. Each correction commits independently. A later failure
+        leaves earlier corrections in place. Remaining metadata is written
+        after corrections, including any required edits to owner graphs.
         """
         subjects = {self.node_uri(uri): values for uri, values in records.items()}
         if not subjects:
@@ -1086,6 +1118,26 @@ class AcquiriumClient(GraphReads):
         if missing:
             raise ValueError(f"unknown node(s), not in any data graph: {missing}")
         self._check_study_variable_terms(subjects)
+        if not isinstance(relabel, bool):
+            raise TypeError("relabel must be True or False")
+        corrections = [uri for uri, values in subjects.items() if "unit" in values and roles.get(uri) == "data"]
+        if corrections:
+            # Check every other key before a correction writes anything, so
+            # a bad key leaves the units as they were.
+            others = {uri: {key: value for key, value in values.items() if not (key == "unit" and uri in corrections)}
+                      for uri, values in subjects.items()}
+            self._plan_metadata({uri: values for uri, values in others.items() if values}, roles)
+            for uri in corrections:
+                try:
+                    self.correct_unit(uri, subjects[uri]["unit"], relabel=relabel)
+                except HTTPError as error:
+                    # A point without streams keeps the ordinary metadata rules.
+                    if error.response is None or _error_code(error.response) != "unit_target_without_streams":
+                        raise
+                    others[uri] = subjects[uri]
+            subjects = {uri: values for uri, values in others.items() if values}
+            if not subjects:
+                return {"ok": True, "nodes": 0}
         writes = self._plan_metadata(subjects, roles)
         for owner, nodes in self._settle_builtins(subjects, roles, writes).items():
             self.sparql_update(builtin_removal(nodes), source_id=owner)
@@ -1118,7 +1170,9 @@ class AcquiriumClient(GraphReads):
         if rows:
             variables = sorted(str(row[0]) for row in rows)
             raise ValueError(f"cannot change the unit, quantity kind, medium or substance of Study "
-                             f"variable(s) {variables}; declare a new variable instead")
+                             f"variable(s) {variables} here. Correct a unit by declaring the variable again, "
+                             "for example study.output('flow').timeseries(unit='GAL-PER-MIN', relabel=True); "
+                             "declare a new variable for the other fields")
 
     def asserted_values(self, subjects: Iterable[str]) -> dict[str, list[list[str]]]:
         """``{node: [[predicate, value, source_id], ...]}``: what the plant

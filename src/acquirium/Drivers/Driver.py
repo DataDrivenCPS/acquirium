@@ -367,6 +367,9 @@ class Driver(ABC):
     def _refresh_suspensions(self) -> None:
         """Framework hook: the server's stream lifecycle changed."""
 
+    def _graph_changed(self) -> None:
+        """Framework hook: the server's graph changed."""
+
 
 def _sanitize_filename(name: str) -> str:
     """Sanitize a string for use as a filename.
@@ -431,6 +434,11 @@ class IngestDriver(Driver):
         # driver learned it, the deletion, and how many readings it skipped.
         # Guarded by the declaration lock.
         self._suspended: dict[tuple[str, str], dict[str, Any]] = {}
+        # Streams whose unit an operator corrected and whose declared unit
+        # disagrees, by (source_id, stream_name): the unit this driver
+        # supplies and the unit the server keeps. They are still collected
+        # and count as active. Guarded by the declaration lock.
+        self._unit_conflicts: dict[tuple[str, str], dict[str, Any]] = {}
         # The server's lifecycle revision as of the last refresh; a refusal
         # made before it is older than what the refresh found.
         self._lifecycle_revision = -1
@@ -536,9 +544,10 @@ class IngestDriver(Driver):
         # The server refuses a batch naming deleted streams, or streams
         # being deleted, as a whole. Suspend the deleted ones, leave the
         # others for a later call, and register the rest.
+        result = None
         while specs:
             try:
-                self.aq.register_streams([
+                result = self.aq.register_streams([
                     {"source_id": source, "stream_name": name, **meta}
                     for (source, name), meta in specs.items()
                 ])
@@ -554,6 +563,13 @@ class IngestDriver(Driver):
             break
         with self._declaration_lock:
             self._registered.update(specs)
+            # A registration that agrees again clears its stream's warning.
+            for key in specs:
+                self._unit_conflicts.pop(key, None)
+            conflicts = result.get("unit_conflicts", []) if isinstance(result, dict) else []
+            for conflict in conflicts:
+                key = (conflict["source_id"], conflict["stream_name"])
+                self._unit_conflicts[key] = {"supplied": conflict["supplied"], "retained": conflict["retained"]}
 
     def add(
         self,
@@ -927,10 +943,21 @@ class IngestDriver(Driver):
             else:
                 self._activity["last_error"] = dict(at=now, kind=type(error).__name__)
 
+    def _graph_changed(self) -> None:
+        """Register the streams with a unit conflict again at the next insert.
+        A changed graph may hold a new correction of their unit, which their
+        declaration may now agree with; registering again clears or renews
+        the warning."""
+        with self._declaration_lock:
+            for key in self._unit_conflicts:
+                self._registered.discard(key)
+
     def health(self) -> dict[str, Any]:
-        """The driver's sources, how many declared streams are active, and
-        each suspended stream with when the driver learned of it, the
-        deletion's request ID and how many readings it skipped. The runner
+        """The driver's sources, how many declared streams are active, each
+        suspended stream with when the driver learned of it, the deletion's
+        request ID and how many readings it skipped, and each stream whose
+        corrected unit its declaration contradicts (``unit_conflicts``, with
+        the unit ``supplied`` and the unit ``retained``). The runner
         sends this to the server, which shows it in ``driver list`` and
         ``driver inspect``."""
         with self._declaration_lock:
@@ -945,11 +972,18 @@ class IngestDriver(Driver):
                 {"source_id": source, "stream_name": name, **entry}
                 for (source, name), entry in sorted(self._suspended.items())
             ]
+            # Unlike a suspension, a unit conflict skips nothing: the
+            # stream stays active and its readings are collected as sent.
+            unit_conflicts = [
+                {"source_id": source, "stream_name": name, **entry}
+                for (source, name), entry in sorted(self._unit_conflicts.items())
+            ]
         return {
             "activity": activity,
             "sources": sorted(sources),
             "streams": {"total": len(keys), "active": len(keys - {(s["source_id"], s["stream_name"]) for s in suspended})},
             "suspended": suspended,
+            "unit_conflicts": unit_conflicts,
         }
 
     def normalize_observations(self, observations: "pl.DataFrame | None") -> "pl.DataFrame":
