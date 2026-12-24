@@ -839,7 +839,8 @@ class Transforms:
     Escapement, so readers resolve streams and the plan at the same cut.
     """
 
-    def __init__(self, core, graph, catalog, *, converter=None, lock=None):
+    def __init__(self, core, graph, catalog, *, converter=None, lock=None, blocked=frozenset):
+        self._blocked = blocked
         self.core, self.graph, self.converter = core, graph, converter
         self.lock = lock if lock is not None else RLock()
         # A snapshot that notices new actor outputs must let their install
@@ -940,7 +941,7 @@ class Transforms:
         index = columns.index(selection.scope)
         return sorted({str(row[index]) for row in result.get("rows", []) if row[index] is not None})
 
-    def _compile(self, declarations, graph, previous_plan):
+    def _compile(self, declarations, graph, previous_plan, blocked):
         """Resolve declared scopes and inputs against the graph into a plan.
 
         Transforms compile in dependency order, so a query that names another
@@ -1033,6 +1034,11 @@ class Transforms:
                 rows = self._rows(name, role, selection, declarations, outputs, bindings, binding_info,
                                   candidate_sources, graph)
                 for scope, stream, aliases, unit, point in rows:
+                    # A named Stream uses BIND and still matches after its
+                    # registration is gone. Exclude it before readiness and
+                    # canonical resolution, just like a lost query match.
+                    if stream in blocked:
+                        continue
                     context = {"aliases": aliases}
                     if conversion is not None:
                         if not unit or self.converter is None:
@@ -1344,7 +1350,7 @@ class Transforms:
             "digest": digest,
         }, [(module, digest, f"<acquirium:{declaration.name}>", False, code_text)], runtime, code, declaration.function
 
-    def _candidate(self, declarations, *, redeploy=(), state=None, locations=None, staged=None):
+    def _candidate(self, declarations, *, redeploy=(), state=None, locations=None, staged=None, removing=None):
         """Return ``(plan, wrappers, revision, report)``: a candidate plan,
         the module bytes it needs (see ``_function``), the graph revision it
         was compiled at, and its compile report."""
@@ -1359,7 +1365,10 @@ class Transforms:
         with self.graph.selection_snapshot(desired, staged[1] if staged else None) as view:
             if staged and staged[0] != view.revision:
                 raise RevisionConflict("the graph changed during registration preview, retry reload")
-            plan, records, report = self._compile(declarations, view, state["plan"])
+            blocked = self._blocked()
+            if removing is not None:
+                blocked = blocked | {removing}
+            plan, records, report = self._compile(declarations, view, state["plan"], blocked)
 
         old_templates = {row["id"]: row for row in (state["plan"] or {}).get("templates", [])}
         old_declarations = state["transforms"]
@@ -1475,7 +1484,7 @@ class Transforms:
                 or self.graph.graph_status()["source_version"] != revision):
             raise RevisionConflict("metadata or transform plan changed during compilation, retry the request")
 
-    def _install(self, declarations, state, *, redeploy=(), strict=False, verified=None, installation=None, locations=None):
+    def _install(self, declarations, state, *, redeploy=(), strict=False, verified=None, installation=None, locations=None, wait=True):
         """Activate a changed plan and adopt it after the engine publishes it.
 
         ``strict`` refuses a plan that would leave an instance ambiguous,
@@ -1494,6 +1503,8 @@ class Transforms:
                     uuid4().hex, catalog_payload, plan if changed else None, modules=wrappers,
                 )
                 self._pending = receipt, revision
+                if not wait:
+                    return receipt
                 try:
                     # Actors need the published plan and its registrations.
                     # Direct installs also promise completed historical outputs.
@@ -1562,6 +1573,44 @@ class Transforms:
             with self.lock:
                 self.error = f"{type(error).__name__}: {error}"
             raise
+
+    def submit(self):
+        """Recompile the adopted declarations against the graph as it is now
+        and submit the plan, without waiting for its builds.
+
+        Returns the activation's receipt, or ``None`` when the published plan
+        and catalog already match the graph. A stream deletion uses this
+        after removing the stream from the graph: Escapement admits the
+        retirement against the pending plan, so it need not wait for the
+        dependent transforms to rebuild. Errors propagate.
+        """
+        with self.lock:
+            self._settle()
+            # A deletion can block a named input even if its graph triples
+            # were already gone. _install skips an unchanged publication.
+            state = self.state
+            return self._install(dict(state["transforms"]), state, wait=False)
+
+    def preview_graph(self, staged, *, removing):
+        """What the installed transforms would do if the graph held
+        ``staged`` in place of the source graphs and ``removing`` blocked
+        as it will be during deletion.
+
+        Returns ``(plan, report, previews)``: the plan that would be
+        compiled, its compile report, and ``_previews`` of every transform
+        it would change, remove or expose to a change upstream. Nothing is
+        published. Raises ``RevisionConflict`` if the graph or plan changed
+        while compiling.
+        """
+        with self.lock:
+            self._settle()
+            state = self.state
+            staged = self.graph.graph_status()["source_version"], staged
+        declarations = dict(state["transforms"])
+        plan, _, revision, report = self._candidate(declarations, state=state, staged=staged, removing=removing)
+        with self.lock:
+            self._check_candidate(state, revision)
+            return plan, report, self._previews(plan, report, ()) if declarations else []
 
     def reconcile(self, *, verified=None) -> dict[str, str]:
         """Report compilation errors separately from an already committed graph edit."""

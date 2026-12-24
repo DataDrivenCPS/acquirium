@@ -363,6 +363,7 @@ class ActorRunner:
         runner stops.
         """
         receipt = None
+        uncertain = False
         while receipt is None and not self.halt.is_set():
             try:
                 receipt = self.client.actor_commit(self.actor.name, request_id, saved, rows)
@@ -370,9 +371,16 @@ class ActorRunner:
                 if error.response is not None and 400 <= error.response.status_code < 500:
                     log.error("%s could not submit transition %s: %s",
                               self.actor.source_id, request_id, getattr(error, "detail", error))
+                    if uncertain:
+                        # A lost reply may precede a lifecycle refusal on retry.
+                        # Setup waits for admitted work before restoring timers
+                        # and pruning side files. A failed restore stops dispatch.
+                        self.setup()
                     return False
+                uncertain = True
                 self.halt.wait(1)
             except RequestException:
+                uncertain = True
                 self.halt.wait(1)
         while receipt is not None and not self.halt.is_set():
             if receipt["published"]:
