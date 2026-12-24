@@ -432,3 +432,110 @@ def test_child_refuses_source_changed_after_parent_planned_start(tmp_path):
     with pytest.raises(ValueError, match="changed since the actor was installed"):
         _start(dict(file=str(path), **{"class": "Counter"}, function=identity["function"],
                     server_url="127.0.0.1", server_port=1, use_ssl=False))
+
+
+def test_actor_ports_follow_installed_configuration_across_restart(tmp_path):
+    from acquirium.Server.deletion import OwnedStream
+
+    path = actor_file(tmp_path)
+    config = {"__config_dir": str(tmp_path), "actors": [{"spec": f"{path.name}:single"}]}
+    actors = Mock()
+    actors.locations.return_value = {}
+    actors.known.return_value = set()
+    actors.running.return_value = []
+    actors.failures = {"a": "setup failed"}
+    actors.reconcile.return_value = {"failed": actors.failures}
+    target = dict(source_id="actor:a", stream_name="count")
+    data = tmp_path / "data"
+    with epoch_server(data) as (manager, _, _):
+        deployment.reload(manager, actors, config)
+        with pytest.raises(deployment.DeploymentError):
+            deployment.reload(manager, actors, {"actors": [{"spec": "missing.py:a"}]})
+        for operation in (manager.preview_stream_deletion, manager.delete_stream):
+            with pytest.raises(OwnedStream, match="count.*actor 'a'.*reload"):
+                operation(**target)
+
+    with epoch_server(data) as (manager, _, _):
+        with pytest.raises(OwnedStream):
+            manager.delete_stream(**target)
+        actors.failures.clear()
+        deployment.reload(manager, actors, {})
+        assert manager.delete_stream(**target)["status"] == "deleted"
+        with pytest.raises(deployment.DeploymentError):
+            deployment.reload(manager, actors, config)
+        manager.undelete_stream(**target)
+        deployment.reload(manager, actors, config)
+        with pytest.raises(OwnedStream):
+            manager.delete_stream(**target)
+
+
+def test_lost_actor_reply_then_deletion_restores_the_published_checkpoint(tmp_path, monkeypatch):
+    from requests import ConnectionError
+    from acquirium.actor_runner import ActorRunner
+    from acquirium.Storage.stream_lifecycle import StreamDeleted
+
+    actor = load_target(f"{actor_file(tmp_path)}:single")
+    source = actor.source_id
+    rows = dict(stream_name=["count"], ts=[1], number=[42.0], text=[None])
+    with epoch_server(tmp_path / "data") as (manager, _, client):
+        client.register_streams([dict(source_id=source, stream_name=p, value_kind="numeric")
+                                 for p in ("count", "other")])
+        runner = ActorRunner(actor, client.client, tmp_path / actor.name)
+        runner.setup()
+        saved = runner.checkpoints.encode(42, {"tick": 1})
+        submit = client.client.actor_commit
+        calls = []
+
+        def lose_first_reply(*args):
+            calls.append(args)
+            result = submit(*args)
+            assert client.delete_stream(source_id=source, stream_name="count")["status"] == "deleted"
+            raise ConnectionError("reply lost")
+
+        monkeypatch.setattr(client.client, "actor_commit", lose_first_reply)
+        assert not runner._commit("lost", saved, rows)
+        assert len(calls) == 2 and runner.saved == saved and runner.committed_timers == {"tick": 1}
+        with pytest.raises(StreamDeleted):
+            commit_transition(manager, "a", "mixed", "bad", dict(
+                stream_name=["count", "other"], ts=[2, 2], number=[4.0, 5.0], text=[None, None]))
+        assert client.client.actor_checkpoint("a") == saved
+        assert output(manager, "a", "other") == []
+
+
+def test_retirement_drains_an_actor_transition_validated_before_the_block(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from acquirium.Storage.stream_lifecycle import StreamDeleting
+
+    with epoch_server(tmp_path) as (manager, _, client):
+        client.register_streams([dict(source_id="actor:a", stream_name="count", value_kind="numeric")])
+        rows = dict(stream_name=["count"], ts=[0], number=[1.0], text=[None])
+        validate, drain = manager._validate_refs, manager.lifecycle.drain
+        ready, release, blocked = Event(), Event(), Event()
+
+        def wait_after_validation(*args):
+            result = validate(*args)
+            ready.set()
+            assert release.wait(15)
+            return result
+
+        def signal_drain(*args, **kwargs):
+            blocked.set()
+            return drain(*args, **kwargs)
+
+        monkeypatch.setattr(manager, "_validate_refs", wait_after_validation)
+        monkeypatch.setattr(manager.lifecycle, "drain", signal_drain)
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(commit_transition, manager, "a", "early", "first", rows)
+            try:
+                assert ready.wait(10)
+                deletion = pool.submit(manager.delete_stream, source_id="actor:a", stream_name="count")
+                assert blocked.wait(10) and not deletion.done()
+                with pytest.raises(StreamDeleting):
+                    commit_transition(manager, "a", "late", "second", rows)
+            finally:
+                release.set()
+            first.result(timeout=10)
+            assert deletion.result(timeout=30)["status"] == "deleted"
+        assert output(manager, "a", "count") == []
+        assert client.client.actor_checkpoint("a") == "first"

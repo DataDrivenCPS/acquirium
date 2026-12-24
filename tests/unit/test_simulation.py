@@ -661,7 +661,7 @@ def test_failure_releases_stream_and_never_publishes_or_runs_downstream(streamin
                 assert state() == before
 
 
-def test_compare_failed_baseline(system, tmp_path):
+def test_compare_failed_baseline_then_retire_its_input(system, tmp_path):
     """Comparison must neither retry a failed worker nor hide its incomplete history."""
     from tests.fixtures.transforms.trial_calculations import Recorded, Stats
 
@@ -679,6 +679,25 @@ def test_compare_failed_baseline(system, tmp_path):
     assert trial["mean"]["simulated"].to_list() == [2.0]
     assert manager.core.engine.status()["accepted"] == before
     assert manager.transforms.inspect(failed.name)["status"] == "failed"
+
+    target = dict(source_id=plant.source, stream_name="t1")
+    preview = client.preview_stream_deletion(**target)
+    assert any(t["name"] == failed.name for t in preview["transforms"])
+    deletion = client.delete_stream(**target, expect=preview["expect"])
+    assert deletion["status"] == "deleted"
+    manager.transforms.catch_up()
+    assert plant.values(plant.ref("t1")) == []
+    assert manager.transforms.inspect(failed.name)["instances"][0]["status"] == "waiting"
+    assert client.scopes(proposed, ready_only=True) == []
+    install(manager, proposed)
+    assert client.scopes(failed.name, ready_only=True) == []
+    client.undelete_stream(**target, deletion=deletion["request_id"])
+    client.register_streams([dict(**target, property_uri=f"{plant.ns}p1")])
+    plant.write("t1", [(0, 42.0)])
+    manager.core.wait_for(manager.core.engine.status()["accepted"], built=True)
+    assert client.scopes(failed.name, ready_only=True) == [failed.name]
+    assert plant.values(output_reference(failed.name, failed.name, "mean")) == [42.0]
+
 
 def test_sparse_trial_pages_match_direct_window_membership():
     """Differential check for merged ranges, pre-epoch grids and page seams."""

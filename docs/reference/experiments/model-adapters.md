@@ -496,7 +496,7 @@ A [`DeclaredVariables`](#declaredvariables) mapping.
 **Raises**
 
 - `ValueError`: when the adapter is empty, when no label passes `include` and `exclude`, or when a unit override on a Pyomo source would need a conversion (for example `kHz` for a source in `Hz`).
-- `requests.HTTPError` (400): when a label is already declared in the study with a different role, kind, unit or metadata.
+- `requests.HTTPError` (400): when a label is already declared in the study with a different role, kind or metadata, or with a different unit after runs recorded it. A different unit alone on a variable nothing has recorded corrects it, as [declaring it again](declaring-variables.md#correcting-a-unit) does; variables returned earlier show the new unit.
 
 A `UserWarning` is emitted when new variables are declared while a run is active.
 

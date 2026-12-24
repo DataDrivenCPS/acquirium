@@ -207,8 +207,16 @@ class Registrar(ManagerReads):
         """Return ordered writes and warnings after validating the batch.
 
         Each write pairs a source ID with triples to add or a SPARQL update.
+
+        A stream whose unit was explicitly corrected keeps it: a unit given
+        here that differs is left out of the registration, and
+        ``unit_conflicts`` lists the stream, the unit supplied and the unit
+        kept (None for a cleared unit). See ``acquirium.Server.units``.
         """
+        from acquirium.Server.units import corrections
+
         warnings: list[str] = []
+        self.unit_conflicts: list[dict[str, Any]] = []
         items = [_split_stream_metadata(stream) for stream in streams]
         for stream, _ in items:
             source_id = stream.get("source_id")
@@ -225,6 +233,11 @@ class Registrar(ManagerReads):
             if stream.get("stream_name") is None:
                 return None
             return str(compute_stream_uri(stream["source_id"], stream["stream_name"]))
+
+        corrected = corrections(self._manager, (
+            uri for uri in (stream_uri_of(stream) for stream, _ in items) if uri is not None))
+        if corrected:
+            items = [(self._keep_correction(stream, corrected, warnings.append), extra) for stream, extra in items]
 
         # What the graph already holds for these streams: the properties each
         # one is linked to, and the labels of every property involved.
@@ -360,6 +373,32 @@ class Registrar(ManagerReads):
             )
             writes.extend(((source_id, removal), (METADATA_SOURCE_ID, removal)))
         return writes, warnings
+
+    def _keep_correction(self, stream: dict, corrected: Mapping[str, "str | None"],
+                         warn: Callable[[str], None]) -> dict:
+        """``stream`` without a unit that disagrees with its explicit correction.
+
+        Omitting the unit, or giving the corrected one, is no conflict. A
+        registration never acknowledges a correction implicitly: the
+        conflict is reported each time until the registration agrees.
+        """
+        if stream.get("stream_name") is None or stream.get("unit") is None:
+            return stream
+        ref = str(compute_stream_uri(stream["source_id"], stream["stream_name"]))
+        if ref not in corrected:
+            return stream
+        supplied = stream["unit"]
+        resolved = (str(supplied) if isinstance(supplied, URIRef)
+                    else self.resolve_property_metadata({"unit": supplied}).get("unit"))
+        kept = corrected[ref]
+        if resolved is not None and str(resolved) == kept:
+            return stream
+        self.unit_conflicts.append({"source_id": stream["source_id"], "stream_name": stream["stream_name"],
+                                    "supplied": str(resolved or supplied), "retained": kept})
+        warn(f"stream {stream['source_id']!r}/{stream['stream_name']!r} keeps its corrected unit "
+             f"{f'<{kept}>' if kept else '(none)'}; the registration's {str(supplied)!r} was not applied. "
+             "Its readings are still collected as sent")
+        return {**stream, "unit": None}
 
     def _property_metadata(self, property_uri: str) -> dict[str, "str | None"]:
         """Return the semantic metadata a point already has in the graph.

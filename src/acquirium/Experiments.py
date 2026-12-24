@@ -8,7 +8,7 @@ saved sequence to find the epoch that contains those samples.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -92,6 +92,54 @@ def _publishes(method):
             return method(self, *args, **kwargs)
     return wrapper
 
+class _UnitCorrection:
+    """One variable's unit correction, prepared outside the writer lock.
+
+    ``item`` is the variable with its corrected declaration. ``observed``
+    is what the ledger held when it was prepared (observation and run
+    counts, run-owned streams, referenced streams), and ``references`` the
+    unit of each referenced stream. ``check`` runs in the transaction that
+    commits the correction.
+    """
+
+    def __init__(self, item, *, before, after, unit, relabel, units_compatible):
+        self.item, self.before, self.after, self.unit = item, before, after, unit
+        self.relabel, self._units_compatible = relabel, units_compatible
+        self.observed = (0, 0, (), ())
+        self.references: dict[str, str | None] = {}
+
+    def check(self):
+        """Refuse a correction the variable's observations do not allow.
+
+        Recorded values need ``relabel=True``. A referenced stream with a
+        unit must convert to the corrected unit, so reading the variable
+        through that stream stays meaningful.
+        """
+        label = self.item["label"]
+        count, runs = self.observed[:2]
+        if count and not self.relabel:
+            raise ValueError(
+                f"variable {label!r} has {count} observation(s) in {runs} run(s), recorded as "
+                f"{_unit_text(self.before)}. Declare it with relabel=True to read every recorded value as "
+                f"{_unit_text(self.after)}; the values stay as recorded")
+        for ref, unit in sorted(self.references.items()):
+            if unit is None or self.unit is None or unit == self.unit:
+                continue
+            if self._units_compatible is None or not self._units_compatible(unit, self.unit):
+                raise ValueError(f"variable {label!r} references stream <{ref}> in <{unit}>, "
+                                 f"which does not convert to {_unit_text(self.after)}")
+
+    def describe(self):
+        count, runs = self.observed[:2]
+        recorded = f"; relabeled {count} observation(s) in {runs} run(s)" if count else ""
+        return (f"variable {self.item['label']!r} unit corrected from {_unit_text(self.before)} "
+                f"to {_unit_text(self.after)}{recorded}")
+
+
+def _unit_text(unit):
+    return repr(unit) if unit is not None else "no unit"
+
+
 @dataclass
 class _PreparedObservation:
     """One validated ledger entry and any artifact or sample write it needs."""
@@ -116,6 +164,10 @@ class _PreparedBatch:
     registrations: list[tuple] = field(default_factory=list)
     updates: list[dict] = field(default_factory=list)
     frame: pl.DataFrame | None = None
+    # For each run stream's graph intent in ``updates``: its position, the
+    # variable's unit correction count when it was prepared, and the
+    # arguments to prepare it again (``ExperimentStore._write_recording``).
+    stream_updates: list[tuple] = field(default_factory=list)
 
 
 # Artifact bytes are split into rows of at most this size, which keeps each
@@ -126,7 +178,7 @@ ARTIFACT_CHUNK_BYTES = 4 << 20
 class ExperimentStore:
     """Transactional recordings and durable handoff to graph-owned metadata."""
     def __init__(self, store: Any, *, graph_store, resolve=None,
-                 metadata_lock=None, on_metadata_published=None) -> None:
+                 metadata_lock=None, on_metadata_published=None, units_compatible=None) -> None:
         if store.samples is None:
             raise ValueError("an experiment ledger needs a sample store for its time-series samples")
         self.store = store
@@ -143,6 +195,20 @@ class ExperimentStore:
         with store._lock, store._write_conn() as conn:
             migrate(conn, backend=store.backend, component="experiments", migrations=EXPERIMENT_MIGRATIONS)
         self._resolutions = {}
+        # ``units_compatible(a, b)`` says whether two unit URIs convert; a unit
+        # correction checks it against the streams a variable's observations
+        # reference.
+        self._units_compatible = units_compatible
+        # Unit corrections of time-series variables, by variable ID: how many
+        # this process has committed and the declaration document of the
+        # last. A recording notes the count when it prepares its run
+        # streams' graph intent; if a correction commits before the
+        # recording does, the recording rebuilds that intent with the
+        # corrected document. Guarded by the metadata lock, which both hold
+        # as they commit. In memory only: after a restart, recordings
+        # prepare again from the graph.
+        self._unit_revisions: dict[str, int] = {}
+        self._unit_documents: dict[str, dict] = {}
         # A recording holds its run's lock from reserving streams to
         # committing, so finishing the run waits for it; runs never wait on
         # each other. Lock order: run locks, then the metadata lock, then SQL.
@@ -238,14 +304,25 @@ class ExperimentStore:
             self._execute(conn, "INSERT INTO experiment_templates VALUES (?, ?, ?)", [item["template_id"], item["name"], sql_timestamp(item["created_at"])])
             self._queue_metadata(conn, update)
         return item
-    def declare(self, template_id: str, label: str, role: str, kind: str, metadata: dict[str, Any]) -> dict[str, Any]:
-        return self.declare_batch(template_id, [dict(label=label, role=role, kind=kind, metadata=metadata)])[0]
+    def declare(self, template_id: str, label: str, role: str, kind: str, metadata: dict[str, Any],
+                *, relabel: bool = False) -> dict[str, Any]:
+        return self.declare_batch(template_id, [dict(label=label, role=role, kind=kind, metadata=metadata,
+                                                     relabel=relabel)])[0]
 
     @_publishes
     def declare_batch(self, template_id: str, declarations: list[dict]) -> list[dict]:
-        """Validate and prepare outside the writer lock, then commit together."""
+        """Validate and prepare outside the writer lock, then commit together.
+
+        A declaration of an existing variable must match it, except for its
+        unit: ``metadata`` without a ``unit`` key keeps the unit, and a
+        ``unit`` (``None`` clears it) corrects it. A correction of a variable
+        with observations in any run of the study needs ``relabel=True``;
+        it changes how every recorded value is read, never the values.
+        See ``docs/reference/experiments/declaring-variables.md``,
+        "Correcting a unit".
+        """
         while True:
-            result, pending = self._prepare_declarations(template_id, declarations)
+            result, pending, corrections = self._prepare_declarations(template_id, declarations)
             with self.store._lock, self.store._write_conn() as conn:
                 labels = [item["label"] for item, _ in pending]
                 marks = ",".join("?" for _ in labels)
@@ -253,13 +330,73 @@ class ExperimentStore:
                     # A concurrent declaration committed after preparation.
                     # Prepare again so it is compared rather than reinserted.
                     continue
+                # The eligibility of each correction is decided in this
+                # transaction, which a recording's commit also needs: an
+                # observation is either counted here or recorded after the
+                # correction, under the corrected unit.
+                if any(self._observed(conn, correction) != correction.observed for correction in corrections):
+                    # References changed since preparation: check them again.
+                    continue
+                for correction in corrections:
+                    correction.check()
                 for item, update in pending:
                     self._execute(conn, "INSERT INTO experiment_variables VALUES (?, ?, ?, ?, ?, ?)", [item["variable_id"], template_id, item["label"], item["role"], item["kind"], sql_timestamp(item["created_at"])])
                     self._queue_metadata(conn, update)
+                for correction in corrections:
+                    self._commit_correction(conn, template_id, correction)
+            for correction in corrections:
+                logger.info("Study %s: %s", template_id, correction.describe())
             return result
 
+    def _observed(self, conn, correction):
+        """What the ledger holds for a corrected variable: its observation
+        and run counts, its run-owned streams, and the streams its
+        observations reference."""
+        variable_id = correction.item["variable_id"]
+        count, runs = self._execute(conn, "SELECT count(*), count(DISTINCT run_id) FROM experiment_observations "
+                                    "WHERE variable_id=?", [variable_id]).fetchone()
+        rows = self._execute(conn, "SELECT DISTINCT o.stream_uri, s.run_id, s.source_id, s.stream_name "
+                             "FROM experiment_observations o LEFT JOIN experiment_streams s ON s.stream_uri = o.stream_uri "
+                             "WHERE o.variable_id=? AND o.stream_uri IS NOT NULL", [variable_id]).fetchall()
+        owned = sorted((ref, source, name) for ref, run, source, name in rows if run is not None)
+        referenced = sorted(ref for ref, run, _, _ in rows if run is None)
+        return int(count), int(runs), tuple(owned), tuple(referenced)
+
+    def _commit_correction(self, conn, template_id, correction):
+        """Queue the corrected declaration and, for a time series, the unit of
+        each run stream it recorded, in the transaction that checked it."""
+        from rdflib import URIRef
+        from acquirium.Client.explore.attributes import raw_predicate
+        from acquirium.internals.internals_namespaces import HAS_UNIT
+
+        item = correction.item
+        self._queue_metadata(conn, self.metadata_graph.record_update(variable_record(template_id, item)))
+        if item["kind"] != "timeseries":
+            return
+        unit = item["metadata"].get("_resolved_semantics", {}).get("unit")
+        raw = item["metadata"].get("unit")
+        for ref, source, _name in correction.observed[2]:
+            point = f"{ref}__point"
+            triples = []
+            if unit is not None:
+                triples.append([point, str(HAS_UNIT), URIRef(unit).n3()])
+            if isinstance(raw, str) and raw != unit:
+                from rdflib import Literal
+                triples.append([point, raw_predicate("unit"), Literal(raw).n3()])
+            # A patch replaces the point's unit and the text it was written
+            # as, and leaves the point's other assertions in its run graph.
+            self._queue_metadata(conn, {
+                "operation": "patch", "subject": point,
+                "predicates": [str(HAS_UNIT), raw_predicate("unit")],
+                "graph_uri": str(self.metadata_graph.graph_store.source_graph_uri(source)),
+                "triples": triples,
+            })
+        self._unit_revisions[item["variable_id"]] = self._unit_revisions.get(item["variable_id"], 0) + 1
+        self._unit_documents[item["variable_id"]] = deepcopy(item["metadata"])
+
     def _prepare_declarations(self, template_id, declarations):
-        """Return declaration results in request order and updates for new variables."""
+        """Return declaration results in request order, updates for new
+        variables, and the unit corrections of existing ones."""
         # Only labels in this request are compared, so a new declaration does
         # not load (or wait for graph delivery of) the rest of the Study.
         labels = list(dict.fromkeys(declaration["label"] for declaration in declarations))
@@ -269,15 +406,24 @@ class ExperimentStore:
             rows = self._execute(conn, f"SELECT variable_id, label, role, kind, created_at FROM experiment_variables WHERE template_id=? AND label IN ({self._marks(labels)})", [template_id, *labels]).fetchall() if labels else []
         saved = self._metadata(EXPERIMENT.Variable, [row[0] for row in rows]) if rows else {}
         existing = {row[1]: dict(variable_id=row[0], label=row[1], role=row[2], kind=row[3], metadata=saved[row[0]], created_at=to_timestamp(row[4]), created=False) for row in rows}
-        result, pending = [], []
+        result, pending, corrections = [], [], []
         for declaration in declarations:
             label, role, kind = (declaration[name] for name in ("label", "role", "kind"))
-            prepared = prepare_declaration(label, role, kind, {k:v for k,v in declaration.get("metadata", {}).items() if k != "_resolved_semantics"})
+            relabel = declaration.get("relabel", False)
+            if not isinstance(relabel, bool):
+                raise TypeError("relabel must be True or False")
+            values = {k: v for k, v in declaration.get("metadata", {}).items() if k != "_resolved_semantics"}
+            prepared = prepare_declaration(label, role, kind, values)
             previous = existing.get(label)
             if previous is not None:
-                if not prepared.equivalent(previous["role"], previous["kind"], previous["metadata"]):
-                    raise ValueError(f"variable {label!r} was already declared differently")
-                result.append({**previous, "created": False})
+                correction = self._unit_correction(template_id, previous, prepared, given="unit" in values,
+                                                   relabel=relabel)
+                if correction is None:
+                    result.append({**previous, "created": False})
+                    continue
+                existing[label] = correction.item
+                corrections.append(correction)
+                result.append(correction.item)
                 continue
             variable_id = str(compute_stream_uri(f"study/{template_id}", label))
             prepared = prepared.resolve(self._resolve)
@@ -286,7 +432,61 @@ class ExperimentStore:
             existing[label] = item
             pending.append((item, self.metadata_graph.record_update(variable_record(template_id, item))))
             result.append(item)
-        return result, pending
+        if corrections:
+            with self.store._own_conn() as conn:
+                for correction in corrections:
+                    correction.observed = self._observed(conn, correction)
+            for correction in corrections:
+                correction.references = self._reference_units(correction.observed[3])
+        return result, pending, corrections
+
+    def _unit_correction(self, template_id, previous, prepared, *, given, relabel):
+        """The unit correction a declaration of an existing variable asks
+        for, or None when it repeats the declaration.
+
+        Raises ``ValueError`` when anything other than the unit differs.
+        Without ``given``, the declaration keeps the variable's unit.
+        """
+        saved = Declaration.from_document(previous["label"], previous["role"], previous["kind"], previous["metadata"])
+        if not given:
+            prepared = replace(prepared, unit=saved.unit)
+        if prepared.equivalent(previous["role"], previous["kind"], previous["metadata"]):
+            return None
+        if not replace(prepared, unit=saved.unit).equivalent(previous["role"], previous["kind"], previous["metadata"]):
+            raise ValueError(f"variable {previous['label']!r} was already declared differently")
+        if previous["kind"] not in {"scalar", "timeseries"}:
+            raise ValueError(f"variable {previous['label']!r} is a {previous['kind']} variable and has no unit")
+        resolved = prepared.resolve(self._resolve)
+        unit = resolved.resolved.get("unit")
+        if prepared.unit is not None and unit is None:
+            raise ValueError(f"variable {previous['label']!r}: could not resolve unit {prepared.unit!r}")
+        before = previous["metadata"].get("_resolved_semantics", {}).get("unit")
+        if prepared.unit is not None and unit == before:
+            # Another spelling of the same unit.
+            return None
+        if saved.source_unit is not None:
+            # A model component's unit names the unit its values are in.
+            raise ValueError(f"variable {previous['label']!r} reads {saved.source_unit!r} from its model; "
+                             "correct the unit in the model and declare it again")
+        item = {**previous, "metadata": resolved.document(), "created": False}
+        return _UnitCorrection(item, before=saved.unit, after=prepared.unit, unit=unit, relabel=relabel,
+                               units_compatible=self._units_compatible)
+
+    def _reference_units(self, refs):
+        """``{stream_uri: unit URI or None}`` for the streams a variable's
+        observations reference, read as transforms read them."""
+        if not refs:
+            return {}
+        from acquirium.internals.internals_namespaces import HAS_EXTERNAL_REFERENCE, HAS_UNIT
+        values = " ".join(f"<{ref}>" for ref in refs)
+        found = self.metadata_graph.graph_store.sparql_query(f"""
+            SELECT ?stream ?unit WHERE {{
+                VALUES ?stream {{ {values} }}
+                OPTIONAL {{ ?point <{HAS_EXTERNAL_REFERENCE}> ?stream . OPTIONAL {{ ?point <{HAS_UNIT}> ?point_unit . }} }}
+                OPTIONAL {{ ?stream <{HAS_UNIT}> ?ref_unit . }}
+                BIND(COALESCE(?ref_unit, ?point_unit) AS ?unit)
+            }}""", include_dependencies=False)
+        return {str(ref): (str(unit) if unit is not None else None) for ref, unit in found.get("rows") or []}
 
     @_publishes
     def start(self, template_id: str, metadata: dict[str, Any]) -> dict[str, Any]:
@@ -406,6 +606,9 @@ class ExperimentStore:
         with self.store._own_conn() as conn:
             template_id, declarations = self._recording_variables(conn, run_id, (e["variable_id"] for e in entries))
         series = [identifier for identifier, (_, kind) in declarations.items() if kind == "timeseries"]
+        # Noted before the declarations are read: a correction committed
+        # after this point is seen at commit, and the intent rebuilt.
+        revisions = {identifier: self._unit_revisions.get(identifier, 0) for identifier in series}
         definitions = self._metadata(EXPERIMENT.Variable, series) if series else {}
         source = f"{EXPERIMENT_SOURCE_PREFIX}{run_id}"
         stream_ids = set()
@@ -454,6 +657,8 @@ class ExperimentStore:
                 point = f"{ref}__point"
                 batch.registrations.append((point, source, name, ref, "numeric"))
                 frames.append(sample_frame(ref, rows))
+                arguments = (source, name, template_id, run_id, entry["variable_id"], label, keys, key)
+                batch.stream_updates.append((len(batch.updates), revisions[entry["variable_id"]], arguments))
                 batch.updates.append(stream_update(self.metadata_graph, source, name, template_id, run_id,
                     entry["variable_id"], label, metadata, keys, key))
                 item.stream_uri = item.sample_ref = ref
@@ -539,6 +744,15 @@ class ExperimentStore:
         with self.metadata.lock if batch.frame is not None else nullcontext(), \
                 self.store._lock, self.store._write_conn() as conn:
             self._check_recording(conn, run_id, batch)
+            # A unit correction committed since preparation: give the run
+            # streams the corrected unit. Both commits hold the metadata lock.
+            from acquirium.ExperimentMetadata import stream_update
+            for position, revision, arguments in batch.stream_updates:
+                source, name, template_id, run, variable_id, label, keys, key = arguments
+                if self._unit_revisions.get(variable_id, 0) != revision:
+                    batch.updates[position] = stream_update(
+                        self.metadata_graph, source, name, template_id, run, variable_id, label,
+                        self._unit_documents[variable_id], keys, key)
             sequence, recorded = self._next_observation(conn, run_id)
             for offset, item in enumerate(batch.observations):
                 if item.attachment is not None:
@@ -1339,15 +1553,27 @@ class Observation:
         }
 
 class _Builder:
-    """Delay declaration until the caller selects the variable's value kind."""
+    """Delay declaration until the caller selects the variable's value kind.
+
+    ``unit`` follows the model adapters' convention: omitted (``UNSET``)
+    keeps an existing variable's unit, a unit sets or corrects it, and
+    ``None`` clears it. ``relabel=True`` lets a correction apply to values
+    already recorded; it is checked for this call and never stored.
+    """
     def __init__(self, study: "Study", label: str, role: str): self.study, self.label, self.role = study, label, role
-    def _make(self, kind: str, **metadata: Any) -> "ExperimentVariable":
-        metadata = prepare_declaration(self.label, self.role, kind, metadata).document()
-        item = self.study.client.declare_experiment_variable(self.study.study_id, label=self.label, role=self.role, kind=kind, metadata=metadata)
-        collection = self.study._collections[self.role]
-        variable = collection._variables.get(self.label)
-        if variable is None:
-            variable = collection._add(item)
+    def _make(self, kind: str, *, relabel: bool = False, **metadata: Any) -> "ExperimentVariable":
+        if not isinstance(relabel, bool):
+            raise TypeError("relabel must be True or False")
+        unit = metadata.pop("unit", UNSET)
+        if unit is not UNSET:
+            metadata["unit"] = unit
+        document = prepare_declaration(self.label, self.role, kind, metadata).document()
+        if unit is None:
+            # The document leaves out empty fields; send the clear itself.
+            document["unit"] = None
+        item = self.study.client.declare_experiment_variable(self.study.study_id, label=self.label, role=self.role,
+                                                             kind=kind, metadata=document, relabel=relabel)
+        variable = self.study._collections[self.role]._declared(item)
         if item.get("created", False) and self.study._experiment is not None:
             warnings.warn(
                 f"New variable {self.label!r} declared during an active experiment; "
@@ -1358,14 +1584,16 @@ class _Builder:
         return variable
     def json(self, **metadata: Any): return self._make("json", **metadata)
     def text(self, **metadata: Any): return self._make("text", **metadata)
-    def scalar(self, *, unit: str | None = None, **metadata: Any): return self._make("scalar", unit=unit, **metadata)
+    def scalar(self, *, unit: str | None = UNSET, relabel: bool = False, **metadata: Any):
+        return self._make("scalar", unit=unit, relabel=relabel, **metadata)
     def file(self, *, media_type: str | None = None, **metadata: Any): return self._make("file", media_type=media_type, **metadata)
     def object(self, *, codec: type, **metadata: Any):
         """An object saved through `codec` and rebuilt by `observation.load()`."""
         return self._make("object", codec=codec_path(codec), media_type=codec.media_type, **metadata)
     def table(self, **metadata: Any): return self._make("table", **metadata)
-    def timeseries(self, *, observed: Mapping[tuple, str] | str | Point | None = None, unit: str | None = None, keys: tuple[str, ...] = (), **metadata: Any):
-        return self._make("timeseries", observed=observed, unit=unit, keys=keys, **metadata)
+    def timeseries(self, *, observed: Mapping[tuple, str] | str | Point | None = None, unit: str | None = UNSET,
+                   keys: tuple[str, ...] = (), relabel: bool = False, **metadata: Any):
+        return self._make("timeseries", observed=observed, unit=unit, keys=keys, relabel=relabel, **metadata)
 
 class ExperimentVariable:
     def __init__(
@@ -1728,6 +1956,17 @@ class VariableCollection:
             item.get("created_at"),
         )
         self._variables[variable.label] = variable
+        return variable
+
+    def _declared(self, item: dict[str, Any]) -> ExperimentVariable:
+        """The handle for a declaration the server returned: a new one, or
+        the cached one with the declaration the server now holds, so a
+        unit correction shows on handles already returned."""
+        variable = self._variables.get(item["label"])
+        if variable is None:
+            return self._add(item)
+        variable.declaration = Declaration.from_document(item["label"], item["role"], item["kind"],
+                                                         item["metadata"], variable_id=item["variable_id"])
         return variable
 
     def __call__(self, label: str, **metadata: Any):
@@ -2166,11 +2405,7 @@ class Study:
         items = self.client.declare_experiment_variables(self.study_id, declarations)
         variables = []
         for item in items:
-            collection = self._collections[item["role"]]
-            variable = collection._variables.get(item["label"])
-            if variable is None:
-                variable = collection._add(item)
-            variables.append(variable)
+            variables.append(self._collections[item["role"]]._declared(item))
         if self._experiment is not None and any(item.get("created") for item in items):
             warnings.warn("New model variables declared during an active experiment; they will also be available to future runs.", UserWarning, stacklevel=2)
         return DeclaredVariables(self, adapter, components, variables)

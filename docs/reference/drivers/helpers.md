@@ -41,7 +41,7 @@ Declares a stream and its metadata. The declaration is kept in memory and sent t
 - `value_kind` (`str`, optional): `"numeric"` or `"text"`. When omitted, the server infers it from the values: the stream becomes numeric once it receives a numeric value.
 - `property_uri` (`str`, optional): URI of the property in the graph that this stream measures. When omitted, the server creates a property for the stream.
 - `label` (`str`, optional): readable name, written on the property.
-- `unit` (`str` or `URIRef`, optional): unit of the values. A URI is used as given. Plain text such as `"psi"` is matched to a unit by the server.
+- `unit` (`str` or `URIRef`, optional): unit of the values. A URI is used as given. Plain text such as `"psi"` is matched to a unit by the server. When an operator has corrected the stream's unit with [`correct_unit`](../client/metadata.md#acquiriumcorrect_unit), the corrected unit stays; a different `unit` here is reported in the driver's status, and readings are collected as sent.
 - `quantity_kind` (`str` or `URIRef`, optional): quantity kind, as a URI or plain text.
 - `medium` (`str` or `URIRef`, optional): medium, as a URI or plain text.
 - `substance` (`str` or `URIRef`, optional): substance, as a URI or plain text.
