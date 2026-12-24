@@ -24,6 +24,7 @@ Subcommands:
 
 from collections import Counter
 import inspect
+import math
 import json
 import os
 import signal
@@ -360,12 +361,12 @@ def _server_client(config: Optional[Path], server_url: Optional[str], server_por
     return AcquiriumClient(server_url or host, server_port or port, use_ssl)
 
 
-def _read_transforms(client, name: str | None = None) -> dict:
+def _read_transforms(client, name: str | None = None, **filters) -> dict:
     """Fetch deployment inspection data, exiting with a CLI error on failure."""
     import requests
 
     try:
-        return client.list_transforms() if name is None else client.inspect_transform(name)
+        return client.list_transforms() if name is None else client.inspect_transform(name, **filters)
     except requests.HTTPError as error:
         if error.response.status_code == 404 and name is not None:
             typer.echo(f"Unknown transform {name!r} at {client.base_url}", err=True)
@@ -375,6 +376,181 @@ def _read_transforms(client, name: str | None = None) -> dict:
     except (requests.RequestException, ValueError) as error:
         typer.echo(f"Could not inspect transforms at {client.base_url}: {error}", err=True)
         raise typer.Exit(1)
+
+
+_WATCH_SECONDS = 2.0
+_WatchOpt = Annotated[bool, typer.Option(
+    "--watch", help="Refresh this view until Ctrl+C.")]
+_IntervalOpt = Annotated[Optional[float], typer.Option(
+    "--interval", "-n", metavar="SECONDS", help="Delay between --watch refreshes in seconds (default 2).")]
+
+
+def _watch_interval(watch: bool, interval: float | None) -> float:
+    """Validate the viewer delay before opening a server connection."""
+    if interval is None:
+        return _WATCH_SECONDS
+    if not watch:
+        raise typer.BadParameter("requires --watch", param_hint="--interval")
+    if not math.isfinite(interval) or interval <= 0:
+        raise typer.BadParameter("expected a positive finite number of seconds", param_hint="--interval")
+    return interval
+
+
+def _watch(read, *, interval, bounds=False, render=None):
+    """Show the first frame immediately and wait after each completed refresh.
+
+    The viewer only reads inspections, so stopping it leaves the server's
+    calculations running. Progress is what this viewer has seen
+    (``views.Progress``) and is forgotten when it stops.
+    """
+    import time
+
+    from acquirium.views import Progress, transform_status
+
+    progress = Progress()
+    clear = "\x1b[2J\x1b[H" if os.isatty(1) else ""
+    try:
+        while True:
+            frame = render(read()) if render else transform_status(read(), progress, time.monotonic(),
+                                     interval=interval, bounds=bounds)
+            typer.echo(clear + "\n".join(frame) + ("" if clear else "\n"))
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        typer.echo("")
+
+
+@transform_app.command("list")
+def transform_list(
+    as_json: Annotated[bool, typer.Option("--json", help="Print the raw result document")] = False,
+    watch: _WatchOpt = False,
+    interval: _IntervalOpt = None,
+    config: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to acquirium.toml (for server address)")] = None,
+    server_url: _ServerUrlOpt = None,
+    server_port: _ServerPortOpt = None,
+) -> None:
+    """List installed transforms, including transforms with waiting instances or planning errors.
+
+    With --watch, refresh counts by state. Use inspect for individual scopes.
+    """
+    interval = _watch_interval(watch, interval)
+    client = _server_client(config, server_url, server_port)
+    if watch:
+        try:
+            _watch(lambda: _read_transforms(client)["transforms"], interval=interval)
+        finally:
+            client._http.close()
+        return
+    result = _read_transforms(client)
+    if as_json:
+        typer.echo(json.dumps(result, indent=2))
+        return
+    if not result["transforms"]:
+        typer.echo("No transforms installed.")
+    if result["transforms"]:
+        from acquirium.views import summary_table
+        typer.echo("\n".join(summary_table(result["transforms"])))
+
+
+@transform_app.command("inspect")
+def transform_inspect(
+    name: Annotated[str, typer.Argument(help="Installed transform name, as shown by 'transform list'")],
+    scope: Optional[str] = None,
+    status: Optional[str] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Print the raw result document")] = False,
+    watch: _WatchOpt = False,
+    interval: _IntervalOpt = None,
+    config: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to acquirium.toml (for server address)")] = None,
+    server_url: _ServerUrlOpt = None,
+    server_port: _ServerPortOpt = None,
+) -> None:
+    """Show each instance's bindings, the stage each input reads, settings, and progress.
+
+    With --watch, show the transform's instances with their activity
+    bounds, status, next unbuilt window and observed progress.
+    """
+    interval = _watch_interval(watch, interval)
+    client = _server_client(config, server_url, server_port)
+    filters = {k: v for k, v in dict(scope=scope, status=status).items() if v is not None}
+    if watch:
+        try:
+            _watch(lambda: [_read_transforms(client, name, definition=False, **filters)["transform"]],
+                   interval=interval, bounds=True)
+        finally:
+            client._http.close()
+        return
+    result = _read_transforms(client, name, **filters)
+    if as_json:
+        typer.echo(json.dumps(result, indent=2))
+        return
+    typer.echo(json.dumps(result["transform"], indent=2))
+
+
+def _pause_call(client, call, name: str, **kwargs) -> dict:
+    """``call(name)`` on the server, exiting with a CLI error on failure."""
+    import requests
+
+    try:
+        return call(name, **kwargs)
+    except requests.HTTPError as error:
+        if error.response.status_code == 404:
+            typer.echo(f"Unknown transform {name!r} at {client.base_url}", err=True)
+        else:
+            typer.echo(f"Error: {getattr(error, 'detail', error)}", err=True)
+        raise typer.Exit(1)
+    except requests.RequestException as error:
+        typer.echo(f"Could not reach {client.base_url}: {error}", err=True)
+        raise typer.Exit(1)
+
+
+@transform_app.command("pause")
+def transform_pause(
+    name: Annotated[str, typer.Argument(help="Installed transform name, as shown by 'transform list'")],
+    wait: Annotated[bool, typer.Option(
+        "--wait", help="Return once work that was evaluating it has published.")] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Print the raw result document")] = False,
+    config: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to acquirium.toml (for server address)")] = None,
+    server_url: _ServerUrlOpt = None,
+    server_port: _ServerPortOpt = None,
+) -> None:
+    """Stop evaluating a transform, every scope of it, until `transform resume`.
+
+    Returns once the pause is stored, which survives restarts and reloads.
+    Work already evaluating the transform finishes and publishes first
+    ("pausing"); --wait waits for that ("paused"). Writes are still
+    accepted: the transform and those reading it fall behind and catch up
+    when it is resumed.
+    """
+    client = _server_client(config, server_url, server_port)
+    try:
+        status = _pause_call(client, client.pause, name, wait=wait)
+    except KeyboardInterrupt:
+        typer.echo(f"\nStopped waiting; {name} stays paused.")
+        return
+    if as_json:
+        typer.echo(json.dumps(status, indent=2))
+        return
+    typer.echo(f"{name}: {status['state']} since epoch {status['since']}")
+    if status["state"] == "pausing":
+        typer.echo("Work in progress is finishing; `acquirium transform pause --wait` waits for it.")
+
+
+@transform_app.command("resume")
+def transform_resume(
+    name: Annotated[str, typer.Argument(help="Installed transform name, as shown by 'transform list'")],
+    as_json: Annotated[bool, typer.Option("--json", help="Print the raw result document")] = False,
+    config: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to acquirium.toml (for server address)")] = None,
+    server_url: _ServerUrlOpt = None,
+    server_port: _ServerPortOpt = None,
+) -> None:
+    """Evaluate a paused transform again: it catches up on every write made
+    while it was paused, and its readers after it. Returns at once;
+    `transform list --watch` follows the catch-up."""
+    client = _server_client(config, server_url, server_port)
+    status = _pause_call(client, client.resume, name)
+    if as_json:
+        typer.echo(json.dumps(status, indent=2))
+        return
+    typer.echo(f"{name}: {status['state']}")
 
 
 def _stream_call(client, call, *args, **kwargs):
@@ -531,46 +707,6 @@ def transform_recompute_status(
         _recompute_wait(client, handle, as_json)
         return
     _recompute_status(client, _stream_call(client, handle.status), as_json)
-
-
-@transform_app.command("list")
-def transform_list(
-    as_json: Annotated[bool, typer.Option("--json", help="Print the raw result document")] = False,
-    config: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to acquirium.toml (for server address)")] = None,
-    server_url: _ServerUrlOpt = None,
-    server_port: _ServerPortOpt = None,
-) -> None:
-    """List installed transforms, including transforms with waiting instances or planning errors."""
-    result = _read_transforms(_server_client(config, server_url, server_port))
-    if as_json:
-        typer.echo(json.dumps(result, indent=2))
-        return
-    if not result["transforms"]:
-        typer.echo("No transforms installed.")
-    for item in result["transforms"]:
-        counts = Counter(instance["status"] for instance in item["instances"])
-        summary = " ".join(f"{status}={count}" for status, count in sorted(counts.items())) or "no instances"
-        typer.echo(f"{item['name']}  {item['status']}  {summary}  plan={item['active_plan']}")
-        if item["error"]:
-            typer.echo(f"  Error: {item['error']}")
-        for warning in item["warnings"]:
-            typer.echo(f"  {warning}")
-
-
-@transform_app.command("inspect")
-def transform_inspect(
-    name: Annotated[str, typer.Argument(help="Installed transform name, as shown by 'transform list'")],
-    as_json: Annotated[bool, typer.Option("--json", help="Print the raw result document")] = False,
-    config: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to acquirium.toml (for server address)")] = None,
-    server_url: _ServerUrlOpt = None,
-    server_port: _ServerPortOpt = None,
-) -> None:
-    """Show each instance's bindings, the stage each input reads, settings, and progress."""
-    result = _read_transforms(_server_client(config, server_url, server_port), name)
-    if as_json:
-        typer.echo(json.dumps(result, indent=2))
-        return
-    typer.echo(json.dumps(result["transform"], indent=2))
 
 
 # ---------------------------------------------------------------------------
