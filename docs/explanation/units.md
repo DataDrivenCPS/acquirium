@@ -164,6 +164,91 @@ The target unit is matched as text, like any other unit.
 When the text matches several units, the server picks one that can be converted from the unit of the values.
 When none can be converted, `convert_to()` raises a `ValueError`.
 
+## Correcting a unit
+
+Sometimes a unit is simply wrong: a probe was registered in °F but reports °C, or a gauge was never given a unit.
+`correct_unit()` changes the unit a stream is read in:
+
+```python
+probe = acq.stream("boiler", "temperature")
+acq.correct_unit(probe, "degC")
+```
+
+A correction changes the meaning of the numbers, not the numbers.
+Nothing stored is rewritten and nothing is converted when it arrives: the stored 212 is now read as 212 °C, for the whole history of the stream and for every reading after the correction.
+
+### Recorded data needs `relabel=True`
+
+When the stream already has readings, the correction says that all of them were misread.
+So it must be asked for explicitly:
+
+```python
+acq.correct_unit(probe, "degC")
+```
+```text
+UnitRelabelRequired: 409 error for http://127.0.0.1:8000/units/correct; response body: 1 of the 1 stream(s) whose unit changes have stored readings, recorded as <http://qudt.org/vocab/unit/DEG_F>. Pass relabel=True to read all of them as <http://qudt.org/vocab/unit/DEG_C>; the stored values stay as they are
+```
+
+```python
+acq.correct_unit(probe, "degC", relabel=True)
+```
+
+`relabel` applies to that one call.
+It is never saved, so a later correction asks again.
+A refused correction writes nothing.
+A reading that arrives while a correction is checked waits for it, so it is never missed by the check.
+
+`None` clears the unit.
+A cleared unit is absent: the values have no unit, which is not the same as a dimensionless ratio.
+
+### What is corrected
+
+The correction changes one stream unless you name a property:
+
+| you pass | what changes |
+|---|---|
+| a stream registered without a property | the stream's own property, which only it reads |
+| a stream on a shared or plant property | the stream's own unit, which must convert to the property's unit; the other streams of the property keep theirs |
+| a property | the unit of the property, and so of every stream that reads it; a stream with its own unit keeps it |
+
+A stream on a property that has a unit cannot be cleared, because it would then be read in the property's unit.
+Correct the property instead.
+A unit the plant model gives is corrected in the plant model, with `insert_graph` or `sparql_update`.
+
+The old unit is removed wherever it was written, including by the registration of the stream, so it cannot come back later.
+The stream reference records the correction: the unit, the unit it replaced and when (`acq:unitCorrection`, `acq:unitCorrectedFrom` and `acq:unitCorrectedAt`).
+Removing the old unit and writing the new one and its record are one write: a correction that fails, or a server that stops during it, leaves the stream with its old unit, never without one.
+A cleared unit is recorded as `acq:NoUnit`, so it is never mistaken for an unfinished correction.
+
+`acq.insert_metadata(stream, {"unit": ...}, relabel=True)` and `stream.insert_metadata({"unit": ...}, relabel=True)` are the same correction.
+So is `insert_metadata` with a `unit` on a property that streams read.
+
+### Transforms recalculate
+
+A transform reads a stream in its unit, and a canonical transform with `unit=` converts it first.
+After a correction the transforms are compiled again, and those whose input now converts differently recalculate their outputs from the stored readings.
+If compiling fails, the correction stays and the result reports `transform_reconciliation_error`.
+Repeating the correction compiles again even though the unit is already corrected, as does a restart of the server and the next query, so derived values do not stay in the old unit.
+
+### Drivers that disagree
+
+A driver declares the unit of its streams each time it starts.
+After a correction, the correction wins: a driver that registers the stream with another unit does not change it, and after a clear, neither does one that registers it with any unit.
+The driver keeps sending readings and they are stored as sent; the stream stays active.
+`acquirium driver list` notes the driver, and `acquirium driver inspect NAME` names each stream with the unit the driver supplies and the unit the server keeps.
+The note goes away once the driver registers the stream in agreement: after it restarts declaring the corrected unit or no unit, or after the unit is corrected to the one the driver declares.
+Registering again never accepts a conflict silently.
+
+### Correcting, converting or normalizing
+
+These three do different things:
+
+- **Correct** when the unit is wrong. The numbers keep their values and get a different meaning.
+- **Convert when reading** to show values in another unit: `convert_to()`, or a property unit that the stream's unit converts to. Nothing changes in storage.
+- **Normalize** with a canonical transform that sets `unit=`, to keep converted values that every reader then sees.
+
+Experiment variables are corrected by declaring them again (see [Correcting a unit](../reference/experiments/declaring-variables.md#correcting-a-unit)).
+
 ## The arithmetic
 
 QUDT describes every unit with a multiplier and an offset, relative to the base unit of its dimension.
@@ -179,5 +264,6 @@ Only numbers are converted.
 ## Further reading
 
 - [`register_streams`](../reference/client/streams.md#acquiriumregister_streams): the keys of a stream and the checks at registration.
+- [`Acquirium.correct_unit`](../reference/client/metadata.md#acquiriumcorrect_unit): the full description of a unit correction.
 - [`DataObject.units`](../reference/query/data-object.md#dataobjectunits) and [`DataObject.convert_to`](../reference/query/data-object.md#dataobjectconvert_to): the full description of both methods.
 - [Text matcher](text-resolution.md): how the text of a unit is matched.

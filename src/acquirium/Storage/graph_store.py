@@ -1191,8 +1191,24 @@ class OxigraphGraphStore:
         documents never carry owl:imports or owl:Ontology triples, so the
         import closure is left alone. ``update`` writes only ``graph_uri``.
         """
-        with self._lock, timed_debug(_logger, "metadata_update"):
-            self._registered_data_graph(graph_uri)
+        self.update_graphs(update, graph_uris=[graph_uri])
+
+    def update_graphs(self, update: str, *, graph_uris) -> None:
+        """Apply one graph-qualified update to several data graphs at once.
+
+        Oxigraph runs the whole update, every operation in it, as one
+        transaction: an update that fails, or a process that stops during
+        it, leaves every graph as it was. A unit correction uses this to
+        remove a unit from each graph that asserted it and write the
+        correction in the same step (``Server/units.py``). ``update`` must
+        write only ``graph_uris``, each a registered data graph, and none of
+        the triples that drive the import closure, which is left alone.
+        Raises ``ValueError`` for a graph that is not a data input, before
+        anything is written.
+        """
+        with self._lock, timed_debug(_logger, "update_graphs"):
+            for graph_uri in graph_uris:
+                self._registered_data_graph(graph_uri)
             self.source_dataset.store._inner.update(update)
             self._prune_orphan_metadata()
             self._finalize_source_write(affects_closure=False)

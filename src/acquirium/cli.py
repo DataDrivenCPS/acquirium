@@ -249,9 +249,16 @@ def driver_list(
         )
 
 
+    warned = [d["name"] for d in drivers if d.get("unit_warnings")]
+    if warned:
+        typer.echo(f"{', '.join(warned)} keep corrected units. See acquirium driver inspect NAME.")
+
+
 @driver_app.command("inspect")
 def driver_inspect(
-    name: str, config: Annotated[Optional[Path], typer.Option("--config", "-c")] = None,
+    name: str,
+    as_json: Annotated[bool, typer.Option("--json", help="Show the complete driver report")] = False,
+    config: Annotated[Optional[Path], typer.Option("--config", "-c")] = None,
     server_url: _ServerUrlOpt = None, server_port: _ServerPortOpt = None,
 ) -> None:
     """Show one driver's process, sources and latest collection and delivery activity."""
@@ -264,7 +271,9 @@ def driver_inspect(
     except requests.RequestException as error:
         typer.echo(f"Could not inspect driver {name}: {error}", err=True)
         raise typer.Exit(1)
-    typer.echo(json.dumps(response.json()["driver"], indent=2))
+    from acquirium.views import driver_inspection
+    driver = response.json()["driver"]
+    typer.echo(json.dumps(driver, indent=2) if as_json else "\n".join(driver_inspection(driver)))
 
 
 @driver_app.command("stop")
