@@ -4,6 +4,7 @@ snapshots of a build, as the viewer shows them, until Ctrl+C."""
 import time
 from unittest.mock import Mock
 
+import click
 import pytest
 from typer.testing import CliRunner
 
@@ -182,4 +183,4 @@ def test_invalid_refresh_is_rejected_before_connecting(monkeypatch, args):
     monkeypatch.setattr(cli, "_server_client", lambda *a: pytest.fail("unexpected connection"))
     result = CliRunner().invoke(cli.app, ["transform", "list", *args])
     assert result.exit_code == 2
-    assert "--interval" in result.output
+    assert "--interval" in click.unstyle(result.output)
