@@ -57,6 +57,17 @@ change in any release.
   `setup()` still wins.
 
 ### Added
+- `value_mode="typed"` keeps numbers and text separate. Typed GET and POST
+  label each row with the requested URI even when reading a canonical stage.
+  `timeseries_df`, `timeseries_df_many` and `timeseries_batches` accept exact
+  half-open `start_ns` and `end_ns` bounds.
+- `POST /timeseries` reads several streams at one epoch in one request, and
+  `client.timeseries_df_many(uris, ...)` calls it. The body takes the
+  `GET /timeseries` parameters with `uris` in place of `uri`. The Arrow
+  response has `ts`, `uri`, `number` and `text` columns. `uri` is the URI that
+  asked for the row, and each row sets `number` or `text` according to its
+  stream's value mode. `limit` and `order` apply to each URI. A `DataObject`
+  now fetches all its streams with one request instead of one per stream.
 - **Breaking:** class-based transforms (`aq.Transform` and
   `aq.CanonicalTransform`). A subclass of `aq.Transform` declares `inputs`
   (labels that read one stream), `collection_inputs` (labels that read every

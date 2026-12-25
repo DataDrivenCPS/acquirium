@@ -157,7 +157,7 @@ A running server also serves the generated OpenAPI schema at `/docs` and
 | liveness | `GET /health`, `GET /graph_version`, `GET /embedding_status` |
 | graph | `POST /insert_graph`, `GET /export_graph`, `POST /sparql_update`, `POST /validate_graph`, `GET /namespace/list` |
 | sparql | `GET /sparql` (standards-compatible), `GET\|POST /sparql_json` (legacy `{columns, rows}`) |
-| timeseries | `POST /insert_timeseries`, `POST /insert_timeseries_arrow`, `GET /timeseries`, `POST /timeseries_info` |
+| timeseries | `POST /insert_timeseries`, `POST /insert_timeseries_arrow`, `GET /timeseries`, `POST /timeseries`, `POST /timeseries_info` |
 | resolution | `GET /resolve_text`, `POST /resolve_record`, `POST /resolve_unit`, `POST /resolve_conversion`, `POST /conversion_factors` |
 | drivers | `POST /drivers/start`, `POST /drivers/stop`, `GET /drivers/list` |
 | apps | `GET /apps`, `GET /apps/{name}`, `PUT /apps/{name}`, `POST /apps/check`, `DELETE /apps/{name}`, `POST /apps/{name}/reprocess`, `GET /materialization/dag` |
@@ -167,7 +167,7 @@ The conventions across all of them:
 
 - Almost every failure is an HTTP 400 with the reason in `detail`.
   404 is reserved for an unknown driver or app.
-- `GET /timeseries` streams Arrow record batches, not JSON.
+- GET and POST on `/timeseries` stream Arrow record batches.
 - `/sparql_json` accepts POST with a JSON body because resolved traversal
   queries exceed URL length limits; the client always POSTs.
 - `GET /sparql` is the SPARQL 1.1 endpoint for outside tools, with content

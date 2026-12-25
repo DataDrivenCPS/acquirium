@@ -28,10 +28,11 @@ def inclusive_bounds(start: datetime | str | None, end: datetime | str | None) -
 
 
 def samples_frame(frame: pl.DataFrame) -> pl.DataFrame:
-    """Return time-series samples as ``time`` and ``value`` columns."""
+    """Keep typed value columns intact and expose the timestamp as ``time``."""
     if frame.is_empty() and "ts" not in frame.columns:
         return pl.DataFrame(schema={"time": pl.Datetime("us", "UTC"), "value": pl.Float64})
-    return frame.select(pl.col("ts").alias("time"), "value")
+    columns = ["number", "text"] if "number" in frame.columns else ["value"]
+    return frame.select(pl.col("ts").alias("time"), *columns)
 
 
 @accepts_old_names
@@ -61,7 +62,9 @@ class Stream:
     def dataframe(self, *, start: datetime | str | None = None, end: datetime | str | None = None,
                   **options: Any) -> pl.DataFrame:
         """Read the stream's samples from ``start`` to ``end``, inclusive, as
-        ``time`` and ``value`` columns.
+        ``time`` and ``value`` columns. With ``value_mode="typed"``, return
+        ``time``, nullable Float64 ``number`` and nullable String ``text`` at
+        one epoch. Each reading sets exactly one of the value columns.
 
         Other options (``limit``, ``order``, ``timeout``, ``value_mode``) pass
         through to the time-series read.

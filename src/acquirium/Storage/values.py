@@ -17,8 +17,8 @@ import polars as pl
 logger = logging.getLogger(__name__)
 
 ValueKind = Literal["numeric", "text"]
-ValueMode = Literal["default", "coalesce", "numeric", "text"]
-VALUE_MODES = {"default", "coalesce", "numeric", "text"}
+ValueMode = Literal["default", "coalesce", "numeric", "text", "typed"]
+VALUE_MODES = {"default", "coalesce", "numeric", "text", "typed"}
 _INEXACT_INTEGER = "integer reading cannot be represented exactly as Float64"
 _MIXED_VALUE = pl.Struct({"rendered": pl.String, "integer": pl.Int64})
 
@@ -45,7 +45,7 @@ def normalize_value_mode(value_mode: Any = None) -> ValueMode:
     if value in VALUE_MODES:
         return cast(ValueMode, value)
     raise ValueError(
-        f"value_mode must be 'default', 'coalesce', 'numeric', or 'text', got {value_mode!r}"
+        f"value_mode must be 'default', 'coalesce', 'numeric', 'text', or 'typed', got {value_mode!r}"
     )
 
 

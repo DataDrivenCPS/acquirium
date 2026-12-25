@@ -19,7 +19,7 @@ It decides where a value goes:
 - In a numeric stream, a value that can be read as a number is stored as a number. This includes text such as "13.0", for example from a CSV file. Any other text is stored as text.
 - In a text stream, every value is stored as text, numbers included.
 - A boolean is stored as the number `1.0` or `0.0` in a numeric stream, and as the text "True" or "False" in a text stream.
-- A missing value (`None`) is stored as a row with no value. In a numeric stream, an empty text and the texts "NaN" and "inf" are stored the same way.
+- Missing and blank values are dropped on ingest. Numeric streams also drop non-finite numbers.
 
 You do not have to give the value kind.
 A stream registered without `value_kind` holds text until it receives its first number.
@@ -54,34 +54,35 @@ flow = acq.stream("scada", "feed-flow")
 flow.dataframe()
 ```
 ```text
-shape: (4, 2)
+shape: (3, 2)
 ┌─────────────────────────┬───────┐
 │ time                    ┆ value │
 │ ---                     ┆ ---   │
-│ datetime[μs, UTC]       ┆ f64   │
+│ datetime[ns, UTC]       ┆ f64   │
 ╞═════════════════════════╪═══════╡
 │ 2026-08-08 10:00:00 UTC ┆ 12.5  │
 │ 2026-08-08 10:05:00 UTC ┆ 13.0  │
-│ 2026-08-08 10:10:00 UTC ┆ null  │
 │ 2026-08-08 10:15:00 UTC ┆ 14.0  │
 └─────────────────────────┴───────┘
 ```
 
 By default a read follows the value kind of the stream.
-The stream is numeric, so the numbers are returned and the row that holds "Bad" has no value.
+The stream is numeric, so the numbers are returned and the row that holds "Bad" is skipped.
 
 `value_mode` changes which values are read:
 
 - `"default"` follows the value kind of the stream.
 - `"numeric"` returns only the rows that hold a number.
 - `"text"` returns only the rows that hold a text.
-- `"coalesce"` returns every value as text, so nothing is left out.
+- `"coalesce"` returns every value as text.
+- `"typed"` keeps numbers and text in separate columns. A stored string such as
+  `"007"` stays a string. The mode preserves the values after ingest and view selection.
 
 For the stream above:
 
 | `value_mode` | values |
 |---|---|
-| `"default"` | `12.5`, `13.0`, null, `14.0` |
+| `"default"` | `12.5`, `13.0`, `14.0` |
 | `"numeric"` | `12.5`, `13.0`, `14.0` |
 | `"text"` | `"Bad"` |
 | `"coalesce"` | `"12.5"`, `"13.0"`, `"Bad"`, `"14.0"` |
@@ -94,7 +95,7 @@ shape: (4, 2)
 ┌─────────────────────────┬───────┐
 │ time                    ┆ value │
 │ ---                     ┆ ---   │
-│ datetime[μs, UTC]       ┆ str   │
+│ datetime[ns, UTC]       ┆ str   │
 ╞═════════════════════════╪═══════╡
 │ 2026-08-08 10:00:00 UTC ┆ 12.5  │
 │ 2026-08-08 10:05:00 UTC ┆ 13.0  │
@@ -102,6 +103,12 @@ shape: (4, 2)
 │ 2026-08-08 10:15:00 UTC ┆ 14.0  │
 └─────────────────────────┴───────┘
 ```
+
+With `flow.dataframe(value_mode="typed")`, the columns are `time`, `number`
+and `text`. At 10:10 the number is null and the text is `"Bad"`. The other
+three rows have numbers and null text. For an exact export of a physical
+stage use the [typed client read](../reference/server/http-api.md#post-timeseries)
+with `view="stored"`. Query layouts can still apply casts and unit conversions.
 
 `value_mode` is also a parameter of `dataframe()` and `data()` of a query.
 Note that the wide table of a query leaves out the rows that have no value in any column.
@@ -131,7 +138,7 @@ shape: (4, 2)
 ┌─────────────────────────┬───────────────────┐
 │ time                    ┆ data__pump-status │
 │ ---                     ┆ ---               │
-│ datetime[μs, UTC]       ┆ str               │
+│ datetime[ns, UTC]       ┆ str               │
 ╞═════════════════════════╪═══════════════════╡
 │ 2026-08-08 10:00:00 UTC ┆ ON                │
 │ 2026-08-08 10:05:00 UTC ┆ 1                 │
@@ -151,7 +158,7 @@ shape: (4, 3)
 ┌─────────────────────────┬───────────────────┬────────────────────────┐
 │ time                    ┆ data__pump-status ┆ data__pump-status_text │
 │ ---                     ┆ ---               ┆ ---                    │
-│ datetime[μs, UTC]       ┆ f64               ┆ str                    │
+│ datetime[ns, UTC]       ┆ f64               ┆ str                    │
 ╞═════════════════════════╪═══════════════════╪════════════════════════╡
 │ 2026-08-08 10:00:00 UTC ┆ null              ┆ ON                     │
 │ 2026-08-08 10:05:00 UTC ┆ 1.0               ┆ null                   │

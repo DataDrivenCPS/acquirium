@@ -315,7 +315,20 @@ def test_canonical_stages_replace_reads_and_inputs(system):
     doubled = module.Double(name="doubled", measurement=turbidity(tanks(client)))
     shifted = module.PlusOne(name="shifted", measurement=doubled.output())
     mean = module.Mean(name="canonical-mean", for_each=tanks(client), inputs={"turbidity": turbidity(tanks(client))})
+    before = client.client.engine_snapshot()["epoch"]
     install(manager, mean, shifted, doubled)
+
+    # A point and its reference share one stage. Both labels must follow the
+    # requested epoch, even after the canonical chain changes.
+    point = f"{T}p1"
+    for epoch, expected in [(before, [1., 3.]), (client.client.engine_snapshot()["epoch"], [3., 7.])]:
+        options = dict(epoch=epoch, value_mode="typed")
+        grouped = client.client.timeseries_df_many([point, REF1, REF2, point], **options)
+        for uri in (point, REF1):
+            alone = client.client.timeseries_df(uri, **options)
+            assert alone["uri"].to_list() == [uri, uri]
+            assert alone["number"].to_list() == expected
+            assert grouped.filter(grouped["uri"] == uri).equals(alone)
     assert values(client, REF1) == [3.0, 7.0]
     assert values(client, REF1, view="raw") == [1.0, 3.0]
     assert turbidity(tanks(client)).view("raw").dataframe(shape="narrow")["value_numeric"].sort().to_list() == [1, 3, 5, 7]
