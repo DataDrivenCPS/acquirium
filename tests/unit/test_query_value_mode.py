@@ -206,7 +206,10 @@ def test_grouped_read_holds_one_snapshot_until_finished_or_disconnected(tmp_path
 
         # Interrupt an actual ASGI response mid-stream. A leaked snapshot
         # would prevent the engine from pruning this epoch.
-        current = client.engine_snapshot()["epoch"]
+        # Pruning stops at the evaluated source epoch. The evaluator may
+        # have published its result in a later epoch that is still protected.
+        current, = manager.core.epochs_of([after])
+        assert current > epoch
         engine = manager.core.engine
         batches = manager.timeseries_batches_many(uris, value_mode="typed", epoch=epoch, batch_size=1)
         assert engine.prune(current) == epoch

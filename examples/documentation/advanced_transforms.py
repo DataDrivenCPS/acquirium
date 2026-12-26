@@ -21,10 +21,11 @@ try:
     print(readings.dataframe(shape="narrow", limit=3))
 
     # A new reading is converted as it arrives.
-    acq.insert_timeseries(
+    result = acq.insert_timeseries(
         source_id="csv-data", stream_name="P1-mechanical-power",
         rows=[("2026-01-01", 1_200_000.0)],
     )
+    acq.wait(result)
     print(readings.dataframe(shape="narrow", start="2026-01-01"))
 
     # Preview shows what installing a changed declaration would do, without

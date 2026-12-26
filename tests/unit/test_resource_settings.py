@@ -1,0 +1,146 @@
+"""Resource settings: worker pools, the evaluation row budget and DuckDB's memory limit.
+
+Each case starts a manager the way ``acquirium server`` does, from a TOML
+file applied to the environment, and checks what reaches ``Engine.open``.
+The worker-pool case also counts the worker processes Escapement starts.
+"""
+
+import os
+from contextlib import closing
+
+import psutil
+import pytest
+
+import acquirium.core as core_module
+from acquirium.Server.config import load_config
+from acquirium.Server.manager import Manager
+from acquirium.Storage import graph_store
+from acquirium.internals.models import compute_stream_uri
+from tests import transform_calculations
+from tests.transform_helpers import captured, declare, deploy, stream_input
+from acquirium.transforms import Output
+
+SERVER = '[server]\ndata_dir="data"\nexact_only=true\n'
+VARIABLES = ("ACQUIRIUM_LIVE_WORKERS", "ACQUIRIUM_BUILD_WORKERS", "ACQUIRIUM_EVALUATION_ROW_BUDGET",
+             "ACQUIRIUM_DUCKDB_MEMORY_LIMIT", "ACQUIRIUM_ENGINE_WORKERS", "ACQUIRIUM_MEMORY_LIMIT", "ACQUIRIUM_ENGINE_SCHEMA")
+
+
+@pytest.fixture
+def start(tmp_path, monkeypatch):
+    """Start a manager from ``server`` TOML lines and ``environ`` overrides.
+
+    Returns the manager and the keyword arguments ``Engine.open`` received;
+    the real engine opens with them.
+    """
+    monkeypatch.setattr(graph_store, "BUNDLED_FILES", ())
+    monkeypatch.setattr(Manager, "_build_embedding_indexes", lambda self: None)
+    for name in VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    seen = {}
+    real = core_module.Engine.open
+
+    def spy(path, **settings):
+        seen.update(settings)
+        return real(path, **settings)
+
+    monkeypatch.setattr(core_module.Engine, "open", spy)
+
+    def started(server="", environ=None):
+        config = tmp_path / "acquirium.toml"
+        config.write_text(SERVER + server)
+        monkeypatch.setenv("ACQUIRIUM_CONFIG", str(config))
+        for key, value in (environ or {}).items():
+            monkeypatch.setenv(key, value)
+        # The real precedence: the file fills only what the environment
+        # does not already set.
+        env = dict(os.environ)
+        load_config(config).apply_server_env(env)
+        for key, value in env.items():
+            if os.environ.get(key) != value:
+                monkeypatch.setenv(key, value)
+        return Manager.from_env(), seen
+
+    return started
+
+
+def test_defaults_leave_the_engine_defaults(start):
+    manager, settings = start()
+    with closing(manager):
+        assert settings["workers"] == 2
+        assert "memory_limit" not in settings and "schema" not in settings
+        # Omitted overrides are left out, so Escapement's defaults apply:
+        # build workers inherit the live count, and the budget is 500,000.
+        assert "build_workers" not in settings
+        assert "pass_rows" not in settings
+
+
+def test_explicit_settings_are_forwarded(start):
+    manager, settings = start(
+        'live_workers = 3\nbuild_workers = 1\nevaluation_row_budget = 20000\n'
+        'duckdb_memory_limit = "512MiB"\n'
+    )
+    with closing(manager):
+        assert (settings["workers"], settings["build_workers"]) == (3, 1)
+        assert settings["pass_rows"] == 20000
+        assert settings["memory_limit"] == "512MiB"
+
+
+def test_the_environment_overrides_the_file(start):
+    manager, settings = start(
+        "live_workers = 3\nbuild_workers = 3\n",
+        {"ACQUIRIUM_BUILD_WORKERS": "1", "ACQUIRIUM_EVALUATION_ROW_BUDGET": "1000"},
+    )
+    with closing(manager):
+        assert (settings["workers"], settings["build_workers"], settings["pass_rows"]) == (3, 1, 1000)
+
+
+@pytest.mark.parametrize("server, environ, message", [
+    ("live_workers = 0\n", {}, "live_workers must be a positive integer"),
+    ("build_workers = -1\n", {}, "build_workers must be a positive integer"),
+    ("evaluation_row_budget = 2.5\n", {}, "evaluation_row_budget must be a positive integer"),
+    ("live_workers = true\n", {}, "live_workers must be a positive integer"),
+    ("", {"ACQUIRIUM_BUILD_WORKERS": "two"}, "build_workers must be a positive integer"),
+    ('engine_schema = "old"\n', {}, "Remove engine_schema"),
+    ("", {"ACQUIRIUM_ENGINE_SCHEMA": "old"}, "ACQUIRIUM_ENGINE_SCHEMA"),
+    ("engine_workers = 2\n", {}, "engine_workers was renamed: use live_workers"),
+    ('memory_limit = "1GB"\n', {}, "memory_limit was renamed: use duckdb_memory_limit"),
+    ("", {"ACQUIRIUM_ENGINE_WORKERS": "2"}, "use ACQUIRIUM_LIVE_WORKERS"),
+    ("", {"ACQUIRIUM_MEMORY_LIMIT": "1GB"}, "use ACQUIRIUM_DUCKDB_MEMORY_LIMIT"),
+])
+def test_invalid_and_renamed_settings_are_refused(start, server, environ, message):
+    with pytest.raises(ValueError, match=message):
+        start(server, environ)
+
+
+def test_duckdb_sizes_are_parsed_by_escapement(start):
+    # Escapement keeps parsing the size, and refuses one it cannot read.
+    with pytest.raises(Exception, match="memory_limit must be a positive byte integer or size string"):
+        start('duckdb_memory_limit = "lots"\n')
+
+
+def _build_workers_started(start, server):
+    """Install a mean over existing readings, wait for its build and count
+    Escapement's worker processes. No write follows, so only the build pool
+    runs calculations."""
+    manager, _ = start(server)
+    with closing(manager):
+        source = "pool-source"
+        ref = str(compute_stream_uri(source, "reading"))
+        manager.register_streams([dict(source_id=source, stream_name="reading", value_kind="numeric")])
+        rows = [(t * 60_000_000_000, float(t)) for t in range(600)]
+        receipt = manager.insert_timeseries_batch(source, {"reading": rows}).receipt
+        manager.core.wait(receipt)
+        deploy(manager, declare("pooled", {"input": stream_input(ref)}, {"mean": Output()},
+                                captured(transform_calculations.__file__, "Mean")))
+        manager.core.wait(receipt, built=True, timeout=120)
+        workers = [p for p in psutil.Process().children(recursive=True)
+                   if "escapement_worker" in " ".join(p.cmdline())]
+        return len(workers)
+
+
+@pytest.mark.parametrize("server, expected", [
+    ("live_workers = 3\n", 3),
+    ("live_workers = 3\nbuild_workers = 1\n", 1),
+])
+def test_the_build_pool_inherits_or_overrides_the_live_count(start, server, expected):
+    assert _build_workers_started(start, server) == expected

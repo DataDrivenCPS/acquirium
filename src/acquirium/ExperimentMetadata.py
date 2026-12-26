@@ -226,8 +226,8 @@ class ExperimentMetadata:
 
     Mutations are resolved before enqueueing in the caller's SQL transaction.
     SQL writer locks are never held during graph I/O.
-    ``on_publish`` runs under the delivery lock after synchronization; a
-    callback that reconciles transforms must share that lock with transform deployment.
+    The callback runs after delivery releases the lock. Transform installation
+    rechecks the graph revision before publishing its candidate.
     """
     _ID_FIELDS = {
         EXPERIMENT.Study: "study_id", EXPERIMENT.Run: "run_id",
@@ -319,28 +319,34 @@ class ExperimentMetadata:
         return True
 
     def sync(self, *, reconcile=True):
-        """Drain committed metadata updates and reconcile transforms under the same lock."""
+        """Drain committed metadata updates, then reconcile outside the delivery lock."""
         with self.lock:
             if self._publish_pending():
                 self._reconcile_due = True
-            # Retry reconciliation even when an earlier delivery was acknowledged
-            # before transform compilation failed. No SQL transaction is open here.
-            if reconcile and self._on_publish is not None:
-                self._on_publish()
-                self._reconcile_due = False
-            return {"ok": True, "unpublished": []}
+            if not reconcile or self._on_publish is None:
+                return {"ok": True, "unpublished": []}
+            # A later delivery may set this again while the callback compiles.
+            self._reconcile_due = False
+        try:
+            self._on_publish()
+        except BaseException:
+            with self.lock:
+                self._reconcile_due = True
+            raise
+        return {"ok": True, "unpublished": []}
 
     @contextmanager
     def edit(self):
         """Serialize explicit graph edits with delivery and declaration upgrades."""
         with self.lock:
-            self.sync()
+            # The enclosing Manager edit reconciles after its own commit.
+            self.sync(reconcile=False)
             yield
 
     def documents(self, subjects):
         """Hydrate a complete batch at the strict experiment freshness boundary."""
+        self.sync()
         with self.lock:
-            self.sync()
             return read_documents(self.writer.graph_store, subjects)
 
     def publish(self):

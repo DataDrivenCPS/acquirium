@@ -439,3 +439,45 @@ def test_exact_bounds_and_typed_pages_share_one_half_open_selection(client):
     assert client.timeseries_df(empty, **options).equals(frame.head(0))
     with pytest.raises(HTTPError, match="start must not exceed end"):
         client.timeseries_df_many([uri], start_ns=2, end_ns=1)
+
+
+def test_wait_uses_one_snapshot_for_results_receipts_and_saved_replies(offline):
+    import json
+    from acquirium import Receipt, WriteResult
+
+    acq = Acquirium(health_timeout=None, insert_batch_rows=1)
+    acq.client = offline
+    replies = [
+        _response(200, b'{"rows_inserted":1,"receipts":[{"sequence":4,"published":false,"error":null}]}'),
+        _response(200, b'{"rows_inserted":1,"receipts":[{"sequence":9,"published":true,"error":null}]}'),
+        _response(200, b'{"sequence":12,"published":false,"error":null}'),
+    ]
+    with patch.object(offline._http, "post", side_effect=replies):
+        result = acq.insert_timeseries_batch("meter", {"flow": [(1, 2.), (2, 3.)]})
+        deletion = acq.delete_timeseries("meter", "flow", [1], wait=0)
+    assert isinstance(result, WriteResult) and isinstance(deletion, Receipt)
+    assert result.rows_inserted == result["batches"] == 2
+    first, last = result.receipts
+    assert first.sequence == 4 and first.error is None
+    assert not first.published and last.published and result.published
+    saved = json.loads(json.dumps(result))
+    assert saved == result and set(saved["receipts"][0]) == {"sequence", "published", "error"}
+
+    empty = acq.insert_timeseries_batch("meter", {})
+    assert empty.published and empty.receipts == []
+    for writes, sequence in [
+        (first, 4), (result, 9), (result.receipts, 9), (saved, 9), (saved["receipts"][0], 4),
+        ([deletion, result, first], 12), (iter([last, first]), 9), (empty, 0), ([], 0),
+    ]:
+        with patch.object(offline._http, "get", return_value=_response(200, b'{"epoch":17}')) as get:
+            assert acq.wait(writes, timeout=7, built=True) == {"epoch": 17}
+            get.assert_called_once_with(f"{offline.base_url}/engine/snapshot",
+                                        params={"after": sequence, "timeout": 7, "built": True}, timeout=12)
+    assert not first.published
+
+    with patch.object(offline._http, "get") as get:
+        with pytest.raises(ValueError, match="another server"):
+            acq.wait([result, Receipt({"sequence": 1}, server="https://other.example")])
+        with pytest.raises(ValueError, match="sequence"):
+            acq.wait([result, {"sequence": -1}])
+        get.assert_not_called()

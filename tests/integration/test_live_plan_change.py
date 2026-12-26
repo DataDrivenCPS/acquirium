@@ -110,7 +110,11 @@ def test_live_ingest_through_plan_changes_stays_coherent_across_restart(tmp_path
                 deleted = client.delete_timeseries(
                     "live", "b", [next_day], request_id="delete", wait=0,
                 )
-                assert all(r["accepted"] and not r["published"] for r in (corrected, deleted))
+                assert all(r["accepted"] for r in (corrected, deleted))
+                assert corrected["sequence"] < deleted["sequence"]
+                cut = manager.core.wait_for(deleted["sequence"], timeout=5, derived=False)
+                assert read(b, cut.epoch) == [(first_time, 10)]
+                del cut
                 assert read(old, original) == read(combined, original) == original_rows
                 assert read(new, original) == []
             finally:
@@ -118,7 +122,7 @@ def test_live_ingest_through_plan_changes_stays_coherent_across_restart(tmp_path
             moving.result(timeout=15)
 
         # After activation and queued writes, the graph, plan, and outputs agree.
-        client.wait(deleted)
+        client.wait(deleted, built=True)
         published = client.engine_snapshot()
         assert published["plan_current"]
         assert {

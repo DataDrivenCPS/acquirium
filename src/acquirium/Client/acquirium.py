@@ -14,6 +14,7 @@ from rdflib import URIRef
 from acquirium.Client.explore.core import Query
 from acquirium.Client.explore.expr import AttrProxy
 from acquirium.declarations import CanonicalTransform, Transform, bind_queries
+from acquirium.Client.writes import Receipt, Write, WriteResult
 from acquirium.internals._names import accepts_old_names, new_names
 from acquirium.Client.client import AcquiriumClient, CAPACITY_RETRY_S, DEFAULT_HEALTH_REQUEST_TIMEOUT
 from acquirium.Client.streams import Stream
@@ -236,8 +237,8 @@ class Acquirium:
         wait: float = 30,
         timeout: float = 60,
         retry_for: float = CAPACITY_RETRY_S,
-    ) -> dict[str, Any]:
-        """Upsert observations; wait=0 returns after durable acceptance.
+    ) -> WriteResult:
+        """Wait for source publication, or return on durable admission with wait=0.
 
         ``replace=True`` keeps exactly the supplied rows, removing readings at
         other timestamps; an empty replacement clears the stream. A replacement
@@ -256,7 +257,7 @@ class Acquirium:
         )
 
     def insert_timeseries_batch(self, source_id, streams, *, request_id=None, replace=(), wait=30,
-                                timeout=60, retry_for=CAPACITY_RETRY_S):
+                                timeout=60, retry_for=CAPACITY_RETRY_S) -> WriteResult:
         """Upsert ``{stream_name: rows}``; each stream named in ``replace`` holds
         exactly its supplied rows. Large inputs are split into requests of at
         most 10,000 rows, each atomic. Each replacement must fit in one
@@ -266,12 +267,13 @@ class Acquirium:
             timeout=timeout, retry_for=retry_for,
             batch_rows=min(self.insert_batch_rows, MAX_REQUEST_ROWS),
         )
-        return {**result, "batches": len(result["receipts"])}
+        result["batches"] = len(result["receipts"])
+        return result
 
     def insert_timeseries_arrow(
         self, source_id: str, table: "pa.Table", *, request_id: str | None = None,
         wait: float = 30, timeout: float = 60, retry_for: float = CAPACITY_RETRY_S,
-    ) -> dict[str, Any]:
+    ) -> WriteResult:
         """Insert a ``(ts, stream_name, value)`` Arrow table. Tables over 10,000
         rows are split into requests in order, each atomic.
 
@@ -443,8 +445,14 @@ class Acquirium:
         """
         return self.client.reload(dry_run=dry_run)
 
-    def wait(self, receipt, *, timeout=30):
-        return self.client.wait(receipt, timeout=timeout)
+    def wait(self, receipt: Write | Iterable[Write], *, timeout=30, built=False) -> dict[str, Any]:
+        """Wait for one receipt, a write result or an iterable of either.
+
+        One timeout covers the entire collection. Return the latest snapshot
+        after live evaluation, including eligible builds when built=True.
+        An empty collection returns the current snapshot without waiting.
+        """
+        return self.client.wait(receipt, timeout=timeout, built=built)
 
     def engine_status(self):
         return self.client.engine_status()
@@ -456,12 +464,8 @@ class Acquirium:
         """Retry failed soft sensors after repairing their code or environment."""
         return self.client.retry_engine()
 
-    def changes(self, *, after=0, skip=0, limit=1000, timeout=30):
-        """Page committed changes after epoch ``after``; persist the cursor with sink updates."""
-        return self.client.changes(after=after, skip=skip, limit=limit, timeout=timeout)
-
     def delete_timeseries(self, source_id, stream_name, timestamps, *, request_id=None, wait=30, timeout=60,
-                          retry_for=CAPACITY_RETRY_S):
+                          retry_for=CAPACITY_RETRY_S) -> Receipt:
         return self.client.delete_timeseries(source_id, stream_name, timestamps, request_id=request_id,
                                              wait=wait, timeout=timeout, retry_for=retry_for)
 

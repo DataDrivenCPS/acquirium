@@ -126,12 +126,19 @@ def _run_file(name, path):
 _SERVER_ENV_MAP: dict[str, str] = {
     "data_dir": "ACQUIRIUM_DATA_DIR",
     "engine_path": "ACQUIRIUM_ENGINE_PATH",
-    "engine_schema": "ACQUIRIUM_ENGINE_SCHEMA",
     "experiments_path": "ACQUIRIUM_EXPERIMENTS_PATH",
-    "engine_workers": "ACQUIRIUM_ENGINE_WORKERS",
+    "live_workers": "ACQUIRIUM_LIVE_WORKERS",
+    "build_workers": "ACQUIRIUM_BUILD_WORKERS",
+    "evaluation_row_budget": "ACQUIRIUM_EVALUATION_ROW_BUDGET",
     "epoch_requests": "ACQUIRIUM_EPOCH_REQUESTS",
     "max_pending_requests": "ACQUIRIUM_MAX_PENDING_REQUESTS",
-    "history_epochs": "ACQUIRIUM_HISTORY_EPOCHS",
+    "duckdb_memory_limit": "ACQUIRIUM_DUCKDB_MEMORY_LIMIT",
+    "partition_interval": "ACQUIRIUM_PARTITION_INTERVAL",
+    "stream_groups": "ACQUIRIUM_STREAM_GROUPS",
+    "seal_after": "ACQUIRIUM_SEAL_AFTER",
+    "retention": "ACQUIRIUM_RETENTION",
+    "change_log_rows": "ACQUIRIUM_CHANGE_LOG_ROWS",
+    "settlement_rows": "ACQUIRIUM_SETTLEMENT_ROWS",
     "drain_timeout": "ACQUIRIUM_DRAIN_TIMEOUT",
     "graph_path": "ACQUIRIUM_GRAPH_PATH",
     "embedding_model": "ACQUIRIUM_EMBEDDING_MODEL",
@@ -139,6 +146,79 @@ _SERVER_ENV_MAP: dict[str, str] = {
     "recreate": "ACQUIRIUM_RECREATE",
     "workers": "ACQUIRIUM_WORKERS",
 }
+
+
+# Server keys and environment variables removed without an alias, each with
+# the name that replaced it. A configuration that still sets one is refused
+# rather than ignored, so a resource limit never silently stops applying.
+_REMOVED_SERVER_SETTINGS: dict[str, tuple[str, str]] = {
+    "engine_workers": ("ACQUIRIUM_ENGINE_WORKERS", "live_workers"),
+    "memory_limit": ("ACQUIRIUM_MEMORY_LIMIT", "duckdb_memory_limit"),
+}
+
+
+def check_removed_settings(server: dict[str, Any], environ: MutableMapping[str, str] | None = None) -> None:
+    """Refuse ``[server]`` keys and environment variables that were renamed.
+
+    ``engine_workers`` became ``live_workers`` and ``memory_limit`` became
+    ``duckdb_memory_limit``, with their environment variables, and the old
+    names have no alias. Raises ``ValueError`` naming the replacement.
+    """
+    env = os.environ if environ is None else environ
+    if "engine_schema" in server or "ACQUIRIUM_ENGINE_SCHEMA" in env:
+        raise ValueError("Remove engine_schema and ACQUIRIUM_ENGINE_SCHEMA. Only the experiment ledger supports PostgreSQL.")
+    for key, (variable, replacement) in _REMOVED_SERVER_SETTINGS.items():
+        if key in server:
+            raise ValueError(f"[server] {key} was renamed: use {replacement}")
+        if variable in env:
+            raise ValueError(
+                f"{variable} was renamed: use ACQUIRIUM_{replacement.upper()}"
+            )
+
+
+def positive_setting(name: str, raw: str | None) -> int | None:
+    """Parse an optional positive integer setting from its environment text.
+
+    ``None`` means the setting was not given. Anything that is not a whole
+    number of at least one, including booleans, raises ``ValueError``
+    naming the setting.
+    """
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text.isdigit() or int(text) < 1:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}")
+    return int(text)
+
+
+def check_storage_paths(base: Path, engine_path: str | Path | None) -> None:
+    """Refuse a legacy store before creating runtime files or clearing any state."""
+    for name in ("timeseries.duckdb", "escapement-epoch.duckdb"):
+        for legacy in (base / name, base / f"{name}.wal"):
+            if legacy.exists() or legacy.is_symlink():
+                raise ValueError(
+                    f"Legacy Acquirium storage at {legacy}. Preserve the original and "
+                    "choose a fresh data directory."
+                )
+    if engine_path is not None:
+        if is_postgres(engine_path):
+            raise ValueError("This Escapement build requires a directory, not a PostgreSQL URL")
+        path = Path(engine_path)
+        if path.is_file() or path.name == "escapement-epoch.duckdb":
+            raise ValueError(f"engine_path must be a directory. Choose a fresh directory instead of {path}.")
+
+
+def engine_duration(name: str, default: float) -> float | None:
+    """Parse seconds without conflating immediate maintenance with a disabled policy."""
+    raw = os.getenv(f"ACQUIRIUM_{name.upper()}")
+    if raw is None:
+        return default
+    if raw.strip().lower() == "none" and name != "partition_interval":
+        return None
+    try:
+        return float(raw)
+    except ValueError as error:
+        raise ValueError(f"{name} must specify seconds") from error
 
 
 # The managed runtime is deliberately private, persistent, and dependency-free.

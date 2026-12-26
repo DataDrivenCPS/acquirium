@@ -14,16 +14,15 @@
 host = "127.0.0.1"
 port = 8000
 
-### Everything the server stores lives under this directory: the graph store,
-### the readings and experiment records (DuckDB files) and the embedding cache.
-
+### Default root for the graph, readings, experiment ledger and embedding cache.
 data_dir = ".acquirium"
 
-### Readings are kept in a DuckDB file under data_dir, which needs nothing else
-### installed. To keep readings and experiment records in PostgreSQL instead,
-### uncomment and edit:
+### Escapement owns a directory with its catalog and Parquet segments.
+### Migrate older stores into a fresh directory before switching servers.
+# engine_path = ".acquirium/escapement"
 
-# engine_path = "postgresql://user:password@localhost:5432/acquirium"
+### The experiment ledger defaults to .acquirium/experiments.duckdb.
+# experiments_path = "postgresql://user:password@localhost:5432/acquirium"
 
 ### How free text such as "pressure" or "psi" is matched to ontology terms.
 ### true matches labels exactly and doesn't rely on an embedding model. 

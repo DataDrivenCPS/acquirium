@@ -243,7 +243,7 @@ Insert observations for one or more streams. Request body is a JSON array; a sin
   {
     "source_id": "plant-historian",
     "stream_name": "TI-101",
-    "property_uri": null,
+    "request_id": "ti-101-20260101-0000",
     "replace": false,
     "values": [
       ["2026-01-01T00:00:00Z", 21.5],
@@ -257,12 +257,11 @@ Insert observations for one or more streams. Request body is a JSON array; a sin
 | --- | --- | --- |
 | `source_id` | yes | Registered datasource identifier |
 | `stream_name` | yes | Source-local stream name |
-| `property_uri` | no | Compatibility field; register the stream-to-point relationship with `register_streams` before inserting data |
-| `replace` | no (default `false`) | Replace this stream with exactly the supplied rows; an empty `values` list clears it. Atomic per stream; downstream apps fully rebuild after replacement |
-| `publication_id` | no | Identifier echoed into the internal publication receipt; the current revision backend does not deduplicate retries by this value |
+| `replace` | no (default `false`) | Replace this stream with exactly the supplied rows; an empty `values` list clears it. The replacement and clear share one request |
+| `request_id` | yes | Stable identifier within a source. Reuse with the same payload after a lost reply |
 | `values` | yes | List of `[timestamp, value]` pairs |
 
-**Response** `{"ok": true, "rows_inserted": 42}`
+**Response** includes `ok`, `rows_inserted` and `receipts`. Each group sharing a source and request ID receives a receipt with its sequence, acceptance, publication and any error. The query parameter `wait` defaults to 30 seconds for source publication. Use zero to return after durable admission.
 
 ### `POST /insert_timeseries_arrow`
 
@@ -270,7 +269,15 @@ High-throughput insert via Apache Arrow IPC stream. The request body is a binary
 
 **Content-Type** `application/vnd.apache.arrow.stream`
 
-**Response** `{"ok": true, "rows_inserted": 42}`
+Supply the `X-Acquirium-Request-Id` header. The response and `wait` parameter follow the JSON insert contract.
+
+### `GET /engine/snapshot`
+
+Pass a receipt sequence as `after` to wait for live evaluation. Set
+`built=true` to include eligible builds. The default timeout is 30 seconds.
+Inspect `failures` for outstanding work. The latest snapshot supplies both
+`epoch` and `evaluated`. Compare derived readings at the former with sources
+at the latter. A timeout returns 408 and leaves the accepted work in progress.
 
 ---
 
@@ -292,7 +299,7 @@ parameter `uri`. The other fields are shared.
 | `uri` (GET) or `uris` (POST) | required | Stream reference or property URI, or a list of them |
 | `view` | `canonical` | Ready canonical stage, original input (`raw`), or the selected physical stage (`stored`) |
 | `epoch` | latest published | Snapshot for resolving the view, value kinds and all readings |
-| `after` | omitted | Wait for this request sequence to publish before reading |
+| `after` | omitted | Wait for live evaluation through this request sequence |
 | `start`, `end` | unbounded | ISO 8601 timestamps, inclusive start and exclusive end |
 | `start_ns`, `end_ns` | omitted | Integer UTC nanoseconds since the Unix epoch, each overriding its corresponding ISO bound |
 | `limit` | unlimited | Maximum rows per URI after value filtering, including zero |

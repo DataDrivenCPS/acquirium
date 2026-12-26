@@ -18,7 +18,10 @@ directory, never the working directory.
 host               = "0.0.0.0"
 port               = 8000
 data_dir           = ".acquirium"
-timeseries_backend = "duckdb"        # or "timescale" (requires pg_dsn)
+live_workers       = 2
+build_workers      = 1
+duckdb_memory_limit = "4GB"
+partition_interval = 4838400
 ```
 
 | key | default | meaning |
@@ -26,17 +29,26 @@ timeseries_backend = "duckdb"        # or "timescale" (requires pg_dsn)
 | `host` | `"0.0.0.0"` | bind host |
 | `port` | `8000` | bind port |
 | `data_dir` | `".acquirium"` | root directory for local graph, embedding, and default DuckDB files |
-| `timeseries_backend` | `"duckdb"` | `"duckdb"` or `"timescale"` |
-| `pg_dsn` | none | Postgres DSN; required for the timescale backend |
-| `duckdb_path` | `data_dir/timeseries.duckdb` | duckdb file location |
+| `engine_path` | `data_dir/escapement` | Escapement directory, including the DuckDB catalog and sealed Parquet files |
+| `experiments_path` | `data_dir/experiments.duckdb` | experiment ledger |
+| `live_workers` | `2` | Python workers for live evaluation; see [resource settings](#resource-settings) |
+| `build_workers` | `live_workers` | Python workers for backfills, recomputation and deferred work |
+| `evaluation_row_budget` | engine default (`500000`) | advanced: approximate rows one evaluation pass reads |
+| `epoch_requests` | `128` | maximum requests per source publication |
+| `max_pending_requests` | `100000` | bound on accepted requests awaiting publication |
+| `duckdb_memory_limit` | engine default | DuckDB buffer manager limit only, for example `"4GB"` |
+| `partition_interval` | `4838400` | span width in seconds (56 days), fixed when creating the store |
+| `stream_groups` | `8` | target contiguous stream ID groups per span, separately for sources and derived readings |
+| `seal_after` | `4838400` | seconds after a span ends before sealing it to Parquet |
+| `retention` | `2592000` | seconds of prior commit history to retain (30 days) |
+| `change_log_rows` | `1000000` | wake maintenance at this many changes, with an idle timer for smaller batches |
+| `settlement_rows` | `1000000` | target changes per transaction, with larger single epochs kept whole |
+| `drain_timeout` | `10` | seconds to wait for pending work at shutdown |
 | `graph_path` | `data_dir/.oxigraph` | graph store location |
 | `embedding_model` | `"BAAI/bge-small-en-v1.5-fp32"` | model for the text matcher index |
 | `exact_only` | `false` | index concepts without embedding them; see below |
 | `recreate` | `false` | wipe the data directory and start fresh; see below |
 | `read_batch_size` | `50000` | rows per Arrow batch on timeseries reads |
-| `materialization_workers` | `2` | maximum app transformations that run concurrently in the in-process pool |
-| `materialization_poll_seconds` | `0.25` | idle delay between checks for durable materialization work; must be positive |
-| `materialization_error_log_seconds` | `30.0` | minimum delay between repeated materialization failure logs; must be positive |
 | `workers` | `1` | must stay 1 |
 | `enabled` | `true` | `false` skips the HTTP server and pushes `[[drivers]]` to a remote server |
 
@@ -45,15 +57,56 @@ Relative paths resolve against the config file's directory.
 These are the standalone `acquirium server` defaults. The managed local
 runtime started by `aq.init()` uses `host="127.0.0.1"`, `port=0`, one worker,
 and `exact_only=true`. A supplied config can override supported settings such
-as the port, storage backend, paths, and matching mode; the managed runtime
+as the port, storage paths and matching mode. The managed runtime
 still enforces loopback, persistence, and a single worker.
 
-`recreate = true` clears the local data directory at startup. With the
-Timescale backend it also drops and recreates Acquirium's configured database
-tables and views.
+`recreate = true` clears the local data directory at startup. Back up the
+whole store before using it. Earlier store layouts are unsupported. This build
+supports the DuckDB directory store and refuses PostgreSQL URLs.
 
-With `recreate = false`, supported SQL schema upgrades run automatically using
-the [versioned migration ledger](storage-migrations.md); existing data is retained.
+Reopen with the same span width. Use `seal_after = "none"` for native
+storage or zero to allow an explicit flush to seal the current span.
+Use `retention = "none"` to disable age-based pruning. Retention applies
+to prior versions, so a current reading stays available even if its
+timestamp is older than the history window. Replace `history_epochs` with
+a duration in seconds chosen for the required history.
+
+### Resource settings
+
+Remove `engine_schema` and `ACQUIRIUM_ENGINE_SCHEMA` before startup. Only the experiment ledger (`experiments_path`) accepts PostgreSQL.
+
+Escapement evaluates transforms in two pools of Python worker processes.
+**Live workers** (`live_workers`, two by default) bring derived values up to
+each write. **Build workers** (`build_workers`) run backfills, recomputation
+and work deferred to the background. Their pool starts when there is such
+work, and its size inherits `live_workers` when omitted. Both pools share the
+machine's cores, so on a laptop two live workers and one build worker keep
+writes responsive during a long rebuild.
+
+```toml
+[server]
+live_workers  = 2
+build_workers = 1
+```
+
+`evaluation_row_budget` is an advanced setting, left unset in the example
+configuration. It is an approximate target for the rows one evaluation pass
+reads, its inputs and the stored outputs it reads to compare with, and
+defaults to Escapement's 500,000. It applies to each live or build pass
+independently, and up to two build passes can run at once, so it is not a
+bound on the server's memory. A single large window, wide downstream fan-out,
+the differences a pass holds before it commits and Python's own allocations
+can all exceed what the budget suggests. A very small budget makes long
+sequential repairs much slower.
+
+`duckdb_memory_limit` limits DuckDB's buffer manager, for example `"4GB"`. It
+does not cover Python workers, transform calculations or other allocations,
+and there is no server-wide memory cap.
+
+Worker counts and the row budget must be positive integers. The settings
+`engine_workers` and `memory_limit`, and their variables
+`ACQUIRIUM_ENGINE_WORKERS` and `ACQUIRIUM_MEMORY_LIMIT`, were renamed; a
+server that still sets one refuses to start and names the replacement.
 
 ### Exact-only matching
 
@@ -82,9 +135,21 @@ standalone server start without it builds the embeddings normally; zero-config
 | variable | replaces |
 |---|---|
 | `ACQUIRIUM_DATA_DIR` | `[server] data_dir` |
-| `PG_DSN` | `[server] pg_dsn` |
-| `ACQUIRIUM_DUCKDB_PATH` | `[server] duckdb_path` |
-| `ACQUIRIUM_TIMESERIES_BACKEND` | `[server] timeseries_backend` |
+| `ACQUIRIUM_ENGINE_PATH` | `[server] engine_path` |
+| `ACQUIRIUM_EXPERIMENTS_PATH` | `[server] experiments_path` |
+| `ACQUIRIUM_LIVE_WORKERS` | `[server] live_workers` |
+| `ACQUIRIUM_BUILD_WORKERS` | `[server] build_workers` |
+| `ACQUIRIUM_EVALUATION_ROW_BUDGET` | `[server] evaluation_row_budget` |
+| `ACQUIRIUM_EPOCH_REQUESTS` | `[server] epoch_requests` |
+| `ACQUIRIUM_MAX_PENDING_REQUESTS` | `[server] max_pending_requests` |
+| `ACQUIRIUM_DUCKDB_MEMORY_LIMIT` | `[server] duckdb_memory_limit` |
+| `ACQUIRIUM_PARTITION_INTERVAL` | `[server] partition_interval` |
+| `ACQUIRIUM_STREAM_GROUPS` | `[server] stream_groups` |
+| `ACQUIRIUM_SEAL_AFTER` | `[server] seal_after` |
+| `ACQUIRIUM_RETENTION` | `[server] retention` |
+| `ACQUIRIUM_CHANGE_LOG_ROWS` | `[server] change_log_rows` |
+| `ACQUIRIUM_SETTLEMENT_ROWS` | `[server] settlement_rows` |
+| `ACQUIRIUM_DRAIN_TIMEOUT` | `[server] drain_timeout` |
 | `ACQUIRIUM_GRAPH_PATH` | `[server] graph_path` |
 | `ACQUIRIUM_EMBEDDING_MODEL` | `[server] embedding_model` |
 | `ACQUIRIUM_EXACT_ONLY` | `[server] exact_only` |

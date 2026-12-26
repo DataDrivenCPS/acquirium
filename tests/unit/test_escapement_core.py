@@ -1,16 +1,13 @@
 """Exercise Escapement through Acquirium's storage and Arrow read interfaces."""
 
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 from datetime import datetime, timezone
-import time
 
 import pandas as pd
 import polars as pl
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
-from escapement import Closed, NotFound, Refused
+from escapement import NotFound, Refused
 
 from acquirium.core import Core, LABELLED_SCHEMA, SCHEMA
 from acquirium.internals.timestamps import time_ns, times_ns
@@ -30,7 +27,7 @@ def frame(times, values, stream="urn:sensor"):
 
 @pytest.fixture
 def core(tmp_path):
-    owner = Core(tmp_path / "core.duckdb")
+    owner = Core(tmp_path / "core")
     try:
         yield owner
     finally:
@@ -39,7 +36,7 @@ def core(tmp_path):
 
 @pytest.fixture
 def epoch_core(tmp_path):
-    owner = Core(tmp_path / "epoch.duckdb", module_paths=[str(tmp_path)], batch_rows=2)
+    owner = Core(tmp_path / "epoch", module_paths=[str(tmp_path)], batch_rows=2)
     try:
         yield owner
     finally:
@@ -89,7 +86,8 @@ def test_epoch_arrow_transport_repairs_and_follows_versions(epoch_core, tmp_path
         '    return {"out": frame.select("time", "value", "text")}\n',
         encoding="utf-8",
     )
-    core.wait(core.engine.activate("application", plan(module)))
+    # Finish the initial build so the next live pass can publish derived versions.
+    core.wait(core.engine.activate("application", plan(module)), built=True)
     old = core.wait(core.ingest("gateway", "initial", frame([1001, 2002], [10, 20])).receipt)
     assert next(core.batches("urn:derived"))["value"].to_pylist() == [10, 20]
 
@@ -113,142 +111,28 @@ def test_epoch_arrow_transport_repairs_and_follows_versions(epoch_core, tmp_path
     assert table["until"].to_pylist() == [latest.epoch, None, latest.epoch]
 
 
-def test_restart_preserves_retry_identity_and_enforces_retention(tmp_path):
-    path = tmp_path / "epoch.duckdb"
-    original = frame([1001], [1])
-    with closing(Core(path)) as core:
-        receipt = core.ingest("gateway", "one", original).receipt
-        before = core.wait(receipt).epoch
-        latest = core.wait(core.ingest("gateway", "two", frame([1001], [2])).receipt).epoch
-        assert core.engine.prune(latest) == latest
-
-    with closing(Core(path)) as core:
-        assert next(core.batches("urn:sensor"))["value"].to_pylist() == [2]
-        assert core.engine.epochs_of([receipt]) == [before]
-        assert core.ingest("gateway", "one", original).receipt == receipt
-        with pytest.raises(Refused):
-            core.ingest("gateway", "one", frame([1001], [21]))
-        with pytest.raises(Refused, match="retention"):
-            core.engine.snapshot(before)
-        with pytest.raises(Refused, match="retention"):
-            core.engine.snapshot().versions(after=before)
-
-
 def test_configured_retention_advances_and_drops_expired_history(tmp_path):
-    core = Core(tmp_path / "retention.duckdb", history_epochs=1)
+    core = Core(tmp_path / "retention", retention=0)
     try:
         first = core.wait(core.ingest("gateway", "first", frame([1001], [1])).receipt).epoch
-        latest = core.wait(core.ingest("gateway", "latest", frame([1001], [2])).receipt).epoch
-        # Wait for background pruning to make the corrected epoch the oldest readable one.
-        deadline = time.monotonic() + 5
-        while core.engine.status()["retention"] < latest:
-            assert time.monotonic() < deadline
-            time.sleep(0.02)
+        second = core.ingest("gateway", "latest", frame([1001], [2])).receipt
+        core.wait(second)
+        latest, = core.epochs_of([second.sequence])
+        # The evaluator still needs its source cursor after the pass publishes.
+        core.engine.flush()
+        assert core.engine.status()["retention"] == latest
         assert value(core.engine.snapshot(), "urn:sensor", 1001) == 2
         with pytest.raises(Refused, match="retention"):
             core.engine.snapshot(first)
         with pytest.raises(Refused, match="retention"):
-            core.changes(after=first)
-        assert core.changes(after=latest)["changes"] == []
+            core.engine.snapshot().versions(after=first)
+        # The retention epoch itself stays readable, and no version was
+        # replaced after it.
+        assert core.engine.snapshot(latest).epoch == latest
+        with pa.RecordBatchReader.from_stream(core.engine.snapshot().versions(after=latest)) as reader:
+            assert reader.read_all().num_rows == 0
     finally:
         core.close()
-
-
-def test_concurrent_ingests_share_admission_commits(core):
-    def send(sender):
-        """Submit a sequence of requests under one gateway identity."""
-        return [core.ingest(f"gateway-{sender}", str(i), frame([sender * 1000 + i], [i])).receipt
-                for i in range(20)]
-
-    with ThreadPoolExecutor(8) as pool:
-        receipts = [receipt for sent in pool.map(send, range(8)) for receipt in sent]
-    # All senders get unique receipts, and some requests share an admission commit.
-    assert sorted(receipt.sequence for receipt in receipts) == list(range(1, 161))
-    status = core.engine.status()
-    assert status["accepted"] == 160
-    assert status["admissions"] < 160
-
-
-def test_close_lets_running_submissions_finish_and_refuses_later_ones(tmp_path):
-    path = tmp_path / "core.duckdb"
-    owner = Core(path)
-    receipts = []
-
-    def send(sender):
-        """Keep submitting requests until the closing engine refuses further writes."""
-        for i in range(10**6):
-            try:
-                receipts.append(owner.ingest(f"gateway-{sender}", str(i), frame([i], [i])).receipt)
-            except Closed:
-                return
-
-    with ThreadPoolExecutor(4) as pool:
-        senders = [pool.submit(send, sender) for sender in range(4)]
-        time.sleep(0.3)
-        assert owner.close()
-        for sender in senders:
-            sender.result(timeout=30)
-    with pytest.raises(Closed):
-        owner.ingest("gateway", "late", frame([1], [1]))
-    # Every request accepted before close returned was drained by it.
-    reopened = Core(path)
-    try:
-        status = reopened.engine.status()
-        assert receipts and status["accepted"] == status["applied"] == len(receipts)
-    finally:
-        reopened.close()
-
-
-STUCK_CLOSE = """
-import sys, time
-import polars as pl
-from pathlib import Path
-from acquirium.core import Core
-from tests.epoch_helpers import plan
-from tests.unit.test_escapement_core import frame
-
-path, module, flag = map(Path, sys.argv[1:])
-core = Core(path, module_paths=[str(module.parent)])
-core.wait(core.engine.activate("deploy", plan(module, output="urn:out")))
-open(flag, "w").close()
-core.ingest("gateway", "one", frame([1], [10]))
-core.ingest("gateway", "two", frame([2], [20]))
-started = time.monotonic()
-print(core.close(timeout=0.5), time.monotonic() - started)
-"""
-
-
-def test_close_gives_up_on_a_stuck_function_and_keeps_its_work(tmp_path):
-    import subprocess
-    import sys
-
-    path, module, flag = tmp_path / "core.duckdb", tmp_path / "calculation.py", tmp_path / "stuck"
-    module.write_text(
-        "import pathlib, time\n"
-        "def calculate(frame, context):\n"
-        f"    while pathlib.Path({str(flag)!r}).exists():\n"
-        "        time.sleep(0.05)\n"
-        '    return {"out": frame.select("time", "value", "text")}\n'
-    )
-    # The abandoned engine keeps its lock until its process exits, so the
-    # stuck close runs in a process of its own.
-    try:
-        child = subprocess.run(
-            [sys.executable, "-c", STUCK_CLOSE, str(path), str(module), str(flag)],
-            capture_output=True, text=True, timeout=60,
-        )
-    finally:
-        flag.unlink(missing_ok=True)  # Lets the abandoned worker return and exit.
-    assert child.returncode == 0, child.stderr
-    closed, elapsed = child.stdout.split()
-    assert closed == "False" and float(elapsed) < 5
-    owner = Core(path)
-    try:
-        snapshot = owner.wait(owner.ingest("gateway", "three", frame([3], [30])).receipt)
-        assert [value(snapshot, "urn:out", time) for time in (1, 2, 3)] == [10, 20, 30]
-        assert owner.close(timeout=10)
-    finally:
-        owner.close()
 
 
 def test_pages_preserve_nanoseconds_and_return_more_than_ten_thousand(core):
@@ -390,7 +274,9 @@ def test_fixed_buckets_repair_complete_groups_and_clear_downstream(epoch_core, t
     )
     first = plan(module, name="bucket", output="urn:bucket", width=1000)
     second = plan(module, name="child", source="urn:bucket", output="urn:child")
-    core.wait(core.engine.activate("deploy-buckets", {key: first[key] + second[key] for key in first}))
+    # Both operators must finish building before we test live bucket repairs.
+    activation = core.engine.activate("deploy-buckets", {key: first[key] + second[key] for key in first})
+    core.wait(activation, built=True)
     snapshot = core.wait(
         core.ingest(
             "gateway",

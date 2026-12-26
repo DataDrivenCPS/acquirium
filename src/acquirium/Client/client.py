@@ -24,6 +24,7 @@ from acquirium.Storage.values import normalize_value_mode
 from rdflib import Graph
 from rdflib.namespace import NamespaceManager
 import logging
+from acquirium.Client.writes import Receipt, Write, WriteResult, wait_sequence
 from acquirium.internals._names import accepts_old_names, new_names
 logger = logging.getLogger(__name__)
 
@@ -61,18 +62,18 @@ def _insert_chunks(streams, replace, size=MAX_REQUEST_ROWS):
         yield chunk
 
 
-def _send_in_order(chunks, request_id, wait, send):
+def _send_in_order(chunks, request_id, wait, send, server) -> WriteResult:
     """Send each chunk as its own request with ``send(chunk, request_id, wait)``
     and combine the replies. Several chunks get ``request_id:index``, so a
     retry resends the same requests; only the last waits for publication,
     which covers the ones before it."""
-    result = {"ok": True, "rows_inserted": 0, "receipts": []}
+    result = WriteResult(ok=True, rows_inserted=0, receipts=[])
     for index, chunk in enumerate(chunks):
         last = index == len(chunks) - 1
         reply = send(chunk, request_id if len(chunks) == 1 else f"{request_id}:{index}",
                      wait if last else 0)
         result["rows_inserted"] += reply["rows_inserted"]
-        result["receipts"] += reply["receipts"]
+        result.receipts.extend(Receipt(row, server=server) for row in reply["receipts"])
     return result
 
 if TYPE_CHECKING:
@@ -392,7 +393,7 @@ class AcquiriumClient(GraphReads):
         Integer UTC ``start_ns`` and ``end_ns`` override their respective string
         bounds. Typed reads return ``ts, uri, number, text`` with the requested
         URI. Other modes return ``ts, value, uri`` with the resolved URI.
-        ``after`` is a request sequence the read waits for and includes.
+        ``after`` waits for live evaluation through that sequence.
         ``view`` selects the final replacement ("canonical") or original
         input ("raw") at the read's epoch. The internal "stored" view reads one
         physical stream exactly, the stage a ``view("exact")`` query selects.
@@ -1058,13 +1059,13 @@ class AcquiriumClient(GraphReads):
             time.sleep(delay)
 
     def insert_timeseries(self, *, source_id, stream_name, rows, request_id=None, replace=False,
-                          wait=30, timeout=60, retry_for=CAPACITY_RETRY_S):
+                          wait=30, timeout=60, retry_for=CAPACITY_RETRY_S) -> WriteResult:
         return self.insert_timeseries_batch(source_id, {stream_name: rows}, request_id=request_id,
                                             replace=[stream_name] if replace else (),
                                             wait=wait, timeout=timeout, retry_for=retry_for)
 
     def insert_timeseries_batch(self, source_id, streams, *, request_id=None, replace=(), wait=30,
-                                timeout=60, retry_for=CAPACITY_RETRY_S, batch_rows=MAX_REQUEST_ROWS):
+                                timeout=60, retry_for=CAPACITY_RETRY_S, batch_rows=MAX_REQUEST_ROWS) -> WriteResult:
         """Upsert ``{stream_name: rows}``. Each stream named in ``replace`` holds
         exactly its supplied rows afterwards.
 
@@ -1093,28 +1094,25 @@ class AcquiriumClient(GraphReads):
                        for name, rows, clear in chunk]
             return self._post_admitted("/insert_timeseries", retry_for=retry_for, json=payload,
                                        params={"wait": wait}, timeout=timeout).json()
-        return _send_in_order(chunks, request_id or str(uuid.uuid4()), wait, send)
+        return _send_in_order(chunks, request_id or str(uuid.uuid4()), wait, send, self.base_url)
 
-    def wait(self, receipt, *, timeout=30):
-        """Return the current engine snapshot once the receipt's sequence has applied.
-
-        Raise if a publication fault blocks the request or the wait expires.
-        """
+    def wait(self, receipt: Write | Iterable[Write], *, timeout=30, built=False) -> dict[str, Any]:
+        """Wait for live evaluation, optionally including builds, then read the latest snapshot."""
         import math
         if not math.isfinite(timeout) or timeout < 0:
             raise ValueError("timeout must be finite and nonnegative")
-        sequence = receipt["sequence"]
-        deadline = time.monotonic() + timeout
-        while True:
-            status = self.engine_status()
-            # A fault after this receipt applied still leaves its write visible.
-            if status["applied"] >= sequence:
-                return self.engine_snapshot()
-            if status["fault"]:
-                raise RuntimeError(f"accepted request {sequence} is blocked: {status['fault']}")
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"accepted request {sequence} remains pending")
-            time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+        sequence = wait_sequence(receipt, self.base_url)
+        response = self._http.get(
+            f"{self.base_url}/engine/snapshot",
+            params={"after": sequence, "timeout": timeout, "built": built},
+            timeout=timeout + 5,
+        )
+        if response.status_code == 408:
+            raise TimeoutError(f"accepted request {sequence} remains pending")
+        if response.status_code == 503:
+            raise RuntimeError(f"accepted request {sequence} is blocked: {response.json()['detail']}")
+        _raise_for_status(response)
+        return response.json()
 
     def engine_status(self):
         """Read the accepted and applied sequence counters and any engine fault."""
@@ -1122,8 +1120,22 @@ class AcquiriumClient(GraphReads):
         _raise_for_status(response)
         return response.json()
 
+    def begin_migration_import(self):
+        """Keep unsealed source spans native until the migration is verified."""
+        response = self._http.put(f"{self.base_url}/engine/migration", timeout=60)
+        _raise_for_status(response)
+
+    def finish_migration_import(self):
+        """Release the source deferral after all migration readings are verified."""
+        response = self._http.delete(f"{self.base_url}/engine/migration", timeout=60)
+        _raise_for_status(response)
+
     def engine_snapshot(self):
-        """Read the latest published epoch, its plan, and which outputs are behind."""
+        """Read the latest published epoch, its plan, and which outputs are behind.
+
+        ``evaluated`` names the source epoch whose readings the derived values
+        at ``epoch`` reflect. Later sources are readable but not yet evaluated.
+        """
         response = self._http.get(f"{self.base_url}/engine/snapshot")
         _raise_for_status(response)
         return response.json()
@@ -1134,27 +1146,20 @@ class AcquiriumClient(GraphReads):
         _raise_for_status(response)
         return response.json()
 
-    def changes(self, *, after=0, skip=0, limit=1000, timeout=30):
-        """Read a bounded page of committed changes after epoch ``after``."""
-        response = self._http.get(f"{self.base_url}/engine/changes",
-                                 params={"after": after, "skip": skip, "limit": limit},
-                                 timeout=timeout)
-        _raise_for_status(response)
-        return response.json()
-
     def delete_timeseries(self, source_id, stream_name, timestamps, *, request_id=None, wait=30, timeout=60,
-                          retry_for=CAPACITY_RETRY_S):
+                          retry_for=CAPACITY_RETRY_S) -> Receipt:
         """Delete the specified timestamp keys from a stream and return the write receipt."""
         from acquirium.internals.timestamps import time_ns
-        return self._post_admitted("/delete_timeseries", retry_for=retry_for, json={
+        reply = self._post_admitted("/delete_timeseries", retry_for=retry_for, json={
             "source_id": source_id, "stream_name": stream_name,
             "timestamps": [time_ns(value) for value in timestamps],
             "request_id": request_id or str(uuid.uuid4())}, params={"wait": wait}, timeout=timeout).json()
+        return Receipt(reply, server=self.base_url)
 
     def insert_timeseries_arrow(
         self, source_id: str, table: "pa.Table", *, request_id: Optional[str] = None,
         wait=30, timeout=60, retry_for=CAPACITY_RETRY_S,
-    ) -> dict[str, Any]:
+    ) -> WriteResult:
         """Insert a ``(ts, stream_name, value)`` table, split into requests of at
         most ``MAX_REQUEST_ROWS`` rows as ``insert_timeseries_batch`` splits."""
         import io
@@ -1173,7 +1178,7 @@ class AcquiriumClient(GraphReads):
             return self._post_admitted("/insert_timeseries_arrow", retry_for=retry_for,
                                        data=buf.getvalue(), headers=headers,
                                        params={"wait": wait}, timeout=timeout).json()
-        return _send_in_order(chunks, request_id or str(uuid.uuid4()), wait, send)
+        return _send_in_order(chunks, request_id or str(uuid.uuid4()), wait, send, self.base_url)
 
     def query_logs(
         self,

@@ -9,13 +9,20 @@ host = "0.0.0.0"
 port = 8000
 exact_only = true
 
-# Data directory: the Escapement engine's DuckDB file, the experiment ledger,
-# the Oxigraph graph store and the embedding cache live under this path.
+# The data directory contains Escapement, the experiment ledger, the Oxigraph
+# graph store and the embedding cache.
 data_dir = ".acquirium"
 
-# Escapement's DuckDB file. Use a fresh data directory when switching from the
-# former storage schema.
-# engine_path = ".acquirium/escapement-epoch.duckdb"
+# Escapement owns the entire directory, including its catalog and segments.
+# Migrate old single-file stores into a fresh data directory.
+# engine_path = ".acquirium/escapement"
+# duckdb_memory_limit = "8GB"    # DuckDB's buffer manager only, not the whole server
+# partition_interval = 4838400   # seconds per event-time span, fixed at creation
+# stream_groups = 8
+# seal_after = 4838400           # seconds, 0 includes current span on flush, "none" disables
+# retention = 2592000            # seconds of history by commit time, "none" for unlimited
+# change_log_rows = 1000000
+# settlement_rows = 1000000
 
 # RDF graph store path (Oxigraph).  Defaults to {data_dir}/.oxigraph.
 # graph_path = ".acquirium/.oxigraph"
@@ -29,8 +36,18 @@ recreate = false
 # Number of rows per Arrow RecordBatch in timeseries read responses.
 # read_batch_size = 50000
 
-# Parallel native operator execution.
-engine_workers = 2
+# Python workers that run transform calculations. Live workers bring derived
+# values up to each write; build workers run backfills, recomputation and work
+# deferred to the background, in a pool started on demand. build_workers
+# inherits live_workers when omitted. Both pools share the machine's cores.
+live_workers = 2
+# build_workers = 1
+
+# Advanced: about how many rows one evaluation pass reads, inputs and stored
+# outputs read for comparison together. Applies to each live or build pass
+# independently; two build passes can run at once. Very small budgets make
+# sequential transforms much slower. Leave unset for Escapement's default.
+# evaluation_row_budget = 500000
 
 
 # ---------------------------------------------------------------------------
