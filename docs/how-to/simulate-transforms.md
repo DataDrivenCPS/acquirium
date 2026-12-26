@@ -74,7 +74,7 @@ client.insert_graph_file("metadata.ttl", source_id="building-pca-layout")
 batch = {name: list(zip(times[keep].tolist(), values[keep].tolist()))
          for name, values in signals.items()}
 result = client.insert_timeseries_batch(SOURCE, batch)
-client.wait(result["receipts"][-1], built=True, timeout=120)
+client.wait(result, built=True, timeout=120)
 ```
 
 The declaration `score` binds the sensors by building. Use the proposed
