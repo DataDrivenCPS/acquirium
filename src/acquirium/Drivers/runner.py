@@ -1,37 +1,21 @@
 """Run one driver's tick loop, in its own process.
 
-``DriverSupervisor`` starts each driver as ``python -m acquirium.Drivers.runner``.
-The child talks to the server over HTTP like any other client, so a driver
-that crashes, leaks, or blocks cannot take the server down with it.
-
-Protocol between supervisor and child:
-
-- **stdin** carries one pickled start payload (see :func:`main`) and then
-  stays open. EOF on stdin means "stop": the supervisor closes it to stop
-  the driver, and the OS closes it if the supervisor dies, so a driver never
-  outlives its server.
-- **stdout** carries one JSON status line once setup finishes —
-  ``{"ok": true}`` or ``{"ok": false, "error": "..."}`` — so setup failures
-  reach whoever started the driver. Everything else the driver writes to
-  stdout is redirected to stderr.
-- **stderr** is inherited, so driver logs land in the server's log.
+``ChildSupervisor`` starts each driver as ``python -m acquirium.Drivers.runner``;
+``acquirium.internals.child_process`` describes how the two talk.
 """
 
 from __future__ import annotations
-from typing import TYPE_CHECKING, Any, BinaryIO
+from typing import TYPE_CHECKING
 
-import json
 import logging
 import os
-import pickle
-import signal
 import sys
 import threading
 import time
-import traceback
 from pathlib import Path
 
-from acquirium.internals._log import configure_logging, timed_debug as _timed_debug
+from acquirium.internals._log import timed_debug as _timed_debug
+from acquirium.internals.child_process import serve
 
 if TYPE_CHECKING:
     from acquirium.Client.acquirium import Acquirium
@@ -39,10 +23,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("acquirium.driver.runner")
 
-# Floor for graph-change polling when a driver ticks faster than this. Ticking
-# is the driver's own cadence — for ingest drivers it is also how often buffered
-# observations are inserted — while graph changes are rare, so a fast tick must
-# not turn into a fast poll of the server.
+# Floor for graph-change polling. Ticks drive polling sources, while
+# event drivers also flush independently.
+# A fast tick must not turn into a fast poll of the server.
 DEFAULT_GRAPH_POLL_INTERVAL = 10.0
 
 
@@ -82,6 +65,9 @@ class DriverRunner:
             f"acquirium.driver.{type(self.driver).__name__}"
         )
         self._stop_event = threading.Event()
+        self._health_lock = threading.Lock()
+        self._health = None
+        self.report_health = None
 
     def setup(self) -> None:
         """One-time driver setup.
@@ -162,69 +148,51 @@ class DriverRunner:
                 self.driver.tick()
         except Exception:
             self.logger.exception("tick error")
+        self._send_health()
+
+    def set_health_reporter(self, report):
+        """Connect after the setup reply so no health message can overtake it."""
+        self.report_health = report
+        self.driver._activity_changed = self._send_health
+        self._send_health()
+
+    def _send_health(self):
+        """Serialize changes from the tick loop and the event sender on one pipe."""
+        if self.report_health is None:
+            return
+        try:
+            with self._health_lock:
+                health = self.driver.health()
+                if health != self._health:
+                    self.report_health(health)
+                    self._health = health
+        except Exception:
+            self.logger.debug("health report failed", exc_info=True)
 
 
-def _report(status: BinaryIO, **message: Any) -> None:
-    status.write(json.dumps(message).encode() + b"\n")
-    status.flush()
+def _start(payload: dict) -> DriverRunner:
+    """Import and set up the payload's driver.
 
-
-def main() -> int:
-    """Child-process entry point; see the module docstring for the protocol.
-
-    The start payload is a dict with ``spec``, ``config``, ``interval``,
+    The payload is a dict with ``spec``, ``config``, ``interval``,
     ``server_url``, ``server_port``, and ``use_ssl``.
     """
-    # Keep the real stdout for the status line and point fd 1 at stderr, so
-    # stray prints from driver code (or C extensions) cannot corrupt it.
-    status = os.fdopen(os.dup(sys.stdout.fileno()), "wb")
-    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
-    configure_logging()
+    from acquirium.cli import _import_driver_class
+    from acquirium.Client.acquirium import Acquirium
+    from acquirium.internals.models import MAX_REQUEST_ROWS
 
-    payload = pickle.load(sys.stdin.buffer)
-    setup_finished = threading.Event()
-
-    def _stop_on_eof() -> None:
-        # A raw read keeps the daemon thread from holding Python's buffered
-        # stdin lock while an unsuccessful setup exits the interpreter.
-        while os.read(sys.stdin.fileno(), 1):
-            pass
-        if not setup_finished.is_set():
-            # Setup runs user code and may never return. Only a configured
-            # runner can be asked to stop cooperatively.
-            os._exit(1)
-        runner.stop()
-
-    threading.Thread(target=_stop_on_eof, name="driver-stdin", daemon=True).start()
-    try:
-        from acquirium.cli import _import_driver_class
-        from acquirium.Client.acquirium import Acquirium
-        from acquirium.internals.models import MAX_REQUEST_ROWS
-
-        config = payload["config"]
-        base_dir = config.get("__config_dir", os.getcwd())
-        driver_cls = _import_driver_class(payload["spec"], base_dir=Path(base_dir))
-        aq = Acquirium(
-            server_url=payload["server_url"],
-            server_port=payload["server_port"],
-            use_ssl=payload["use_ssl"],
-            insert_batch_rows=config.get("driver", {}).get("insert_batch_rows", MAX_REQUEST_ROWS),
-        )
-        runner = DriverRunner(driver_cls, config, aq, payload["interval"])
-        runner.setup()
-    except BaseException as exc:
-        logger.error("driver %s failed to start:\n%s", payload["spec"], traceback.format_exc())
-        _report(status, ok=False, error=f"{type(exc).__name__}: {exc}")
-        return 1
-    signal.signal(signal.SIGTERM, lambda *_: runner.stop())
-    setup_finished.set()
-    _report(status, ok=True)
-    try:
-        runner.run()
-    except Exception:
-        return 1
-    return 0
+    config = payload["config"]
+    base_dir = config.get("__config_dir", os.getcwd())
+    driver_cls = _import_driver_class(payload["spec"], base_dir=Path(base_dir))
+    aq = Acquirium(
+        server_url=payload["server_url"],
+        server_port=payload["server_port"],
+        use_ssl=payload["use_ssl"],
+        insert_batch_rows=config.get("driver", {}).get("insert_batch_rows", MAX_REQUEST_ROWS),
+    )
+    runner = DriverRunner(driver_cls, config, aq, payload["interval"])
+    runner.setup()
+    return runner
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(serve(_start))

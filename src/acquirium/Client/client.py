@@ -661,10 +661,14 @@ class AcquiriumClient(GraphReads):
         """
         return int(self.graph_status()["source_version"])
 
-    def graph_status(self) -> dict[str, int | bool]:
-        """Return source and derived-query cache generations from the server."""
+    def graph_status(self, *, fresh: bool = False) -> dict[str, int | bool]:
+        """Return source and derived-query cache generations from the server.
+
+        With ``fresh``, the server first waits for its query view to include
+        every earlier graph write.
+        """
         url = f"{self.base_url}/graph_version"
-        response = self._http.get(url)
+        response = self._http.get(url, params={"fresh": "true"} if fresh else None)
         _raise_for_status(response)
         return response.json()
 
@@ -765,7 +769,7 @@ class AcquiriumClient(GraphReads):
         return response.json()
 
     def reload(self, *, dry_run: bool = False) -> dict:
-        """Install the server configuration's transforms, or report what that would change."""
+        """Reload configured transforms and actors, reporting pending plans and failed child starts."""
         response = self._http.post(f"{self.base_url}/reload", json={"dry_run": dry_run}, timeout=None)
         _raise_for_status(response)
         return response.json()
@@ -1139,6 +1143,42 @@ class AcquiriumClient(GraphReads):
         response = self._http.get(f"{self.base_url}/engine/snapshot")
         _raise_for_status(response)
         return response.json()
+
+    # -------------------- Actor processes --------------------
+
+    def list_actors(self) -> list[dict]:
+        """Each configured actor's process status: ``name``, ``status`` and, once started, ``pid``."""
+        response = self._http.get(f"{self.base_url}/actors")
+        _raise_for_status(response)
+        return response.json()["actors"]
+
+    def child_log(self, kind: str, name: str, *, lines: int = 100, offset: int | None = None) -> dict:
+        """A ``"driver"`` or ``"actor"`` process's log: ``{"text", "offset"}``.
+
+        Returns the last ``lines`` lines, or everything after byte ``offset``;
+        pass the returned offset back to follow the log.
+        """
+        params = {"lines": lines} if offset is None else {"offset": offset}
+        response = self._http.get(f"{self.base_url}/{kind}s/{quote(name, safe='')}/logs", params=params)
+        _raise_for_status(response)
+        return response.json()
+
+    # An actor's process (acquirium.actor_runner) reads and commits through these.
+
+    def actor_checkpoint(self, name: str, *, timeout: float = 60) -> str | None:
+        """The actor's last published checkpoint text, once every accepted request has published."""
+        response = self._http.get(f"{self.base_url}/actors/{quote(name, safe='')}/checkpoint",
+                                  params={"timeout": timeout}, timeout=timeout + 30)
+        _raise_for_status(response)
+        return response.json()["checkpoint"]
+
+    def actor_commit(self, name: str, request_id: str, checkpoint: str, rows: dict, *,
+                     wait: float = 5, retry_for: float = CAPACITY_RETRY_S) -> dict:
+        """Submit a transition's output rows and checkpoint as one request; return its receipt."""
+        return self._post_admitted(
+            f"/actors/{quote(name, safe='')}/transition", retry_for=retry_for, params={"wait": wait},
+            json={"request_id": request_id, "checkpoint": checkpoint, "rows": rows},
+        ).json()
 
     def retry_engine(self):
         """Request another attempt for failed soft sensors after repairing the cause."""

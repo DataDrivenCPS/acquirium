@@ -23,7 +23,8 @@ from datetime import datetime
 import uuid
 
 from acquirium.Server import deployment
-from acquirium.Server.config import load_active_config
+from acquirium.Server.config import load_active_config, positive_setting
+from acquirium.Server.actors import ActorSupervisor, commit_transition, load_checkpoint
 from acquirium.Server.manager import Manager
 from acquirium.transforms import RevisionConflict
 from acquirium.Storage.graph_store import sparql_results_to_rows as _sparql_results_to_rows
@@ -42,7 +43,7 @@ from acquirium.internals.timestamps import to_timestamp
 from acquirium.internals.internals_namespaces import PLANT_URI
 from acquirium.Storage.values import normalize_value_mode
 from acquirium.Server.insert_stats import insert_stats, start_insert_summary_thread
-from acquirium.Drivers.supervisor import DriverStartsUnavailable, DriverSupervisor
+from acquirium.Server.children import ChildStartsUnavailable, ChildSupervisor
 
 
 
@@ -445,7 +446,7 @@ async def _wait_until_healthy(base_url: str) -> bool:
     return False
 
 
-async def _start_config_drivers(supervisor: DriverSupervisor, cfg: dict) -> None:
+async def _start_config_drivers(supervisor: ChildSupervisor, cfg: dict) -> None:
     """Start every [[drivers]] entry from the config as a driver process.
 
     The caller must wait for /health first (_wait_until_healthy) — driver
@@ -462,13 +463,11 @@ async def _start_config_drivers(supervisor: DriverSupervisor, cfg: dict) -> None
             continue
         overrides = {k: v for k, v in entry.items() if k not in ("spec", "name")}
         merged_cfg = {**cfg, "driver": {**cfg.get("driver", {}), **overrides}}
-        interval = float(overrides.get("interval", cfg.get("driver", {}).get("interval", 10.0)))
         try:
             info = await asyncio.to_thread(
                 supervisor.start_driver,
                 spec=spec,
                 config=merged_cfg,
-                interval=interval,
                 name=entry.get("name"),
             )
             log.info("Started config driver '%s' (%s)", info["name"], spec)
@@ -476,9 +475,9 @@ async def _start_config_drivers(supervisor: DriverSupervisor, cfg: dict) -> None
             log.exception("Config driver %s failed to start", spec)
 
 
-def _reload_config(cfg: dict, *, dry_run: bool = False) -> dict:
-    """Install the configured transforms; see ``acquirium.Server.deployment``."""
-    return deployment.reload(app.state.manager, cfg, dry_run=dry_run)
+def _reload_config(cfg: dict, actors: ActorSupervisor, *, dry_run: bool = False) -> dict:
+    """Install the configured transforms and actors; see ``acquirium.Server.deployment``."""
+    return deployment.reload(app.state.manager, actors, cfg, dry_run=dry_run)
 
 
 class Health(BaseModel):
@@ -541,6 +540,7 @@ async def lifespan(app: FastAPI):
         # Appended, so a config-directory file never shadows an installed module.
         sys.path.append(config_dir)
     server_cfg = _cfg.get("server", {})
+    state_limit = positive_setting("actor_state_max_bytes", os.getenv("ACQUIRIUM_ACTOR_STATE_MAX_BYTES"))
     # Use the same formatter as Uvicorn's readiness messages.
     startup = StartupProgress(logging.getLogger("uvicorn.error"), total=6)
     m = Manager.from_env(startup=startup)
@@ -568,14 +568,20 @@ async def lifespan(app: FastAPI):
     # Drivers run as child processes that connect back over HTTP.
     _host, _port, _use_ssl = _self_connect_cfg(_cfg)
     reload_mode = os.environ.get("ACQUIRIUM_SERVER_RELOAD") == "1"
-    supervisor = DriverSupervisor(
+    supervisor = ChildSupervisor(
         server_url=_host, server_port=_port, use_ssl=_use_ssl,
-        start_disabled="Managed drivers are unavailable with --reload" if reload_mode else None,
+        start_disabled="Managed drivers and actors are unavailable with --reload" if reload_mode else None,
+        log_directory=Path(m.data_dir) / "logs",
     )
     app.state.drivers = supervisor
+    # Actors run as child processes too. Encoded actor states live beside
+    # the engine's data; an actor's directory there also records that it
+    # has run (see reconcile).
+    actors = ActorSupervisor(m.core, supervisor, directory=m.data_dir, max_state_bytes=state_limit)
+    app.state.actors = actors
 
     # Once the server answers /health, start configured drivers, then install
-    # the configured transforms. Drivers load their plant models during
+    # the configured actors and transforms. Drivers load their plant models during
     # setup, so application queries resolve against the intended graph. A
     # configuration that fails to install leaves the recovered transforms running.
     app.state.startup = {"installed": False, "error": None}
@@ -589,9 +595,15 @@ async def lifespan(app: FastAPI):
             if not reload_mode:
                 await _start_config_drivers(supervisor, _cfg)
             try:
-                await asyncio.to_thread(_reload_config, _cfg)
+                result = await asyncio.to_thread(_reload_config, _cfg, actors)
+                app.state.startup["deployment"] = result
+                failed = result["actors"].get("failed")
+                if failed:
+                    app.state.startup["error"] = (
+                        f"Failed to start actors {', '.join(failed)}. Fix setup and retry acquirium reload."
+                    )
             except Exception as error:
-                log.exception("The configured transforms could not be installed; the recovered ones keep running")
+                log.exception("Configuration installation failed")
                 app.state.startup["error"] = str(error)
         finally:
             app.state.startup["installed"] = True
@@ -613,7 +625,7 @@ async def lifespan(app: FastAPI):
         try:
             await asyncio.to_thread(supervisor.stop_all)
         except Exception:
-            log.exception("Error stopping drivers during shutdown")
+            log.exception("Error stopping drivers and actors during shutdown")
         try:
             m.close()
         except Exception:
@@ -702,13 +714,14 @@ def embedding_status():
 
 
 @app.get("/graph_version")
-def graph_version() -> dict[str, int | bool]:
+def graph_version(fresh: bool = False) -> dict[str, int | bool]:
     """Return source and derived-query generations.
 
     ``published_version`` identifies the source generation represented by the
-    last complete query cache.
+    last complete query cache. ``fresh`` waits for that cache to include
+    every earlier graph write.
     """
-    return app.state.manager.graph_status()
+    return app.state.manager.graph_status(fresh=fresh)
 
 
 
@@ -813,13 +826,13 @@ def preview_transforms(request: TransformPreview) -> dict[str, Any]:
 @app.post("/reload")
 @_engine_errors
 def reload_config(request: Reload, response: Response) -> dict[str, Any]:
-    """Install the configuration's transforms as the file now lists them.
+    """Install the configuration's transforms and actors as the file now lists them.
 
     Invalid declarations fail before submitting the plan. A publication
     timeout leaves accepted engine work pending.
     """
     cfg = load_active_config().data
-    result = _reload_config(cfg, dry_run=request.dry_run)
+    result = _reload_config(cfg, app.state.actors, dry_run=request.dry_run)
     receipt = result["transforms"].get("receipt")
     if receipt is not None:
         response.status_code = 202
@@ -911,6 +924,51 @@ def finish_migration_import():
     return {"ok": True}
 
 
+#### ACTORS API ENDPOINTS ####
+# Each configured actor runs in a child process (acquirium.actor_runner),
+# which restores, reads and commits through these routes.
+
+
+class ActorTransition(BaseModel):
+    request_id: str
+    checkpoint: str
+    rows: dict[str, list]
+
+
+@app.get("/actors")
+def list_actors() -> dict[str, Any]:
+    """Each configured actor's process and status; see ``ActorSupervisor.status``."""
+    return {"ok": True, "actors": app.state.actors.status()}
+
+
+@app.get("/actors/{name}/logs")
+def actor_logs(name: str, lines: int = Query(100, ge=0), offset: int | None = Query(None, ge=0)) -> dict[str, Any]:
+    """The actor process's log; see ``ChildSupervisor.read_log``."""
+    return _child_log("actor", name, lines, offset)
+
+
+def _child_log(kind: str, name: str, lines: int, offset: int | None) -> dict[str, Any]:
+    try:
+        return app.state.drivers.read_log(kind, name, lines=lines, offset=offset)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=str(error.args[0])) from error
+
+
+@app.get("/actors/{name}/checkpoint")
+@_engine_errors
+def actor_checkpoint(name: str, timeout: float = Query(60, gt=0, le=600)) -> dict[str, Any]:
+    """The actor's last published checkpoint; 503 while earlier requests are still publishing."""
+    return {"checkpoint": load_checkpoint(app.state.manager.core, name, timeout=timeout)}
+
+
+@app.post("/actors/{name}/transition")
+@_engine_errors
+def actor_transition(name: str, request: ActorTransition, wait: float = Query(5, ge=0)) -> dict[str, Any]:
+    """Submit an actor's outputs and checkpoint as one request and report its receipt."""
+    receipt = commit_transition(app.state.manager, name, request.request_id, request.checkpoint, request.rows)
+    return _receipt(receipt, f"actor:{name}", request.request_id, wait)
+
+
 #### DRIVERS API ENDPOINTS ####
 
 
@@ -941,7 +999,7 @@ def start_driver(req: DriverStartRequest) -> dict[str, Any]:
             name=req.name,
         )
         return {"ok": True, "driver": info}
-    except DriverStartsUnavailable as e:
+    except ChildStartsUnavailable as e:
         raise HTTPException(status_code=503, detail=str(e)) from e
     except Exception as e:
         log.exception("start_driver failed")
@@ -958,6 +1016,21 @@ def stop_driver(req: DriverStopRequest) -> dict[str, Any]:
     except Exception as e:
         log.exception("stop_driver failed")
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/drivers/{name}/logs")
+def driver_logs(name: str, lines: int = Query(100, ge=0), offset: int | None = Query(None, ge=0)) -> dict[str, Any]:
+    """The driver process's log; see ``ChildSupervisor.read_log``."""
+    return _child_log("driver", name, lines, offset)
+
+
+@app.get("/drivers/inspect")
+def inspect_driver(name: str) -> dict[str, Any]:
+    """Return the latest activity and source list from this driver's child."""
+    try:
+        return {"ok": True, "driver": app.state.drivers.inspect_driver(name)}
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=error.args[0]) from error
 
 
 @app.get("/drivers/list")

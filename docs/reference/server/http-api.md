@@ -23,12 +23,27 @@ the header `Authorization: Bearer <token>`.
 
 Returns `{"ok": true}` when the server is running.
 
-Note that the drivers and apps of the config file are started after this endpoint answers, so they may still be starting. [`GET /drivers/list`](#get-driverslist) lists the drivers and [`GET /materialization/dag`](#get-materializationdag) shows the state of the apps.
+Health precedes driver setup and installation of the configured transforms
+and actors. Use `GET /startup` to check the initial attempt.
+
+### `GET /startup`
+
+`installed` becomes true when the attempt finishes. Check `error` and the
+`deployment` result for pending publication and individual failed actors.
+
+### `POST /reload`
+
+Send `{"dry_run": true}` to preview or `{}` to install. The result includes
+`transforms` and `actors`. HTTP 202 includes the accepted plan receipt and
+leaves the current actors running. Retry after publication. HTTP 200 can
+include setup failures in `actors.failed` alongside successful changes.
+See [Actors and timers](../actors.md) for retry and checkpoint behavior.
 
 ### `GET /graph_version`
 
 Returns the store-owned source-data generation and the state of the derived
 query cache.
+Set `fresh=true` to wait for the query cache to reflect preceding graph edits.
 The cache is fresh when `published_version` equals `source_version` and
 `is_current` is true.
 
@@ -522,9 +537,18 @@ Delete all log entries for a property URI.
 
 ---
 
+## Actors
+
+See [Actors and timers](../actors.md) for callback semantics and recovery.
+`GET /actors` lists child status, including setup failures.
+`GET /actors/{name}/logs` reads the child log using `lines` or a byte `offset`.
+Children restore from `GET /actors/{name}/checkpoint` and submit a checkpoint
+and all outputs in one `POST /actors/{name}/transition`. Input reads use the
+ordinary grouped timeseries endpoint with typed values at the callback epoch.
+
 ## Drivers
 
-The `acquirium driver` CLI group is a thin wrapper over these three. See the [driver reference](../drivers/_index.md) for what a driver is and how it is configured.
+See the [driver reference](../drivers/_index.md) for what a driver is and how it is configured.
 
 ### `POST /drivers/start`
 
@@ -585,7 +609,19 @@ List the drivers running on this server. Takes no parameters.
 }
 ```
 
-`status` is `running`, `stopped`, or `failed: exit code <code>`.
+A running child with a collection or submission failure is `degraded`.
+An exited child is `stopped` or `failed: exit code <code>`.
+
+### `GET /drivers/inspect`
+
+Pass the driver `name` to retrieve process details, declared sources, stream
+counts and the latest [activity report](../drivers/configuration.md#driver-status).
+An unknown driver returns 404.
+
+### `GET /drivers/{name}/logs`
+
+Pass `lines` to read a tail or `offset` to resume at a byte position.
+The response includes `text` and the next `offset`. A missing log returns 404.
 
 ---
 
