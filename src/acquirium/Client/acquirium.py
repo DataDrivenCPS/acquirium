@@ -423,6 +423,18 @@ class Acquirium:
         the stage it reads, the binding changes from the installed version,
         and the windows its installation would recompute. Reports come in
         the order the declarations were given.
+
+        Each instance's ``work`` gives the change and every reason for it,
+        the time ranges it recalculates (``calculate``) and those whose
+        stored results it removes (``retract``), upper bounds on the work,
+        and for an instance downstream of a change, the upstream instances
+        that change (``affected_by``). Its ``changes`` hold old and new
+        parameter and activity-bound values; the report's ``fields`` and
+        ``code`` hold the transform-wide ones and the changed definitions.
+        See ``docs/reference/transforms/deploying.md``, "Previewing a
+        change". Installed transforms the change removes or reaches
+        downstream are reported by the server but not returned here;
+        ``acquirium reload --dry-run`` shows them.
         """
         for declaration in declarations:
             if not isinstance(declaration, (Transform, CanonicalTransform)):
@@ -436,15 +448,23 @@ class Acquirium:
         by_name = {report["name"]: report for report in result["transforms"]}
         return [by_name[declaration.name] for declaration in declarations]
 
-    def reload(self, *, dry_run: bool = False) -> dict[str, Any]:
+    def reload(self, *, dry_run: bool = False, allow_replacement: bool = False) -> dict[str, Any]:
         """Reload configured transforms and actors, or preview with ``dry_run``.
 
         A receipt means the plan is pending and actor setup has been deferred.
         After publication, inspect ``result["actors"]["failed"]`` for individual
         setup failures. Retry to start those actors while keeping healthy ones.
+        Moving a declaration requires explicit approval with
+        ``allow_replacement=True`` after reviewing the preview conflicts.
         Output registrations can survive a failed plan installation.
+        The result remains a dictionary. After installation use
+        ``result.wait()`` for affected calculations or
+        ``result.transforms[name].wait()`` for all scopes of one transform.
         """
-        return self.client.reload(dry_run=dry_run)
+        from .observations import Deployment
+
+        report = self.client.reload(dry_run=dry_run, allow_replacement=allow_replacement)
+        return report if dry_run else Deployment(self.client, report)
 
     def wait(self, receipt: Write | Iterable[Write], *, timeout=30, built=False) -> dict[str, Any]:
         """Wait for one receipt, a write result or an iterable of either.

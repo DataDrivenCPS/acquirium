@@ -728,9 +728,11 @@ class Manager:
                 return
         self.transforms.refresh()
 
-    def apply_transforms(self, transforms, *, dry_run=False, built=True):
+    def apply_transforms(self, transforms, *, dry_run=False, background=False, locations=None, staged=None):
         """Install exactly ``transforms``, the configured set; see ``Transforms.apply``."""
-        result = self.transforms.apply(transforms, dry_run=dry_run, built=built)
+        result = self.transforms.apply(transforms, dry_run=dry_run, background=background, locations=locations, staged=staged)
+        if dry_run:
+            return result
         # Installing projects new output metadata. Publish the matching query
         # view before a client can query those outputs using the result.
         self._current_refs()
@@ -1031,16 +1033,33 @@ class Manager:
         """
         return self._register_streams(streams)
 
+    def preview_actor_outputs(self, streams):
+        """Replay the same ordered registration edits on private graph copies."""
+        from acquirium.registration import Registrar
+
+        with self.transforms.lock:
+            revision = self.graph_store.graph_status()["source_version"]
+            writes, _ = Registrar(self, published_only=True).plan(streams)
+            staged = {}
+            for source, change in writes:
+                if source not in staged:
+                    staged[source] = self.graph_store.data_graph(source)
+                if isinstance(change, Graph):
+                    staged[source] += change
+                else:
+                    staged[source].update(change)
+            return revision, staged
+
     def register_actor_outputs(self, streams):
         """Register under the edit lock. The following install reconciles the new declarations."""
         with self.transforms.lock:
-            return self._register_streams(streams)
+            return self._register_streams(streams, actor_outputs=True)
 
-    def _register_streams(self, streams):
+    def _register_streams(self, streams, *, actor_outputs=False):
         """Plan the full set under the caller's lock before making any graph edits."""
         from acquirium.registration import Registrar
 
-        writes, warnings = Registrar(self).plan(streams)
+        writes, warnings = Registrar(self, published_only=actor_outputs).plan(streams)
         for source_id, change in writes:
             with self._editing_source(source_id):
                 graph_uri = self.graph_store.source_graph_uri(source_id)
@@ -1048,10 +1067,9 @@ class Manager:
                     self.graph_store.insert_graph(change, graph_uri=graph_uri)
                 else:
                     self.graph_store.sparql_update(change, graph_uri=graph_uri)
-        if not writes:
-            return {"warnings": warnings}
-        self._sync_stream_refs_from_graph()
-        return {"warnings": warnings}
+        if writes:
+            self._sync_stream_refs_from_graph()
+        return {"warnings": warnings, "changed": bool(writes)} if actor_outputs else {"warnings": warnings}
 
     def validate_graph(self) -> dict[str, str | bool]:
         """Validate all registered deployment data against ontology shapes."""

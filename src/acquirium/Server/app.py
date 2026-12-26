@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 from datetime import datetime
 import uuid
 
+from acquirium import views
 from acquirium.Server import deployment
 from acquirium.Server.config import load_active_config, positive_setting
 from acquirium.Server.actors import ActorSupervisor, commit_transition, load_checkpoint
@@ -475,9 +476,23 @@ async def _start_config_drivers(supervisor: ChildSupervisor, cfg: dict) -> None:
             log.exception("Config driver %s failed to start", spec)
 
 
-def _reload_config(cfg: dict, actors: ActorSupervisor, *, dry_run: bool = False) -> dict:
+def _reload_config(cfg: dict, actors: ActorSupervisor, *, dry_run: bool = False,
+                   allow_replacement: bool = False, config_file: Path | None = None) -> dict:
     """Install the configured transforms and actors; see ``acquirium.Server.deployment``."""
-    return deployment.reload(app.state.manager, actors, cfg, dry_run=dry_run)
+    return deployment.reload(app.state.manager, actors, cfg, dry_run=dry_run,
+                             allow_replacement=allow_replacement, config_file=config_file)
+
+
+# How each deployment error code maps to HTTP: a conflict with installed
+# state is 409, a configuration that cannot be installed 400, and a
+# reload that stopped after changing something 500.
+_DEPLOYMENT_STATUS = {"declaration_conflict": 409, "duplicate_declaration": 400,
+                      "invalid_declaration": 400, "deployment_failed": 500}
+
+
+def _deployment_http_error(error: deployment.DeploymentError) -> HTTPException:
+    status = 500 if error.stage == "failed" else _DEPLOYMENT_STATUS.get(error.code, 400)
+    return HTTPException(status_code=status, detail=error.report())
 
 
 class Health(BaseModel):
@@ -535,6 +550,7 @@ async def lifespan(app: FastAPI):
 
     loaded_config = load_active_config()
     _cfg = loaded_config.data
+    deployment.validate_structure(_cfg, loaded_config.path)
     config_dir = str(loaded_config.directory)
     if config_dir not in sys.path:
         # Appended, so a config-directory file never shadows an installed module.
@@ -584,7 +600,7 @@ async def lifespan(app: FastAPI):
     # the configured actors and transforms. Drivers load their plant models during
     # setup, so application queries resolve against the intended graph. A
     # configuration that fails to install leaves the recovered transforms running.
-    app.state.startup = {"installed": False, "error": None}
+    app.state.startup = {"installed": False, "error": None, "failure": None, "resolved": False}
 
     async def _startup_drivers() -> None:
         try:
@@ -595,13 +611,17 @@ async def lifespan(app: FastAPI):
             if not reload_mode:
                 await _start_config_drivers(supervisor, _cfg)
             try:
-                result = await asyncio.to_thread(_reload_config, _cfg, actors)
-                app.state.startup["deployment"] = result
+                result = await asyncio.to_thread(_reload_config, _cfg, actors, config_file=loaded_config.path)
+                app.state.startup["result"] = result
                 failed = result["actors"].get("failed")
                 if failed:
                     app.state.startup["error"] = (
                         f"Failed to start actors {', '.join(failed)}. Fix setup and retry acquirium reload."
                     )
+            except deployment.DeploymentError as error:
+                report = error.report()
+                log.error("%s", "\n".join(views.deployment_error(report, startup=True)))
+                app.state.startup.update(error=str(error), failure=report)
             except Exception as error:
                 log.exception("Configuration installation failed")
                 app.state.startup["error"] = str(error)
@@ -697,10 +717,19 @@ def startup_status() -> dict[str, Any]:
     """Whether the configured drivers and transforms have been started and installed.
 
     ``installed`` turns true once the startup install has finished, whether
-    or not it succeeded; ``error`` then says why it did not.
+    or not it succeeded; ``error`` then says why it did not, and
+    ``failure`` gives the structured report (``deployment.DeploymentError``).
+    ``resolved`` turns true once a later reload installs the configuration.
+    ``deployment`` lists what is installed and running now, including the
+    actors left stopped by a failed startup install.
     """
-    state = getattr(app.state, "startup", None) or {"installed": True, "error": None}
-    return dict(state)
+    state = dict(getattr(app.state, "startup", None)
+                 or {"installed": True, "error": None, "failure": None, "resolved": False})
+    actors = getattr(app.state, "actors", None)
+    manager = getattr(app.state, "manager", None)
+    if actors is not None and manager is not None:
+        state["deployment"] = deployment.state(manager, actors)
+    return state
 
 @app.get("/embedding_status", response_model=EmbeddingStatus)
 def embedding_status():
@@ -814,6 +843,8 @@ class TransformPreview(BaseModel):
 
 class Reload(BaseModel):
     dry_run: bool = False
+    # Accept this reload's declaration conflicts; the next reload checks again.
+    allow_replacement: bool = False
 
 
 @app.post("/transforms/preview")
@@ -828,21 +859,51 @@ def preview_transforms(request: TransformPreview) -> dict[str, Any]:
 def reload_config(request: Reload, response: Response) -> dict[str, Any]:
     """Install the configuration's transforms and actors as the file now lists them.
 
-    Invalid declarations fail before submitting the plan. A publication
-    timeout leaves accepted engine work pending.
+    Invalid declarations and declaration conflicts fail before anything
+    changes, with a structured ``detail`` (``deployment.DeploymentError``):
+    409 for a conflict, 400 for an invalid configuration, 500 when the
+    reload stopped after changes began. A publication timeout leaves
+    accepted engine work pending and answers 202 with its receipt.
     """
-    cfg = load_active_config().data
-    result = _reload_config(cfg, app.state.actors, dry_run=request.dry_run)
+    loaded = load_active_config()
+    try:
+        result = _reload_config(loaded.data, app.state.actors, dry_run=request.dry_run,
+                                allow_replacement=request.allow_replacement, config_file=loaded.path)
+    except deployment.DeploymentError as error:
+        report = error.report()
+        log.warning("%s", "\n".join(views.deployment_error(report)))
+        raise _deployment_http_error(error) from error
+    startup = getattr(app.state, "startup", None)
+    if not request.dry_run and startup is not None:
+        startup["result"] = result
+        if startup.get("error"):
+            startup["resolved"] = "receipt" not in result["transforms"] and not result["actors"].get("failed")
     receipt = result["transforms"].get("receipt")
     if receipt is not None:
         response.status_code = 202
         return {"ok": True, "receipt": receipt, **result}
-    return {"ok": True, **result}
+    return {"ok": not bool(result["actors"].get("failed")), **result}
+
+
+class BuildTarget(BaseModel):
+    epoch: int = Field(ge=0)
+    generations: dict[str, str]
+    single: bool = False
+
+
+@app.post("/observations/build")
+@_engine_errors
+def build_progress(target: BuildTarget):
+    """Check a fixed target without scheduling any new work."""
+    return app.state.manager.transforms.progress(target.epoch, target.generations, target.single)
 
 
 @app.get("/engine/status")
 def engine_status():
+    from importlib.metadata import version
+
     status = app.state.manager.core.engine.status()
+    status["acquirium_version"] = version("acquirium")
     try:
         import resource
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss

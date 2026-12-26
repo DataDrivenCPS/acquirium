@@ -1,11 +1,13 @@
 """aq.Transform and aq.CanonicalTransform end to end: scopes, inputs, frames, and installation."""
+from dataclasses import replace
 import importlib.util
 import sys
 
 import pytest
 
 import acquirium as aq
-from acquirium.transforms import AmbiguousInputs, output_reference
+from acquirium.views import deployment_preview
+from acquirium.transforms import AmbiguousInputs, Declaration, output_reference
 from acquirium.internals.models import compute_stream_uri
 from tests.epoch_helpers import epoch_server
 from tests.transform_helpers import active
@@ -131,6 +133,22 @@ if __name__ == "__main__":
 '''
 
 
+def populate(manager, client):
+    """Three tanks, two with a turbidity point and readings at 0 and one minute."""
+    client.insert_graph(f"""
+        <{T}plant> a <{T}Plant> ; <{T}contains> <{T}tank1>, <{T}tank2> .
+        <{T}tank1> a <{T}Tank> ; <{S223}hasProperty> <{T}p1> .
+        <{T}tank2> a <{T}Tank> ; <{S223}hasProperty> <{T}p2> .
+        <{T}tank3> a <{T}Tank> .
+    """, source_id="transforms-api")
+    client.register_streams([
+        dict(source_id="transforms-api", stream_name="t1", property_uri=f"{T}p1", unit=NTU, quantity_kind=TURBIDITY),
+        dict(source_id="transforms-api", stream_name="t2", property_uri=f"{T}p2", unit=NTU, quantity_kind=TURBIDITY),
+    ])
+    for name, rows in (("t1", [(0, 1.0), (MINUTE, 3.0)]), ("t2", [(0, 5.0), (MINUTE, 7.0)])):
+        manager.core.wait(manager.insert_timeseries_batch("transforms-api", {name: rows}).receipt)
+
+
 @pytest.fixture(scope="module")
 def server(tmp_path_factory):
     root = tmp_path_factory.mktemp("transforms-api")
@@ -141,18 +159,7 @@ def server(tmp_path_factory):
     sys.modules["transforms_api_classes"] = module
     spec.loader.exec_module(module)
     with epoch_server(root / "data", read_batch_size=1) as (manager, http, client):
-        client.insert_graph(f"""
-            <{T}plant> a <{T}Plant> ; <{T}contains> <{T}tank1>, <{T}tank2> .
-            <{T}tank1> a <{T}Tank> ; <{S223}hasProperty> <{T}p1> .
-            <{T}tank2> a <{T}Tank> ; <{S223}hasProperty> <{T}p2> .
-            <{T}tank3> a <{T}Tank> .
-        """, source_id="transforms-api")
-        client.register_streams([
-            dict(source_id="transforms-api", stream_name="t1", property_uri=f"{T}p1", unit=NTU, quantity_kind=TURBIDITY),
-            dict(source_id="transforms-api", stream_name="t2", property_uri=f"{T}p2", unit=NTU, quantity_kind=TURBIDITY),
-        ])
-        for name, rows in (("t1", [(0, 1.0), (MINUTE, 3.0)]), ("t2", [(0, 5.0), (MINUTE, 7.0)])):
-            manager.core.wait(manager.insert_timeseries_batch("transforms-api", {name: rows}).receipt)
+        populate(manager, client)
         try:
             yield manager, client, module
         finally:
@@ -456,3 +463,103 @@ def test_declarations_check_their_class_and_bindings(system):
     transform = module.NoPorts(name="bad", for_each=tanks(client), inputs={"turbidity": query})
     install(manager, transform)
     assert "every declared output" in (client.inspect_transform("bad")["transform"]["error"] or "")
+
+
+def test_activity_bounds_select_windows_per_scope_and_show_in_inspection(system):
+    manager, client, module = system
+    scope = tanks(client)
+    tank1, tank2 = f"{T}tank1", f"{T}tank2"
+
+    def running(**bounds):
+        return module.Running(name="bounded", for_each=scope, inputs={"turbidity": turbidity(scope)}, **bounds)
+
+    def totals():
+        return {tank: values(client, output_reference("bounded", tank, "total")) for tank in (tank1, tank2)}
+
+    install(manager, running())
+    assert totals() == {tank1: [1.0, 4.0], tank2: [5.0, 12.0]}
+
+    # From one minute on, each total starts again from no previous value;
+    # tank 2 overrides the end, so only its first reading counts.
+    bounded = running(active_from="1970-01-01T00:01:00Z", scope_active={tank2: {"active_from": None,
+                                                                                 "active_until": MINUTE}})
+    (preview,) = client.preview(bounded)
+    changes = {change["scope"]: change for change in preview["changes"] if change["change"] == "active"}
+    assert changes[tank1]["after"] == [MINUTE, None] and changes[tank2]["after"] == [None, MINUTE]
+    tank1_work = next(item for item in preview["instances"] if item["scope"] == tank1)["work"]
+    assert tank1_work["change"] == "rebound" and tank1_work["output_rows"] >= 1
+    # Each instance says why it changes, with the old and new bound, and
+    # where its output is retracted apart from where it is recalculated.
+    work = {item["scope"]: item for item in preview["instances"] if "work" in item}
+    assert work[tank1]["changes"] == {"active_from": [None, MINUTE]}
+    assert work[tank2]["changes"] == {"active_until": [None, MINUTE]}
+    assert tank1_work["reasons"] == ["activity_changed"]
+    assert (tank1_work["retract"], tank1_work["calculate"]) == ([[0, MINUTE]], [[MINUTE, MINUTE + 1]])
+    assert (work[tank2]["work"]["retract"], work[tank2]["work"]["calculate"]) == ([[MINUTE, MINUTE + 1]], [])
+    shown = "\n".join(deployment_preview([preview], verbose=True))
+    assert f"""  bounded / {tank2}  (rebound)
+    active_until         unbounded → 1970-01-01 00:01
+    Retract              1970-01-01 00:01 – 1970-01-01 00:01:00.000000001
+    Existing output rows 1""" in shown
+    # A running total: where a result changes, it carries on.
+    assert "bounded reads its own output: once a result changes from 1970-01-01, it carries on" in shown
+
+    (result,) = install(manager, bounded)
+    assert totals() == {tank1: [3.0], tank2: [5.0]}
+    shown = {item["scope"]: (item.get("active_from"), item.get("active_until")) for item in result["instances"]}
+    assert shown[tank1] == (MINUTE, None) and shown[tank2] == (None, MINUTE) and shown[f"{T}tank3"] == (MINUTE, None)
+    stored = manager.transforms.inspect("bounded")["definition"]
+    assert (stored["active_from"], stored["scope_active"]) == (MINUTE, {tank2: {"active_from": None,
+                                                                                 "active_until": MINUTE}})
+
+    # Removing the bounds evaluates the windows again, carrying the totals.
+    install(manager, running())
+    assert totals() == {tank1: [1.0, 4.0], tank2: [5.0, 12.0]}
+
+
+def test_activity_bounds_are_absolute_nonempty_and_leave_unbounded_declarations_unchanged(system):
+    manager, client, module = system
+    scope = tanks(client)
+
+    def running(**bounds):
+        return module.Running(name="checked", for_each=scope, inputs={"turbidity": turbidity(scope)}, **bounds)
+
+    with pytest.raises(ValueError, match="absolute time"):
+        running(active_from="30 days ago")
+    with pytest.raises(ValueError, match="active_until must be after active_from"):
+        running(active_from=MINUTE, active_until=MINUTE).declaration()
+    with pytest.raises(ValueError, match="active_until must be after active_from for scope"):
+        running(active_from=MINUTE, scope_active={f"{T}tank1": {"active_until": 0}}).declaration()
+    with pytest.raises(ValueError, match="sets only active_from and active_until"):
+        running(scope_active={f"{T}tank1": {"start": 0}}).declaration()
+    with pytest.raises(ValueError, match="replacement port cannot take active bounds"):
+        replace(module.Double(name="d", measurement=turbidity(scope)).declaration(), active_from=0)
+
+    # An unbounded declaration keeps the form 0.4.3 stored, and reads back.
+    plain = running().to_dict()
+    assert not {"active_from", "active_until", "scope_active"} & set(plain)
+    assert Declaration.from_dict(plain) == running().declaration()
+    bounded = running(active_from="2024-10-01T00:00:00Z").declaration()
+    assert Declaration.from_dict(bounded.to_dict()) == bounded
+    assert bounded.active_from == 1_727_740_800_000_000_000
+
+
+def test_activity_bounds_survive_restart_without_a_rebuild(server, tmp_path):
+    _, _, module = server
+    with epoch_server(tmp_path / "data", read_batch_size=1) as (manager, http, client):
+        populate(manager, client)
+        transform = module.Running(name="restarted", for_each=tanks(client),
+                                   inputs={"turbidity": turbidity(tanks(client))}, active_from=MINUTE)
+        install(manager, transform)
+        before = manager.core.engine.snapshot().epoch
+        assert values(client, output_reference("restarted", f"{T}tank1", "total")) == [3.0]
+    with epoch_server(tmp_path / "data", read_batch_size=1) as (manager, http, client):
+        assert manager.transforms.inspect("restarted")["definition"]["active_from"] == MINUTE
+        assert values(client, output_reference("restarted", f"{T}tank1", "total")) == [3.0]
+        # A reload of the same configuration changes nothing.
+        install(manager, transform)
+        assert values(client, output_reference("restarted", f"{T}tank1", "total")) == [3.0]
+        evaluated = [instance for epoch in manager.core.engine.epochs(before, 1000)
+                     for instance in epoch["report"].get("instances", {}).values()
+                     if instance.get("evaluated")]
+        assert evaluated == []

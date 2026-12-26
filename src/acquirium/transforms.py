@@ -31,12 +31,14 @@ activation, and the adopted state changes only once that plan publishes.
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import functools
 from graphlib import CycleError, TopologicalSorter
 from hashlib import sha256
 import json
 import logging
+
+from acquirium.internals._log import StartupProgress, progress
 from uuid import uuid4
 from pathlib import Path
 from threading import RLock
@@ -50,9 +52,9 @@ from escapement import Receipt, Timeout
 from rdflib import Graph, Literal, RDF, RDFS, URIRef
 
 from acquirium import replacements
+from acquirium.fingerprint import fingerprint
 from acquirium.function_runtime import runtime_manifest
 from acquirium.functions import RESERVED_COLUMNS
-from acquirium.internals._log import StartupProgress
 from acquirium.internals.atomic_file import canonical_json, is_sha256
 from acquirium.internals.models import compute_stream_uri, looks_like_uri
 from acquirium.Storage.graph_registry import DERIVED_SOURCE_PREFIX
@@ -76,6 +78,19 @@ from acquirium.internals.internals_namespaces import (
 
 def _digest(value):
     return sha256(canonical_json(value).encode()).hexdigest()
+
+
+def _pinned(runtime, bundle):
+    """Whether the interpreter, adapters and distributions a wrapper
+    recorded are still the ones installed."""
+    try:
+        # A retained file still executes all its top-level imports on a
+        # cold worker, even those unrelated to this entry point.
+        runtime_manifest(bundle.dependencies)
+        return runtime_manifest(runtime["distributions"]) == runtime
+    except ValueError:
+        # A distribution it pins is no longer installed.
+        return False
 
 
 @dataclass(frozen=True)
@@ -234,7 +249,10 @@ class Declaration:
     is a transform whose one port is a ``Replacement`` of its one input.
 
     ``inputs`` maps each input label to its selection, and ``collections``
-    lists the labels that accept more than one stream. A transform with ``scope``
+    lists the labels that accept more than one stream. ``active_from`` and
+    ``active_until`` bound, in UTC nanoseconds, the window anchors every
+    instance evaluates, and ``scope_active`` overrides either bound per
+    scope URI (see ``active``). A transform with ``scope``
     (its ``for_each``) has one instance per scope URI; ``attach`` hangs its
     outputs on that scope entity with ``s223:hasProperty``. A scope that is
     a measurement point is not attached to: every output names its scope
@@ -253,6 +271,11 @@ class Declaration:
     parameters: Mapping[str, Any] = field(default_factory=dict)
     scope_parameters: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     attach: bool = False
+    # Escapement's activity bounds, [active_from, active_until) in UTC
+    # nanoseconds, and per-scope overrides of either; None is unbounded.
+    active_from: int | None = None
+    active_until: int | None = None
+    scope_active: Mapping[str, Mapping[str, int | None]] = field(default_factory=dict)
 
     def __post_init__(self):
         if not is_simple_name(self.name) or not self.outputs:
@@ -263,7 +286,6 @@ class Declaration:
             raise ValueError("window must be aq.Pointwise(), aq.FixedBucket(...) or aq.Rolling(...)")
         if not isinstance(self.function, PythonFunction):
             raise ValueError(f"transform {self.name!r} requires a PythonFunction")
-        self.function.to_dict()
         if not isinstance(self.inputs, Mapping) or not self.inputs:
             raise ValueError("a transform declares at least one input")
         for label, selection in self.inputs.items():
@@ -300,6 +322,42 @@ class Declaration:
         window = self.window.to_dict()
         if any(value % 1000 for key, value in window.items() if key.endswith("_ns")):
             raise ValueError("transform windows must have microsecond precision")
+        self._check_active()
+
+    def _check_active(self):
+        """Refuse bounds that are not absolute nanoseconds, or that leave an
+        instance no anchors, before anything is compiled or activated."""
+        def check(value, what):
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+                raise ValueError(f"transform {self.name!r}: {what} is UTC nanoseconds or None")
+        check(self.active_from, "active_from")
+        check(self.active_until, "active_until")
+        if not isinstance(self.scope_active, Mapping):
+            raise ValueError("scope_active maps scope URIs to active_from and active_until")
+        for scope, bounds in self.scope_active.items():
+            if not isinstance(bounds, Mapping) or not set(bounds) <= _ACTIVE_KEYS:
+                raise ValueError(f"scope_active[{scope!r}] sets only active_from and active_until")
+            for key, value in bounds.items():
+                check(value, f"scope_active[{scope!r}][{key!r}]")
+        if self.claimed() and (self.active_from is not None or self.active_until is not None
+                               or self.scope_active):
+            # A replacement stands in for its input for every reader; bounds
+            # would hide the measurement outside them.
+            raise ValueError(f"transform {self.name!r}: a replacement port cannot take active bounds")
+        for scope in (None, *self.scope_active):
+            start, end = self.active(scope)
+            if start is not None and end is not None and end <= start:
+                where = "" if scope is None else f" for scope {scope!r}"
+                raise ValueError(
+                    f"transform {self.name!r}: active_until must be after active_from{where}")
+
+    def active(self, scope):
+        """The resolved ``(active_from, active_until)`` of the instance for
+        ``scope``: each bound from its ``scope_active`` override if it sets
+        one, else the transform's."""
+        override = self.scope_active.get(scope, {}) if scope is not None else {}
+        return (override.get("active_from", self.active_from),
+                override.get("active_until", self.active_until))
 
     def claimed(self):
         """Each replacement port, mapped to the input it replaces."""
@@ -320,6 +378,11 @@ class Declaration:
             parameters=dict(self.parameters),
             scope_parameters={str(scope): dict(values) for scope, values in self.scope_parameters.items()},
             attach=self.attach,
+            # Omitted when unbounded, so stored declarations keep their form.
+            **({"active_from": self.active_from} if self.active_from is not None else {}),
+            **({"active_until": self.active_until} if self.active_until is not None else {}),
+            **({"scope_active": {str(scope): dict(bounds) for scope, bounds in self.scope_active.items()}}
+               if self.scope_active else {}),
         )
 
     @classmethod
@@ -327,8 +390,10 @@ class Declaration:
         """Read the ``to_dict`` form back, validating it."""
         required = {"name", "scope", "inputs", "outputs", "function", "window",
                     "parameters", "scope_parameters", "attach"}
-        if not isinstance(data, Mapping) or set(data) != required:
-            raise ValueError(f"transform fields must be {sorted(required)}")
+        optional = {"active_from", "active_until", "scope_active"}
+        if not isinstance(data, Mapping) or not required <= set(data) <= required | optional:
+            raise ValueError(f"transform fields must be {sorted(required)}, "
+                             f"and optionally {sorted(optional)}")
         inputs, collections = {}, []
         for item in data["inputs"]:
             item = dict(item)
@@ -349,7 +414,20 @@ class Declaration:
             parameters=data["parameters"],
             scope_parameters=data["scope_parameters"],
             attach=data["attach"],
+            active_from=data.get("active_from"),
+            active_until=data.get("active_until"),
+            scope_active=data.get("scope_active", {}),
         )
+
+
+_ACTIVE_KEYS = {"active_from", "active_until"}
+
+
+def _active_fields(declaration, scope):
+    """An instance's resolved bounds as plan and report fields, omitting
+    each unbounded end."""
+    bounds = dict(zip(("active_from", "active_until"), declaration.active(scope)))
+    return {key: value for key, value in bounds.items() if value is not None}
 
 
 def _output_from_dict(item):
@@ -439,7 +517,7 @@ def _output_triples(name, records):
     kind it has. A record that attaches also hangs the point on its scope
     entity with ``s223:hasProperty``.
     """
-    for record in records:
+    for record in progress(records, f"Projecting outputs of {name}"):
         ref, point = URIRef(record["stream"]), URIRef(output_point(record["stream"]))
         scope, unit, quantity_kind = record["scope"], record["unit"], record["quantity_kind"]
         yield (ref, ACQUIRIUM_SOURCE_ID, Literal(_source_id(name)))
@@ -524,7 +602,8 @@ def _describe(match):
 
 
 def binding_changes(before, after):
-    """Instance and binding changes between two compile reports of one transform.
+    """Instance, activity-bound and binding changes between two compile
+    reports of one transform.
 
     Each change names the instance's scope and, for a binding, the input
     label, what it matched before and after, and a message. Bindings have
@@ -542,6 +621,16 @@ def binding_changes(before, after):
         if scope not in new:
             changes.append({"scope": scope, "change": "removed", "message": f"{scope}: instance removed"})
             continue
+        bounds = [tuple(item.get(key) for key in ("active_from", "active_until"))
+                  for item in (old[scope], new[scope])]
+        if bounds[0] != bounds[1]:
+            described = [f"[{start if start is not None else '-∞'}, {end if end is not None else '∞'})"
+                         for start, end in bounds]
+            changes.append({
+                "scope": scope, "change": "active", "before": list(bounds[0]), "after": list(bounds[1]),
+                "message": f"{scope}: active {described[0]} → {described[1]}. Windows that become "
+                           "active are evaluated; results of those no longer active are retracted.",
+            })
         for label in sorted(old[scope]["inputs"].keys() | new[scope]["inputs"].keys()):
             was = old[scope]["inputs"].get(label, {}).get("matches", [])
             now = new[scope]["inputs"].get(label, {}).get("matches", [])
@@ -591,12 +680,149 @@ def _failure_status(failure):
     return reason if reason in {"backfilling", "activating"} else "stale"
 
 
+# Escapement's reasons, in its order (``Engine.preview``).
+REASONS = ("function_changed", "window_changed", "roles_changed", "parameters_changed",
+           "outputs_changed", "bindings_changed", "activity_changed")
+
+
+def _declared(template):
+    return None if template is None else Declaration.from_dict(template["annotations"]["transform"])
+
+
+def _wrapper_changes(old, new):
+    """What changed in the generated wrapper between two templates of one
+    transform, as preview reasons.
+
+    The wrapper embeds the window, the input roles and the output kinds
+    beside the calculation, so Escapement reports ``function_changed``
+    whenever any of them changes. Only a new calculation fingerprint or
+    runtime is a change of function here; the others are named for what
+    they are.
+    """
+    if old is None or new is None:
+        return set()
+    was, now = _declared(old), _declared(new)
+    found = set()
+    old_code, new_code = old["annotations"].get("code"), new["annotations"].get("code")
+    if (old_code is None or new_code is None or old_code["fingerprint"] != new_code["fingerprint"]
+            or old["annotations"]["runtime"] != new["annotations"]["runtime"]):
+        found.add("function_changed")
+    if was.window.to_dict() != now.window.to_dict():
+        found.add("window_changed")
+    if _roles(was) != _roles(now):
+        found.add("roles_changed")
+    if was.outputs != now.outputs:
+        found.add("outputs_changed")
+    return found
+
+
+def _reasons(reasons, wrapper):
+    """Escapement's reasons for one instance, with ``function_changed``
+    replaced by what changed in the wrapper. If the wrapper's change has no
+    other explanation, ``function_changed`` stays."""
+    found = set(reasons)
+    if "function_changed" in found:
+        found.discard("function_changed")
+        found |= wrapper or {"function_changed"}
+    return [reason for reason in REASONS if reason in found]
+
+
+def _code_changes(old, new):
+    """How a transform's calculation changed: the tracked definitions whose
+    digests differ, as ``"file → name"``, the pinned versions that differ,
+    the runtime parts that differ, and why any module is tracked whole."""
+    if new is None:
+        return None
+    was = (old or {}).get("annotations", {})
+    now = new["annotations"]
+    old_code, new_code = was.get("code") or {"definitions": {}}, now["code"]
+    changed = []
+    # A new transform has no earlier definitions to compare with.
+    for file in sorted(old_code["definitions"].keys() | new_code["definitions"].keys()) if old else ():
+        a, b = old_code["definitions"].get(file, {}), new_code["definitions"].get(file, {})
+        for name in sorted(a.keys() | b.keys()):
+            if a.get(name) != b.get(name):
+                note = "" if name in a and name in b else " (now used)" if name in b else " (no longer used)"
+                changed.append(f"{file} → {name}{note}")
+    old_runtime, new_runtime = was.get("runtime") or {"distributions": {}}, now["runtime"]
+    versions = {
+        name: [old_runtime["distributions"].get(name), new_runtime["distributions"].get(name)]
+        for name in sorted(old_runtime["distributions"].keys() | new_runtime["distributions"].keys())
+        if old_runtime["distributions"].get(name) != new_runtime["distributions"].get(name)
+    }
+    runtime = [key for key in ("interpreter", "adapter") if old and old_runtime.get(key) != new_runtime.get(key)]
+    return {"fingerprint": new_code["fingerprint"], "changed": changed, "distributions": versions,
+            "runtime": runtime, "widened": new_code["widened"]}
+
+
+def _field_changes(old, new):
+    """The transform-wide declaration fields that differ, as ``[before, after]``."""
+    if old is None or new is None:
+        return {}
+    was, now = old["annotations"]["transform"], new["annotations"]["transform"]
+    return {key: [was.get(key), now.get(key)] for key in ("window", "inputs", "outputs")
+            if was.get(key) != now.get(key)}
+
+
+def _instance_changes(old, new):
+    """An instance's parameters and activity bounds that differ, as
+    ``[before, after]``; parameters by name."""
+    if old is None or new is None:
+        return {}
+    changes = {}
+    parameters = {key: [old["parameters"].get(key), new["parameters"].get(key)]
+                  for key in sorted(old["parameters"].keys() | new["parameters"].keys())
+                  if old["parameters"].get(key) != new["parameters"].get(key)}
+    if parameters:
+        changes["parameters"] = parameters
+    for key in ("active_from", "active_until"):
+        if old.get(key) != new.get(key):
+            changes[key] = [old.get(key), new.get(key)]
+    return changes
+
+
 class RevisionConflict(ValueError):
     """A graph or plan change invalidated the compiler's inputs before publication."""
 
 
-class AmbiguousInputs(ValueError):
-    """Installing would leave instances whose ordinary inputs match several streams."""
+class DeclarationError(ValueError):
+    """A transform that cannot be installed as declared.
+
+    ``transform`` names it. ``input`` and ``scope`` name the binding at fault
+    when the error concerns one, ``expected`` states the rule it broke and
+    ``remedy`` says what would fix it when the cause is clear. Raised while compiling a candidate plan, before
+    anything is published, so the installed plan is unchanged. Deployment
+    adds the configuration entry and source line that declared it
+    (``acquirium.Server.deployment``).
+    """
+
+    def __init__(self, message, *, transform, input=None, scope=None, expected=None, remedy=None):
+        super().__init__(message)
+        self.transform, self.input, self.scope = transform, input, scope
+        self.expected, self.remedy = expected, remedy
+
+
+class AmbiguousInputs(DeclarationError):
+    """Installing would leave instances whose ordinary inputs match several streams.
+
+    The message lists every such input; the structured fields name the first.
+    """
+
+
+def _check_inputs(report):
+    """Configuration preview and installation reject the same ambiguous bindings."""
+    for name, row in sorted(report.items()):
+        for item in row["instances"]:
+            for label, entry in sorted(item["inputs"].items()):
+                if entry["status"] == "ambiguous":
+                    matches = ", ".join(sorted(map(_describe, entry["matches"])))
+                    raise AmbiguousInputs(
+                        f"ambiguous transform inputs: {item['scope']}: input {label!r} matches several measurements: {matches}",
+                        transform=name, input=label, scope=item["scope"],
+                        expected="an ordinary input matches exactly one measurement for each scope",
+                        remedy=f"narrow input {label!r} so it matches one measurement for each scope, "
+                               "or list it in the class's collection_inputs",
+                    )
 
 
 class Transforms:
@@ -625,7 +851,10 @@ class Transforms:
         self.error = None
         # The installed compilation's instances and bindings, per transform.
         self.report = {}
-        self.state = {"transforms": {}, "plan": None}
+        # ``locations`` maps each installed transform to the configuration
+        # entry it was last installed from (``Server.config.declaration_location``),
+        # read back from its template annotation; None means unrecorded.
+        self.state = {"transforms": {}, "plan": None, "locations": {}}
         self._pending = None
 
     @staticmethod
@@ -732,23 +961,33 @@ class Transforms:
                 upstream, port = selection.upstream, selection.upstream_port
                 for dependency in selection.depends_on:
                     if dependency not in declarations:
-                        raise ValueError(
+                        raise DeclarationError(
                             f"transform {name!r} input {label!r} reads transform {dependency!r}, "
-                            "which is not configured; list both in [[transforms]]"
+                            "which is not configured; list both in [[transforms]]",
+                            transform=name, input=label,
+                            expected="every transform an input reads is configured",
+                            remedy=f"list transform {dependency!r} in [[transforms]] as well",
                         )
                     dependencies[name].add(dependency)
                 if upstream is None:
                     continue
                 if upstream not in declarations or port not in declarations[upstream].outputs:
-                    raise ValueError(
+                    raise DeclarationError(
                         f"transform {name!r} input {label!r} needs output {port!r} "
-                        f"of transform {upstream!r}, which is not configured"
+                        f"of transform {upstream!r}, which is not configured",
+                        transform=name, input=label,
+                        expected="every transform output an input reads is configured",
+                        remedy=f"configure transform {upstream!r} with an output {port!r}",
                     )
                 dependencies[name].add(upstream)
         try:
             order = tuple(TopologicalSorter(dependencies).static_order())
         except CycleError as error:
-            raise ValueError(f"transform dependency cycle: {' -> '.join(error.args[1])}") from error
+            cycle = error.args[1]
+            raise DeclarationError(
+                f"transform dependency cycle: {' -> '.join(cycle)}", transform=cycle[0],
+                remedy="remove one of these inputs so no transform reads its own results",
+            ) from error
 
         plan = {"templates": [], "instances": [], "bindings": []}
         bindings = {}
@@ -831,6 +1070,7 @@ class Transforms:
                 instance = {
                     "template": name, "key": key, "outputs": ports,
                     "parameters": parameters, "annotations": None,
+                    **_active_fields(declaration, key),
                 }
                 instances_by_transform[name].append(instance)
                 plan["instances"].append(instance)
@@ -888,7 +1128,8 @@ class Transforms:
                             for row in rows
                         ],
                     }
-                items.append({"scope": key, "status": status, "inputs": inputs})
+                items.append({"scope": key, "status": status, "inputs": inputs,
+                              **_active_fields(declarations[name], key)})
             report[name] = {"instances": items}
         return plan, records, report
 
@@ -949,9 +1190,12 @@ class Transforms:
             if len(by_unit) > 1:
                 listed = "; ".join(f"{unit}: {', '.join(sorted(set(streams)))}"
                                    for unit, streams in sorted(by_unit.items()))
-                raise ValueError(
+                raise DeclarationError(
                     f"transform {name!r} input {role!r} reads streams in different units for {scope} ({listed}); "
-                    "normalize them with an aq.CanonicalTransform that sets unit="
+                    "normalize them with an aq.CanonicalTransform that sets unit=",
+                    transform=name, input=role, scope=scope,
+                    expected="every stream a collection input reads has the same unit",
+                    remedy="normalize the streams with an aq.CanonicalTransform that sets unit=",
                 )
 
     def _compatible_units(self, before, after):
@@ -1028,12 +1272,29 @@ class Transforms:
 
         return context
 
+    def _code(self, function):
+        """The fingerprint manifest of a ``PythonFunction`` spec, read from
+        its captured files (``acquirium.fingerprint``)."""
+        return fingerprint(function, self._source)
+
     def _function(self, declaration, old_declaration, previous, *, redeploy=False):
-        """Return ``(function, wrappers, runtime)`` for one transform.
+        """Return ``(function, wrappers, runtime, code, bundle)`` for one transform.
 
         ``wrappers`` are the generated modules to hand Escapement, as
-        ``publish_catalog`` takes them. An unchanged transform keeps its published
-        function and needs none.
+        ``publish_catalog`` takes them; ``code`` is the calculation's
+        fingerprint manifest, and ``bundle`` the ``PythonFunction`` whose
+        files the wrapper runs.
+
+        An installed transform keeps its wrapper, and so its plan function,
+        while its calculation and the wrapper's configuration (window,
+        roles, ports) are unchanged: then nothing is rebuilt. The
+        calculation is unchanged when the captured files are byte for byte
+        the same, or else when their fingerprint is. An edit elsewhere in a
+        shared file therefore leaves the wrapper running its earlier
+        snapshot, which computes the same results, and ``bundle`` stays the
+        installed one so that inspection names the files actually running.
+        On reinstall (``redeploy``) the wrapper is also kept only if the
+        distributions it pins still have the versions it recorded.
         """
         function = declaration.function.to_dict()
         # The worker checks each port's results against its value kind (None
@@ -1044,56 +1305,78 @@ class Transforms:
         roles = _roles(declaration)
         sequential = declaration.function.sequential
         window = declaration.window.to_dict()
-        runtime = None
-        if previous is not None and old_declaration is not None:
-            old_runtime = previous["annotations"]["runtime"]
-            if (old_declaration.function.identity() == declaration.function.identity()
-                    and _roles(old_declaration) == roles
-                    and old_declaration.outputs == declaration.outputs
-                    and old_declaration.window.to_dict() == window):
-                if not redeploy:
-                    return previous["definition"]["function"], [], old_runtime
-                runtime = runtime_manifest(function.get("dependencies", ()))
-                if old_runtime == runtime:
-                    return previous["definition"]["function"], [], old_runtime
+        code = None
+        if (previous is not None and old_declaration is not None
+                and _roles(old_declaration) == roles
+                and old_declaration.outputs == declaration.outputs
+                and old_declaration.window.to_dict() == window):
+            old_code = previous["annotations"].get("code")
+            if old_declaration.function.identity() == declaration.function.identity():
+                code = old_code or self._code(function)
+                same = True
+            else:
+                code = self._code(function)
+                same = old_code is not None and code["fingerprint"] == old_code["fingerprint"]
+            if same:
+                kept = (previous["definition"]["function"], [], previous["annotations"]["runtime"],
+                        old_code or code, old_declaration.function)
+                if not redeploy or _pinned(previous["annotations"]["runtime"], old_declaration.function):
+                    return kept
 
-        runtime = runtime if runtime is not None else runtime_manifest(function.get("dependencies", ()))
+        code = code or self._code(function)
+        # The bundle loads every distribution its files import, so each must
+        # be installed; the wrapper pins only those the calculation uses.
+        runtime_manifest(function.get("dependencies", ()))
+        runtime = runtime_manifest(code["distributions"])
         source = self._source(function)
         helpers = {helper["name"]: (helper["path"], self._source(helper))
                    for helper in sorted(function.get("helpers", ()), key=lambda helper: helper["name"])}
-        code = (
+        code_text = (
             "from acquirium.function_runtime import load_calculation as __acquirium_load\n"
             f"__acquirium_calculate = __acquirium_load(globals(), {source!r}, {function['path']!r}, "
             f"{function['entrypoint']!r}, {window!r}, {ports!r}, {roles!r}, "
             f"{sequential!r}, {runtime!r}, {helpers!r})\n"
         ).encode()
-        digest = sha256(code).hexdigest()
+        digest = sha256(code_text).hexdigest()
         module = f"aq_transform_{digest}"
         return {
             "module": module, "name": "__acquirium_calculate",
             "digest": digest,
-        }, [(module, digest, f"<acquirium:{declaration.name}>", False, code)], runtime
+        }, [(module, digest, f"<acquirium:{declaration.name}>", False, code_text)], runtime, code, declaration.function
 
-    def _candidate(self, declarations, *, redeploy=(), state=None):
+    def _candidate(self, declarations, *, redeploy=(), state=None, locations=None, staged=None):
         """Return ``(plan, wrappers, revision, report)``: a candidate plan,
         the module bytes it needs (see ``_function``), the graph revision it
         was compiled at, and its compile report."""
         if state is None:
             state = self.state
+        if locations is None:
+            locations = state.get("locations", {})
         if not declarations:
             empty = {"templates": [], "instances": [], "bindings": []}
             return empty, [], self.graph.graph_status()["source_version"], {}
         desired = {_source_id(name) for name in declarations}
-        with self.graph.selection_snapshot(desired) as view:
+        with self.graph.selection_snapshot(desired, staged[1] if staged else None) as view:
+            if staged and staged[0] != view.revision:
+                raise RevisionConflict("the graph changed during registration preview, retry reload")
             plan, records, report = self._compile(declarations, view, state["plan"])
 
         old_templates = {row["id"]: row for row in (state["plan"] or {}).get("templates", [])}
         old_declarations = state["transforms"]
         wrappers = []
         for name, declaration in sorted(declarations.items()):
-            function, transform_wrappers, runtime = self._function(
-                declaration, old_declarations.get(name), old_templates.get(name), redeploy=name in redeploy,
-            )
+            try:
+                function, transform_wrappers, runtime, code, bundle = self._function(
+                    declaration, old_declarations.get(name), old_templates.get(name), redeploy=name in redeploy,
+                )
+            except (ValueError, ImportError, OSError) as error:
+                # Capture, fingerprint and runtime checks: name the transform.
+                if isinstance(error, DeclarationError):
+                    raise
+                raise DeclarationError(f"transform {name!r}: {error}", transform=name) from error
+            if bundle is not declaration.function:
+                # The installed wrapper is kept: record the files it runs.
+                declaration = replace(declaration, function=bundle)
             wrappers += transform_wrappers
             window, roles = _window_and_roles(declaration)
             ports = sorted(declaration.outputs)
@@ -1116,6 +1399,8 @@ class Transforms:
                     "outputs": records[name],
                     "report": report[name],
                     "runtime": runtime,
+                    "code": code,
+                    **({"location": locations[name]} if locations.get(name) else {}),
                 },
             })
         return plan, wrappers, view.revision, report
@@ -1126,16 +1411,22 @@ class Transforms:
         On restart we have no compilation revision. Verify the stored quads
         before resolving bindings, even if the catalog digest still matches.
         """
-        declarations, sources, report = {}, {}, {}
+        declarations, sources, report, locations = {}, {}, {}, {}
         for template in plan["templates"]:
             name, annotation = template["id"], template["annotations"]
             if not annotation or "transform" not in annotation:
                 raise ValueError(f"template {name!r} has no Acquirium declaration")
             declarations[name] = Declaration.from_dict(annotation["transform"])
+            locations[name] = annotation.get("location")
             sources[_source_id(name)] = _output_triples(name, annotation["outputs"])
             report[name] = annotation["report"]
+        from acquirium.Server.catchup import adoption
+
+        instances = {(row["template"], row["key"]): row for row in plan["instances"]}
+        tracking = adoption(self.state, plan, instances)
         before, after = self.graph.project_transform_sources(sources)
-        self.state = {"transforms": declarations, "plan": plan}
+        self.state = {"transforms": declarations, "plan": plan, "locations": locations,
+                      "digest": _plan_id(plan), "instances": instances, **tracking}
         self.report = report
         self._revision = after if revision == before else -1
         self.error = None
@@ -1184,20 +1475,18 @@ class Transforms:
                 or self.graph.graph_status()["source_version"] != revision):
             raise RevisionConflict("metadata or transform plan changed during compilation, retry the request")
 
-    def _install(self, declarations, state, *, redeploy=(), strict=False, verified=None, built=True):
+    def _install(self, declarations, state, *, redeploy=(), strict=False, verified=None, installation=None, locations=None):
         """Activate a changed plan and adopt it after the engine publishes it.
 
         ``strict`` refuses a plan that would leave an instance ambiguous,
         as installing a configuration does; a graph change only reports it.
         """
-        plan, wrappers, revision, report = self._candidate(declarations, redeploy=redeploy, state=state)
+        plan, wrappers, revision, report = self._candidate(declarations, redeploy=redeploy, state=state, locations=locations)
         if strict:
-            ambiguous = [line for name in sorted(report) for line in _warnings(report[name])
-                         if "several measurements" in line]
-            if ambiguous:
-                raise AmbiguousInputs("ambiguous transform inputs:\n  " + "\n  ".join(ambiguous))
+            _check_inputs(report)
         with self.lock:
             self._check_candidate(state, revision)
+            receipt = None
             changed = plan != state["plan"]
             catalog_revision, catalog_payload = self.catalog(plan)
             if changed or catalog_revision != self._catalog_revision:
@@ -1208,7 +1497,10 @@ class Transforms:
                 try:
                     # Actors need the published plan and its registrations.
                     # Direct installs also promise completed historical outputs.
-                    self._settle(snapshot=self.core.wait(receipt, built=True) if built else None)
+                    if installation is None:
+                        self._settle(snapshot=self.core.wait(receipt, built=True))
+                    else:
+                        self._settle()
                 except Timeout:
                     # The engine owns the accepted plan. A reload can return its
                     # receipt while graph reconciliation must still report lag.
@@ -1224,6 +1516,35 @@ class Transforms:
                 self.error = None
             else:
                 self._adopt(plan, revision)
+
+            if installation is not None:
+                # Capture the adopted generation while publication is still
+                # serialized. A later replacement cannot become our target.
+                snapshot = self.core.engine.snapshot()
+                sequence = receipt.sequence if receipt else snapshot.applied
+                epoch, = self.core.epochs_of([sequence])
+                generations = self.state["generations"]
+                direct = self.state["changed"] if changed else set()
+                affected = {k: v for k, v in generations.items()
+                            if v != state.get("generations", {}).get(k) and k in self.state["scopes"]}
+                installation.update(epoch=epoch, sequence=sequence, generations=affected,
+                                    published_receipt={"sequence": sequence} if receipt else None,
+                                    changed=sorted(direct & set(installation["kept"])),
+                                    unchanged=sorted(set(installation["kept"]) - direct),
+                                    transforms=[
+                                        dict(name=name, generation=token, epoch=epoch,
+                                             warnings=_warnings(self.report[name]))
+                                        for name, token in sorted(generations.items())
+                                    ])
+
+    def progress(self, epoch, generations, single):
+        """Check deployment identity and maintenance at the same publication."""
+        from acquirium.Server.catchup import progress
+        with self.lock:
+            snapshot = self.core.engine.snapshot()
+            self._settle(snapshot=snapshot)
+            state = self.state
+        return progress(snapshot, state, epoch, generations, single=single)
 
     def refresh(self, *, verified=None):
         """Recompile the adopted declarations when the source graph has changed."""
@@ -1290,14 +1611,47 @@ class Transforms:
         return self._revision == revision
 
     def _definitions(self, transforms):
-        definitions = [_definition(transform) for transform in transforms]
+        definitions = []
+        for transform in transforms:
+            try:
+                definitions.append(_definition(transform))
+            except DeclarationError:
+                raise
+            except ValueError as error:
+                # Selections are checked as the declaration is built.
+                name = getattr(transform, "name", None)
+                if not isinstance(name, str):
+                    raise
+                raise DeclarationError(str(error), transform=name) from error
         names = [definition.name for definition in definitions]
         duplicates = sorted(name for name, count in Counter(names).items() if count > 1)
         if duplicates:
             raise ValueError(f"two declarations are named {', '.join(map(repr, duplicates))}")
         return dict(zip(names, definitions))
 
-    def apply(self, transforms, *, dry_run=False, built=True):
+    def installed(self):
+        """``(names, pending)``: the adopted transforms, and whether a plan
+        accepted after them still awaits publication.
+
+        Reads the adopted state without the semantic lock, which an install
+        can hold while it waits for a backfill. Adoption replaces the state
+        whole, so the names come from one adoption.
+        """
+        state, pending = self.state, self._pending
+        return sorted(state["transforms"]), pending is not None
+
+    def locations(self):
+        """Each installed transform's recorded declaration location, or None
+        when it was installed without one, as before locations were recorded.
+
+        A plan accepted but not yet published is adopted first, so a
+        location counts as accepted only once its plan publishes.
+        """
+        with self.lock:
+            self._settle()
+            return {name: self.state["locations"].get(name) for name in self.state["transforms"]}
+
+    def apply(self, transforms, *, dry_run=False, background=False, locations=None, staged=None):
         """Install exactly ``transforms``, as the configuration lists them.
 
         Transforms not listed are removed; listed transforms whose declaration
@@ -1308,7 +1662,11 @@ class Transforms:
         added, removed and kept, and each transform's instance and binding
         changes. If the plan does not publish within the engine wait, the
         accepted plan remains in the engine and is adopted once it publishes.
+        Background installation returns fixed completion targets after
+        publication. Direct calls wait for the historical outputs.
         """
+        if staged is not None and not dry_run:
+            raise ValueError("staged registrations are only valid during preview")
         declarations = self._definitions(transforms)
         with self.lock:
             self._settle()
@@ -1321,10 +1679,13 @@ class Transforms:
             "kept": sorted(declarations.keys() & installed),
         }
         if dry_run:
-            return summary | {"transforms": self._preview(declarations, state, declarations)}
-        pending = self._install(declarations, state, redeploy=set(declarations), strict=True, built=built)
+            return summary | {"transforms": self._preview(declarations, state, declarations, locations=locations, staged=staged, strict=True)}
+        pending = self._install(declarations, state, redeploy=set(declarations), strict=True,
+                                installation=summary if background else None, locations=locations)
         if pending is not None:
             return summary | {"transforms": [], "receipt": {"sequence": pending.sequence}}
+        if background:
+            return summary
         return summary | {"transforms": self._inspect(sorted(declarations))}
 
     def preview(self, transforms):
@@ -1336,30 +1697,79 @@ class Transforms:
         declarations = {**state["transforms"], **definitions}
         return self._preview(declarations, state, definitions)
 
-    def _preview(self, declarations, state, names):
+    def _preview(self, declarations, state, names, *, locations=None, staged=None, strict=False):
         """Estimate work only if the installed plan still matches the compiler's base."""
-        plan, _, revision, report = self._candidate(declarations, redeploy=set(names), state=state)
-        with self.lock:
-            self._check_candidate(state, revision)
-            return self._previews(plan, report, names)
+        stages = StartupProgress(logging.getLogger(__name__), total=2)
+        with stages.phase(f"Compiling preview for {len(declarations)} transforms"):
+            plan, _, revision, report = self._candidate(
+                declarations, redeploy=set(names), state=state, locations=locations, staged=staged,
+            )
+            if strict:
+                _check_inputs(report)
+        with stages.phase(f"Estimating work for {len(plan['instances'])} candidate instances"):
+            with self.lock:
+                self._check_candidate(state, revision)
+                return self._previews(plan, report, names)
 
     def _previews(self, plan, report, names):
+        """Per transform, what activating ``plan`` would do: Escapement's
+        preview of each instance, with the reasons stated in Acquirium's
+        terms and the old and new values behind them.
+
+        The comparison is with the plan published at the preview's base
+        epoch, the one Escapement counted against. Besides ``names``, the
+        result covers every transform the activation removes, changes or
+        exposes to a change upstream.
+        """
         preview = self.core.engine.preview(plan)
+        base = self.core.engine.snapshot(preview["base"]).plan()
         work = {}
         for (template_id, key), counts in preview["instances"].items():
             work.setdefault(template_id, {})[key] = counts
+        before = {row["id"]: row for row in base["templates"]}
+        after = {row["id"]: row for row in plan["templates"]}
+        rows = {"before": {(row["template"], row["key"]): row for row in base["instances"]},
+                "after": {(row["template"], row["key"]): row for row in plan["instances"]}}
+        touched = set(names) | {
+            template_id for template_id, items in work.items()
+            if any(item["change"] != "unchanged" or item["may_change"] for item in items.values())
+        }
         result = []
-        for name in sorted(names):
-            instances = [
-                {**item, **({"work": work[name][item["scope"]]} if item["scope"] in work.get(name, {}) else {})}
-                for item in report[name]["instances"]
-            ]
+        candidate = _plan_id(plan)
+        active = self.state.get("digest") or _plan_id(self.state["plan"])
+        for name in sorted(touched):
+            old, new = before.get(name), after.get(name)
+            wrapper = _wrapper_changes(old, new)
+            counts = work.get(name, {})
+            # A surviving transform can lose scopes. Preserve waiting and
+            # ambiguous rows and include every old output being retracted.
+            items = list(report[name]["instances"]) if name in report else []
+            missing = counts.keys() - {item["scope"] for item in items}
+            items.extend({"scope": key, "status": "removed", "inputs": {}} for key in sorted(missing))
+            instances = []
+            for item in items:
+                scope = item["scope"]
+                entry = dict(item)
+                if scope in counts:
+                    found = dict(counts[scope])
+                    found["reasons"] = _reasons(found["reasons"], wrapper)
+                    found["affected_by"] = [{"transform": t, "scope": k} for t, k in found["affected_by"]]
+                    entry["work"] = found
+                    entry["changes"] = _instance_changes(rows["before"].get((name, scope)),
+                                                         rows["after"].get((name, scope)))
+                    # The streams its work writes or retracts, by port: the
+                    # new plan's, or a removed instance's old ones.
+                    row = rows["after"].get((name, scope)) or rows["before"].get((name, scope)) or {}
+                    entry["outputs"] = dict(row.get("outputs", {}))
+                instances.append(entry)
             result.append({
-                "name": name, "dry_run": True, "plan": _plan_id(plan),
-                "active_plan": _plan_id(self.state["plan"]), "epoch": preview["base"],
-                "warnings": _warnings(report[name]),
-                "changes": binding_changes(self.report.get(name), report[name]),
-                "within_limits": all(counts["within_limits"] for counts in work.get(name, {}).values()),
+                "name": name, "dry_run": True, "plan": candidate,
+                "active_plan": active, "epoch": preview["base"],
+                "warnings": _warnings(report[name]) if name in report else [],
+                "changes": binding_changes(self.report.get(name), report.get(name)),
+                "fields": _field_changes(old, new),
+                "code": _code_changes(old, new) if "function_changed" in wrapper or old is None else None,
+                "within_limits": all(item["within_limits"] for item in counts.values()),
                 "instances": instances,
             })
         return result
@@ -1375,6 +1785,7 @@ class Transforms:
             snapshot = self.core.engine.snapshot()
             self._settle(snapshot=snapshot)
             declarations, plan = self.state["transforms"], self.state["plan"]
+            active_plan = self.state.get("digest")
             report, pending, error = self.report, self._pending is not None, self.error
         names = sorted(declarations) if names is None else names
         if not names:
@@ -1397,7 +1808,6 @@ class Transforms:
             name, scope = stream["instance"]
             failures_by_transform.setdefault(name, {})[scope] = stream["behind"]
 
-        active_plan = _plan_id(plan)
         result = []
         for name in names:
             definition, spec = declarations[name], specs[name]
@@ -1406,7 +1816,8 @@ class Transforms:
             for item in report[name]["instances"]:
                 scope = item["scope"]
                 instance = instances.get((name, scope))
-                entry = {"scope": scope, "status": item["status"], "inputs": item["inputs"]}
+                entry = {"scope": scope, "status": item["status"], "inputs": item["inputs"],
+                         **{key: item[key] for key in _ACTIVE_KEYS if key in item}}
                 if instance is not None:
                     failure = failures.get(scope)
                     entry["status"] = "pending" if pending else _failure_status(failure)

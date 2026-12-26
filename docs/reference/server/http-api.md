@@ -28,16 +28,37 @@ and actors. Use `GET /startup` to check the initial attempt.
 
 ### `GET /startup`
 
-`installed` becomes true when the attempt finishes. Check `error` and the
-`deployment` result for pending publication and individual failed actors.
+`installed` becomes true when startup finishes its attempt. Check `error`
+and `failure` for startup errors. The `deployment` field describes the current
+transforms and actor processes. The `result` field records the most recent
+installation response. A successful retry sets `resolved` after a startup error.
 
 ### `POST /reload`
 
-Send `{"dry_run": true}` to preview or `{}` to install. The result includes
-`transforms` and `actors`. HTTP 202 includes the accepted plan receipt and
-leaves the current actors running. Retry after publication. HTTP 200 can
-include setup failures in `actors.failed` alongside successful changes.
-See [Actors and timers](../actors.md) for retry and checkpoint behavior.
+Send `{"dry_run": true}` to preview or `{}` to install. The response includes
+`transforms`, `actors` and `conflicts`. Review any location changes before
+sending `{"allow_replacement": true}` to approve them for one reload.
+
+- HTTP 202 includes the accepted plan receipt and leaves current actors
+  running. Retry after publication to finish the installation.
+- HTTP 200 can include setup failures in `actors.failed` alongside successful
+  changes. In that case `ok` is false. Healthy actors keep running.
+- HTTP 400 indicates invalid configuration. HTTP 409 indicates an
+  unapproved replacement. HTTP 500 can indicate a partial installation.
+  Check `detail.stage` and `detail.changes` before retrying.
+
+See [Deploying transforms](../transform-deployment.md) for the Python and
+CLI interfaces and [Actors and timers](../actors.md) for checkpoint behavior.
+
+### `POST /observations/build`
+
+After publication, send the returned `transforms.epoch` and
+`transforms.generations` as `epoch` and `generations`. This checks only the
+affected scopes and their readers. For all scopes of one transform, send
+`single: true` with that name and its generation from the transform summary.
+Poll while `state` is `evaluating` or `building`. Only `caught_up` means the
+target is complete. Inspect `blockers` for `blocked`. A `removed` or
+`superseded` target is no longer valid.
 
 ### `GET /graph_version`
 

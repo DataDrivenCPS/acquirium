@@ -30,6 +30,7 @@ from acquirium.transforms import (
     CANONICAL_INPUT, CANONICAL_PORT, Declaration, Output, Replacement, Selection, output_query, stream_query,
 )
 from acquirium.capture import capture, positional_parameters
+from acquirium.internals.timestamps import time_ns
 
 _WINDOWS = (Pointwise, FixedBucket, Rolling)
 
@@ -107,6 +108,18 @@ def _resolved(query, what):
         )
 
 
+class InputBindingError(ValueError):
+    """A declaration input whose query text could not be resolved.
+
+    ``input`` names it (``for_each`` or ``measurement`` for those
+    selections) and ``expected`` says what resolution needs.
+    """
+
+    def __init__(self, message, *, input, expected=None):
+        super().__init__(message)
+        self.input, self.expected = input, expected
+
+
 def bind_queries(declaration, client):
     """A copy of a transform whose queries resolve their text with ``client``.
 
@@ -117,15 +130,24 @@ def bind_queries(declaration, client):
     ``AcquiriumClient``. Queries that name everything by URI are kept as
     they are.
     """
-    def bound(value):
-        return value.bind(client) if isinstance(value, _query_type()) and value.unresolved else value
+    def bound(label, value):
+        if not (isinstance(value, _query_type()) and value.unresolved):
+            return value
+        try:
+            return value.bind(client)
+        except Exception as error:
+            # Name the input whose text failed, so a reload can say which.
+            raise InputBindingError(
+                f"input {label!r}: {error}", input=label,
+                expected="each text names one class, quantity kind or unit in the server's graph",
+            ) from error
 
     result = copy.copy(declaration)
     if hasattr(result, "bindings"):
-        result.bindings = {label: bound(value) for label, value in result.bindings.items()}
+        result.bindings = {label: bound(label, value) for label, value in result.bindings.items()}
     for attribute in ("for_each", "measurement"):
         if hasattr(result, attribute):
-            setattr(result, attribute, bound(getattr(result, attribute)))
+            setattr(result, attribute, bound(attribute, getattr(result, attribute)))
     return result
 
 
@@ -219,6 +241,19 @@ def _check_parameters(name, parameters, scope_parameters):
         raise TypeError(f"{name}: scope_parameters= maps scope URIs to parameter mappings")
 
 
+def _bound(name, what, value):
+    """An activity bound in UTC nanoseconds, or None for an open end.
+
+    Bounds are absolute: relative text such as "30 days ago" is refused
+    rather than resolved against the time of the reload."""
+    try:
+        return time_ns(value)
+    except ValueError as error:
+        raise ValueError(
+            f"{name}: {what}= is an absolute time (ISO 8601, a datetime or UTC nanoseconds), "
+            f"not {value!r}") from error
+
+
 def _check_name(cls, name):
     if not is_simple_name(name):
         raise ValueError(f"{cls.__name__}: name= uses only letters, digits, _, . and -")
@@ -261,6 +296,16 @@ class Transform:
     upstream.output(port)}``), and optionally ``for_each``, a query whose
     final node is the entity or measurement each instance is for, plus
     ``parameters`` and ``scope_parameters`` (``{scope URI: {...}}``).
+
+    ``active_from`` and ``active_until`` limit every instance to the windows
+    anchored in ``[active_from, active_until)``. Each is an absolute time: an
+    ISO 8601 string (UTC unless it names an offset), a datetime, or UTC
+    nanoseconds; leave one out for an open end. ``scope_active`` overrides
+    either bound per scope URI, as in ``{scope: {"active_from": ...}}``. A
+    window inside the bounds still reads its whole look-back and
+    look-ahead; a sequential transform starts from no previous result at
+    its first active window. Changing the bounds evaluates the windows that
+    become active and retracts the results of those that no longer are.
     Outputs attach to the scope entity, so a query reaches them as
     ``.measurement(transform=name, port=port)``.
     """
@@ -270,7 +315,8 @@ class Transform:
     outputs: Mapping[str, Output] = {}
     window = None
 
-    def __init__(self, *, name, inputs, for_each=None, parameters=None, scope_parameters=None):
+    def __init__(self, *, name, inputs, for_each=None, parameters=None, scope_parameters=None,
+                 active_from=None, active_until=None, scope_active=None):
         cls = type(self)
         if cls is Transform:
             raise TypeError("subclass aq.Transform and define calculate()")
@@ -308,6 +354,19 @@ class Transform:
         self.bindings = dict(inputs)
         self.parameters = dict(parameters)
         self.scope_parameters = {str(key): dict(value) for key, value in scope_parameters.items()}
+        self.active_from = _bound(name, "active_from", active_from)
+        self.active_until = _bound(name, "active_until", active_until)
+        if scope_active is None:
+            scope_active = {}
+        if not isinstance(scope_active, Mapping) or any(
+            not isinstance(bounds, Mapping) for bounds in scope_active.values()
+        ):
+            raise TypeError(f"{name}: scope_active= maps scope URIs to {{'active_from': ..., 'active_until': ...}}")
+        self.scope_active = {
+            str(scope): {key: _bound(name, f"scope_active[{str(scope)!r}][{key!r}]", value)
+                         for key, value in bounds.items()}
+            for scope, bounds in scope_active.items()
+        }
 
     def __repr__(self):
         return f"{type(self).__name__}(name={self.name!r})"
@@ -363,6 +422,8 @@ class Transform:
             function=capture(cls, sequential=len(parameters) == 4), window=cls.window,
             scope=scope, collections=tuple(cls.collection_inputs),
             parameters=self.parameters, scope_parameters=self.scope_parameters, attach=attach,
+            active_from=self.active_from, active_until=self.active_until,
+            scope_active=self.scope_active,
         )
 
 

@@ -98,6 +98,29 @@ def _arrow_batches(response) -> Iterator[pl.DataFrame]:
         raise RuntimeError("could not read timeseries Arrow response") from e
 
 
+class ReloadError(HTTPError):
+    """A reload that did not install the configuration.
+
+    ``report`` is the server's structured document: ``stage`` is
+    ``rejected`` when nothing changed and ``failed`` when changes had
+    begun; ``conflicts`` lists declaration conflicts, each with ``kind``,
+    ``name``, ``installed`` and ``proposed`` locations; ``declaration``
+    names the entry at fault with its line and remedy; ``deployment``
+    lists what is installed and running now. The message is the text
+    ``acquirium reload`` prints.
+    """
+
+    codes = ("declaration_conflict", "duplicate_declaration", "invalid_declaration", "deployment_failed")
+
+    def __init__(self, *, detail: dict, **kwargs):
+        from acquirium.views import deployment_error
+
+        super().__init__("\n".join(deployment_error(detail)), **kwargs)
+        self.report = detail
+        self.stage = detail.get("stage")
+        self.conflicts = list(detail.get("conflicts") or ())
+
+
 def _raise_for_status(response: requests.Response) -> None:
     """Like response.raise_for_status(), but enriches the HTTPError message with the
     response body. For FastAPI servers this extracts the 'detail' field so the caller
@@ -109,7 +132,10 @@ def _raise_for_status(response: requests.Response) -> None:
     detail = response.text
     try:
         parsed = response.json()
-        detail = str(parsed.get("detail", parsed))
+        report = parsed.get("detail", parsed)
+        if isinstance(report, dict) and report.get("error") in ReloadError.codes:
+            raise ReloadError(detail=report, response=response, request=response.request)
+        detail = str(report)
     except ValueError:
         pass
     error = HTTPError(
@@ -768,9 +794,9 @@ class AcquiriumClient(GraphReads):
         _raise_for_status(response)
         return response.json()
 
-    def reload(self, *, dry_run: bool = False) -> dict:
+    def reload(self, *, dry_run: bool = False, allow_replacement: bool = False) -> dict:
         """Reload configured transforms and actors, reporting pending plans and failed child starts."""
-        response = self._http.post(f"{self.base_url}/reload", json={"dry_run": dry_run}, timeout=None)
+        response = self._http.post(f"{self.base_url}/reload", json={"dry_run": dry_run, "allow_replacement": allow_replacement}, timeout=None)
         _raise_for_status(response)
         return response.json()
 
@@ -1118,9 +1144,16 @@ class AcquiriumClient(GraphReads):
         _raise_for_status(response)
         return response.json()
 
-    def engine_status(self):
+    def build_progress(self, epoch, generations, *, single=False, timeout=30):
+        """Read the fixed scope and epoch issued with the installation."""
+        response = self._http.post(f"{self.base_url}/observations/build", timeout=timeout,
+                                   json=dict(epoch=epoch, generations=generations, single=single))
+        _raise_for_status(response)
+        return response.json()
+
+    def engine_status(self, *, timeout=30):
         """Read the accepted and applied sequence counters and any engine fault."""
-        response = self._http.get(f"{self.base_url}/engine/status")
+        response = self._http.get(f"{self.base_url}/engine/status", timeout=timeout)
         _raise_for_status(response)
         return response.json()
 

@@ -184,7 +184,13 @@ def test_reload_installs_nothing_when_an_entry_fails(tmp_path):
         {"spec": f"{path.name}:missing"},
     ]}
     manager, actors = Mock(), Mock()
-    with pytest.raises(ValueError, match=r"\[\[actors\]\] .*:missing"):
+    manager.transforms.installed.return_value = ([], False)
+    actors.known.return_value = set()
+    actors.failures = {}
+    actors.running.return_value = []
+    actors.locations.return_value = {}
+    manager.transforms.locations.return_value = {}
+    with pytest.raises(deployment.DeploymentError, match=r"\[\[actors\]\] .*:missing"):
         deployment.reload(manager, actors, config)
     manager.apply_transforms.assert_not_called()
     actors.reconcile.assert_not_called()
@@ -195,7 +201,13 @@ def test_reload_refuses_entry_keys_besides_spec(tmp_path):
     path = actor_file(tmp_path)
     config = {"__config_dir": str(tmp_path), "actors": [{"spec": f"{path.name}:single", "limit": 3}]}
     manager, actors = Mock(), Mock()
-    with pytest.raises(ValueError, match=r"unknown key\(s\) limit"):
+    manager.transforms.installed.return_value = ([], False)
+    actors.known.return_value = set()
+    actors.failures = {}
+    actors.running.return_value = []
+    actors.locations.return_value = {}
+    manager.transforms.locations.return_value = {}
+    with pytest.raises(deployment.DeploymentError, match=r"unknown key\(s\) limit"):
         deployment.reload(manager, actors, config)
     actors.reconcile.assert_not_called()
 
@@ -204,8 +216,15 @@ def test_reload_installs_listed_instances_and_registers_outputs(tmp_path):
     path = actor_file(tmp_path)
     config = {"__config_dir": str(tmp_path), "actors": [{"spec": f"{path.name}:counters"}]}
     manager, actors = Mock(), Mock()
+    manager.transforms.installed.return_value = ([], False)
+    actors.known.return_value = set()
+    actors.failures = {}
+    actors.running.return_value = []
+    actors.locations.return_value = {}
+    manager.transforms.locations.return_value = {}
     from threading import RLock
     manager.transforms.configuration = RLock()
+    manager.register_actor_outputs.return_value = {"changed": True}
     manager.apply_transforms.return_value = {"added": [], "removed": [], "transforms": []}
     actors.reconcile.return_value = {"added": ["a", "b"]}
     result = deployment.reload(manager, actors, config)
@@ -213,7 +232,7 @@ def test_reload_installs_listed_instances_and_registers_outputs(tmp_path):
     manager.register_actor_outputs.assert_called_once_with([
         {"source_id": f"actor:{name}", "stream_name": "count", "value_kind": "numeric"} for name in ("a", "b")
     ])
-    manager.apply_transforms.assert_called_once_with([], built=False)
+    manager.apply_transforms.assert_called_once_with([], background=True, dry_run=False, locations={}, staged=None)
     # The dry run first checks the actors; the real reconcile follows the transforms.
     assert [call.kwargs.get("dry_run", False) for call in actors.reconcile.call_args_list] == [True, False]
 
@@ -297,6 +316,7 @@ def test_snapshot_cannot_reinstall_old_plan_between_actor_registration_and_reloa
 
         monkeypatch.setattr(manager.transforms, "_candidate", paused)
         actors = Mock()
+        actors.locations.return_value = {}
         actors.reconcile.return_value = {}
         installing = pool.submit(deployment.reload, manager, actors, config)
         try:
@@ -330,3 +350,85 @@ def test_actor_codec_limit_is_validated_and_sent_to_the_child(tmp_path):
     assert not supervisor.reconcile([bag])["failed"]
     payload = children.start_child.call_args.args[2]
     assert payload["max_state_bytes"] == 4096
+
+
+def test_preview_binds_proposed_actor_outputs_and_rejects_ambiguity(tmp_path, monkeypatch):
+    """The query must see new registrations before either child starts."""
+    from acquirium.StreamMetadata import HAS_EXTERNAL_REFERENCE
+    from acquirium.transforms import Output, Selection
+    from tests import transform_calculations
+    from tests.transform_helpers import captured, declare
+
+    monkeypatch.setattr("acquirium.Storage.graph_store.BUNDLED_FILES", ())
+    path = actor_file(tmp_path)
+    counters = load_target(f"{path}:counters")
+    streams = [str(compute_stream_uri(item.source_id, "count")) for item in counters]
+    query = Selection(f"SELECT DISTINCT ?stream WHERE {{ ?point <{HAS_EXTERNAL_REFERENCE}> ?stream . "
+                      f"VALUES ?stream {{ <{streams[0]}> <{streams[1]}> }} }}")
+    transform = declare("mean", {"input": query}, {"mean": Output()},
+                        captured(transform_calculations.__file__, "Mean"))
+    entries = {"transforms": [deployment.Configured("transform", transform, "t:mean", "t:mean")],
+               "actors": [deployment.Configured("actor", item, "a:counters", "a:counters") for item in counters]}
+    second = entries["actors"].pop()
+    monkeypatch.setattr(deployment, "load", lambda cfg, reads, section, kinds, **kw: entries[section])
+    actors = Mock()
+    actors.locations.return_value = {}
+    actors.known.return_value = set()
+    actors.running.return_value = []
+    actors.failures = {}
+    actors.reconcile.return_value = {}
+    with epoch_server(tmp_path) as (manager, _, _):
+        before = manager.core.engine.snapshot().plan()
+        preview, = deployment.reload(manager, actors, {}, dry_run=True)["transforms"]["transforms"]
+        assert preview["instances"][0]["status"] == "ready"
+        assert not manager.graph_store.data_graph("actor:a")
+        assert manager.core.engine.snapshot().plan() == before
+        assert manager.transforms.locations() == {}
+        assert all(call.kwargs["dry_run"] for call in actors.reconcile.call_args_list)
+
+        deployment.reload(manager, actors, {})
+        assert manager.transforms.state["digest"] == preview["plan"]
+        assert manager.transforms.locations() == {"mean": "t:mean"}
+        entries["actors"].append(second)
+        for dry in (True, False):
+            with pytest.raises(deployment.DeploymentError, match="several measurements") as error:
+                deployment.reload(manager, actors, {}, dry_run=dry)
+            assert error.value.stage == ("rejected" if dry else "failed")
+            assert bool(manager.graph_store.data_graph("actor:b")) == (not dry)
+
+
+def test_preview_and_install_refuse_an_incompatible_actor_unit(tmp_path, monkeypatch):
+    """An actor cannot undo a connected measurement's unit correction."""
+    from acquirium.Server.actors import ActorSupervisor
+
+    monkeypatch.setattr("acquirium.Storage.graph_store.BUNDLED_FILES", ())
+    path = actor_file(tmp_path, ACTORS.replace('"count": aq.Output()',
+                                               '"count": aq.Output(unit="http://qudt.org/vocab/unit/M")'))
+    config = {"__config_dir": str(tmp_path), "actors": [{"spec": f"{path.name}:single"}]}
+    with epoch_server(tmp_path) as (manager, _, _):
+        manager.register_streams([dict(source_id="actor:a", stream_name="count", value_kind="numeric",
+                                       property_uri="urn:point", unit="http://qudt.org/vocab/unit/DEG_C")])
+        children = Mock()
+        children.children.return_value = []
+        actors = ActorSupervisor(manager.core, children, directory=tmp_path)
+        before = manager.graph_store.graph_status()["source_version"]
+        for dry in (True, False):
+            with pytest.raises(deployment.DeploymentError, match="not convertible") as error:
+                deployment.reload(manager, actors, config, dry_run=dry)
+            assert error.value.stage == "rejected"
+            assert manager.graph_store.graph_status()["source_version"] == before
+            assert not actors.locations()
+            children.start_child.assert_not_called()
+
+
+def test_child_refuses_source_changed_after_parent_planned_start(tmp_path):
+    """A new process must check the source against the parent's captured identity."""
+    from acquirium.actor_runner import _start
+
+    path = actor_file(tmp_path)
+    actor = load_target(f"{path}:single")
+    identity = actor.identity()
+    path.write_text(ACTORS.replace("self.state + 1", "self.state + 2"))
+    with pytest.raises(ValueError, match="changed since the actor was installed"):
+        _start(dict(file=str(path), **{"class": "Counter"}, function=identity["function"],
+                    server_url="127.0.0.1", server_port=1, use_ssl=False))

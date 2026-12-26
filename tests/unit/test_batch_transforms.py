@@ -48,7 +48,7 @@ def run_inputs(groups, width=HOUR):
 
 def test_packaged_hourly_cleaner_matches_scalar_windows():
     """Both paths must retain constant hours and filter even small genuine outliers."""
-    function, modules, _ = Transforms(None, None, None)._function(hourly_outliers.declaration(), None, None)
+    function, modules, *_ = Transforms(None, None, None)._function(hourly_outliers.declaration(), None, None)
     namespace = {"__name__": function["module"]}
     exec(modules[0][-1], namespace)
     calc = namespace[function["name"]]
@@ -84,7 +84,7 @@ def test_packaged_hourly_cleaner_matches_scalar_windows():
 def test_six_hour_interpolation_respects_timestamps_boundaries_and_scope():
     """A fault between neighbors stays text and edge outliers have no extrapolation."""
     declaration = interpolated_outliers.declaration()
-    fn, modules, _ = Transforms(None, None, None)._function(declaration, None, None)
+    fn, modules, *_ = Transforms(None, None, None)._function(declaration, None, None)
     namespace = {"__name__": fn["module"]}
     exec(modules[0][-1], namespace)
     calc = namespace[fn["name"]]
@@ -189,7 +189,7 @@ class Twice(aq.Transform):
     spec.loader.exec_module(module)
     cls = module.Twice
     declaration = cls(name="twice", inputs={"x": aq.Query().measurement()}).declaration()
-    fn, modules, _ = Transforms(None, None, None)._function(declaration, None, None)
+    fn, modules, *_ = Transforms(None, None, None)._function(declaration, None, None)
     spec = plan(source, name="twice", width=HOUR)
     spec["templates"][0]["definition"]["function"] = fn
     spec["bindings"][0]["context"] = "{}"
@@ -210,7 +210,7 @@ def test_hourly_history_and_correction_survive_reopen(tmp_path):
     from acquirium.transforms import _window_and_roles
 
     declaration = hourly_outliers.declaration()
-    fn, modules, _ = Transforms(None, None, None)._function(declaration, None, None)
+    fn, modules, *_ = Transforms(None, None, None)._function(declaration, None, None)
     window, roles = _window_and_roles(declaration)
     name = declaration.name
     spec = {
