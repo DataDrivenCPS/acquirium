@@ -29,7 +29,7 @@ with TemporaryDirectory() as directory:
         print(stream.dataframe()["value"].to_list())
 
         change = acq.insert_timeseries("lab", "temperature", [(noon, 21)], wait=0)
-        status = acq.wait(change["receipts"][-1])
+        status = acq.wait(change)
         print(stream.dataframe()["value"].to_list())
         print(status["failures"])
 

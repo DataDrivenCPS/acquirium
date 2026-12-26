@@ -18,7 +18,7 @@ title: Transforms and engine status
 | `recomputation(request_id)` | The `Recomputation` admitted under that ID |
 | `pause(name, wait=False)` | Pause all scopes. The result gives `transform`, `state` and `since`. The state moves from `pausing` to `paused` when in-flight work publishes. Pass `wait=True` to wait for that transition or a number of seconds to limit the wait. |
 | `resume(name)` | Evaluate a paused transform again, without waiting for its catch-up |
-| `wait(receipt, timeout=30, built=False)` | Wait for evaluation. Set `built=True` to wait for builds too |
+| `wait(receipt, timeout=30, built=False)` | Wait for one receipt, a write result or a collection of either. Set `built=True` to wait for builds too |
 
 
 Inspection can report `pending` during plan activation. Transforms are installed
@@ -141,16 +141,16 @@ Choose the question your application needs to answer.
 | Question | Call or field |
 |---|---|
 | Can I stop resending this write? | A receipt with `accepted=True` identifies a durable request. Save its `sequence`. |
-| Can a new snapshot see my source write? | Check `published` on the receipt. A receipt returned with `wait=0` can still be pending. |
-| Has live evaluation reached this write? | `acq.wait(receipt, timeout=30)` returns a snapshot report after the evaluator reaches that sequence. |
-| Has the engine caught up on outstanding builds too? | `acq.wait(receipt, built=True, timeout=120)` also waits for buildable work. Inspect the report for paused, failed or held outputs. |
+| Can a new snapshot see my source write? | Check `result.published` for the whole write. A receipt returned with `wait=0` can still be pending. |
+| Has live evaluation reached this write? | `acq.wait(result, timeout=30)` returns a snapshot report after the evaluator reaches every request in the write. |
+| Has the engine caught up on outstanding builds too? | `acq.wait(result, built=True, timeout=120)` also waits for buildable work. Inspect the report for paused, failed or held outputs. |
 | What can I see right now? | `acq.engine_snapshot()` returns `epoch`, `evaluated`, `applied`, `plan`, `plan_current` and `failures`. |
 | Is the engine making progress? | Compare `acq.engine_status()` over time. Look at accepted and applied sequences, evaluation progress, pending work and faults. |
 
 The `failures` map includes outputs that are **behind**, even during normal
 backfill. Check the reason and frontier for the output you need. A false
 `plan_current` means the published plan has yet to catch up with the graph.
-The receipt sets a lower bound. A read with `after=receipt["sequence"]`
+The receipt sets a lower bound. A read with `after=receipt.sequence`
 also waits for live evaluation. Without an explicit `epoch`, the read selects
 the latest snapshot after the wait, including corrections published since
 that receipt.
@@ -160,15 +160,29 @@ Check `failures` for the affected scope first.
 
 ```python
 result = acq.insert_timeseries("lab", "temperature", [("2026-01-01", 21)], wait=0)
-receipt = result["receipts"][-1]
-report = acq.wait(receipt)
+report = acq.wait(result)
 for stream, behind in report["failures"].items():
     print(stream, behind)
 ```
 
-If the wait times out, keep the receipt and wait again. Timing out does
-not cancel accepted work. An insert can return several receipts for a large
-batch. Waiting for its last sequence covers earlier admitted requests.
+For an insert split into several requests, `acq.wait(result.receipts[0])`
+waits through just the first request. `acq.wait(result.receipts)` and
+`acq.wait(result)` both cover the entire insert.
+
+```python
+writes = [acq.insert_timeseries_batch(source, streams, wait=0)
+          for source, streams in batches]
+snapshot = acq.wait(writes, built=True)
+```
+
+A collection uses one request and one timeout for the highest sequence.
+An empty collection returns the current snapshot. Keep all writes on the
+same server. The client checks the address on receipts it created, but
+plain dictionaries saved as JSON carry no server address.
+
+A timeout leaves accepted work in progress. You can wait again with the
+same result. Publication flags describe the original replies and do not
+refresh when you wait.
 
 ## Recover a calculation
 

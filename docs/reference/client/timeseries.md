@@ -18,7 +18,7 @@ The three insert methods share these rules.
 - A timestamp without a time zone is taken as UTC.
 - A value is a number, a string or `None`. Numeric-looking strings become numbers in a numeric stream. Other text is preserved and available through `value_mode="typed"`, `"text"` or `"coalesce"`. A text stream stores numbers as text.
 - A stream registered without a `value_kind` is numeric. Booleans count as numbers and travel as `1.0` or `0.0` on numeric streams, and as `"True"` or `"False"` on text streams.
-- A response includes `rows_inserted` and one item in `receipts` per request. By default the client waits up to 30 seconds for publication. Pass `wait=0` for durable acceptance, then call `acq.wait(receipt)` to wait through live evaluation.
+- Inserts return a `WriteResult` with `result.rows_inserted`, `result.published` and one `Receipt` per request in `result.receipts`. Dictionary access still works. By default the client waits up to 30 seconds for publication. Pass `wait=0` for durable acceptance, then call `acq.wait(result)` to wait through live evaluation.
 - Pass a stable `request_id` to retry the same payload. Escapement deduplicates requests within its retry window. The client retries requests refused with HTTP 503 for up to `retry_for` seconds (60 by default).
 
 See [Wait for a write](transforms.md#wait-for-a-write) before comparing derived and source data.
@@ -50,7 +50,7 @@ Inserts values into one stream.
 
 **Returns**
 
-A dict with `ok`, `rows_inserted`, and `receipts`.
+A `WriteResult` with keys `ok`, `rows_inserted`, and `receipts`.
 
 **Raises**
 
@@ -105,7 +105,7 @@ Inserts values into several streams of one source. Large inputs are split into s
 
 **Returns**
 
-A dict with `ok`, `rows_inserted`, `receipts`, and the number of requests in `batches`.
+A `WriteResult` with keys `ok`, `rows_inserted`, `receipts`, and the number of requests in `batches`.
 
 **Raises**
 
@@ -156,7 +156,7 @@ Inserts a PyArrow table that holds values of one or more streams of one source. 
 
 **Returns**
 
-A dict with `ok`, `rows_inserted`, and `receipts`.
+A `WriteResult` with keys `ok`, `rows_inserted`, and `receipts`.
 
 **Raises**
 
@@ -202,8 +202,8 @@ Pass a sequence of exact timestamps using the same UTC rules as for inserts.
 The source remains registered and writable. Calculations that depended on a
 deleted observation can change or lose their last input.
 
-The result is a single receipt dictionary. Check `published` for source
-visibility and `error` for a publication problem. Pass the receipt itself
+The result is a single `Receipt`. Check `receipt.published` for source
+visibility and `receipt.error` for a publication problem. Pass the receipt itself
 to `acq.wait` to wait for evaluation. Use the same request ID and payload
 when retrying an uncertain response within the retry window.
 
