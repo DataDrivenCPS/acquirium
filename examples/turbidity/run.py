@@ -34,8 +34,8 @@ def run(client):
     streams = {name: readings(name, normal) for name, normal in LOCATIONS.items()}
 
     # Load the baseline and save its published epoch.
-    receipt = client.insert_timeseries_batch(SOURCE, streams)["receipts"][-1]
-    first_epoch = client.wait(receipt, built=True)["epoch"]
+    result = client.insert_timeseries_batch(SOURCE, streams)
+    first_epoch = client.wait(result, built=True)["epoch"]
 
     # Resolve Filter 3's alarm stream for current and historical reads.
     alarm_uri = (
@@ -54,11 +54,11 @@ def run(client):
     # Start late insert
     # The missing readings show a brief dip below the alarm limit.
     missing_minute = START + 10 * MINUTE
-    receipt = client.insert_timeseries(SOURCE, "filter-3", [
+    result = client.insert_timeseries(SOURCE, "filter-3", [
         (missing_minute, 0.15),
         (missing_minute + MINUTE / 2, 0.25),
-    ])["receipts"][-1]
-    client.wait(receipt, built=True)
+    ])
+    client.wait(result, built=True)
     # End late insert
 
     # Compare the updated alarm with the original snapshot.

@@ -76,13 +76,15 @@ def run(client):
             streams.setdefault(f"{skid}-tmp", []).append((time, tmp))
             streams.setdefault(f"{skid}-flux", []).append((time, permeability * tmp))
             streams.setdefault(f"{skid}-conductivity", []).append((time, conductivity + noise))
-    client.wait(client.insert_timeseries_batch(SOURCE, streams)["receipts"][-1], built=True)
+    result = client.insert_timeseries_batch(SOURCE, streams)
+    client.wait(result, built=True)
     baseline = report(client, "Initial readings: row counts, and the values on the hour")
 
     # A late spike: every later smoothed value changes, and the drift statistic
     # until it returns to zero.
     spike = 2 * HOUR + 150_000_000_000
-    client.wait(client.insert_timeseries(SOURCE, "skid-2-conductivity", [(spike, 120.0)])["receipts"][-1], built=True)
+    result = client.insert_timeseries(SOURCE, "skid-2-conductivity", [(spike, 120.0)])
+    client.wait(result, built=True)
     changed = report(client, "A late conductivity spike on skid 2")
 
     key = (OUTPUTS[0][0], SKIDS[1])
@@ -97,7 +99,8 @@ def run(client):
 
     # A late flux reading changes its hour's permeability and every later one,
     # and with them every later residual.
-    client.wait(client.insert_timeseries(SOURCE, "skid-1-flux", [(5 * HOUR + MINUTE, 3.0)])["receipts"][-1], built=True)
+    result = client.insert_timeseries(SOURCE, "skid-1-flux", [(5 * HOUR + MINUTE, 3.0)])
+    client.wait(result, built=True)
     late = report(client, "A late flux reading on skid 1")
     key = (OUTPUTS[2][0], SKIDS[0])
     assert not late[key].equals(baseline[key])

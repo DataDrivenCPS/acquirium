@@ -128,7 +128,7 @@ def run(root):
         at = monotonic()
         result = client.insert_timeseries_batch(SOURCE, {"power": [(FAULT, value)]}, wait=0)
         stats.setdefault("write_s", []).append(monotonic() - at)
-        client.wait(result["receipts"][-1], built=True)
+        client.wait(result, built=True)
 
     work = preview()
     assert work["windows"] == 24
@@ -156,7 +156,7 @@ def run(root):
     stats["first_deployed_s"] = monotonic() - deploy
     assert state()["status"] == "active"
     if samples:
-        client.wait(marker["receipts"][-1])
+        client.wait(marker)
         assert client.stream("observer", "marker").dataframe()["value"].to_list() == [1.0]
     original = output()
     assert_frame_equal(trial.select("time", "value"), original, check_exact=True)

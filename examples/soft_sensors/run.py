@@ -59,20 +59,22 @@ def run(client):
     register(client)
     # One reading per probe in the first ten-second bucket. Tank A's mean is 30 °C,
     # above the 27 °C alarm limit.
-    receipt = client.insert_timeseries_batch(SOURCE, {
+    result = client.insert_timeseries_batch(SOURCE, {
         "a1": [(1_000_000_000, 20)],
         "a2": [(2_000_000_000, 40)],
         "b1": [(3_000_000_000, 24)],
-    })["receipts"][-1]
-    client.wait(receipt, built=True)
+    })
+    client.wait(result, built=True)
     check(client, "Initial readings", 30, 24)
 
     # A late reading for a1 lands in the same bucket and lowers tank A's mean.
-    client.wait(client.insert_timeseries(SOURCE, "a1", [(500_000_000, 26)])["receipts"][-1], built=True)
+    result = client.insert_timeseries(SOURCE, "a1", [(500_000_000, 26)])
+    client.wait(result, built=True)
     check(client, "A late reading", (20 + 40 + 26) / 3, 24)
 
     # Correcting a2's reading brings the hottest tank below the limit and clears the alarm.
-    client.wait(client.insert_timeseries(SOURCE, "a2", [(2_000_000_000, 20)])["receipts"][-1], built=True)
+    result = client.insert_timeseries(SOURCE, "a2", [(2_000_000_000, 20)])
+    client.wait(result, built=True)
     check(client, "A corrected reading", 22, 24)
 
     # Moving probe a2 to tank B recalculates both tanks' history.

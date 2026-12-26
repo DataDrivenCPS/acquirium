@@ -34,7 +34,7 @@ def load(client, times, series):
         batch = {name: list(zip(times[start:start + 2_000].tolist(), values[start:start + 2_000].tolist()))
                  for name, values in series.items()}
         result = client.insert_timeseries_batch(SOURCE, batch)
-    client.wait(result["receipts"][-1], built=True, timeout=120)
+    client.wait(result, built=True, timeout=120)
     print(f"Loaded {len(times) * len(SENSORS):,} readings from 2024 through 2025.")
 
 
