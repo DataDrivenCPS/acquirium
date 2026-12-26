@@ -20,8 +20,10 @@ from rdflib.namespace import NamespaceManager
 from acquirium.Storage.graph_store import OxigraphGraphStore
 
 from acquirium.core import Core, IngestResult
+from acquirium.Server.deletion import Deletions
+from acquirium.Storage.stream_lifecycle import StreamLifecycle
 from acquirium.transforms import Transforms, output_point
-from acquirium.Storage.graph_store import select_values
+from acquirium.Storage.graph_store import select_values, update_inserted_terms
 from acquirium.Storage.graph_registry import DERIVED_SOURCE_PREFIX, EXPERIMENT_SOURCE_PREFIX, METADATA_SOURCE_ID
 from acquirium.Storage.ledger import open_ledger
 from acquirium.Storage.logbook import Logbook
@@ -223,16 +225,23 @@ class Manager:
             self.transforms = Transforms(
                 self.core, graph, self._catalog_candidate,
                 converter=self._ensure_qudt_converter, lock=semantic_lock,
+                blocked=lambda: self.lifecycle.blocked(),
             )
             with phase("Opening the experiment and logbook ledger"):
                 if experiments_path is None:
                     experiments_path = base / "experiments.duckdb"
                 self.ledger = open_ledger(experiments_path, samples=EscapementSamples(self.core), recreate=recreate)
+                # Loaded before the server accepts a request, so a deletion
+                # interrupted by the last shutdown blocks its stream again
+                # before any write or registration can reach it.
+                self.lifecycle = StreamLifecycle(self.ledger)
+                self.deletions = Deletions(self, ownership=base / "actor-outputs.json")
                 self.logbook = Logbook(self.ledger)
                 self._logbook_lock = Lock()
                 self.experiments = ExperimentStore(
                     self.ledger, graph_store=graph, resolve=self._resolve_experiment_metadata,
                     metadata_lock=semantic_lock, on_metadata_published=self._refresh_experiment_transforms,
+                    units_compatible=lambda a, b: self.get_conversion_factors(a, b)["compatible"],
                 )
         except BaseException:
             if hasattr(self, "ledger"):
@@ -646,7 +655,7 @@ class Manager:
         if fresh:
             with self.graph_store.current_query_view():
                 pass
-        return self.graph_store.graph_status()
+        return {**self.graph_store.graph_status(), "stream_lifecycle": self.lifecycle.revision}
 
     @semantic_update
     def insert_graph(
@@ -695,6 +704,7 @@ class Manager:
                         format=format,
                         replace=replace,
                         graph_uri=graph_uri,
+                        check=lambda incoming: self._refuse_held_streams(incoming.all_nodes()),
                     )
             logging.info("acquirium: inserted graph into store")
             # Embedding corpus is the static ontoenv vocabularies, not
@@ -945,12 +955,17 @@ class Manager:
         stream's declared kind."""
         import polars as pl
         refs = set(frame["stream_uri"].unique().to_list()) | set(replace)
-        kinds = self._validate_refs(source_id, refs)
-        # Attach the registered kinds so the engine adapter can normalize readings.
-        frame = frame.with_columns(
-            pl.col("stream_uri").replace_strict(kinds, return_dtype=pl.String).alias("value_kind")
-        )
-        return self.core.ingest(source_id, request_id or str(uuid.uuid4()), frame, replace=replace)
+        # The gate comes before validation: a deleted stream is no longer
+        # registered, and its writers need to learn that it was deleted,
+        # not that it is unknown. It is held until the engine answers, so a
+        # deletion's drain waits for a write validated before its block.
+        with self.lifecycle.admitting(refs):
+            kinds = self._validate_refs(source_id, refs)
+            # Attach the registered kinds so the engine adapter can normalize readings.
+            frame = frame.with_columns(
+                pl.col("stream_uri").replace_strict(kinds, return_dtype=pl.String).alias("value_kind")
+            )
+            return self.core.ingest(source_id, request_id or str(uuid.uuid4()), frame, replace=replace)
 
     def _validate_refs(self, source, references):
         """Each registered reference's value kind; unregistered or foreign
@@ -977,12 +992,13 @@ class Manager:
         import polars as pl
         from acquirium.internals.timestamps import time_ns
         reference = str(compute_stream_uri(source_id, stream_name))
-        self._validate_refs(source_id, {reference})
-        frame = pl.DataFrame({"stream_uri": [reference] * len(timestamps),
-                              "ts": pl.Series([time_ns(value) for value in timestamps], dtype=pl.Int64).cast(pl.Datetime("ns", "UTC")),
-                              "value": pl.Series([None] * len(timestamps), dtype=pl.Float64),
-                              "operation": ["delete"] * len(timestamps)})
-        return self.core.ingest(source_id, request_id or str(uuid.uuid4()), frame)
+        with self.lifecycle.admitting({reference}):
+            self._validate_refs(source_id, {reference})
+            frame = pl.DataFrame({"stream_uri": [reference] * len(timestamps),
+                                  "ts": pl.Series([time_ns(value) for value in timestamps], dtype=pl.Int64).cast(pl.Datetime("ns", "UTC")),
+                                  "value": pl.Series([None] * len(timestamps), dtype=pl.Float64),
+                                  "operation": ["delete"] * len(timestamps)})
+            return self.core.ingest(source_id, request_id or str(uuid.uuid4()), frame)
 
     def insert_log(self, entry: LogEntry) -> None:
         property_uri = URIRef(entry.property_uri)
@@ -1016,10 +1032,30 @@ class Manager:
         granting updates to ontology graphs.
         """
         with self._editing_source(source_id):
+            self._refuse_held_streams(update_inserted_terms(update))
             graph_uri = self.graph_store.source_graph_uri(source_id)
             result = self.graph_store.sparql_update(update, graph_uri=graph_uri)
         self._sync_stream_refs_from_graph()
         return result
+
+    def _refuse_held_streams(self, terms) -> None:
+        """Refuse a raw graph write that names a stream a deletion holds.
+
+        ``register_streams`` refuses such streams; ``insert_graph`` and
+        ``sparql_update`` could otherwise put their registration or a link
+        to them back, for instance by importing a model exported before the
+        deletion. A generated point (``<stream>__point``) counts as its
+        stream. Raises ``StreamDeleted`` or ``StreamDeleting``, and nothing
+        is written. Removals pass: the triples they could name are already
+        gone or about to go. A repeated ``delete`` clears a registration
+        that returns another way (``Deletions._run``).
+        """
+        refs = set()
+        for term in terms:
+            if isinstance(term, URIRef):
+                value = str(term)
+                refs.add(value.removesuffix("__point"))
+        self.lifecycle.check_registration(refs)
 
     @semantic_update
     def register_streams(self, streams) -> dict[str, Any]:
@@ -1031,9 +1067,19 @@ class Manager:
         concurrent registration or install from planning against a graph
         half written by this one. One resync makes the new references
         visible to ingest before this returns, and one reconcile recompiles
-        the transforms that read them. Returns ``{"warnings": [...], **reconcile}``.
+        the transforms that read them. Reports warnings, whether anything
+        changed, retained unit corrections and any reconciliation error.
         """
         return self._register_streams(streams)
+
+    def _check_registration(self, streams):
+        """Check the whole batch while the semantic lock excludes deletion."""
+        streams = list(streams)
+        self.lifecycle.check_registration(
+            str(compute_stream_uri(stream["source_id"], stream["stream_name"])) for stream in streams
+            if isinstance(stream.get("source_id"), str) and stream.get("stream_name") is not None
+        )
+        return streams
 
     def preview_actor_outputs(self, streams):
         """Replay the same ordered registration edits on private graph copies."""
@@ -1041,6 +1087,7 @@ class Manager:
 
         with self.transforms.lock:
             revision = self.graph_store.graph_status()["source_version"]
+            streams = self._check_registration(streams)
             writes, _ = Registrar(self, published_only=True).plan(streams)
             staged = {}
             for source, change in writes:
@@ -1061,7 +1108,9 @@ class Manager:
         """Plan the full set under the caller's lock before making any graph edits."""
         from acquirium.registration import Registrar
 
-        writes, warnings = Registrar(self, published_only=actor_outputs).plan(streams)
+        streams = self._check_registration(streams)
+        registrar = Registrar(self, published_only=actor_outputs)
+        writes, warnings = registrar.plan(streams)
         for source_id, change in writes:
             with self._editing_source(source_id):
                 graph_uri = self.graph_store.source_graph_uri(source_id)
@@ -1071,7 +1120,52 @@ class Manager:
                     self.graph_store.sparql_update(change, graph_uri=graph_uri)
         if writes:
             self._sync_stream_refs_from_graph()
-        return {"warnings": warnings, "changed": bool(writes)} if actor_outputs else {"warnings": warnings}
+        return {"warnings": warnings, "changed": bool(writes), "unit_conflicts": registrar.unit_conflicts}
+
+    @semantic_update
+    def correct_unit(self, node: str, unit: str | None, *, relabel: bool = False) -> dict[str, Any]:
+        """Correct the unit of a stream or of a property and its streams;
+        see ``acquirium.Server.units``. Runs under the transforms lock, and
+        the recompile after it recalculates transforms whose input
+        conversion changed."""
+        from acquirium.Server import units
+
+        result = units.correct(self, node, unit, relabel=relabel)
+        if result["changed"]:
+            logger.info("unit of <%s> corrected from %s to %s for %d stream(s), %d with stored readings",
+                        result["target"], result["before"] or "no unit", result["after"] or "no unit",
+                        len(result["streams"]), result["recorded"])
+        return result
+
+    # ----- stream deletion (see acquirium.Server.deletion) -----
+
+    def preview_stream_deletion(self, **name) -> dict[str, Any]:
+        """What deleting one stream would do, changing nothing. Name it as
+        ``Deletions.resolve`` accepts."""
+        source_id, stream_name, _ = self.deletions.resolve(**name)
+        return self.deletions.preview(source_id=source_id, stream_name=stream_name)
+
+    def delete_stream(self, *, request_id=None, expect=None, **name) -> dict[str, Any]:
+        """Delete one source stream and return its deletion record."""
+        source_id, stream_name, _ = self.deletions.resolve(**name)
+        from acquirium.Server.deployment import reload_lock
+
+        # Registration and child setup span several semantic transactions.
+        # An actor output can only be retired between complete reloads.
+        with reload_lock if source_id.startswith("actor:") else nullcontext():
+            record = self.deletions.delete(source_id=source_id, stream_name=stream_name,
+                                           request_id=request_id, expect=expect)
+        return record.to_dict()
+
+    def undelete_stream(self, *, deletion=None, request_id=None, **name) -> dict[str, Any]:
+        """Lift a completed deletion's suspension; restores nothing."""
+        source_id, stream_name, _ = self.deletions.resolve(**name)
+        return self.deletions.undelete(source_id=source_id, stream_name=stream_name,
+                                       deletion=deletion, request_id=request_id).to_dict()
+
+    def deleted_streams(self, *, source_id=None) -> list[dict[str, Any]]:
+        """Deletions in progress, failed or completed and not undeleted."""
+        return self.deletions.listing(source_id=source_id)
 
     def validate_graph(self) -> dict[str, str | bool]:
         """Validate all registered deployment data against ontology shapes."""

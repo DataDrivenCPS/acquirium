@@ -226,6 +226,16 @@ class TestUpdateText:
         assert update_text([Write(subject=URIRef(NODE))]) == ""
 
 
+def no_streams(node, unit, *, relabel=False):
+    """The server's answer to a unit correction of a node no stream reads:
+    ``insert_metadata`` then writes the unit as ordinary metadata."""
+    from requests import HTTPError
+
+    response = MagicMock(status_code=404)
+    response.json.return_value = {"detail": {"error": "unit_target_without_streams", "message": "no streams"}}
+    raise HTTPError("404", response=response)
+
+
 def make_client(roles_rows, resolved=None):
     client = AcquiriumClient.__new__(AcquiriumClient)
     client.base_url = "http://test:8000"
@@ -240,6 +250,8 @@ def make_client(roles_rows, resolved=None):
     client.graph_version = MagicMock(return_value=1)
     client._namespace_uris = MagicMock(return_value=("urn:x#",))
     client.asserted_values = MagicMock(return_value={})
+    # The test nodes are read by no stream.
+    client.correct_unit = MagicMock(side_effect=no_streams)
     return client
 
 
@@ -337,7 +349,20 @@ class TestClientInsert:
         aq = Acquirium.__new__(Acquirium)
         aq.client = MagicMock()
         aq.insert_metadata(URIRef(NODE), {"a": 1})
-        aq.client.insert_metadata.assert_called_once_with({NODE: {"a": 1}})
+        aq.client.insert_metadata.assert_called_once_with({NODE: {"a": 1}}, relabel=False)
+
+    def test_a_unit_on_a_property_with_streams_is_a_correction(self):
+        client = make_client([[NODE, "urn:x#ref"]], resolved={"mg/L": UNIT})
+        client.correct_unit = MagicMock(return_value={"ok": True, "changed": True})
+        client.insert_metadata({"x:valve-1": {"unit": "mg/L", "tags": ["a"]}}, relabel=True)
+        client.correct_unit.assert_called_once_with(NODE, "mg/L", relabel=True)
+        (update,) = [call[0][0] for call in client.sparql_update.call_args_list]
+        assert str(HAS_UNIT) not in update and f'<{NODE}> <{ATTR_NS}tags.0> "a"' in update
+        # A bad key fails the call before the unit is corrected.
+        client.correct_unit.reset_mock()
+        with pytest.raises(ValueError, match="bad key"):
+            client.insert_metadata({NODE: {"unit": "mg/L", "bad key": 1}}, relabel=True)
+        client.correct_unit.assert_not_called()
 
 
 class TestQueryInsert:
@@ -507,6 +532,27 @@ class TestStore:
         with pytest.raises(ValueError, match="not a registered data input"):
             store.metadata_update("INSERT DATA { GRAPH <urn:onto> { <urn:x#a> <urn:x#b> 1 } }", graph_uri=URIRef("urn:onto"))
 
+    def test_update_graphs_applies_every_operation_or_none(self):
+        # A unit correction removes a unit from one graph and writes another
+        # in a second; a failure in any operation must leave both as they were.
+        store = self.make_store(dataset_with_orphans(native=True))
+        kept = URIRef("urn:x#kept")
+        removal = f"DELETE WHERE {{ GRAPH <{PLANT}> {{ <urn:x#kept> ?p ?o }} }}"
+        insert = f'INSERT DATA {{ GRAPH <{META}> {{ <urn:x#kept> <{ATTR_NS}b> "v" }} }}'
+        before = set(store.source_dataset.quads())
+        with pytest.raises(OSError):
+            store.update_graphs(f"{removal} ;\n{insert} ;\nLOAD <file:///nonexistent/x.ttl> INTO GRAPH <{META}>",
+                                graph_uris=[PLANT, META])
+        assert set(store.source_dataset.quads()) == before
+        store._finalize_source_write.assert_not_called()
+        with pytest.raises(ValueError, match="not a registered data input"):
+            store.update_graphs(insert, graph_uris=[META, URIRef("urn:onto")])
+        assert set(store.source_dataset.quads()) == before
+        store.update_graphs(f"{removal} ;\n{insert}", graph_uris=[PLANT, META])
+        assert len(store.source_dataset.graph(PLANT)) == 0
+        assert (kept, URIRef(f"{ATTR_NS}b"), Literal("v")) not in store.source_dataset.graph(META)  # pruned: subject gone
+        store._finalize_source_write.assert_called_once_with(affects_closure=False)
+
     def test_sparql_update_prunes(self):
         store = self.make_store(dataset_with_orphans())
         store.sparql_update("DELETE WHERE { ?s ?p ?o }", graph_uri=PLANT)
@@ -582,3 +628,12 @@ class TestBuiltinsHoldOneValue:
         client.asserted_values.return_value = {NODE: []}
         client.insert_metadata({NODE: {"unit": "kW"}})
         assert client.sparql_update.call_args[1] == {"source_id": METADATA_SOURCE_ID}
+
+
+def test_mixed_edit_exposes_a_late_failure_after_the_unit_commits():
+    client = make_client([[NODE, "urn:x#ref"]], resolved={"mg/L": UNIT})
+    client.correct_unit = MagicMock(return_value={"ok": True, "changed": True})
+    client.sparql_update.side_effect = OSError("metadata unavailable")
+    with pytest.raises(OSError, match="metadata unavailable"):
+        client.insert_metadata({NODE: {"unit": "mg/L", "tags": ["a"]}}, relabel=True)
+    client.correct_unit.assert_called_once_with(NODE, "mg/L", relabel=True)

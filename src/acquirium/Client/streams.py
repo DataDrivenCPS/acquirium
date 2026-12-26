@@ -79,17 +79,30 @@ class Stream:
         )
         return samples_frame(frame)
 
-    def insert_metadata(self, values: Any) -> dict[str, Any]:
+    def insert_metadata(self, values: Any, *, relabel: bool = False) -> dict[str, Any]:
         """Attach metadata to the stream: ``{key: value}``.
 
         Written on the property the stream is linked to, with the rules of
-        ``Acquirium.insert_metadata``.
+        ``Acquirium.insert_metadata``, except ``unit``: it corrects this
+        stream's unit alone (``AcquiriumClient.correct_unit``), and needs
+        ``relabel=True`` when the stream has stored readings. The correction
+        stays committed if a later request for the other keys fails.
         """
         if self._client is None:
             raise RuntimeError("this stream handle is not bound to a client")
-        return self._client.insert_metadata(
-            {self._client.stream_property(self.stream_uri): values}
-        )
+        values = dict(values)
+        if "unit" not in values:
+            return self._client.insert_metadata({self._client.stream_property(self.stream_uri): values})
+        unit = values.pop("unit")
+        if values:
+            # Check the other keys before the correction writes anything.
+            node = self._client.stream_property(self.stream_uri)
+            self._client._plan_metadata({node: values}, self._client.node_roles([node]))
+        self._client.correct_unit(self.stream_uri, unit, relabel=relabel)
+        if not values:
+            return {"ok": True, "nodes": 0}
+        # ``unit`` was the only key ``relabel`` applies to.
+        return self._client.insert_metadata({node: values})
 
     def __str__(self) -> str:
         return self.stream_uri

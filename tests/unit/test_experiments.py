@@ -260,10 +260,13 @@ def test_collections_preserve_handles_and_roles(study_api):
     with pytest.raises(KeyError):
         study.output["missing"]
     with pytest.raises(HTTPError, match="declared differently"):
-        study.output("cost").scalar(unit="EUR")
+        study.output("cost").scalar(unit="USD", description="other")
     with pytest.raises(HTTPError, match="declared differently"):
         study.input("cost").scalar(unit="USD")
     assert study.output["cost"] is cost
+    # Without observations, a declaration may correct the unit; the handle follows.
+    assert study.output("cost").scalar(unit="EUR") is cost
+    assert cost.unit == "EUR"
 
 
 def test_handles_print_what_they_hold_without_reading(study_api):
