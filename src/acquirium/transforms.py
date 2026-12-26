@@ -698,7 +698,15 @@ def _failure_status(failure):
     if "message" in failure:
         return "failed"
     reason = failure["reason"]
-    return reason if reason in {"backfilling", "activating"} else "stale"
+    return reason if reason in {"backfilling", "activating", "paused", "held"} else "stale"
+
+
+def _paused_upstream(failure, paused):
+    """The paused transforms, by name, among those holding an instance
+    back (``failure``'s ``by``), when it is held."""
+    if not failure or failure.get("reason") != "held":
+        return []
+    return sorted({template for template, _ in failure.get("by", ()) if template in paused})
 
 
 # Escapement's reasons, in its order (``Engine.preview``).
@@ -1500,9 +1508,13 @@ class Transforms:
 
         instances = {(row["template"], row["key"]): row for row in plan["instances"]}
         tracking = adoption(self.state, plan, instances)
+        # Input readiness changes only on adoption. Every summary starts
+        # from this census and visits only unfinished engine records.
+        readiness = {name: Counter(item["status"] for item in row["instances"])
+                     for name, row in report.items()}
         before, after = self.graph.project_transform_sources(sources)
         self.state = {"transforms": declarations, "plan": plan, "locations": locations,
-                      "digest": _plan_id(plan), "instances": instances, **tracking}
+                      "digest": _plan_id(plan), "instances": instances, "readiness": readiness, **tracking}
         self.report = report
         self._revision = after if revision == before else -1
         self.error = None
@@ -1894,19 +1906,26 @@ class Transforms:
             })
         return result
 
-    def inspect(self, name):
-        return self._inspect([name])[0]
+    def inspect(self, name, *, status=None, scope=None, definition=True):
+        """Describe only matching scopes, keeping the overall transform status."""
+        return self._inspect([name], selected_status=status, selected_scope=scope, definition=definition)[0]
 
-    def list(self):
-        return self._inspect()
+    def list(self, name=None):
+        """Count scopes without expanding bindings or hashing instance versions."""
+        return self._inspect(None if name is None else [name], summary=True)
 
-    def _inspect(self, names=None):
+    def _inspect(self, names=None, *, summary=False, selected_status=None, selected_scope=None, definition=True):
+        """Capture a plan and its progress together, then format outside the lock."""
         with self.lock:
             snapshot = self.core.engine.snapshot()
             self._settle(snapshot=snapshot)
-            declarations, plan = self.state["transforms"], self.state["plan"]
-            active_plan = self.state.get("digest")
+            state = self.state
+            declarations, plan = state["transforms"], state["plan"]
             report, pending, error = self.report, self._pending is not None, self.error
+            # The registry the evaluator consults: a pause shows here once
+            # its epoch has committed, ``pausing`` until work in flight has
+            # published.
+            paused = self.core.engine.pauses()
         names = sorted(declarations) if names is None else names
         if not names:
             return []
@@ -1916,40 +1935,19 @@ class Transforms:
 
         selected = set(names)
         specs = {row["id"]: row["definition"] for row in plan["templates"] if row["id"] in selected}
-        instances = {}
-        streams = []
-        for row in plan["instances"]:
-            if row["template"] in selected:
-                instances[row["template"], row["key"]] = row
-                streams.extend(row["outputs"].values())
-        failures_by_transform = {}
-        failed_streams = self.core.failures(snapshot, streams) if streams else []
-        for stream in failed_streams:
-            name, scope = stream["instance"]
-            failures_by_transform.setdefault(name, {})[scope] = stream["behind"]
+        instances = state["instances"]
+        failures_by_transform = defaultdict(dict)
+        for (name, scope), failure in snapshot.behind().items():
+            if name in selected:
+                failures_by_transform[name][scope] = failure
 
+        active_plan = state["digest"]
+        if summary:
+            target, = self.core.epochs_of([snapshot.applied])
         result = []
         for name in names:
-            definition, spec = declarations[name], specs[name]
+            spec = specs[name]
             failures = failures_by_transform.get(name, {})
-            items = []
-            for item in report[name]["instances"]:
-                scope = item["scope"]
-                instance = instances.get((name, scope))
-                entry = {"scope": scope, "status": item["status"], "inputs": item["inputs"],
-                         **{key: item[key] for key in _ACTIVE_KEYS if key in item}}
-                if instance is not None:
-                    failure = failures.get(scope)
-                    entry["status"] = "pending" if pending else _failure_status(failure)
-                    entry.update(
-                        id=_operator_id(name, scope), outputs=instance["outputs"],
-                        parameters=instance["parameters"],
-                        version=_digest([spec, instance["parameters"], instance["outputs"],
-                                         instance["annotations"]]),
-                    )
-                    if failure is not None:
-                        entry["failure"] = failure
-                items.append(entry)
             errors = [item["message"] for item in failures.values() if "message" in item]
             if errors:
                 status = "failed"
@@ -1960,12 +1958,74 @@ class Transforms:
                 status = next(iter(statuses)) if len(statuses) == 1 else "stale"
             else:
                 status = "active"
+            pause = paused.get(name)
+            if pause is not None and not errors:
+                # A failure stays the status to act on; the pause is kept
+                # beside it.
+                status = pause["state"]
+            if summary:
+                counts = state["readiness"][name].copy()
+                ready = counts.pop("ready", 0)
+                base = "pending" if pending else "paused" if pause else "active"
+                counts[base] += ready
+                for failure in failures.values():
+                    reason = _failure_status(failure)
+                    if reason == "failed" or not (pause or pending):
+                        counts[base] -= 1
+                        counts[reason] += 1
+                counts = +counts  # omit zeros
+                result.append(dict(name=name, status=status, epoch=snapshot.epoch,
+                                   instances=sum(counts.values()), instance_statuses=dict(counts),
+                                   generation=state["generations"][name], target=target,
+                                   paused=pause, error=error or next(iter(errors), None),
+                                   paused_upstream=sorted({t for row in failures.values()
+                                                           for t in _paused_upstream(row, paused)}),
+                                   active_plan=active_plan))
+                continue
+            items = []
+            for item in report[name]["instances"]:
+                scope = item["scope"]
+                instance = instances.get((name, scope))
+                failure = failures.get(scope)
+                label = item["status"]
+                if instance is not None:
+                    label = _failure_status(failure)
+                    if pending and label != "failed":
+                        label = "pending"
+                    if name in paused and not pending and label != "failed":
+                        label = "paused"
+                if ((selected_scope is not None and scope != selected_scope)
+                        or (selected_status is not None and label != selected_status)):
+                    continue
+                entry = {"scope": scope, "status": label, "inputs": item["inputs"],
+                         **{key: item[key] for key in _ACTIVE_KEYS if key in item}}
+                if instance is not None:
+                    entry.update(
+                        id=_operator_id(name, scope), outputs=instance["outputs"],
+                        parameters=instance["parameters"],
+                        version=_digest([spec, instance["parameters"], instance["outputs"],
+                                         instance["annotations"]]),
+                    )
+                    if failure is not None:
+                        entry["failure"] = failure
+                    upstream = _paused_upstream(failure, paused)
+                    if upstream:
+                        entry["paused_upstream"] = upstream
+                items.append(entry)
+            upstream = sorted({t for item in items for t in item.get("paused_upstream", ())})
+            if selected_scope is not None or selected_status is not None:
+                failures = {row["scope"]: row["failure"] for row in items if "failure" in row}
             result.append({
-                "name": name, "definition": definition.to_dict(), "status": status,
+                "epoch": snapshot.epoch,
+                "name": name, "status": status,
+                **({"definition": declarations[name].to_dict()} if definition else {}),
+                "paused": None if pause is None else {"state": pause["state"],
+                                                      "since": pause["since"]},
+                "paused_upstream": upstream,
                 "active_plan": active_plan,
                 "error": error or "\n".join(dict.fromkeys(errors)) or None,
                 "stale": bool(failures), "failures": failures,
-                "warnings": _warnings(report[name]),
+                "warnings": _warnings({"instances": items}),
                 "instances": items,
             })
         return result

@@ -20,6 +20,7 @@ from rdflib.namespace import NamespaceManager
 from acquirium.Storage.graph_store import OxigraphGraphStore
 
 from acquirium.core import Core, IngestResult
+from acquirium.Server.pause import Pauses
 from acquirium.Server.deletion import Deletions
 from acquirium.Storage.stream_lifecycle import StreamLifecycle
 from acquirium.transforms import Transforms, output_point
@@ -157,6 +158,15 @@ class Manager:
             if type(count) is not int or count <= 0:
                 raise ValueError(f"{name} must be a positive integer")
             engine_overrides[key] = count
+        self.resources = {
+            "live_workers": {"value": live_workers, "default": live_workers == 2},
+            "build_workers": {"value": build_workers or live_workers, "default": build_workers is None},
+            "evaluation_row_budget": {"value": evaluation_row_budget or 500_000,
+                                      "default": evaluation_row_budget is None},
+            "duckdb_memory_limit": {"value": duckdb_memory_limit, "default": duckdb_memory_limit is None},
+            "epoch_requests": {"value": epoch_requests, "default": epoch_requests == 128},
+            "max_pending_requests": {"value": max_pending_requests, "default": max_pending_requests == 100_000},
+        }
         if recreate:
             # Recreate erases the default directory before Engine.open can
             # reject an older layout. Check the catalog without starting a
@@ -221,6 +231,7 @@ class Manager:
             # lock: delivery may reconcile transforms, while installation may edit metadata.
             semantic_lock = RLock()
             from acquirium.Server.recompute import Recomputations
+            self.pauses = Pauses(self)
             self.recomputations = Recomputations(self)
             self.transforms = Transforms(
                 self.core, graph, self._catalog_candidate,
@@ -814,6 +825,16 @@ class Manager:
         return self._pinned_read(uris, view, value_mode, epoch, after, single=False,
                                  start=start, end=end, limit=limit, order=order, batch_size=batch_size)
 
+    def _read_snapshot(self, epoch, after):
+        """Wait for live evaluation, then enforce the requested historical cut."""
+        if after is not None:
+            # The receipt sets a lower bound. Its evaluation snapshot may
+            # predate a correction already visible to an unpinned reader.
+            self.core.wait_for(after)
+            if epoch is not None and epoch < self.core.epochs_of([after])[0]:
+                raise ValueError("epoch precedes the after receipt")
+        return self.core.engine.snapshot(epoch)
+
     def _pinned_read(self, uris, view, value_mode, epoch, after, *, single, **bounds):
         """Resolve all requested labels and value kinds at the snapshot we read.
 
@@ -824,15 +845,8 @@ class Manager:
         """
         mode = normalize_value_mode(value_mode)
 
-        if after is not None:
-            # The receipt defines a
-            # lower bound: later corrections must be visible on a latest read.
-            self.core.wait_for(after)
-            if epoch is not None and epoch < self.core.epochs_of([after])[0]:
-                raise ValueError("epoch precedes the after receipt")
-
         def pinned_batches():
-            snapshot = self.core.engine.snapshot(epoch)
+            snapshot = self._read_snapshot(epoch, after)
             catalog = self._catalog_at(snapshot)
             streams = self._resolve_at(uris, view, catalog, snapshot=snapshot)
             reads = {}
@@ -906,9 +920,9 @@ class Manager:
             )
         return self.core.engine.snapshot(), current
 
-    def timeseries_info_batch(self, uris, *, view="canonical", epoch=None):
+    def timeseries_info_batch(self, uris, *, view="canonical", epoch=None, after=None):
         """Resolve and count streams at the requested epoch or the latest snapshot."""
-        snapshot = self.core.engine.snapshot(epoch)
+        snapshot = self._read_snapshot(epoch, after)
         keys = self._resolve_at(uris, view, self._catalog_at(snapshot), snapshot=snapshot)
         info = self.core.info(set(keys.values()), snapshot=snapshot)
         return {uri: info[key] for uri, key in keys.items()}

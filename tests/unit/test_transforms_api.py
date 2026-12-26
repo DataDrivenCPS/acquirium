@@ -414,7 +414,7 @@ def test_preview_reports_bindings_and_repair_work_without_installing(system):
     work = tank1(report)["work"]
     assert (work["windows"], work["input_rows"], work["output_rows"]) == (1, 2, 0)
     assert [change["change"] for change in report["changes"]] == ["added"] * 3
-    assert client.list_transforms()["transforms"] == []
+    assert client.list_transforms() == {}
     assert not list(manager.graph_store.data_graph("derived:preview"))
 
     install(manager, transform)
@@ -563,3 +563,39 @@ def test_activity_bounds_survive_restart_without_a_rebuild(server, tmp_path):
                      for instance in epoch["report"].get("instances", {}).values()
                      if instance.get("evaluated")]
         assert evaluated == []
+
+
+def test_summary_handles_follow_names_and_retained_changes(system, monkeypatch):
+    manager, client, module = system
+    declaration = module.Mean(name="tracked", for_each=tanks(client),
+                              inputs={"turbidity": turbidity(tanks(client))})
+    before = manager.core.engine.snapshot().epoch
+    install(manager, declaration)
+
+    # Neither listing nor an empty filter may hash the plan or its scopes.
+    with monkeypatch.context() as patch:
+        def unexpected(*args):
+            raise AssertionError("expanded a version during compact inspection")
+
+        patch.setattr("acquirium.transforms._digest", unexpected)
+        listing = client.list_transforms()
+        handle = listing["tracked"]
+        assert handle.summary["instance_statuses"] == {"active": 2, "waiting": 1}
+        assert handle.instances(status="failed") == []
+        patch.setattr(client.client._http, "get", unexpected)
+        assert "tracked" in repr(listing)
+
+    tank = handle.instance(f"{T}tank1")
+    assert tank.status()["scope"] == tank.scope
+    assert tank.outputs["mean"].history()["versions"][0]["number"] == 2
+    assert handle.activity(after=before)["events"]
+    change, = handle.history(after=before, scope=tank.scope)["events"]
+    assert change["rows"]["instances_since"] == 1
+    assert change["examples"]["bindings_since"]["instance"] == tank.scope
+    install(manager)
+    assert handle.status() is None
+    assert handle.history(after=before)["events"][-1]["action"] == "removed"
+    install(manager, declaration)
+    assert handle.status()["epoch"] > handle.summary["epoch"]
+    assert [e["action"] for e in handle.history(after=before)["events"]] == [
+        "installed", "removed", "installed"]

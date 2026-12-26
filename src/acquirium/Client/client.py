@@ -425,6 +425,58 @@ def _base_url(server_url: str, server_port: int, use_ssl: bool) -> str:
     return server_url.rstrip("/")
 
 
+def get_json(client, path, **options):
+    """Read a server document and preserve HTTP and transport failures."""
+    response = client._http.get(client.base_url + path, timeout=30, **options)
+    _raise_for_status(response)
+    return response.json()
+
+
+class VersionMismatchWarning(UserWarning):
+    """The client and the server run different Acquirium package versions."""
+
+
+# Each client session decides when to warn (once), so show every warning it emits.
+warnings.filterwarnings("always", category=VersionMismatchWarning)
+
+
+class _ServerVersion:
+    """The server's Acquirium version, as its responses name it, compared with
+    this client's once per client session; see `docs/reference/client/starting.md`,
+    "Version checks".
+
+    ``observe`` is a response hook: it reads the ``X-Acquirium-Version``
+    header of responses the client receives anyway, so the check adds no
+    request, and a skipped health check only moves it to the first request.
+    A response without the header leaves the version unknown and warns
+    about nothing. The first version seen is kept; a difference warns once,
+    on stderr through ``warnings``, so JSON on stdout stays clean.
+    """
+
+    def __init__(self, base_url: str):
+        from acquirium.internals.versions import acquirium_version
+
+        self.base_url = base_url
+        self.client = acquirium_version()
+        self.server: str | None = None
+
+    def observe(self, response, *args, **kwargs):
+        from acquirium.internals.versions import VERSION_HEADER
+
+        if self.server is None:
+            version = response.headers.get(VERSION_HEADER)
+            if version:
+                self.server = version
+                if self.client is not None and version != self.client:
+                    warnings.warn(
+                        f"Acquirium {self.client} here differs from Acquirium {version} on the server "
+                        f"at {self.base_url}. Operations continue; install matching versions on both "
+                        "ends to rely on behavior tested together.",
+                        VersionMismatchWarning, stacklevel=2,
+                    )
+        return response
+
+
 @accepts_old_names
 class AcquiriumClient(GraphReads):
     # 127.0.0.1 rather than "localhost": the server listens on IPv4 only, and
@@ -446,6 +498,8 @@ class AcquiriumClient(GraphReads):
         # Bare requests.get/post open a new connection per call, which paid the
         # connect cost (and the ::1 miss above) on every request.
         self._http = requests.Session()
+        self._server_version = _ServerVersion(self.base_url)
+        self._http.hooks["response"].append(self._server_version.observe)
         if token:
             host = urlsplit(self.base_url).hostname or ""
             if self.base_url.startswith("http://") and host not in _LOOPBACK_HOSTS:
@@ -458,6 +512,13 @@ class AcquiriumClient(GraphReads):
         self._namespaces_cache: dict[str, str] | None = None
 
     @property
+    def server_version(self) -> str | None:
+        """The server's Acquirium version from the responses seen so far, or
+        None while unknown: before the first response, or from a server
+        that does not report it."""
+        return self._server_version.server
+
+    @property
     def address(self) -> str:
         """The HTTP(S) address of the server this client uses."""
         return self.base_url
@@ -466,6 +527,8 @@ class AcquiriumClient(GraphReads):
         """Open a separate HTTP session for a worker using the same request headers."""
         client = AcquiriumClient(self.address)
         client._http.headers.update(self._http.headers)
+        client._server_version = self._server_version
+        client._http.hooks["response"] = [self._server_version.observe]
         return client
 
     # These intentionally thin methods are transport only. The public client
@@ -727,11 +790,14 @@ class AcquiriumClient(GraphReads):
         ) as response:
             yield from _arrow_batches(response)
 
-    def timeseries_info_batch(self, uris: list[str], *, view="canonical", epoch: int | None = None) -> dict:
-        """Fetch counts and bounds for multiple URIs at one published epoch."""
+    def timeseries_info_batch(self, uris: list[str], *, view="canonical", epoch: int | None = None,
+                              after: int | None = None) -> dict:
+        """Fetch counts and bounds at one epoch, optionally after a receipt."""
         from acquirium.internals.models import TimeseriesInfo
         url = f"{self.base_url}/timeseries_info"
         body = {"uris": uris, "view": view}
+        if after is not None:
+            body["after"] = after
         if epoch is not None:
             body["epoch"] = epoch
         response = self._http.post(url, json=body)
@@ -1001,17 +1067,70 @@ class AcquiriumClient(GraphReads):
         response.raise_for_status()
         return response.json()
 
-    def list_transforms(self) -> dict:
-        """Read summaries of every installed transform from the server."""
-        response = self._http.get(f"{self.base_url}/transforms", timeout=30)
+    def observation(self, path, **params):
+        """Read an explicit observation, preserving transport errors as such."""
+        response = self._http.get(f"{self.base_url}/observations/{path}", timeout=30,
+                                  params={k: v for k, v in params.items() if v is not None})
         _raise_for_status(response)
         return response.json()
 
-    def inspect_transform(self, name: str) -> dict:
+
+    def pause(self, name: str, *, wait: bool | float = False) -> dict:
+        """Pause transform ``name`` and return its pause status; see
+        ``Acquirium.pause``."""
+        from math import isfinite
+        path = f"{self.base_url}/transforms/{quote(name, safe='')}/pause"
+        if not isinstance(wait, bool) and (not isfinite(wait) or wait < 0):
+            raise ValueError("wait must be finite and nonnegative")
+        deadline = None if isinstance(wait, bool) else time.monotonic() + float(wait)
+
+        def left() -> float:
+            # The server waits at most 30 seconds a call; a longer wait asks
+            # again, reading the status, so no further request is admitted.
+            if wait is False:
+                return 0.0
+            return 30.0 if deadline is None else max(0.0, min(30.0, deadline - time.monotonic()))
+
+        response = self._http.post(path, params={"wait": left()}, timeout=left() + 60)
+        _raise_for_status(response)
+        status = response.json()
+        while wait is not False and status["state"] == "pausing" and left() > 0:
+            response = self._http.get(path, params={"wait": left()}, timeout=left() + 60)
+            _raise_for_status(response)
+            status = response.json()
+        return status
+
+
+    def resume(self, name: str) -> dict:
+        """Resume transform ``name`` and return its pause status; see
+        ``Acquirium.resume``."""
+        response = self._http.post(f"{self.base_url}/transforms/{quote(name, safe='')}/resume",
+                                   timeout=60)
+        _raise_for_status(response)
+        return response.json()
+
+
+    def pause_status(self, name: str) -> dict:
+        """Whether transform ``name`` is ``running``, ``pausing`` or
+        ``paused``."""
+        response = self._http.get(f"{self.base_url}/transforms/{quote(name, safe='')}/pause",
+                                  timeout=60)
+        _raise_for_status(response)
+        return response.json()
+
+
+    def list_transforms(self, name=None) -> dict:
+        """Read summaries of every installed transform from the server."""
+        response = self._http.get(f"{self.base_url}/transforms", params={"name": name} if name else {}, timeout=30)
+        _raise_for_status(response)
+        return response.json()
+
+    def inspect_transform(self, name: str, *, status=None, scope=None, definition=True) -> dict:
         """Read declared schemas and the latest binding status for a transform."""
         from urllib.parse import quote
         response = self._http.get(
-            f"{self.base_url}/transforms/{quote(name, safe='')}", timeout=30
+            f"{self.base_url}/transforms/{quote(name, safe='')}", timeout=30,
+            params={k: v for k, v in dict(status=status, scope=scope, definition=definition).items() if v is not None}
         )
         _raise_for_status(response)
         return response.json()

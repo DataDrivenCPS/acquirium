@@ -54,6 +54,7 @@ chapters:
     - file: reference/query/traversal.md
   - file: reference/actors.md
   - file: reference/transform-deployment.md
+  - file: reference/operations.md
   - file: reference/simulation.md
   - file: reference/drivers/_index.md
     sections:

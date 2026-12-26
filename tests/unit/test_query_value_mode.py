@@ -192,7 +192,7 @@ def test_grouped_read_holds_one_snapshot_until_finished_or_disconnected(tmp_path
         epoch = client.engine_snapshot()["epoch"]
 
         # Publish a correction between the numeric and text scans.
-        correction = manager.insert_timeseries_batch("meter", {"state": [(1, "OFF")]})
+        correction = manager.insert_timeseries_batch("meter", {"state": [(1, "OFF")], "flow": [(2, 2.)]})
         after = correction.receipt.sequence
         latest = client.timeseries_df_many(uris, after=after, value_mode="typed")
         assert latest["text"].drop_nulls().to_list() == ["OFF"]
@@ -201,6 +201,11 @@ def test_grouped_read_holds_one_snapshot_until_finished_or_disconnected(tmp_path
         original = first.receipt.sequence
         assert client.timeseries_df(uris[1], after=original)["value"].to_list() == ["OFF"]
         assert client.timeseries_df(uris[1], after=original, epoch=epoch)["value"].to_list() == ["ON"]
+        for pinned, values in [(None, [1., 2.]), (epoch, [1.])]:
+            grouped = client.timeseries_df_many(uris, after=original, epoch=pinned, value_mode="typed")
+            counts = client.timeseries_info_batch(uris, after=original, epoch=pinned)
+            assert grouped["number"].drop_nulls().to_list() == values
+            assert counts[uris[0]].row_count == len(values)
         with pytest.raises(HTTPError, match="epoch precedes"):
             client.timeseries_df_many(uris, epoch=epoch, after=after)
 

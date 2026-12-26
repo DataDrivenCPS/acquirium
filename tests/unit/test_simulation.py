@@ -411,6 +411,36 @@ def test_bucket_comparison_keeps_fault_text_and_all_rows_owned_by_the_anchor(sys
     assert empty.is_empty() and empty.columns == diff.columns
 
 
+def test_warn_only_when_a_selected_anchor_can_be_incomplete(system):
+    import warnings
+
+    from tests.fixtures.transforms.trial_calculations import Stats, Production
+
+    manager, client = system
+    plant = Plant(manager, client, "freshness", write=False)
+    date = time_ns("2025-03-05")
+    plant.write("t1", [(date - HOUR, 1.0), (date, 2.0)])
+    source = {"probe": client.stream(uri=plant.ref("t1"))}
+    baseline = Stats(name="production_pca", inputs=source)
+    install(manager, baseline)
+    client.pause(baseline.name, wait=True)
+    plant.write("t1", [(date, 5.0)])
+    assert client.scopes(baseline.name, ready_only=True) == [baseline.name]
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message="Stored results.*", category=UserWarning)
+        early = client.simulate(baseline, ranges=[(None, date)], compare=True)
+    assert early["mean"]["status"].to_list() == ["unchanged"]
+    with pytest.warns(UserWarning, match="Stored results for production_pca may be incomplete "
+                                         "from 2025-03-05 00:00 UTC onward"):
+        late = client.simulate(baseline, ranges=[(date, None)], compare=True)
+    assert late["mean"].drop("time").rows() == [(2, 5, 3, "changed")]
+
+    # Redefine under the pause: now no anchor of this version is current.
+    install(manager, Production(name=baseline.name, inputs=source))
+    with pytest.warns(UserWarning, match="incomplete for the entire selected period"):
+        client.simulate(baseline, ranges=[(None, date)], compare=True)
+
+
 def test_compare_returns_while_the_install_is_waiting_for_a_backfill(tmp_path):
     """Hold the second pass in a real worker, including the installer's lock."""
     from concurrent.futures import ThreadPoolExecutor

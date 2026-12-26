@@ -1,0 +1,242 @@
+"""Sample server components independently and report factual issues.
+
+Only the transform counts share a plan snapshot. An unavailable component
+leaves its own field empty without discarding the rest of the observation.
+"""
+from datetime import datetime, timezone
+
+
+def _check_section(key, value):
+    """Check the fields used by issue classification and text output.
+
+    Ignore extensions so that a newer server can still be inspected.
+    """
+    import math
+
+    def require(item, kind):
+        if not isinstance(item, kind):
+            raise ValueError(f"unexpected {type(item).__name__} in {key}")
+
+    if key in ("engine", "actors", "startup", "memory"):
+        require(value, dict)
+    if key in ("drivers", "transforms", "issues", "errors"):
+        require(value, list)
+        for row in value:
+            require(row, dict)
+            if key in ("issues", "errors"):
+                for field in ("severity", "component", "message"):
+                    require(row[field], str)
+                continue
+            require(row["name"], str)
+            if key == "drivers":
+                require(row["status"], str)
+                require(row.get("activity", {}), dict)
+            else:
+                require(row["instances"], int)
+                require(row["instance_statuses"], dict)
+                for count in row["instance_statuses"].values():
+                    require(count, int)
+                if row.get("paused"):
+                    require(row["paused"]["state"], str)
+                    require(row["paused"]["since"], int)
+                for name in row.get("paused_upstream", []):
+                    require(name, str)
+    elif key == "startup":
+        if value.get("error"):
+            require(value["error"], str)
+        require(value.get("failed_drivers", []), list)
+        for name in value.get("failed_drivers", []):
+            require(name, str)
+    elif key == "actors":
+        for field in ("running", "stopped", "failed"):
+            require(value[field], list)
+            for name in value[field]:
+                require(name, str)
+        require(value.get("failures", {}), dict)
+        for reason in value.get("failures", {}).values():
+            require(reason, str)
+    elif key == "engine":
+        if value.get("backfilling") is not None:
+            require(value["backfilling"]["instances_remaining"], int)
+    elif key == "memory":
+        server = value["server"]
+        if server["peak_rss_bytes"] is not None:
+            require(server["peak_rss_bytes"], int)
+        for process in [server, *(value["descendants"] or [])]:
+            require(process["pid"], int)
+            if process["rss_bytes"] is not None:
+                require(process["rss_bytes"], int)
+    elif key == "uptime":
+        if not math.isfinite(value):
+            raise ValueError("invalid uptime")
+    elif key == "reachable":
+        require(value, bool)
+    elif key == "observed_at":
+        require(value, str)
+
+
+def observe(readers):
+    """Call each local reader once. Preserve successful sections on failure."""
+    data = dict(observed_at=datetime.now(timezone.utc).isoformat(), reachable=True,
+                unavailable={}, issues=[])
+    for key, read in readers.items():
+        try:
+            data[key] = read()
+            _check_section(key, data[key])
+        except Exception as exc:
+            data[key] = None
+            data["unavailable"][key] = f"{type(exc).__name__}: {exc}"
+    data["issues"] = issues(data)
+    data["errors"] = [item for item in data["issues"] if item["severity"] == "error"]
+    return data
+
+
+def issues(data):
+    """Report known faults and intentional pauses. Lag alone is progress."""
+    found = []
+
+    def add(severity, component, code, message, name=None):
+        found.append(dict(severity=severity, component=component, code=code, message=message, name=name))
+
+    for key in ("fault", "evaluator_fault", "upkeep_fault", "prune_fault"):
+        if fault := (data.get("engine") or {}).get(key):
+            add("error", "engine", key, str(fault))
+    startup = data.get("startup") or {}
+    if startup.get("error") and not startup.get("resolved"):
+        add("error", "server", "startup", startup["error"])
+    running = {row["name"] for row in data.get("drivers") or []}
+    for name in startup.get("failed_drivers", []):
+        if name not in running:
+            add("error", "driver", "startup", "Configured driver failed to start", name)
+    for row in data.get("transforms") or []:
+        counts = row["instance_statuses"]
+        name = row["name"]
+        if failed := counts.get("failed"):
+            add("error", "transform", "failed", f"{failed} failed instances", name)
+        elif row.get("error"):
+            add("error", "transform", "planning", row["error"], name)
+        if row.get("paused"):
+            add("info", "transform", "paused", "Paused by operator", name)
+        if ambiguous := counts.get("ambiguous"):
+            add("warning", "transform", "ambiguous", f"{ambiguous} ambiguous scopes", name)
+    for row in data.get("drivers") or []:
+        name = row["name"]
+        if row["status"].startswith("failed"):
+            add("error", "driver", "exit", row["status"], name)
+        if row.get("unit_warnings"):
+            add("warning", "driver", "unit_conflict", "Conflicting unit declarations", name)
+        if row.get("suspended"):
+            add("warning", "driver", "suspended", f"{row['suspended']} suspended streams", name)
+        if row.get("activity", {}).get("failing"):
+            add("error", "driver", "collection", "Latest collection failed", name)
+        if row.get("activity", {}).get("write_failing"):
+            add("error", "driver", "submission", "Latest submission unacknowledged", name)
+    for name in (data.get("actors") or {}).get("failed", []):
+        reason = data["actors"].get("failures", {}).get(name, "Actor process exited")
+        add("error", "actor", "setup" if reason.startswith("failed to start") else "exit", reason, name)
+    return found
+
+
+class Status(dict):
+    """One JSON-compatible observation. No attribute access refreshes it."""
+
+    def __getattr__(self, key):
+        try:
+            return self[key]
+        except KeyError:
+            raise AttributeError(key) from None
+
+    def __repr__(self):
+        return "\n".join(render(self))
+
+    def exit_code(self, check=False):
+        """Missing observations take precedence over operational failures."""
+        if self.unavailable or not self.reachable:
+            return 3
+        return int(check and bool(self.errors))
+
+
+def status(client):
+    """Read a single report. A failed request cannot establish calculation failure."""
+    import requests
+    from acquirium.Client.client import get_json
+
+    try:
+        payload = get_json(client, "/status")
+        if not isinstance(payload, dict):
+            raise ValueError("expected a status document")
+        result = payload
+    except (requests.RequestException, ValueError) as exc:
+        result = Status(reachable=getattr(exc, "response", None) is not None,
+                        unavailable={"status": str(exc)})
+    return validated(result)
+
+
+def validated(payload):
+    """Validate one response without dropping extensions or refetching a partial sample."""
+    result = Status(payload)
+    if not isinstance(result.get("unavailable"), dict):
+        result["unavailable"] = {"status": "missing availability information"}
+    for key in ("engine", "drivers", "actors", "transforms", "memory", "startup", "uptime", "observed_at", "reachable", "issues", "errors"):
+        if result.get(key) is None:
+            result["unavailable"].setdefault(key, "missing observation")
+            result[key] = None
+        else:
+            try:
+                _check_section(key, result[key])
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                result.unavailable[key] = f"invalid observation ({exc})"
+                result[key] = None
+    # A partial response from another server version may still contain
+    # useful counters. Preserve them for scripts, and skip incomplete text
+    # sections rather than reporting absent counters as zero.
+    for key, required in (("engine", ("pending", "evaluated", "eligible")),
+                          ("actors", ("running", "stopped", "failed")),
+                          ("memory", ("server", "descendants"))):
+        section = result[key]
+        if section is not None:
+            missing = [field for field in required if field not in section]
+            if missing:
+                result.unavailable[key] = f"missing {', '.join(missing)}"
+    result["issues"] = result["issues"] or []
+    result["errors"] = result["errors"] or []
+    return result
+
+
+def render(data):
+    """Reuse doctor's process labels without collecting diagnostics."""
+    from acquirium.diagnostics import _memory_lines
+
+    lines = [f"Acquirium   {'Running' if data.reachable else 'Unreachable'}   {data.observed_at or ''}"]
+    if data.uptime is not None:
+        lines.append(f"Uptime      {int(data.uptime) // 3600}h {int(data.uptime) // 60 % 60}m")
+    if data.memory and "memory" not in data.unavailable:
+        lines.extend(_memory_lines(data.memory))
+    if data.engine and "engine" not in data.unavailable:
+        engine = data.engine
+        builds = (engine.get("backfilling") or {}).get("instances_remaining", 0)
+        lines += ["", f"Pending writes and requests   {engine['pending']}",
+                  f"Evaluation   {engine['evaluated']} through eligible epoch {engine['eligible']}",
+                  f"Background builds   {builds:,} instances remaining"]
+    if data.actors is not None and "actors" not in data.unavailable:
+        lines.append(f"Actors   {len(data.actors['running'])} running, {len(data.actors['stopped'])} stopped")
+    if data.drivers is not None:
+        lines.append(f"Drivers   {len(data.drivers)}")
+        for driver in data.drivers:
+            lines.append(f"  {driver['name']}   {driver['status']}")
+            lines.extend(activity_lines(driver))
+    if data.transforms is not None:
+        from acquirium.views import summary_table
+        lines.append(f"Transforms   {len(data.transforms)} installed")
+        if data.transforms:
+            lines.extend(summary_table(data.transforms))
+    for item in data.issues:
+        lines.append(f"{item['severity'].upper()}  {item['component']} {item.get('name') or ''}  {item['message']}")
+    lines.extend(f"Unavailable  {key}  {why}" for key, why in data.unavailable.items())
+    return lines
+
+
+def activity_lines(driver):
+    """Show reported collection times separately from acknowledged submissions."""
+    return [f"    {key.replace('_', ' ')}   {value if value is not None else 'unknown'}"
+            for key, value in driver.get("activity", {}).items() if key.startswith("last_")]

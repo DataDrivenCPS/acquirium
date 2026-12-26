@@ -279,3 +279,50 @@ sys.exit(serve(Hung))
         assert not supervisor.list_drivers()
     finally:
         supervisor.stop_all(timeout=0.2)
+
+
+def test_diagnostics_samples_once_and_distinguishes_exit_from_setup_failure(tmp_path, monkeypatch):
+    from acquirium.Server.actors import ActorSupervisor
+    from acquirium.Server.app import app, diagnostics
+    from importlib import import_module
+
+    spawn = subprocess.Popen
+    processes = []
+
+    def child(_command, **options):
+        script = """import pickle, sys
+pickle.load(sys.stdin.buffer)
+print('{"ok":true}', flush=True)
+sys.exit(17)
+"""
+        processes.append(spawn([sys.executable, "-c", script], **options))
+        return processes[-1]
+
+    monkeypatch.setattr("acquirium.Server.children.subprocess.Popen", child)
+    children = ChildSupervisor("localhost", 8000, log_directory=tmp_path)
+    actors = ActorSupervisor(Mock(), children, directory=tmp_path)
+    actors.failures["pump"] = "bad configuration"
+    engine = Mock(return_value=dict(pending=2, evaluated=3, eligible=4))
+    manager = Mock(resources={})
+    manager.core.engine.status = engine
+    manager.transforms.list.return_value = []
+    memory = Mock(return_value=dict(pid=1, rss_bytes=24, peak_rss_bytes=28))
+    monkeypatch.setattr(import_module("acquirium.Server.app"), "_server_memory", memory)
+    for key, value in dict(manager=manager, actors=actors, drivers=children, started=time.monotonic(),
+                           startup=dict(installed=True)).items():
+        monkeypatch.setattr(app.state, key, value, raising=False)
+    try:
+        children.start_child("actor:meter", "meter", {}, setup_timeout=5, details={"kind": "actor"})
+        assert processes[0].wait(timeout=5) == 17
+        report = diagnostics()
+        sample = report["observation"]
+        assert {(row["name"], row["code"]) for row in sample["errors"]} == {
+            ("meter", "exit"), ("pump", "setup")}
+        assert "17" in sample["actors"]["failures"]["meter"]
+        assert report["engine"]["pending"] == sample["engine"]["pending"] == 2
+        assert report["memory"] == sample["memory"]
+        engine.assert_called_once_with()
+        memory.assert_called_once_with()
+        manager.transforms.list.assert_called_once_with()
+    finally:
+        children.stop_all(timeout=1)
