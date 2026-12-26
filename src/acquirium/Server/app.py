@@ -23,6 +23,8 @@ from datetime import datetime
 import uuid
 
 from acquirium import views
+from acquirium.Server.recompute import RecomputePreviewStale, RecomputeSelectionMismatch, RecomputeTargetChanged
+from acquirium.Server import simulation
 from acquirium.Server import deployment
 from acquirium.Server.config import load_active_config, positive_setting
 from acquirium.Server.actors import ActorSupervisor, commit_transition, load_checkpoint
@@ -64,6 +66,11 @@ def _engine_http_error(error: Exception) -> HTTPException:
     ``TypeError`` or ``LookupError``. A full inbox, or an engine or database
     failure, may clear, so clients retry it (503). Anything else is a server
     bug (500)."""
+    if isinstance(error, (RecomputePreviewStale, RecomputeSelectionMismatch, RecomputeTargetChanged)):
+        detail = {"error": error.code, "message": str(error)}
+        if isinstance(error, RecomputePreviewStale):
+            detail["preview"] = error.preview
+        return HTTPException(status_code=409, detail=detail)
     if isinstance(error, RevisionConflict):
         return HTTPException(status_code=409, detail=str(error))
     if isinstance(error, (Capacity, Closed, Fault, Timeout, OSError)):
@@ -883,6 +890,93 @@ def reload_config(request: Reload, response: Response) -> dict[str, Any]:
         response.status_code = 202
         return {"ok": True, "receipt": receipt, **result}
     return {"ok": not bool(result["actors"].get("failed")), **result}
+
+
+AnchorRanges = list[tuple[int | str | None, int | str | None]]
+
+
+class ScopeRequest(BaseModel):
+    """An installed name or just the binding fields of a local declaration."""
+
+    model_config = {"extra": "forbid"}
+    transform: str | dict
+    ready_only: bool = False
+
+
+class SimulationRequest(BaseModel):
+    """The input read for one local trial. Parameter overrides stay local."""
+
+    model_config = {"extra": "forbid"}
+    transform: dict
+    baseline: str | None = None
+    scope: str | None = None
+    ranges: AnchorRanges | None = None
+
+
+@app.post("/transforms/scopes")
+@_engine_errors
+def transform_scopes(request: ScopeRequest):
+    """List scopes by binding readiness, including waiting scopes by default."""
+    return simulation.scopes(app.state.manager.transforms, request.transform, request.ready_only)
+
+
+@app.post("/transforms/simulation")
+@_engine_errors
+def simulation_inputs(request: SimulationRequest):
+    """Resolve one proposal and stream its physical inputs from one snapshot."""
+    return _arrow_response(simulation.batches(
+        app.state.manager.transforms, request.transform, request.scope, request.ranges,
+        app.state.read_batch_size, request.baseline,
+    ))
+
+
+class RecomputeRequest(BaseModel):
+    """A transform's instances and time ranges to recompute. ``scopes``
+    left out means every instance; ``ranges`` left out means all history.
+    Each range is ``[start, end)`` in nanoseconds or ISO datetimes, either
+    end ``null`` for no bound."""
+    name: str
+    scopes: Optional[list[str]] = None
+    ranges: AnchorRanges | None = None
+
+
+class RecomputeConfirm(RecomputeRequest):
+    request_id: Optional[str] = None
+    expect: Optional[dict[str, Any]] = None
+
+
+@app.post("/transforms/recompute/preview")
+@_engine_errors
+def preview_recompute(req: RecomputeRequest) -> dict[str, Any]:
+    """What recomputing the transform would do: per scope, the windows it
+    would evaluate again and those already pending, rows read and output
+    owned, whether it reads its own output, and its downstream transforms.
+    Read-only; the returned ``expect`` confirms it
+    (``POST /transforms/recompute``)."""
+    return app.state.manager.recomputations.preview(req.name, req.scopes, req.ranges)
+
+
+@app.post("/transforms/recompute")
+@_engine_errors
+def recompute(req: RecomputeConfirm) -> dict[str, Any]:
+    """Admit a recomputation and return its status. 409
+    ``recompute_selection_mismatch`` when ``expect`` is a preview of
+    another transform, scopes or ranges; 409 ``recompute_target_changed``
+    when an instance ``expect`` named was removed or replaced under the
+    same name, even by an identical one; otherwise 409
+    ``recompute_preview_stale`` carries a fresh ``preview`` when the graph
+    or plan changed since ``expect``. The same ``request_id`` returns the
+    same request."""
+    return app.state.manager.recomputations.recompute(
+        req.name, req.scopes, req.ranges, request_id=req.request_id, expect=req.expect)
+
+
+@app.get("/transforms/recompute/{request_id}")
+@_engine_errors
+def recompute_status(request_id: str, wait: float = 0) -> dict[str, Any]:
+    """A recomputation's progress. ``wait`` seconds (at most 30) first
+    waits for it to finish; the work goes on when the wait runs out."""
+    return app.state.manager.recomputations.status(request_id, wait=wait)
 
 
 class BuildTarget(BaseModel):

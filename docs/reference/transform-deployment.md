@@ -86,3 +86,35 @@ the original target valid.
 
 A timeout leaves server work running. Call `deployment.status()` to check
 again or wait on the same deployment. A timeout of zero checks once.
+
+## Recompute installed history
+
+Use `acquirium transform recompute NAME --dry-run` to estimate the direct
+work and possible downstream changes. Repeat `--scope URI` or
+`--range START END` to select several scopes or periods. Ranges include
+the start and exclude the end. Use `-` for an open end. Omitting either
+selection includes all scopes or all history. An empty selection is invalid.
+
+In Python, review the preview before submitting. Save a unique request ID
+for each decision before sending it.
+
+```python
+periods = [("2025-10-01", "2025-10-02")]
+preview = acq.preview_recompute("score", ranges=periods)
+print(preview["windows"], preview["potential_windows"])
+```
+
+After review, confirm the exact selection.
+
+```python
+request_id = "score-october-1-repair-001"
+job = acq.recompute("score", ranges=periods, expect=preview["expect"], request_id=request_id)
+print(job.wait(timeout=60))
+```
+
+If the connection drops, check `acq.recomputation(request_id).status()`
+or `acquirium transform recompute-status ID` before retrying. A timeout
+leaves work running. Reuse the same ID and selection for the same request.
+A changed plan can invalidate confirmation even after a successful admission.
+Reattach by ID to check the original work. Review a fresh preview before
+requesting different work.

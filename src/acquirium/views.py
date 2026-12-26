@@ -160,6 +160,71 @@ def _spans(ranges) -> list[str]:
     return [span(start, end) for start, end in ranges]
 
 
+def recompute_preview(preview: dict, verbose: bool = False) -> list[str]:
+    """The recomputation preview (``preview_recompute``): the ranges asked
+    for, then the shared impact layout (``_impact``): the windows evaluated
+    again, directly, and what the readers downstream may evaluate where
+    the results change. ``verbose`` adds each scope's effective ranges and
+    every range."""
+    ranges = preview["ranges"]
+    lines = [f"Recompute {preview['transform']}",
+             _line("Ranges", "all history" if ranges is None else "; ".join(_spans(ranges))),
+             ""]
+
+    def detail(row):
+        if row["kind"] != "recompute":
+            return []
+        found = _lines("Effective", _spans(row["item"]["effective"]))
+        if row["pending_windows"]:
+            found.append(_line("Pending", f"{row['pending_windows']:,} window(s) already due, "
+                                          "evaluated once for every request"))
+        return found
+
+    return lines + _impact(_recompute_rows(preview), verbose, detail=detail)
+
+
+def _recompute_rows(preview):
+    """Impact rows (``_impact``) from a recomputation preview: the scopes
+    named, then each reader downstream."""
+    rows = []
+    for row in preview["instances"]:
+        rows.append({
+            "transform": preview["transform"], "scope": row["scope"],
+            "kind": None if row["skipped"] else "recompute", "reasons": [],
+            "calculate": row["reevaluated"], "pending": row["pending"], "retract": [],
+            "windows": row["windows"], "pending_windows": row["pending_windows"],
+            "input_rows": row["input_rows"], "output_rows": row["output_rows"],
+            "potential": row.get("potential") or _NO_POTENTIAL, "sequential": row["sequential"],
+            "earliest": row.get("earliest"), "may_change": False, "via": [],
+            "outputs": row.get("outputs", {}), "within_limits": row["within_limits"],
+            "skipped": row["skipped"], "item": row,
+        })
+    for row in preview.get("downstream", ()):
+        rows.append({
+            "transform": row["transform"], "scope": row["scope"], "kind": None, "reasons": [],
+            "calculate": [], "pending": [], "retract": [], "windows": 0, "pending_windows": 0,
+            "input_rows": 0, "output_rows": 0, "potential": row["potential"],
+            "sequential": row["sequential"], "earliest": row["earliest"], "may_change": True,
+            "via": row["via"], "outputs": row.get("outputs", {}), "within_limits": True,
+            "skipped": None, "item": row,
+        })
+    return rows
+
+
+# The impact layout every preview shares: deployment, stream deletion and
+# recomputation. Each turns its document into one row per instance (see
+# ``_deployment_rows``) and keeps its own header, reasons and confirmation.
+#
+#   Summary         totals: direct, retracted, potential, earliest
+#   Direct          per transform: what the operation schedules itself
+#   Potential       per transform: what readers may do if what they read
+#                   changes, which may be nothing
+#   Instances       --verbose only: each instance and every range
+#   Warnings        sequential carries, uncertain counts, limits, skips
+#
+# Escapement keeps an instance's direct and potential ranges disjoint and
+# merges every path that reaches it, so the totals are plain sums.
+
 _NO_POTENTIAL = {"anchors": [], "windows": 0, "input_rows": 0, "uncertain": False}
 
 _REASON_LABEL = {"function_changed": "Function changed", "window_changed": "Window changed",
@@ -476,4 +541,32 @@ def deployment_state(state: dict) -> list[str]:
     if actors.get("stopped"):
         lines.append(_line("Actors stopped", ", ".join(actors["stopped"])
                            + " (checkpoints and timers kept)"))
+    return lines
+
+
+def recompute_status(status: dict) -> list[str]:
+    """A recomputation's progress (``recompute-status``)."""
+    lines = [f"Recomputation {status['request_id']}: {status['state']}"]
+    for row in status["instances"]:
+        counts = row.get("windows") or {}
+        # The count evaluated is exact and final once nothing is left; what
+        # is left is an upper bound from where the readings are now.
+        done = f"{row['state']}, {counts.get('evaluated', 0):,} window(s) evaluated"
+        if row["remaining"] and row["state"] != "complete":
+            left = counts.get("remaining")
+            done += f", at most {left:,} left" if left is not None else ", more left"
+        lines.append(_line(_name(row["transform"], row["scope"]), done))
+        if row["remaining"] and row["state"] != "complete":
+            lines += _lines("  Remaining", _spans(row["remaining"]))
+        if row["superseded"]:
+            lines += _lines("  Superseded", _spans(row["superseded"]))
+        if row.get("reason"):
+            lines.append(_line("  Why", row["reason"]))
+        if row.get("error"):
+            lines.append(_line("  Failed", f"{row['error']['kind']}: {row['error']['message']}"))
+        if row.get("held_by"):
+            lines += _lines("  Held by", [_name(h["transform"], h["scope"]) for h in row["held_by"]])
+    if status["state"] == "failed":
+        lines += ["", "Failures hold the rest: fix their cause, then retry them (Acquirium.retry_engine), "
+                      "which resumes it."]
     return lines

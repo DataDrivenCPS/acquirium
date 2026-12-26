@@ -218,6 +218,8 @@ class Manager:
             # Transform installation and experiment metadata delivery share one
             # lock: delivery may reconcile transforms, while installation may edit metadata.
             semantic_lock = RLock()
+            from acquirium.Server.recompute import Recomputations
+            self.recomputations = Recomputations(self)
             self.transforms = Transforms(
                 self.core, graph, self._catalog_candidate,
                 converter=self._ensure_qudt_converter, lock=semantic_lock,
