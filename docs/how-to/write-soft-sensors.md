@@ -154,7 +154,7 @@ takes the mean below it, Acquirium retracts that alarm row.
 
 For a cleaning stage that becomes the default value for an existing
 measurement, use [`aq.CanonicalTransform`](../reference/transforms/outputs.md#canonical-measurements).
-Read with `view("raw")` to see the originals.
+Read with `view("raw")` to see the originals. The [turbidity tutorial](../tutorials/turbidity.md) follows a correction through a cleaner and an alarm.
 
 ## Publish multiple outputs
 
@@ -181,7 +181,7 @@ chains a gap filler and publishes mean, maximum, and reporting count together.
 
 `parameters=` sets constants for every instance, and `scope_parameters=` maps
 a scope's URI to values that override them. `calculate` reads the merged
-values from `context["parameters"]`. For example, in a turbidity alarm the
+values from `context["parameters"]`. In the [turbidity alarm](../tutorials/turbidity.md#sustained-turbidity-threshold), the
 combined outlet uses a limit of 0.3 NTU for five minutes, while the filters use
 0.5 NTU for fifteen minutes. Both use the same class.
 

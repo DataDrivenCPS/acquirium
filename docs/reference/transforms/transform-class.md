@@ -402,5 +402,11 @@ class RunningTotal(aq.Transform):
 To restart state each day, compare `previous.output_time.date()` with
 `context["output_time"].date()`. On the first call, check whether the previous timestamp is available.
 
+In `examples/membrane_monitoring`, run `uv run --locked python run.py`
+to see how a sequential estimate changes after a late reading and how
+deleting that reading restores the original results. The daily volume
+calculation in `examples/soft_sensors/flow_totalizer.py` carries both the
+previous flow rate and the accumulated volume.
+
 For diagrams connecting scopes, windows, timestamps, and calls, see
 [Soft sensor inputs](../../explanation/soft-sensor-inputs.md).
