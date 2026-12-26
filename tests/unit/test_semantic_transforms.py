@@ -294,10 +294,12 @@ def test_blocked_evaluator_still_allows_sources_to_publish(tmp_path, monkeypatch
         try:
             # A blocked live pass holds derived results at their prior epoch.
             # Both writes must still reach source publication independently.
-            receipt, = client.insert_timeseries("train", "temperature", [(timestamp, 4)], wait=0)["receipts"]
+            training = client.insert_timeseries("train", "temperature", [(timestamp, 4)], wait=0)
             wait_until(started.exists)
-            assert manager.core.engine.status()["applied"] >= receipt["sequence"]
-            receipt, = client.insert_timeseries("measure", "temperature", [(score_time, 5)], wait=2)["receipts"]
+            assert manager.core.engine.status()["applied"] >= training.receipts[0].sequence
+            measurement = client.insert_timeseries("measure", "temperature", [(score_time, 5)], wait=2)
+            assert measurement.published
+            receipt, = measurement.receipts
             assert receipt["published"] and receipt["error"] is None
             cut = client.engine_snapshot()
             assert cut["evaluated"] < cut["epoch"]
@@ -310,6 +312,8 @@ def test_blocked_evaluator_still_allows_sources_to_publish(tmp_path, monkeypatch
             assert value(during_refresh, score_ref, score_time) == 2
             with pytest.raises(TimeoutError):
                 client.wait(receipt, timeout=0)
+            with pytest.raises(TimeoutError):
+                client.wait([measurement, training], timeout=0)
             # Bound the normal read barrier without waiting 30 seconds.
             from functools import partial
             from escapement import Timeout
@@ -321,7 +325,7 @@ def test_blocked_evaluator_still_allows_sources_to_publish(tmp_path, monkeypatch
             released.touch()
 
         # Wait for the pass that incorporates the second source publication.
-        refreshed = manager.core.engine.snapshot(client.wait(receipt)["epoch"])
+        refreshed = manager.core.engine.snapshot(client.wait([training, measurement])["epoch"])
         assert value(refreshed, fit_ref, timestamp) == 4
         assert value(refreshed, score_ref, score_time) == 9
         del during_refresh, refreshed  # Release the store before reopening it.

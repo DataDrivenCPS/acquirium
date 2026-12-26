@@ -9,6 +9,7 @@ epochs. Drivers feed the same write API that the Python client exposes.
 # TODO: import lazily (module __getattr__) so calculation workers importing
 # acquirium.functions skip the client stack (~0.25 s per cold worker).
 from acquirium.Client.acquirium import Acquirium
+from acquirium.Client.writes import Receipt, WriteResult
 from acquirium.runtime import init, shutdown
 from acquirium.transforms import Output
 from acquirium.declarations import CanonicalTransform, Transform
