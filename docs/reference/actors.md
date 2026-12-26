@@ -43,7 +43,7 @@ The count advances once per successful callback. If several ticks of the
 same timer were missed, the actor runs the newest due tick.
 
 Moving an actor to another file or changing the target in its `spec`
-requires approval. See [Deploying transforms](transform-deployment.md)
+requires approval. See [Deploying transforms](transforms/deploying.md)
 for preview, replacement and retry instructions.
 
 ## Declaration and callbacks
@@ -107,17 +107,9 @@ Set `[server] actor_state_max_bytes` or `ACQUIRIUM_ACTOR_STATE_MAX_BYTES`
 to a positive integer to change the 64 MiB limit for newly encoded files.
 Only use codecs such as PickleCodec with trusted state.
 
-Reload registers output streams before installing the transform plan.
-Registrations can remain after an installation error. Dry runs evaluate
-bindings against the existing graph. A new actor output can change those
-bindings during installation. If publication is pending, the response
-contains a receipt. Retry reload after publication. Configurations with
-actors can start callbacks while historical builds continue.
-
 Check `acquirium actor list` and `acquirium actor logs heartbeat -f`.
-A failed start leaves the installed plan, other children and saved state
-intact. The reload command exits with code 1. Fix the cause and rerun
-`acquirium reload`. Unchanged healthy processes keep their PIDs. The Python
-result includes `actors.failed` by name. At startup, `GET /startup` reports
-the initial deployment result and error. `installed` means the attempt finished.
-Development mode with `--reload` disables managed child processes.
+In Python inspect `deployment.failed_actors` after reload. See
+[installation outcomes](transforms/deploying.md#installation-outcomes)
+for publication, setup failures and retries. A callback can run while
+historical builds continue. Development mode with `--reload` disables
+managed child processes.

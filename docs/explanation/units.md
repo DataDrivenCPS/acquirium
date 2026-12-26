@@ -245,7 +245,7 @@ These three do different things:
 
 - **Correct** when the unit is wrong. The numbers keep their values and get a different meaning.
 - **Convert when reading** to show values in another unit: `convert_to()`, or a property unit that the stream's unit converts to. Nothing changes in storage.
-- **Normalize** with a canonical transform that sets `unit=`, to keep converted values that every reader then sees.
+- **Normalize** with a [canonical transform](../reference/transforms/outputs.md#canonical-measurements) that sets `unit=`, to keep converted values that every reader then sees.
 
 Experiment variables are corrected by declaring them again (see [Correcting a unit](../reference/experiments/declaring-variables.md#correcting-a-unit)).
 

@@ -2,8 +2,10 @@
 title: "DataObject: values"
 ---
 
-A `DataObject` holds the time series of the streams a query matched. [`Query.data`](reading.md#querydata) returns it.
-It fetches nothing when it is created. The values are fetched once, for the window given to `data()`, the first time a method on this page needs them.
+A `DataObject` holds the stream bindings and published epoch selected by
+[`Query.data`](reading.md#querydata). It fetches values for that epoch and
+time window the first time a method needs them. With finite epoch retention,
+materialize the object before its epoch expires.
 The methods that describe the streams without fetching values are on [DataObject: streams and statistics](data-object-info.md).
 
 The examples use the [example setup](_index.md#example-setup) and this object:
@@ -270,12 +272,6 @@ DataObject.convert_to(to_unit, *, from_unit=None, alias=None)
 ```
 
 Returns a new `DataObject` with values converted to another unit. The original object is not changed. Each property is converted from its own unit, so an alias with properties in different units ends up in one unit.
-
-With `value_mode="coalesce"`, the object keeps numbers numeric until it
-displays them as strings. Calling `convert_to()` before or after reading a
-frame gives the same result. For example, 2,000 W displayed in kW becomes
-`"2.0"`. Stored strings such as `"003000"` and `"fault"` keep their spelling
-unless you explicitly request a numeric cast.
 
 **Parameters**
 

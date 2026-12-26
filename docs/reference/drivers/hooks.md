@@ -102,11 +102,6 @@ PollingIngestDriver.read()
 ```
 
 Reads the source once and reports each value with [`self.add(...)`](helpers.md#ingestdriveradd). The default does nothing.
-Call `self.collection_result(rows=0)` to record a successful empty poll.
-Returning without readings leaves the last successful contact unchanged.
-Raise on a collection failure so the child can report it. A failed bulk
-submission retains the collected frame and request ID for the next tick
-before sampling again.
 
 **Returns**
 
@@ -168,11 +163,6 @@ Reads the new rows of one file. Declare each stream found in the file before ret
 [`FileBatch`](base-classes.md#filebatch). Its `observations` have the columns `ts`, `stream_name` and `value`. Its `next_cursor` must be a JSON value, for example a row count, a byte position or an ISO timestamp. Return the unchanged `cursor` when the file has nothing new.
 
 **Raises**
-
-The cursor advances only after every source in the page has been admitted.
-The child retries a failed upload from the same buffered page, skipping
-sources already acknowledged. After a process restart it reads the file
-again from the persisted cursor, so the file must remain available.
 
 Any exception is logged with the file name and the file is tried again on the next tick. Returning something other than a `FileBatch`, or a cursor that is not a JSON value, is treated the same way.
 

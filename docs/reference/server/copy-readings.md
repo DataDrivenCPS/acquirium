@@ -35,7 +35,7 @@ See [Conflicting readings](#conflicting-readings).
    can keep running. The copier counts and compares physical stored readings
    independently of canonical replacements. Derived and experiment streams
    are excluded. Normal ingestion triggers the applicable transforms.
-3. In the Escapement environment, check the endpoints and row counts first.
+3. In the destination release environment, check the endpoints and row counts first.
    Then run the copy.
 
 ```sh
@@ -43,13 +43,7 @@ acquirium migrate --from source.toml --to destination.toml --dry-run
 acquirium migrate --from source.toml --to destination.toml
 ```
 
-Use `--workers 4` to process up to four streams at once. The default is one
-worker. The default policy completes all stream comparisons in preflight before
-registering streams or writing readings. It then copies and verifies
-independent streams concurrently. After a lost connection, a timeout, or a
-502, 503, or 504 answer, the command waits and repeats the failed step: the
-server checks, one stream's preflight or copy, or the stream registration.
-A repeated copy compares that stream again first, so it writes only what
+A repeated copy compares the stream again first, so it writes only what
 the failed attempt did not publish. Waits start at one second and double up
 to 30 seconds. `--retries N` sets the number of repeats per step, three by
 default. `--retries 0` stops at the first error. Conflicts and changed
@@ -63,6 +57,10 @@ Each worker retains up to ten request
 batches of expected rows plus reader buffers. This bounds row count, while
 memory also depends on text size. After publication the copier verifies
 each chunk by timestamp, value and kind, including values kept under `keep`.
+During automatic retries, the copier retains the expected chunk so a wrong
+new value cannot be mistaken for an existing conflict. This buffer is local
+to the running command. A new invocation compares against the destination
+as it stands when that invocation starts.
 
 The destination defers the first Parquet seal of source spans until every
 stream has been verified and live evaluation has caught up. An interruption
@@ -114,16 +112,4 @@ model and other graph data separately.
 Keep the source backup for experiment runs, artifacts, logs, and older
 versions of corrected readings.
 
-## Rolling back
-
-Back up and test restoring the whole closed directory, including the
-graph, ledger and all reading segments. Until the destination accepts its
-first post-copy write, the paused source
-server, with its configuration, release and storage, is a safe fallback.
-
-Once the destination may have accepted a write, including a request that
-timed out, the source server is stale. To fall back after that, replay every
-write the destination accepted to the source server in its original order,
-from a record of each write's source, request ID and payload, and verify the
-result. If you cannot account for every write, keep writes paused and recover
-the destination instead.
+Follow [cutover and rollback](storage-migrations.md#cutover-and-rollback) before enabling writers.

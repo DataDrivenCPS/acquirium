@@ -5,6 +5,10 @@ title: How-to guides
 Each guide in this section shows how to do one task with Acquirium.
 The guides assume that you followed the [tutorial](../tutorials/_index.md), and most of them use the plant of [5 - A Full Example](../tutorials/a-full-example.md).
 
+## Corrections
+
+- [Correct one reading and check the result](correct-a-reading.md) in a disposable store. Choose between editing a value, removing a timestamp, changing a unit and replaying a calculation.
+
 ## Querying
 
 - [Explore a plant model](explore-a-model.md): build a query step by step, and list the values that occur in a model.
@@ -13,12 +17,19 @@ The guides assume that you followed the [tutorial](../tutorials/_index.md), and 
 
 ## Shared servers
 
+- [Check a server and follow a deployment](observe.md) with the CLI or a notebook.
+
 - [Access data on a shared server](access-a-shared-server.md): connect with an address and an access token, and read data from a server that someone else runs.
 
-## Apps
+## Soft sensors and transforms
 
-- [Calculate derived streams](calculate-derived-streams.md): apps with several inputs, parameters, and apps that read other apps.
-- [Check, deploy, and repair an app](check-deploy-apps.md): read a check result, deploy, repair a failed app, apply a code change to old data, and remove an app.
+- [Write a soft sensor](write-soft-sensors.md) by choosing inputs, windows, outputs, and per-scope settings.
+- [Try a transform before deployment](simulate-transforms.md) on local frames or stored readings and compare scores.
+- [Install, inspect, and repair transforms](check-deploy-transforms.md) to preview changes, inspect status, and recover a failed calculation.
+
+## Troubleshooting
+
+- Run `acquirium doctor` to check versions, health and what needs attention, and `acquirium doctor --report` to write a bug report. See [Command line](../reference/server/cli.md#acquirium-doctor).
 
 ## Experiments
 

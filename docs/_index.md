@@ -26,6 +26,31 @@ New to Acquirium?
 Get started
 ```
 
+## Choose a starting point
+
+A **stream** holds readings over time. A **property** describes what a
+stream measures, such as the temperature of a particular tank. If you know
+the source and stream name, you can read directly. If you want the
+temperature of *every* tank, use the graph to find the matching streams.
+
+| I want to… | Start here |
+|---|---|
+| Explore files on my laptop | [Simulate on local frames](how-to/simulate-transforms.md#develop-on-local-frames) without a server |
+| Write readings and correct a mistake | [Work through one stream](how-to/correct-a-reading.md) |
+| Find sensors by equipment, location or units | [Explore a model](how-to/explore-a-model.md) and [build a query](reference/query/building.md) |
+| Collect readings continuously | [Write a driver](tutorials/advanced/writing-a-driver.md) |
+| Keep a calculation current after late data | [Define a transform](how-to/write-soft-sensors.md) |
+| Run on a timer and remember state | [Define an actor](reference/actors.md) |
+| Compare repeated runs of a model | [Record experiments](how-to/record-experiments.md) |
+| Diagnose a running server | [Follow a deployment](how-to/observe.md) and [interpret status](reference/server/cli.md#acquirium-status) |
+| Upgrade a server | [Back up, rehearse and cut over](reference/server/storage-migrations.md) |
+| Find a command, method or endpoint | [Client methods](reference/client/_index.md#all-items) · [CLI](reference/server/cli.md) · [HTTP](reference/server/http-api.md) |
+
+## Soft sensors
+
+- [Build your first soft sensor](tutorials/advanced/first-soft-sensor.md) by detecting high readings on a live signal.
+- [Write a soft sensor](how-to/write-soft-sensors.md) using your own streams, windows, and parameters.
+
 ## Get help and contribute
 
 1. Found a bug or a performance issue? Open a [GitHub issue](https://github.com/DataDrivenCPS/acquirium/issues).

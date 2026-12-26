@@ -1,15 +1,101 @@
 ---
-title: Storage migrations
+title: Storage upgrades and backups
 ---
 
-## Escapement readings
+## Choose the upgrade path
 
-If your readings use an older storage format, keep the original data
-directory intact and start Acquirium with a fresh directory. This release
-cannot open, upgrade or copy those readings.
+Start with `acquirium --version` in the destination environment. Check the
+server's versions and storage information with `acquirium doctor`. The
+format number in the diagnostic output identifies how the data was stored.
+A matching package version alone does not establish compatibility.
 
-When both servers use the Escapement 0.5 storage format, you can
-[copy stored readings](copy-readings.md) with `acquirium migrate`.
+| Goal | Procedure |
+|---|---|
+| Test an upgrade with all local state | Open a restored copy using the destination software. Keep the original closed and unchanged. |
+| Move registered source readings to a fresh server | Use the destination release's [copy command](copy-readings.md). Both servers must use the Escapement 0.5 storage format. |
+| The source uses an earlier storage format | Keep the source installation and data together. This release cannot open or migrate the old store. Start a fresh directory for new data. |
+
+## Backup and restore
+
+1. Block new writes from clients, drivers and actors. Stop automated restarts.
+   Wait for `accepted` and `applied` in `GET /engine/status` to match and
+   check for faults. Save the configuration, application files, environment
+   and the last accepted sequence. Stop the server cleanly.
+2. Back up the entire **closed** data directory. Include the graph, the
+   Escapement catalog and all reading segments, the experiment ledger,
+   actor checkpoints, driver state and any separately configured paths.
+   Back up an external PostgreSQL ledger at the same write boundary.
+3. Restore into a separate directory. Point every external path and ledger
+   setting at its restored copy. Use a loopback address, isolate the server
+   from external devices and prevent scheduled callbacks from causing
+   external effects. Leave `recreate` off. The server applies the configured
+   declarations on startup, so keep required declarations and modules with
+   the copy. Removing an actor from the configuration deletes its checkpoint.
+4. Check startup and [installation outcomes](../transforms/deploying.md#installation-outcomes).
+   Compare stream identities, counts, typed samples and representative
+   derived values. Check graph queries and experiment records separately.
+   Restart the restored server and repeat the checks before trusting the backup.
+
+## Rehearse a reading copy
+
+For a local rehearsal, use a restored source with only registered raw
+streams and an empty destination. This example assumes all state was
+under the default data directory and no managed processes are configured.
+In a fresh directory, restore the closed source as `source/`. Save
+`source.toml` alongside it.
+
+```toml
+[server]
+host = "127.0.0.1"
+port = 8000
+data_dir = "source"
+exact_only = true
+```
+
+Save a second file as `destination.toml` with port `8001` and
+`data_dir = "destination"`. Start each in a separate terminal. Use the
+original environment for the source and the destination environment for
+the second server.
+
+```sh
+acquirium server -c source.toml
+```
+
+```sh
+acquirium server -c destination.toml
+```
+
+In a third terminal, use the **destination** environment. Keep external
+writes blocked throughout the rehearsal.
+
+```sh
+acquirium migrate --from source.toml --to destination.toml --dry-run
+acquirium migrate --from source.toml --to destination.toml
+acquirium migrate --from source.toml --to destination.toml
+```
+
+Review the counts and conflicts before the first copy. The final run should
+verify the same readings with no gaps to fill. Verify a known numeric and
+text value at their original timestamps. The [copy reference](copy-readings.md)
+explains conflict policies, what is excluded, and how to resume after an
+interruption. A copy of readings alone cannot restore a deployment.
+
+## Cutover and rollback
+
+Keep the source fenced while validating the destination. Confirm that
+pending copies have finished, required calculations have caught up and
+the intended actors are healthy. Choose one writable server and point
+writers at it only after the checks pass.
+
+Before any new destination writes, stop the destination and reopen the
+unchanged source with its original software and configuration to roll back.
+Once a destination write could have been accepted, including one whose
+response timed out, the source is stale. Fence both sides. Returning to
+the source requires a complete record of every accepted change in order,
+including request IDs, payloads, replacements and deletions. Replay and
+verify those changes before reopening writes. If the sequence is uncertain
+or includes state you cannot reproduce, keep writes blocked and recover
+the destination.
 
 ## SQL schemas
 
