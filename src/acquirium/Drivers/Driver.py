@@ -626,7 +626,7 @@ class IngestDriver(Driver):
                 raise RuntimeError(f"observation insertion reported failure: {result!r}")
             total += int(result.get("rows_inserted", len(payload)))
             receipts += result["receipts"]
-        # Drivers do not wait for publication; client.wait(receipts[-1]) does.
+        # Drivers return on admission. client.wait(receipts) waits through live evaluation.
         return {"ok": True, "rows_inserted": total, "receipts": receipts}
 
     def normalize_observations(self, observations: "pl.DataFrame | None") -> "pl.DataFrame":

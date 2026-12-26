@@ -70,8 +70,13 @@ def test_client_inserts_round_trip_without_request_ids(tmp_path):
         ])
 
         # Drivers rely on the client to create a request ID for both transports.
-        client.insert_timeseries("gateway", "flow", [(START, 1.5)])
-        client.insert_timeseries_arrow("gateway", _frame(3, "pressure").to_arrow())
+        first = client.insert_timeseries("gateway", "flow", [(START, 1.5)], wait=0)
+        second = client.insert_timeseries_arrow("gateway", _frame(3, "pressure").to_arrow(), wait=0)
+        assert isinstance(first, aq.WriteResult) and isinstance(second, aq.WriteResult)
+        assert first.rows_inserted == 1 and second.rows_inserted == 3
+        assert isinstance(first.receipts[0], aq.Receipt)
+        snapshot = client.wait([second, first])
+        assert snapshot["applied"] >= second.receipts[0].sequence
 
         flow = client.client.timeseries_df("urn:test:flow")
         assert flow["value"].to_list() == [1.5]
@@ -88,7 +93,7 @@ def test_client_inserts_round_trip_without_request_ids(tmp_path):
         driver.setup()
         result = driver.insert_observations(driver.collect())
         assert len(result["receipts"]) == 3
-        client.client.wait(result["receipts"][-1])
+        client.wait(result)
         level = client.client.timeseries_df("urn:test:bulk-level")
         assert level.height == _BulkDriver.rows
     finally:

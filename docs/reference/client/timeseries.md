@@ -19,18 +19,30 @@ The three methods share these rules:
 
 ## Publication and evaluation
 
-Each response includes a list of `receipts` (omitted from the examples below).
-`wait=0` returns after durable admission. A positive wait (default 30 seconds)
-allows time for source publication. Check the last receipt's `published` and
-`error` fields. A timeout leaves the accepted request in progress. To retry
-after a lost response, reuse the same `request_id` and payload.
+Inserts return a `WriteResult` with `rows_inserted`, `published` and one
+`Receipt` per request in `receipts`. Dictionary access still works.
+The default wait allows 30 seconds for source publication. Use `wait=0`
+to return after durable admission.
 
-For a derived result, call `acq.wait(result["receipts"][-1])` or pass its
-sequence as `after=` on a time-series read. Both wait for live evaluation.
-The receipt sets a lower bound. Reads select the latest snapshot unless you
-specify a valid epoch. Pass `built=True` to `acq.wait` to include eligible
-historical builds. Inspect `failures` for outstanding work. Compare source
-readings at `evaluated` with derived readings at `epoch` from that same snapshot.
+```python
+result = acq.insert_timeseries_batch(source_id, streams, wait=0)
+snapshot = acq.wait(result)
+```
+
+Pass one receipt, a result, or several writes from the same server.
+`acq.wait(result.receipts[0])` waits through the first request.
+`acq.wait([first, second])` waits through both writes in one call.
+An empty collection returns the current snapshot. The publication flags
+describe the original replies and do not refresh when you wait.
+
+A wait covers live evaluation. Use `built=True` to include eligible historical
+builds. Check `snapshot["failures"]` for outstanding work. Compare source
+readings at `evaluated` with derived readings at `epoch` from the same snapshot.
+A read with `after=receipt.sequence` also waits for live evaluation, then
+selects the latest snapshot unless you specify a valid epoch.
+
+A timeout leaves accepted requests in progress. To retry after a lost
+response, reuse the same `request_id` and payload.
 
 The examples on this page use the streams registered on the [Streams](streams.md) page and these two timestamps:
 
