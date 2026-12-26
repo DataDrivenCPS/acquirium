@@ -16,6 +16,7 @@ A variable is a named input, output or log of a study. It is declared once and t
 | [`builder.table`](#buildertable) | A table |
 | [`builder.object`](#builderobject) | A Python object saved through a codec |
 | [`builder.timeseries`](#buildertimeseries) | Numeric samples over time |
+| [Correcting a unit](#correcting-a-unit) | Change or clear the unit of a declared variable |
 | [`ExperimentVariable`](#experimentvariable) | Attributes of a declared variable |
 | [`Study.variables`](#studyvariables) | Every declared variable of the study |
 | [`Study.variables.where`](#studyvariableswhere) | Filter variables |
@@ -33,7 +34,7 @@ acq = aq.init()
 study = acq.study.define("pump tuning")
 ```
 
-Declaring the same label again with the same role, kind and options returns the existing variable. Declaring it differently raises `requests.HTTPError` (400). Labels are unique across the whole study, so an input and an output cannot share a label.
+Declaring the same label again with the same role, kind and options returns the existing variable. Declaring it differently raises `requests.HTTPError` (400). The one exception is the unit of a scalar or time series, which a declaration can correct (see [Correcting a unit](#correcting-a-unit)). Labels are unique across the whole study, so an input and an output cannot share a label.
 
 To declare many variables from a model in one call, see [`Study.declare_from`](model-adapters.md#studydeclare_from).
 
@@ -139,14 +140,15 @@ print(events)
 ## `builder.scalar`
 
 ```python
-builder.scalar(*, unit=None, **metadata)
+builder.scalar(*, unit=UNSET, relabel=False, **metadata)
 ```
 
 Declares a variable that records a finite number or a boolean. Here and below, `builder` is the result of `study.input(label)` or `study.output(label)`.
 
 **Parameters**
 
-- `unit` (`str | None`, default `None`): the unit of the value, such as `"kW"`. It must be a unit the server can resolve. The text you give is kept and returned by `variable.unit`.
+- `unit` (`str | None`, default omitted): the unit of the value, such as `"kW"`. It must be a unit the server can resolve. The text you give is kept and returned by `variable.unit`. On a declared variable, omitting it keeps the unit, another unit corrects it and `None` clears it (see [Correcting a unit](#correcting-a-unit)).
+- `relabel` (`bool`, default `False`): allow a unit correction of a variable that has recorded values. It applies to this call only and is not saved.
 - `**metadata`: descriptive fields saved in `variable.metadata`. You can also pass one `metadata={...}` dictionary, which keeps any string keys and `None` values as given. The keyword `quantity_kind` is not metadata. It sets `variable.quantity_kind`.
 
 **Returns**
@@ -156,7 +158,7 @@ An [`ExperimentVariable`](#experimentvariable) of kind `"scalar"`.
 **Raises**
 
 - `ValueError`: when the label is empty.
-- `requests.HTTPError` (400): when the unit cannot be resolved, or the label is already declared differently.
+- `requests.HTTPError` (400): when the unit cannot be resolved, or the label is already declared differently, or the unit changes on a variable with recorded values and `relabel` is not `True`.
 
 A `UserWarning` is emitted when a new variable is declared while a run is active. The variable is saved and is also available to later runs.
 
@@ -333,7 +335,7 @@ acquirium.ObjectCodecs:PickleCodec application/x-python-pickle
 ## `builder.timeseries`
 
 ```python
-builder.timeseries(*, observed=None, unit=None, keys=(), **metadata)
+builder.timeseries(*, observed=None, unit=UNSET, keys=(), relabel=False, **metadata)
 ```
 
 Declares a variable that records numeric samples over time. Each run stores its samples in its own stream. With `keys`, one variable stores several streams per run, one for each key value.
@@ -341,8 +343,9 @@ Declares a variable that records numeric samples over time. Each run stores its 
 **Parameters**
 
 - `observed` (`str | dict | None`, default `None`): the URI of the plant property this variable describes. It is saved on the streams the runs create. For a keyed variable, a dictionary from key tuples to property URIs sets one property per key.
-- `unit` (`str | None`, default `None`): the unit of the values. It must be a unit the server can resolve.
+- `unit` (`str | None`, default omitted): the unit of the values. It must be a unit the server can resolve. On a declared variable, omitting it keeps the unit, another unit corrects it and `None` clears it (see [Correcting a unit](#correcting-a-unit)).
 - `keys` (`tuple[str, ...]`, default `()`): names of the key parts, for example `("pump",)`. Names must be unique, follow the metadata key rules, and not be reserved names such as `unit`, `study_id`, `run_id`, `variable_id` or `observed`.
+- `relabel` (`bool`, default `False`): allow a unit correction of a variable whose runs have recorded samples. It applies to this call only and is not saved.
 - `**metadata`: descriptive fields saved in `variable.metadata`.
 
 **Returns**
@@ -352,7 +355,7 @@ An [`ExperimentVariable`](#experimentvariable) of kind `"timeseries"`.
 **Raises**
 
 - `ValueError`: when a key name is reserved, not valid, or repeated.
-- `requests.HTTPError` (400): when the unit cannot be resolved, or the label is already declared differently.
+- `requests.HTTPError` (400): when the unit cannot be resolved, or the label is already declared differently, or the unit changes on a variable with recorded samples and `relabel` is not `True`.
 
 **Example**
 
@@ -365,6 +368,41 @@ print(power.unit, flow.keys)
 ```text
 kW ('pump',)
 ```
+
+## Correcting a unit
+
+A unit says how the recorded numbers of a variable are read. When it is wrong, declare the variable again with the right one. The numbers stay as they were recorded: a correction changes how all of them are read, those recorded before it and those recorded after.
+
+```python
+pressure = study.output("pressure").scalar(unit="kPa")
+# Nothing recorded yet: the declaration corrects the unit.
+study.output("pressure").scalar(unit="psi")
+```
+
+Once a run has recorded the variable, the correction also needs `relabel=True`. Without it the server refuses and says how many values it would relabel:
+
+```python
+# After three runs that each recorded a pressure:
+study.output("pressure").scalar(unit="kPa")
+```
+
+```text
+requests.exceptions.HTTPError: 400 error for http://127.0.0.1:8000/experiments/templates/4f727c73-b591-4225-8cff-96c177375933/variables; response body: variable 'pressure' has 3 observation(s) in 3 run(s), recorded as 'psi'. Declare it with relabel=True to read every recorded value as 'kPa'; the values stay as recorded
+```
+
+```python
+study.output("pressure").scalar(unit="kPa", relabel=True)
+```
+
+- Omitting `unit` keeps the unit. `unit=None` clears it, and a cleared unit is no unit, not a dimensionless one.
+- A unit that is the same as the current one, written another way, changes nothing.
+- Handles already returned, such as `pressure` above, and studies opened later show the corrected unit.
+- For a time series, every run's stream is read in the new unit, and transforms that read those streams recalculate.
+- A variable whose unit came from a model adapter's `source_unit` is corrected in the model.
+- A variable that names a plant stream (`observed`) can only take a unit that converts to that stream's unit.
+- Only the unit can change this way. Any other difference still raises `requests.HTTPError` (400); declare a new variable instead.
+
+`relabel` is checked on each call and never saved. To show values in another unit without changing what they mean, convert them when you read them (see [Units](../../explanation/units.md)).
 
 ## `ExperimentVariable`
 

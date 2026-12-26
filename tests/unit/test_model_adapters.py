@@ -58,10 +58,14 @@ def test_namespaces_declaration_filters_and_idempotency(model_api):
     assert again["cost"].metadata == {"stage": "final"}
     assert again["cost"].unit == "urn:unit:USD"
     conflict = aq.adapters.define()
-    conflict.scalar("cost", read=lambda: 9, unit="urn:unit:EUR", metadata={"stage": "final"})
+    conflict.scalar("cost", read=lambda: 9, unit="urn:unit:USD", metadata={"stage": "draft"})
     with pytest.raises(HTTPError) as caught:
         study.declare_from(conflict)
     assert "declared differently" in caught.value.response.json()["detail"]
+    # A different unit alone corrects a variable nothing has recorded.
+    corrected = aq.adapters.define()
+    corrected.scalar("cost", read=lambda: 9, unit="urn:unit:EUR", metadata={"stage": "final"})
+    assert study.declare_from(corrected)["cost"].unit == "urn:unit:EUR"
     with pytest.raises(TypeError, match="role"):
         study.declare_from(adapter, role="input")
     with pytest.raises(ValueError, match="no adapter components"):

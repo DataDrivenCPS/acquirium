@@ -18,13 +18,15 @@ import pyoxigraph as ox
 from urllib.parse import quote, unquote
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 from datetime import datetime
 import uuid
 
 from acquirium import views
 from acquirium.Server.recompute import RecomputePreviewStale, RecomputeSelectionMismatch, RecomputeTargetChanged
 from acquirium.Server import simulation
+from acquirium.Server.deletion import PreviewStale, StaleLifecycleRequest, StreamIdentityChanged
+from acquirium.Storage.stream_lifecycle import StreamUnavailable
 from acquirium.Server import deployment
 from acquirium.Server.config import load_active_config, positive_setting
 from acquirium.Server.actors import ActorSupervisor, commit_transition, load_checkpoint
@@ -71,6 +73,15 @@ def _engine_http_error(error: Exception) -> HTTPException:
         if isinstance(error, RecomputePreviewStale):
             detail["preview"] = error.preview
         return HTTPException(status_code=409, detail=detail)
+    if isinstance(error, StreamUnavailable):
+        # A structured refusal: ``stream_deleted`` lets a driver drop those
+        # rows, ``stream_deleting`` asks it to resend later.
+        return HTTPException(status_code=409, detail=error.detail())
+    if isinstance(error, PreviewStale):
+        return HTTPException(status_code=409, detail={
+            "error": error.code, "message": str(error), "preview": error.preview})
+    if isinstance(error, (StreamIdentityChanged, StaleLifecycleRequest)):
+        return HTTPException(status_code=409, detail={"error": error.code, "message": str(error)})
     if isinstance(error, RevisionConflict):
         return HTTPException(status_code=409, detail=str(error))
     if isinstance(error, (Capacity, Closed, Fault, Timeout, OSError)):
@@ -113,6 +124,9 @@ class ExperimentVariableRequest(BaseModel):
     role: str
     kind: str
     metadata: dict[str, Any] = Field(default_factory=dict)
+    # Operation control, never stored: whether a unit correction may relabel
+    # recorded observations.
+    relabel: StrictBool = False
 class ExperimentStartRequest(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 class ExperimentObservationRequest(BaseModel):
@@ -196,7 +210,8 @@ def sync_experiment_metadata():
     return app.state.manager.experiments.sync_metadata_graph()
 
 def declare_experiment_variable(template_id: str, request: ExperimentVariableRequest):
-    return app.state.manager.experiments.declare(template_id, request.label, request.role, request.kind, request.metadata)
+    return app.state.manager.experiments.declare(template_id, request.label, request.role, request.kind,
+                                                 request.metadata, relabel=request.relabel)
 
 def declare_experiment_variables(template_id: str, request: list[ExperimentVariableRequest]):
     return app.state.manager.experiments.declare_batch(template_id, [item.model_dump() for item in request])
@@ -601,6 +616,8 @@ async def lifespan(app: FastAPI):
     # the engine's data; an actor's directory there also records that it
     # has run (see reconcile).
     actors = ActorSupervisor(m.core, supervisor, directory=m.data_dir, max_state_bytes=state_limit)
+    m.deletions.drivers = supervisor.drivers_for
+    recovery = m.deletions.recover_in_background()
     app.state.actors = actors
 
     # Once the server answers /health, start configured drivers, then install
@@ -653,6 +670,8 @@ async def lifespan(app: FastAPI):
             await asyncio.to_thread(supervisor.stop_all)
         except Exception:
             log.exception("Error stopping drivers and actors during shutdown")
+        # Recovery uses the ledger and engine until the last journal update.
+        await asyncio.to_thread(recovery.join)
         try:
             m.close()
         except Exception:
@@ -774,6 +793,8 @@ def insert_graph(req: InsertGraphRequest) -> dict[str, Any]:
             source_id=req.source_id,
         )
         return {"ok": True, "embedding_ready": True, **reconciliation}
+    except StreamUnavailable as e:
+        raise _engine_http_error(e) from e
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -1188,6 +1209,33 @@ def inspect_driver(name: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=error.args[0]) from error
 
 
+class UnitCorrection(BaseModel):
+    node: str
+    unit: str | None
+    # Operation control, never stored.
+    relabel: StrictBool = False
+
+
+@app.post("/units/correct")
+def correct_unit(request: UnitCorrection) -> dict[str, Any]:
+    """Correct the unit of a stream, or of a property and the streams that
+    read it; ``unit: null`` clears it. 409 ``unit_relabel_required`` when
+    streams whose unit changes have stored readings and ``relabel`` is
+    false; 400 for a correction the graph does not allow. Nothing is
+    written on either. 404 ``unit_target_without_streams`` for a node
+    that is neither a stream nor a property with streams."""
+    from acquirium.Server.units import NoStreams, RelabelRequired
+
+    try:
+        return {"ok": True, **app.state.manager.correct_unit(request.node, request.unit, relabel=request.relabel)}
+    except RelabelRequired as error:
+        raise HTTPException(status_code=409, detail={"error": "unit_relabel_required", "message": str(error)})
+    except NoStreams as error:
+        raise HTTPException(status_code=404, detail={"error": "unit_target_without_streams", "message": str(error)})
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+
+
 @app.get("/drivers/list")
 def list_drivers() -> dict[str, Any]:
     try:
@@ -1572,6 +1620,8 @@ def sparql_update(req: SparqlUpdateRequest) -> dict[str, Any]:
             "ok": True,
             **app.state.manager.sparql_update(req.update, source_id=req.source_id),
         }
+    except StreamUnavailable as e:
+        raise _engine_http_error(e) from e
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -1585,8 +1635,80 @@ def register_streams(body: list[Any] = Body(...)) -> dict[str, Any]:
 
     try:
         return {"ok": True, **app.state.manager.register_streams(decode_streams(body))}
+    except StreamUnavailable as e:
+        raise _engine_http_error(e) from e
     except (ValueError, TypeError) as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+class StreamName(BaseModel):
+    """One stream, by ``source_id`` and ``stream_name``, or by ``stream``: a
+    stream or point URI, or a name only one stream has."""
+    source_id: Optional[str] = None
+    stream_name: Optional[str] = None
+    stream: Optional[str] = None
+
+    def name(self) -> dict[str, Any]:
+        return self.model_dump(include={"source_id", "stream_name", "stream"})
+
+
+class StreamDeleteRequest(StreamName):
+    request_id: Optional[str] = Field(default=None, min_length=1)
+    expect: Optional[dict[str, Any]] = None
+
+
+class StreamUndeleteRequest(StreamName):
+    deletion: Optional[str] = None
+    request_id: Optional[str] = Field(default=None, min_length=1)
+
+
+@app.post("/streams/delete/preview")
+@_engine_errors
+def preview_stream_deletion(req: StreamName) -> dict[str, Any]:
+    """What deleting the stream would do. Read-only; the returned
+    ``expect`` confirms it (``POST /streams/delete``)."""
+    return app.state.manager.preview_stream_deletion(**req.name())
+
+
+@app.post("/streams/delete")
+@_engine_errors
+def delete_stream(req: StreamDeleteRequest) -> dict[str, Any]:
+    """Delete a source stream and return its deletion record.
+
+    409 ``deletion_preview_stale`` carries a fresh ``preview`` when the graph
+    or plan changed since ``expect``; 409 ``stream_identity_changed`` means
+    the stream is not the one previewed. A failed step returns the record
+    with ``status`` ``failed`` and its ``error``; repeat to resume it.
+    """
+    return app.state.manager.delete_stream(request_id=req.request_id, expect=req.expect, **req.name())
+
+
+@app.post("/streams/undelete")
+@_engine_errors
+def undelete_stream(req: StreamUndeleteRequest) -> dict[str, Any]:
+    """Lift a completed deletion so drivers may report the stream again.
+    409 ``stale_lifecycle_request`` when ``deletion`` is not the current one."""
+    return app.state.manager.undelete_stream(deletion=req.deletion, request_id=req.request_id, **req.name())
+
+
+@app.get("/streams/deleted")
+@_engine_errors
+def deleted_streams(source_id: Optional[str] = None, since: Optional[int] = None) -> dict[str, Any]:
+    """Deleting, failed and deleted streams, with the lifecycle revision.
+
+    ``since`` adds ``changed``: every deletion record written after that
+    revision, undeleted ones included, so a driver can register again the
+    streams a deletion and undelete it missed took out of the graph.
+    """
+    m = app.state.manager
+    # The revision is read first, so a transition landing in between shows
+    # up again at the next look rather than being skipped.
+    revision = m.lifecycle.revision
+    out = {"revision": revision, "streams": m.deleted_streams(source_id=source_id)}
+    if since is not None:
+        _, changed = m.lifecycle.changed(since, source_id=source_id)
+        out["changed"] = [record.to_dict() for record in changed]
+    return out
 
 
 @app.get("/resolve_text")

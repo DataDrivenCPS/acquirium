@@ -570,3 +570,106 @@ def recompute_status(status: dict) -> list[str]:
         lines += ["", "Failures hold the rest: fix their cause, then retry them (Acquirium.retry_engine), "
                       "which resumes it."]
     return lines
+
+
+def deletion_preview(preview: dict, verbose: bool = False) -> list[str]:
+    """The stream deletion preview (``preview_stream_deletion``): the stream
+    and its readings, what leaves the graph and what stays, the replacement
+    stages and drivers involved, then the transform impact in the layout of
+    ``deployment_preview``, with each instance under ``verbose``."""
+    stream, readings, graph = preview["stream"], preview["readings"], preview["graph"]
+    name = f"{stream['source_id']}/{stream['stream_name']}"
+    engine = (f"engine stream {stream['engine_id']}" if stream["engine_id"] is not None
+              else "never written")
+    lines = [f"Delete stream {name}", _line("Stream", f"{stream['stream_uri']}  ({engine})")]
+    if readings["row_count"]:
+        lines.append(_line("Readings", f"{readings['row_count']:,} from {readings['earliest']} "
+                                       f"to {readings['latest']}"))
+    else:
+        lines.append(_line("Readings", "none"))
+    if not stream["registered"]:
+        lines.append(_line("Registration", "already gone from the graph"))
+    deletion = preview.get("deletion")
+    if deletion is not None:
+        status = deletion["status"].capitalize()
+        detail = f": {deletion['error']}" if deletion.get("error") else ""
+        lines.append(_line("Status", f"{status}{detail}; deleting again resumes it"))
+    lines.append(_line("Graph", f"removes {len(graph['remove'])} triple(s): the registration and its links"))
+    for point in graph["points"]:
+        if point["removed"]:
+            lines.append(_line("  Removes", f"{point['uri']} (its generated point)"))
+            continue
+        keeps = []
+        if not point["generated"]:
+            keeps.append("plant property")
+        if point["shared_with"]:
+            keeps.append(f"{len(point['shared_with'])} other stream(s)")
+        if point["referenced_by"]:
+            keeps.append(f"referenced by {len(point['referenced_by'])} node(s)")
+        lines.append(_line("  Keeps", f"{point['uri']} ({', '.join(keeps)})"))
+    if preview["canonical"]:
+        chain = " → ".join(f"{stage['transform']}.{stage['port']}" for stage in preview["canonical"])
+        lines.append(_line("Replacements", f"raw stream → {chain}; only the raw stream is deleted"))
+    drivers = preview["drivers"]
+    if drivers:
+        lines.append(_line("Drivers", ", ".join(driver["name"] for driver in drivers)
+                           + " report this source and will skip the stream"))
+    lines += ["", "Transform impact"]
+    impact = deployment_preview(preview["transforms"], verbose) if preview["transforms"] \
+        else ["Nothing would change."]
+    lines += ["  " + line if line else line for line in impact]
+    lines += ["", preview["notice"]]
+    return lines
+
+
+def deleted_streams(records: list[dict]) -> list[str]:
+    """``stream list --deleted``: each deletion's status, stream, time,
+    drivers and error."""
+    if not records:
+        return ["No deleted streams."]
+    lines = []
+    for record in records:
+        when_text = record["deleted_at"] or record["requested_at"]
+        drivers = ", ".join(driver["name"] for driver in record.get("drivers", ())) or "-"
+        lines.append(f"{record['status'].capitalize():<9} {record['source_id']}/{record['stream_name']}  "
+                     f"{when_text}  drivers={drivers}  request={record['request_id']}")
+        if record.get("error"):
+            lines.append(f"          error: {record['error']}")
+    return lines
+
+
+def driver_inspection(driver: dict) -> list[str]:
+    """``driver inspect``: a running driver, its sources, each stream whose
+    corrected unit its declaration contradicts, and each deleted stream it
+    skips, with how to resume it."""
+    counts = driver.get("streams") or {}
+    lines = [f"{driver['name']}  {driver['status']}",
+             _line("Spec", driver["spec"]),
+             _line("Started", driver["started_at"]),
+             _line("Sources", ", ".join(driver.get("sources", ())) or "-")]
+    for key, value in sorted((driver.get("activity") or {}).items()):
+        lines.append(_line(key.replace("_", " ").capitalize(), value))
+    if counts:
+        lines.append(_line("Streams", f"{counts['active']} active of {counts['total']} declared"))
+    conflicts = driver.get("unit_conflicts") or []
+    if conflicts:
+        lines += ["", "Corrected units kept (readings still collected)"]
+        for stream in conflicts:
+            lines.append(f"  {stream['source_id']}/{stream['stream_name']}")
+            lines.append(_line("  Driver supplies", f"<{stream['supplied']}>" if stream["supplied"] else "no unit"))
+            lines.append(_line("  Server keeps", f"<{stream['retained']}>" if stream["retained"] else "no unit"))
+        lines += ["  Update the driver's declaration to match, or correct the unit again with "
+                  "Acquirium.correct_unit.", ""]
+    suspended = driver.get("suspended") or []
+    if not suspended:
+        lines.append(_line("Suspended", "none"))
+        return lines
+    lines += ["", "Suspended streams"]
+    for stream in suspended:
+        lines.append(f"  {stream['source_id']}/{stream['stream_name']}")
+        lines.append(_line("  Reason", f"{stream['reason']} on the server (deletion {stream['request_id']})"))
+        lines.append(_line("  Since", stream["since"]))
+        lines.append(_line("  Skipped", f"{stream['skipped']:,} reading(s), not replayed"))
+    lines += ["", "To report a stream again: acquirium stream undelete STREAM --source SOURCE",
+              "It starts empty; skipped readings stay missing."]
+    return lines
