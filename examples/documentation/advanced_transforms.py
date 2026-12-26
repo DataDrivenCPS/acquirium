@@ -25,7 +25,7 @@ try:
         source_id="csv-data", stream_name="P1-mechanical-power",
         rows=[("2026-01-01", 1_200_000.0)],
     )
-    acq.wait(result["receipts"][-1])
+    acq.wait(result)
     print(readings.dataframe(shape="narrow", start="2026-01-01"))
 
     # Preview shows what installing a changed declaration would do, without
