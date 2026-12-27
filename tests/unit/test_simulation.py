@@ -411,7 +411,7 @@ def test_bucket_comparison_keeps_fault_text_and_all_rows_owned_by_the_anchor(sys
     assert empty.is_empty() and empty.columns == diff.columns
 
 
-def test_compare_returns_while_the_install_is_waiting_for_a_backfill(tmp_path):
+def test_compare_returns_while_the_install_is_waiting_for_a_backfill(tmp_path, monkeypatch):
     """Hold the second pass in a real worker, including the installer's lock."""
     from concurrent.futures import ThreadPoolExecutor
     import time
@@ -419,7 +419,12 @@ def test_compare_returns_while_the_install_is_waiting_for_a_backfill(tmp_path):
 
     from tests.fixtures.transforms.trial_calculations import HoldBuild, Stats
 
-    with epoch_server(tmp_path / "data", evaluation_row_budget=1) as (manager, _, client):
+    from functools import partial
+    from acquirium.core import Core
+
+    # Force a second pass in this test without exposing the engine budget in config.
+    monkeypatch.setattr("acquirium.Server.manager.Core", partial(Core, pass_rows=1))
+    with epoch_server(tmp_path / "data") as (manager, _, client):
         plant = Plant(manager, client, "building", second=False, write=False)
         second = time_ns("2025-03-05")
         plant.write("t1", [(second - DAY, 2.0), (second, 5.0)])

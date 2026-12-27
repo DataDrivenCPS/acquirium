@@ -161,7 +161,7 @@ def benchmark(root):
     rows = load(client, short)
     with config.open("a") as file:
         file.write(f'\n[[transforms]]\nspec = "{Path(__file__).resolve()}:baseline"\n')
-    assert client.reload().wait(timeout=300, interval=.1)["state"] == "caught_up"
+    assert client.reload().wait(timeout=300)["state"] == "caught_up"
     digests = {}
 
     def run(period, mode):
