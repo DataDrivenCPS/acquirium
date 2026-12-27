@@ -495,6 +495,25 @@ def test_a_correction_that_fails_to_write_leaves_the_stream_as_it_was(tmp_path, 
         assert corrections(manager, [ref]) == {ref: None}
 
 
+def test_metadata_reports_refresh_failures_after_unit_corrections(tmp_path, monkeypatch):
+    from tests.epoch_helpers import epoch_server
+
+    with epoch_server(tmp_path / "data") as (manager, _, client):
+        _, probe = registered(client)
+        point = f"{probe.stream_uri}__point"
+        for target in (probe, point):
+            for extra in ({}, {"note": "checked"}):
+                with monkeypatch.context() as patch:
+                    refresh = Mock(side_effect=[RuntimeError("compile interrupted"), {}, {}])
+                    patch.setattr(manager.transforms, "refresh", refresh)
+                    result = client.insert_metadata(target, {"unit": "DEG_F", **extra})
+                assert "compile interrupted" in result["transform_reconciliation_error"]
+                assert stream_unit(client, probe.stream_uri) == QUDT + "DEG_F"
+                retry = client.insert_metadata(target, {"unit": "DEG_F"})
+                assert "transform_reconciliation_error" not in retry
+                client.correct_unit(probe, "DEG_C")
+
+
 def test_a_retry_recompiles_after_a_correction_whose_recompile_failed(tmp_path, monkeypatch):
     """A correction that committed but did not recompile reports it, and a
     retry that finds the unit already corrected still recompiles, so derived

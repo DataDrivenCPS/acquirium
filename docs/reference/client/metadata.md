@@ -87,8 +87,12 @@ ValueError: unknown node(s), not in any data graph: ['urn:ex:pump-9']
 The client validates other keys before requesting a correction. Each
 correction commits separately, followed by the remaining metadata. If a
 later request fails, earlier corrections remain in place. Read back the
-unit before retrying. Repeating an equivalent correction keeps the unit
-and retries transform reconciliation.
+unit before retrying.
+
+If a unit correction succeeds but refreshing dependent calculations fails,
+`insert_metadata()` returns `transform_reconciliation_error` alongside the
+write result. Check this field even when `ok` is true. Repeat the unit
+correction to retry the refresh without changing the stored values.
 
 ## `Acquirium.correct_unit`
 
@@ -121,6 +125,7 @@ A `dict`:
 - `streams` (`list[str]`): the streams whose unit changed.
 - `before`, `after` (`str` or `None`): the unit URIs before and after.
 - `recorded` (`int`): how many of those streams had stored readings.
+- `transform_reconciliation_error` (optional string) explains why refreshing calculations failed after the edit.
 
 **Raises**
 

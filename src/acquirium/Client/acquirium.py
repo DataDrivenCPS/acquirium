@@ -215,7 +215,9 @@ class Acquirium:
 
         ``unit`` on a measurement with streams is a unit correction (see
         ``correct_unit``): on a stream handle it corrects that stream alone,
-        and streams with stored readings need ``relabel=True``.
+        and streams with stored readings need ``relabel=True``. Check
+        ``transform_reconciliation_error`` in the result for a failed refresh
+        after a committed edit. Retry the correction to refresh again.
         """
         if isinstance(uri, Stream):
             return Stream(uri.stream_uri, self.client).insert_metadata(values, relabel=relabel)

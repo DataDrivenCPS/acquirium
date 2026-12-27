@@ -19,7 +19,7 @@ from acquirium.internals.models import (
 )
 from acquirium.internals.internals_namespaces import *
 from acquirium.Client.explore.attributes import ATTR_NS, REGISTRY, raw_predicate
-from acquirium.Client.metadata import update_text
+from acquirium.Client.metadata import metadata_result, update_text
 from acquirium.Storage.graph_registry import METADATA_SOURCE_ID
 from acquirium.Storage.values import normalize_value_mode
 from rdflib import Graph
@@ -1278,6 +1278,7 @@ class AcquiriumClient(GraphReads):
         if not isinstance(relabel, bool):
             raise TypeError("relabel must be True or False")
         corrections = [uri for uri, values in subjects.items() if "unit" in values and roles.get(uri) == "data"]
+        edits = []
         if corrections:
             # Check every other key before a correction writes anything, so
             # a bad key leaves the units as they were.
@@ -1286,7 +1287,7 @@ class AcquiriumClient(GraphReads):
             self._plan_metadata({uri: values for uri, values in others.items() if values}, roles)
             for uri in corrections:
                 try:
-                    self.correct_unit(uri, subjects[uri]["unit"], relabel=relabel)
+                    edits.append(self.correct_unit(uri, subjects[uri]["unit"], relabel=relabel))
                 except HTTPError as error:
                     # A point without streams keeps the ordinary metadata rules.
                     if error.response is None or _error_code(error.response) != "unit_target_without_streams":
@@ -1294,13 +1295,13 @@ class AcquiriumClient(GraphReads):
                     others[uri] = subjects[uri]
             subjects = {uri: values for uri, values in others.items() if values}
             if not subjects:
-                return {"ok": True, "nodes": 0}
+                return metadata_result({"ok": True, "nodes": 0}, *edits)
         writes = self._plan_metadata(subjects, roles)
         for owner, nodes in self._settle_builtins(subjects, roles, writes).items():
-            self.sparql_update(builtin_removal(nodes), source_id=owner)
+            edits.append(self.sparql_update(builtin_removal(nodes), source_id=owner))
         update = update_text(writes)
         result = self.sparql_update(update, source_id=METADATA_SOURCE_ID) if update else {"ok": True}
-        return {**result, "nodes": len(writes)}
+        return metadata_result({**result, "nodes": len(writes)}, *edits)
 
     def _check_study_variable_terms(self, records: Mapping[str, Mapping[str, Any]]) -> None:
         """Raise if a write sets a ``POINT_FIELD_KINDS`` field on a Study

@@ -59,6 +59,13 @@ WRITE_PREDICATES: Dict[str, Dict[str, str]] = {
 NOT_WRITABLE = frozenset({"cp_type"})
 
 
+def metadata_result(result: dict, *earlier: dict) -> dict:
+    """Keep refresh failures from every graph edit in one metadata call."""
+    key = "transform_reconciliation_error"
+    errors = [step[key] for step in (*earlier, result) if step.get(key)]
+    return {**result, key: "\n".join(dict.fromkeys(errors))} if errors else result
+
+
 def is_uri(value: Any) -> bool:
     return isinstance(value, URIRef) or looks_like_uri(value)
 

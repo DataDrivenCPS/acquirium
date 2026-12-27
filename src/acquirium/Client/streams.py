@@ -118,11 +118,11 @@ class Stream:
             # Check the other keys before the correction writes anything.
             node = self._client.stream_property(self.stream_uri)
             self._client._plan_metadata({node: values}, self._client.node_roles([node]))
-        self._client.correct_unit(self.stream_uri, unit, relabel=relabel)
-        if not values:
-            return {"ok": True, "nodes": 0}
-        # ``unit`` was the only key ``relabel`` applies to.
-        return self._client.insert_metadata({node: values})
+        from acquirium.Client.metadata import metadata_result
+
+        correction = self._client.correct_unit(self.stream_uri, unit, relabel=relabel)
+        result = self._client.insert_metadata({node: values}) if values else {"ok": True, "nodes": 0}
+        return metadata_result(result, correction)
 
     def __str__(self) -> str:
         return self.stream_uri
