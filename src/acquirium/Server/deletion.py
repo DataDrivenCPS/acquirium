@@ -127,7 +127,7 @@ class Deletions:
     # ----- naming -----
 
     def resolve(self, *, source_id: str | None = None, stream_name: str | None = None,
-                stream: str | None = None) -> tuple[str, str, str]:
+                stream: str | None = None, request_id: str | None = None) -> tuple[str, str, str]:
         """``(source_id, stream_name, stream_uri)`` of the stream a request names.
 
         Give ``source_id`` and ``stream_name``, or ``stream``: a stream
@@ -139,6 +139,13 @@ class Deletions:
             return source_id, stream_name, str(compute_stream_uri(source_id, stream_name))
         if stream is None:
             raise ValueError("name the stream with source_id and stream_name, or with stream")
+        # A retry names the original registration even if the graph no
+        # longer contains it or a second source now uses its name.
+        previous = self.lifecycle.get(request_id) if request_id is not None else None
+        if previous and stream in (previous.stream_name, previous.stream_uri):
+            if source_id not in (None, previous.source_id):
+                raise ValueError(f"deletion request {request_id!r} was made for another stream")
+            return previous.source_id, previous.stream_name, previous.stream_uri
         self.m._current_refs()
         refs = self.m._stream_refs
         known = {ref: (attrs["source_id"], attrs["stream_name"]) for ref, attrs in refs.items()}

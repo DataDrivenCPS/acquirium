@@ -344,6 +344,23 @@ def test_a_registration_never_written_is_deleted_with_its_generated_point(system
         client.preview_stream_deletion(stream="twin")
 
 
+def test_retry_by_name_after_registration_is_gone(system):
+    _, client, _ = system
+    client.register_streams([dict(source_id="roof", stream_name="rainfall")])
+    request = dict(stream="rainfall", request_id="lost-reply")
+    deleted = client.delete_stream(**request)
+    assert client.delete_stream(**request) == deleted
+    assert client.delete_stream(stream=deleted["stream_uri"], request_id="lost-reply") == deleted
+
+    # A different source has since claimed the same bare name.
+    other = dict(source_id="garden", stream_name="rainfall")
+    client.register_streams([other])
+    assert client.delete_stream(**request) == deleted
+    with pytest.raises(HTTPError, match="another stream"):
+        client.delete_stream(**other, request_id="lost-reply")
+    assert client.preview_stream_deletion(stream="rainfall")["stream"]["source_id"] == "garden"
+
+
 def test_stale_confirmations_refresh_or_refuse(system):
     manager, client, module = system
     plant = Plant(manager, client, "stale")

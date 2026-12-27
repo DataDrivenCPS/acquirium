@@ -1094,7 +1094,7 @@ class Manager:
 
     def delete_stream(self, *, request_id=None, expect=None, **name) -> dict[str, Any]:
         """Delete one source stream and return its deletion record."""
-        source_id, stream_name, _ = self.deletions.resolve(**name)
+        source_id, stream_name, _ = self.deletions.resolve(request_id=request_id, **name)
         from acquirium.Server.deployment import reload_lock
 
         # Registration and child setup span several semantic transactions.
