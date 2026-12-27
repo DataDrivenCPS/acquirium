@@ -30,7 +30,6 @@ data_dir = ".acquirium"
 | `build_workers` | `live_workers` | Python workers for backfills, recomputation and deferred work |
 | `max_pending_requests` | `100000` | bound on accepted requests awaiting publication |
 | `duckdb_memory_limit` | engine default | DuckDB buffer manager limit only, for example `"4GB"` |
-| `retention` | `"30d"` | how long to keep previous versions |
 | `drain_timeout` | `10` | seconds to wait for pending work at shutdown |
 | `graph_path` | `data_dir/.oxigraph` | graph store location |
 | `embedding_model` | `"BAAI/bge-small-en-v1.5-fp32"` | model for the text matcher index |
@@ -50,9 +49,11 @@ still enforces loopback, persistence, and a single worker.
 whole store before using it. Earlier store layouts are unsupported. This build
 supports the DuckDB directory store and refuses PostgreSQL URLs.
 
-Use `retention = "30d"` to keep previous versions for 30 days. Durations
-such as `"1h30m"`, numeric seconds and `"none"` for unlimited history are
-accepted. Current readings stay available regardless of their age.
+Readings never expire because of their age. If you correct a measurement
+from 2020, queries return the corrected value at its original timestamp.
+Escapement automatically cleans up superseded versions after 30 days,
+once readers and calculations release them. Remove `retention` and
+`history_epochs` from existing configurations.
 
 ### Resource settings
 
@@ -114,7 +115,6 @@ standalone server start without it builds the embeddings normally; zero-config
 | `ACQUIRIUM_BUILD_WORKERS` | `[server] build_workers` |
 | `ACQUIRIUM_MAX_PENDING_REQUESTS` | `[server] max_pending_requests` |
 | `ACQUIRIUM_DUCKDB_MEMORY_LIMIT` | `[server] duckdb_memory_limit` |
-| `ACQUIRIUM_RETENTION` | `[server] retention` |
 | `ACQUIRIUM_DRAIN_TIMEOUT` | `[server] drain_timeout` |
 | `ACQUIRIUM_GRAPH_PATH` | `[server] graph_path` |
 | `ACQUIRIUM_EMBEDDING_MODEL` | `[server] embedding_model` |

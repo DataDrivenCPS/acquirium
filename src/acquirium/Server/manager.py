@@ -29,7 +29,7 @@ from acquirium.Experiments import ExperimentStore
 from acquirium.ExperimentSamples import EscapementSamples
 from acquirium.internals.atomic_file import canonical_json
 from acquirium.internals.qudt_units import QUDTUnitConverter
-from acquirium.Server.config import OntologySource, check_storage_paths, retention_seconds
+from acquirium.Server.config import OntologySource, check_storage_paths
 from acquirium.internals.models import LogEntry, TimeIntervalModel, compute_stream_uri
 from acquirium.internals.internals_namespaces import *
 
@@ -102,7 +102,6 @@ class Manager:
         build_workers: int | None = None,
         max_pending_requests: int = 100_000,
         duckdb_memory_limit: str | int | None = None,
-        retention: float | None = 30 * 86400,
         drain_timeout: float | None = 10,
         graph_path: str | Path | None = None,
         ontoenv_root: str | Path | None = None,
@@ -121,9 +120,6 @@ class Manager:
         base = Path(data_dir) if data_dir is not None else DEFAULT_DATA_DIR
         target = engine_path or base / "escapement"
         check_storage_paths(base, target)
-        if retention is not None and (type(retention) not in (int, float)
-                                      or not 0 <= retention < 2**63 / 1e9):
-            raise ValueError("invalid retention duration in seconds")
         if type(live_workers) is not int or live_workers <= 0:
             raise ValueError("live_workers must be a positive integer")
         # Omit unset options so the engine inherits the live pool size for builds.
@@ -185,7 +181,6 @@ class Manager:
                     target,
                     workers=live_workers,
                     max_pending=max_pending_requests,
-                    retention=retention,
                     **engine_overrides,
                 )
             # Transform installation and experiment metadata delivery share one
@@ -300,8 +295,6 @@ class Manager:
                 "Remove those settings and choose a fresh data directory and storage locations."
             )
         check_removed_settings(server)
-        if "history_epochs" in server or "ACQUIRIUM_HISTORY_EPOCHS" in os.environ:
-            raise ValueError("Replace history_epochs with retention in seconds")
         ont_cfg = load_ontology_config(loaded)
         return cls(
             data_dir=_data_dir,
@@ -311,7 +304,6 @@ class Manager:
             build_workers=positive_setting("build_workers", os.getenv("ACQUIRIUM_BUILD_WORKERS")),
             max_pending_requests=int(os.getenv("ACQUIRIUM_MAX_PENDING_REQUESTS", "100000")),
             duckdb_memory_limit=os.getenv("ACQUIRIUM_DUCKDB_MEMORY_LIMIT"),
-            retention=retention_seconds(),
             drain_timeout=float(os.getenv("ACQUIRIUM_DRAIN_TIMEOUT", "10")),
             graph_path=os.getenv("ACQUIRIUM_GRAPH_PATH"),
             ontoenv_root=os.getenv("ACQUIRIUM_ONTOENV_ROOT"),

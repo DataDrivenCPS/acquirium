@@ -131,7 +131,6 @@ _SERVER_ENV_MAP: dict[str, str] = {
     "build_workers": "ACQUIRIUM_BUILD_WORKERS",
     "max_pending_requests": "ACQUIRIUM_MAX_PENDING_REQUESTS",
     "duckdb_memory_limit": "ACQUIRIUM_DUCKDB_MEMORY_LIMIT",
-    "retention": "ACQUIRIUM_RETENTION",
     "drain_timeout": "ACQUIRIUM_DRAIN_TIMEOUT",
     "graph_path": "ACQUIRIUM_GRAPH_PATH",
     "embedding_model": "ACQUIRIUM_EMBEDDING_MODEL",
@@ -166,6 +165,10 @@ def check_removed_settings(server: dict[str, Any], environ: MutableMapping[str, 
             if key == "partition_interval":
                 hint = " For a nondefault width, copy readings from the previous server into a fresh store."
             raise ValueError(f"Remove {key} and {variable}. Escapement manages this automatically.{hint}")
+    for key in ("retention", "history_epochs"):
+        variable = f"ACQUIRIUM_{key.upper()}"
+        if key in server or variable in env:
+            raise ValueError(f"Remove {key} and {variable}. Escapement manages old versions automatically.")
     if "engine_schema" in server or "ACQUIRIUM_ENGINE_SCHEMA" in env:
         raise ValueError("Remove engine_schema and ACQUIRIUM_ENGINE_SCHEMA. Only the experiment ledger supports PostgreSQL.")
     for key, (variable, replacement) in _REMOVED_SERVER_SETTINGS.items():
@@ -207,19 +210,6 @@ def check_storage_paths(base: Path, engine_path: str | Path | None) -> None:
         path = Path(engine_path)
         if path.is_file() or path.name == "escapement-epoch.duckdb":
             raise ValueError(f"engine_path must be a directory. Choose a fresh directory instead of {path}.")
-
-
-def retention_seconds() -> float | None:
-    """Accept Acquirium durations, numeric seconds or unlimited version history."""
-    from acquirium.transform_spec import duration_ns
-
-    raw = os.getenv("ACQUIRIUM_RETENTION", "30d").strip()
-    if raw.lower() == "none":
-        return None
-    try:
-        return float(raw)
-    except ValueError:
-        return duration_ns(raw, "retention") / 1_000_000_000
 
 
 # The managed runtime is deliberately private, persistent, and dependency-free.

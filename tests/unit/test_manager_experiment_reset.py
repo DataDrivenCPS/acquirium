@@ -80,26 +80,27 @@ def test_managed_runtime_refuses_legacy_store_before_making_runtime_dir(tmp_path
     assert legacy.read_bytes() == b"keep"
 
 
-@pytest.mark.parametrize("setting, value", [
-    ("retention", float("inf")), ("retention", float("nan")), ("retention", True),
-    ("retention", -1), ("retention", 2**63 / 1e9),
-])
-def test_invalid_storage_policy_precedes_recreate(tmp_path, setting, value):
+@pytest.mark.parametrize("policy", ['retention = "30d"', "retention = 0", "history_epochs = 2"])
+def test_removed_history_policy_precedes_recreate(tmp_path, monkeypatch, policy):
     original = tmp_path / "keep"
     original.touch()
-    with pytest.raises(ValueError, match=setting):
-        Manager(tmp_path, recreate=True, **{setting: value})
-    assert list(tmp_path.iterdir()) == [original]
+    config = tmp_path / "settings.toml"
+    config.write_text(f"[server]\nrecreate=true\n{policy}\n")
+    monkeypatch.setenv("ACQUIRIUM_CONFIG", str(config))
+    monkeypatch.setenv("ACQUIRIUM_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("ACQUIRIUM_RECREATE", "true")
+    with pytest.raises(ValueError, match="manages old versions"):
+        Manager.from_env()
+    assert original.exists()
 
 
-def test_default_storage_policy_and_unlimited_history(tmp_path, monkeypatch):
+def test_default_storage_policy_seals_old_measurements(tmp_path, monkeypatch):
     from acquirium.Server.config import load_config
     from tests.unit.test_escapement_core import frame
 
     config = tmp_path / "settings.toml"
     config.write_text(
         '[server]\ndata_dir="data"\nexact_only=true\nduckdb_memory_limit="512MiB"\n'
-        'retention="none"\n'
     )
     monkeypatch.setattr(graph_store, "BUNDLED_FILES", ())
     monkeypatch.setattr(Manager, "_build_embedding_indexes", lambda self: None)

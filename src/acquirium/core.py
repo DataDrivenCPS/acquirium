@@ -141,9 +141,9 @@ class Core:
     """Acquirium's Arrow transport for Escapement."""
 
     def __init__(self, path: str | Path, **settings):
-        """Open an Escapement directory. Durations are seconds, including retention."""
-        if "history_epochs" in settings:
-            raise ValueError("Replace history_epochs with retention in seconds")
+        """Open the store with Escapement’s default version cleanup."""
+        if "history_epochs" in settings or "retention" in settings:
+            raise ValueError("Remove history_epochs and retention. Escapement manages old versions automatically.")
         self.engine = Engine.open(path, **settings)
 
     def ingest(self, source: str, request_id: str, frame: pl.DataFrame, *, replace=()) -> IngestResult:
