@@ -1,5 +1,5 @@
 """Deleting source streams end to end: preview, graph cleanup, dependent
-transforms, retirement, refusals, suspension, undelete and recovery.
+transforms, retirement, refusals, fresh registration and recovery.
 
 Each test models its own tanks under its own source IDs on one shared
 in-process server, so tests do not see each other's streams. Tests that
@@ -14,7 +14,7 @@ from escapement import NotFound
 
 from acquirium.Client.acquirium import StreamDeletionFailed
 from acquirium.Client.client import (
-    DeletionPreviewStale, StaleLifecycleRequest, StreamDeletedError, StreamDeletingError,
+    DeletionPreviewStale, UnregisteredStreamError, StreamDeletingError,
     StreamIdentityChanged,
 )
 from acquirium.internals.internals_namespaces import (
@@ -192,7 +192,7 @@ def test_preview_changes_nothing_and_shows_the_impact(system):
     assert scopes[f"{plant.ns}tank1"]["work"]["retract"]
     assert f"{plant.ns}tank2" not in scopes or scopes[f"{plant.ns}tank2"]["work"]["change"] == "unchanged"
     assert set(preview["expect"]) == {"stream_uri", "engine_id", "deletions", "graph_revision", "plan"}
-    assert "gap" in preview["notice"]
+    assert "recreate" in preview["notice"]
     # The stream is still there.
     assert plant.values(plant.ref("t1")) == [1.0, 3.0]
 
@@ -270,21 +270,13 @@ def test_delete_removes_the_stream_and_dependents_reconcile_then_rebind(system):
     assert plant.values(out2) == [6.0]
     # A snapshot from before still reads the old readings.
     assert readings(held, plant.ref("t1")) == [1.0, 3.0]
-    # Listed as deleted; writes and registration are refused, structurally.
+    # The old registration is gone. A mixed batch must fail as a whole.
     (listed,) = client.deleted_streams(plant.source)
     assert (listed["stream_name"], listed["status"]) == ("t1", "deleted")
-    with pytest.raises(StreamDeletedError) as refused:
+    with pytest.raises(UnregisteredStreamError):
         client.insert_timeseries_batch(plant.source, {"t1": [(2 * MINUTE, 1.0)], "t2": [(2 * MINUTE, 1.0)]})
-    assert [s["stream_name"] for s in refused.value.streams] == ["t1"]
     assert plant.values(plant.ref("t2")) == [5.0, 7.0]
-    with pytest.raises(StreamDeletedError):
-        client.register_streams([dict(source_id=plant.source, stream_name="t1", property_uri=f"{plant.ns}p1")])
-
-    # Undelete lifts the suspension only. Registering again starts empty and
-    # the transform rebinds by itself.
-    lifted = client.undelete_stream(source_id=plant.source, stream_name="t1", deletion=record["request_id"])
-    assert lifted["status"] == "undeleted"
-    assert client.deleted_streams(plant.source) == []
+    assert manager.lifecycle.active(plant.ref("t1")) is None
     client.register_streams([dict(source_id=plant.source, stream_name="t1", property_uri=f"{plant.ns}p1",
                                   unit=NTU, quantity_kind=TURBIDITY)])
     plant.write("t1", [(0, 11.0)])
@@ -294,11 +286,9 @@ def test_delete_removes_the_stream_and_dependents_reconcile_then_rebind(system):
     manager.core.wait_for(manager.core.engine.status()["accepted"], built=True)
     assert statuses(manager, "delete-mean")[f"{plant.ns}tank1"] == "active"
     assert plant.values(out1) == [11.0]
-    # A stale undelete or a resent old deletion never touches the new stream.
-    with pytest.raises(HTTPError, match="not deleted"):
-        client.undelete_stream(source_id=plant.source, stream_name="t1", deletion=record["request_id"])
+    # A retry returns the original record without touching the new registration.
     again = client.delete_stream(source_id=plant.source, stream_name="t1", request_id=record["request_id"])
-    assert again["status"] == "undeleted"
+    assert again == record
     assert plant.values(plant.ref("t1")) == [11.0]
 
 
@@ -370,17 +360,14 @@ def test_stale_confirmations_refresh_or_refuse(system):
     assert plant.values(plant.ref("t1")) == [1.0, 3.0, 4.0]
     # A later stream under the same name is never deleted by the old preview.
     first = client.delete_stream(source_id=plant.source, stream_name="t1", expect=fresh["expect"])
-    client.undelete_stream(source_id=plant.source, stream_name="t1", deletion=first["request_id"])
     client.register_streams([dict(source_id=plant.source, stream_name="t1", property_uri=f"{plant.ns}p1")])
     plant.write("t1", [(0, 9.0)])
     with pytest.raises(StreamIdentityChanged):
         client.delete_stream(source_id=plant.source, stream_name="t1", expect=fresh["expect"])
     assert plant.values(plant.ref("t1")) == [9.0]
-    # Undelete naming the old deletion after a new one is refused.
     second = client.delete_stream(source_id=plant.source, stream_name="t1")
-    with pytest.raises(StaleLifecycleRequest):
-        client.undelete_stream(source_id=plant.source, stream_name="t1", deletion=first["request_id"])
-    assert client.deleted_streams(plant.source)[0]["request_id"] == second["request_id"]
+    assert second["request_id"] != first["request_id"]
+    assert len(client.deleted_streams(plant.source)) == 2
 
 
 def test_a_write_validated_before_the_block_lands_before_the_retirement(system):
@@ -463,8 +450,8 @@ def test_an_interrupted_deletion_keeps_the_block_across_restart_and_resumes(tmp_
             client.insert_timeseries_batch(plant.source, {"t1": [(9 * MINUTE, 1.0)]}, retry_for=0)
         (listed,) = client.deleted_streams(plant.source)
         assert listed["status"] == "failed"
-        with pytest.raises(HTTPError, match="only a completed deletion"):
-            client.undelete_stream(source_id=plant.source, stream_name="t1")
+        with pytest.raises(StreamDeletingError):
+            client.register_streams([dict(source_id=plant.source, stream_name="t1")])
 
     with epoch_server(data, read_batch_size=1) as (manager, http, client):
         plant.manager, plant.client = manager, client
@@ -473,22 +460,21 @@ def test_an_interrupted_deletion_keeps_the_block_across_restart_and_resumes(tmp_
         with pytest.raises(StreamDeletingError):
             client.insert_timeseries_batch(plant.source, {"t1": [(9 * MINUTE, 1.0)]}, retry_for=0)
         manager.deletions.recover()
-        record = manager.lifecycle.active(plant.ref("t1"))
+        assert manager.lifecycle.active(plant.ref("t1")) is None
+        record = manager.lifecycle.get("del-1")
         assert (record.status, record.engine_id) == ("deleted", old)
         assert engine_id(manager, plant.ref("t1")) is None
         assert plant.values(plant.ref("t2")) == [5.0, 7.0]
         # The lost acknowledgment: resending returns the same record.
         assert client.delete_stream(source_id=plant.source, stream_name="t1",
                                     request_id="del-1")["status"] == "deleted"
-        # Undelete, register again, write a new reading, then retry the old
-        # request: the new stream is untouched.
-        client.undelete_stream(source_id=plant.source, stream_name="t1", deletion="del-1")
+        # The old request cannot reach the replacement.
         client.register_streams([dict(source_id=plant.source, stream_name="t1", property_uri=f"{plant.ns}p1",
                                       unit=NTU, quantity_kind=TURBIDITY)])
         plant.write("t1", [(0, 42.0)])
         fresh = engine_id(manager, plant.ref("t1"))
         assert client.delete_stream(source_id=plant.source, stream_name="t1",
-                                    request_id="del-1")["status"] == "undeleted"
+                                    request_id="del-1")["status"] == "deleted"
         # Resend the old retirement itself, while Escapement still holds
         # its receipt, after history up to now is pruned, and as a request
         # Escapement never saw: each finds the recorded ID gone or returns
@@ -553,14 +539,19 @@ def test_cli_previews_asks_again_when_stale_and_lists_deletions(system, monkeypa
 
     listed = runner.invoke(cli.app, ["stream", "list", "--deleted", "--source", plant.source])
     assert listed.exit_code == 0 and f"Deleted   {plant.source}/t1" in listed.output
-    undeleted = runner.invoke(cli.app, ["stream", "undelete", "t1", "--source", plant.source])
-    assert undeleted.exit_code == 0, undeleted.output
-    listed = runner.invoke(cli.app, ["stream", "list", "--deleted", "--source", plant.source])
-    assert "No deleted streams." in listed.output
-    # Deleting a transform output is refused with its owner, by the CLI too.
-    output = output_reference("cli-mean", f"{plant.ns}tank2", "mean")
+    assert "recreate" in dry.output
+    output = output_reference("cli-mean", f"{plant.ns}tank1", "mean")
     refused = runner.invoke(cli.app, ["stream", "delete", output, "--yes"])
     assert refused.exit_code == 1 and "cli-mean" in refused.output
+
+    request_id = client.deleted_streams(plant.source)[0]["request_id"]
+    assert f"Deletion request ID: {request_id}" in deleted.stderr
+    client.register_streams([dict(source_id=plant.source, stream_name="t1")])
+    plant.write("t1", [(0, 42.0)])
+    retry = runner.invoke(cli.app, ["stream", "delete", "t1", "--source", plant.source,
+                                    "--yes", "--request-id", request_id])
+    assert retry.exit_code == 0, retry.output
+    assert plant.values(plant.ref("t1")) == [42.0]
 
 
 def test_listing_shows_failures_with_their_reason():
@@ -573,10 +564,7 @@ def test_listing_shows_failures_with_their_reason():
     assert lines[1].strip() == "error: Refused: bound"
 
 
-def test_raw_graph_writes_cannot_register_a_deleted_stream_again(system):
-    """A model exported before the deletion and imported again, or an update
-    naming the stream, is refused whole; a registration that comes back by
-    a WHERE-bound template is removed again by a repeated delete."""
+def test_raw_graph_writes_wait_for_retirement_then_can_restore_registration(system):
     manager, client, module = system
     plant = Plant(manager, client, "raw")
     ref = plant.ref("t1")
@@ -585,13 +573,16 @@ def test_raw_graph_writes_cannot_register_a_deleted_stream_again(system):
         exported.add((s, p, o))
     exported.add((URIRef(f"{plant.ns}unrelated"), RDFS.label, Literal("kept out too")))
     ttl = exported.serialize(format="turtle")
-    record = client.delete_stream(source_id=plant.source, stream_name="t1")
+    record = manager.lifecycle.begin(request_id="raw-gate", stream_uri=ref, source_id=plant.source,
+                                     stream_name="t1", engine_id=engine_id(manager, ref))
+    manager.graph_store.remove_quads(manager.graph_store.stream_registration(ref)["remove"])
+    manager._sync_stream_refs_from_graph()
     revision = manager.graph_status()["source_version"]
 
-    with pytest.raises(StreamDeletedError) as refused:
+    with pytest.raises(StreamDeletingError) as refused:
         client.insert_graph(ttl, source_id=plant.source, replace=False)
     assert [s["stream_name"] for s in refused.value.streams] == ["t1"]
-    with pytest.raises(StreamDeletedError):
+    with pytest.raises(StreamDeletingError):
         client.client.sparql_update(
             f"INSERT DATA {{ <{plant.ns}p1> <{HAS_EXTERNAL_REFERENCE}> <{ref}> }}", source_id="plant")
     assert manager.graph_status()["source_version"] == revision
@@ -600,18 +591,38 @@ def test_raw_graph_writes_cannot_register_a_deleted_stream_again(system):
     client.client.sparql_update(f"DELETE DATA {{ <{ref}> <urn:x> 1 }}", source_id=plant.source)
     client.insert_graph(f"<{plant.ns}other> <{RDFS.label}> 'other' .", source_id="plant", replace=False)
 
-    # A template the server cannot see through: copied from a parked triple.
-    client.client.sparql_update(
-        f"INSERT DATA {{ <urn:parked> <urn:points-to> '{ref}' }}", source_id=plant.source)
-    client.client.sparql_update(
-        f"INSERT {{ ?r <{ACQUIRIUM_SOURCE_ID}> '{plant.source}' . ?r <{ACQUIRIUM_REF_NAME}> 't1' }} "
-        f"WHERE {{ <urn:parked> <urn:points-to> ?s BIND(IRI(?s) AS ?r) }}", source_id=plant.source)
+    client.delete_stream(source_id=plant.source, stream_name="t1", request_id=record.request_id)
+    client.insert_graph(ttl, source_id=plant.source, replace=False)
     assert manager.graph_store.stream_registration(ref)["remove"]
-    again = client.delete_stream(source_id=plant.source, stream_name="t1")
-    assert again["request_id"] == record["request_id"] and again["status"] == "deleted"
-    assert not manager.graph_store.stream_registration(ref)["remove"]
-    manager._current_refs()
-    assert ref not in manager._stream_refs
+    client.delete_stream(source_id=plant.source, stream_name="t1", request_id=record.request_id)
+    assert manager.graph_store.stream_registration(ref)["remove"]
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_recovery_rechecks_the_gate_after_a_retry_finishes(system, monkeypatch, failed):
+    """Recovery lists a pending idle stream, then a retry replaces it before the lock."""
+    manager, client, _ = system
+    target = dict(source_id=f"recovery-{failed}", stream_name="idle")
+    client.register_streams([target])
+    ref = str(compute_stream_uri(target["source_id"], "idle"))
+    lifecycle = manager.lifecycle
+    old = lifecycle.begin(**target, stream_uri=ref, engine_id=None, request_id=f"old-{failed}")
+    if failed:
+        old = lifecycle.update(old, status="failed", error="interrupted")
+    pending = lifecycle.unfinished
+
+    def retry_between_listing_and_lock():
+        records = pending()
+        client.delete_stream(**target, request_id=old.request_id)
+        client.register_streams([target])
+        client.insert_timeseries_batch(target["source_id"], {"idle": [(0, 99.0)]})
+        return records
+
+    monkeypatch.setattr(lifecycle, "unfinished", retry_between_listing_and_lock)
+    manager.deletions.recover()
+    assert lifecycle.active(ref) is None
+    assert lifecycle.get(old.request_id).status == "deleted"
+    assert readings(manager.core.engine.snapshot(), ref) == [99.0]
 
 
 def test_confirmation_of_idle_stream_does_not_authorize_another_stream(system):
@@ -631,15 +642,16 @@ def test_second_delete_request_cannot_retire_replacement_after_restart(tmp_path)
     with epoch_server(tmp_path) as (manager, http, client):
         plant = Plant(manager, client, "duplicate")
         target = dict(source_id=plant.source, stream_name="t1")
-        first = client.delete_stream(**target, request_id="first")
-        assert client.delete_stream(**target, request_id="second") == first
-        client.undelete_stream(**target, deletion="first")
+        manager.lifecycle.begin(**target, stream_uri=plant.ref("t1"), request_id="first",
+                                engine_id=engine_id(manager, plant.ref("t1")))
+        first = client.delete_stream(**target, request_id="second")
+        assert first["request_id"] == "first"
         client.register_streams([dict(**target, property_uri=f"{plant.ns}p1")])
         plant.write("t1", [(0, 99.0)])
     with epoch_server(tmp_path) as (manager, http, client):
         plant.manager, plant.client = manager, client
         retry = client.delete_stream(**target, request_id="second")
-        assert retry["status"] == "undeleted"
+        assert retry == first
         assert plant.values(plant.ref("t1")) == [99.0]
 
 
@@ -671,11 +683,7 @@ def test_empty_request_id_cannot_become_a_fresh_lifecycle_operation(system):
         client.delete_stream(**target, request_id="")
     assert refused.value.response.status_code == 422
     assert plant.values(plant.ref("t1")) == before
-    deleted = client.delete_stream(**target)
-    with pytest.raises(HTTPError) as refused:
-        client.undelete_stream(**target, request_id="")
-    assert refused.value.response.status_code == 422
-    assert client.delete_stream(**target) == deleted
+    assert client.delete_stream(**target)["status"] == "deleted"
 
 
 def test_restart_recovers_block_and_retry_alias_on_each_ledger(experiment_ledger):

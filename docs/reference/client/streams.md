@@ -446,9 +446,25 @@ shape: (2, 2)
 
 ## Retire a source stream
 
-Preview the graph edits, current readings, dependent calculations and affected
-drivers before deleting a stream. Keep the confirmation and a unique request
-ID if you need to retry after losing the response.
+Suppose the plant driver reports both supply and return temperatures.
+You want to remove supply and keep collecting return.
+
+1. Remove supply from the driver's configuration or code and restart it.
+   For graph-driven collection, update the mapping that publishes supply.
+   Check that no other producer or buffered delivery will send it.
+2. Preview the readings, graph links and calculations that would change.
+3. Confirm the deletion.
+
+```sh
+acquirium stream delete supply --source plant --dry-run
+acquirium stream delete supply --source plant
+```
+
+If the driver still reports supply, it can register the name again on its
+next delivery. The new stream starts empty. Buffered readings can arrive
+with earlier timestamps. A direct client must register before writing.
+
+In Python, keep the preview and a unique ID for this operation.
 
 ```python
 target = dict(source_id="plant", stream_name="supply")
@@ -459,26 +475,18 @@ record = client.delete_stream(**target, expect=preview["expect"],
                               request_id="plant-supply-retirement-1")
 ```
 
-Use `acquirium stream delete supply --source plant --dry-run --verbose`
-to inspect the same impact. A changed graph or plan requires a fresh review.
-A deletion blocks registration and writes, drains admitted writes, removes
-registration, reconciles dependent transforms and retires the physical stream.
-An interrupted operation remains blocked and can resume after restart.
-Check `client.deleted_streams()` for outstanding work and failures.
+A changed graph or plan requires a fresh review. Deletion blocks writes
+and registration, drains accepted writes, removes the registration, updates
+dependent transforms and retires the readings. Retained snapshots can still
+read the previous history.
+
+An interrupted deletion keeps the stream blocked until it finishes.
+Check `client.deleted_streams()` or `acquirium stream list --deleted` for
+progress and past requests. If you lose the reply, retry with the same
+source, name and request ID. The CLI prints the ID before submitting.
+Use `--yes --request-id ID` to retry a confirmed request. A new ID can
+delete a replacement.
 
 For an actor output, remove the port from the declaration and successfully
 reload first. Stopping the child leaves its ownership in force. Transform
 outputs and experiment streams also have to be retired through their owners.
-
-To permit registration again, call
-`client.undelete_stream(**target, deletion=record["request_id"])`. The old
-readings remain visible only to retained historical snapshots. Undelete
-restores no data or metadata. Drivers resume collection on their next
-refresh and skipped readings leave a gap.
-
-A driver keeps completed source replies and excluded streams while retrying
-a delivery. If a full request was accepted but its reply was lost, deleting
-a stream can change the retry into a smaller request with a new ID. Surviving
-readings may then overwrite corrections at the same timestamps. Pause delivery
-and resolve uncertain writes before correcting those keys. File drivers
-restart from the saved cursor and can also replay unacknowledged pages.

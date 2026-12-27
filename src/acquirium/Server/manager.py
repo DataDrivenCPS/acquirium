@@ -20,7 +20,7 @@ from acquirium.Storage.graph_store import OxigraphGraphStore
 
 from acquirium.core import Core, IngestResult
 from acquirium.Server.deletion import Deletions
-from acquirium.Storage.stream_lifecycle import StreamLifecycle
+from acquirium.Storage.stream_lifecycle import StreamLifecycle, UnregisteredStream
 from acquirium.transforms import Transforms, output_point
 from acquirium.Storage.graph_store import select_values, update_inserted_terms
 from acquirium.Storage.graph_registry import DERIVED_SOURCE_PREFIX, EXPERIMENT_SOURCE_PREFIX, METADATA_SOURCE_ID
@@ -612,7 +612,7 @@ class Manager:
         if fresh:
             with self.graph_store.current_query_view():
                 pass
-        return {**self.graph_store.graph_status(), "stream_lifecycle": self.lifecycle.revision}
+        return self.graph_store.graph_status()
 
     @semantic_update
     def insert_graph(
@@ -912,10 +912,7 @@ class Manager:
         stream's declared kind."""
         import polars as pl
         refs = set(frame["stream_uri"].unique().to_list()) | set(replace)
-        # The gate comes before validation: a deleted stream is no longer
-        # registered, and its writers need to learn that it was deleted,
-        # not that it is unknown. It is held until the engine answers, so a
-        # deletion's drain waits for a write validated before its block.
+        # Hold admission through validation and submission so deletion drains both.
         with self.lifecycle.admitting(refs):
             kinds = self._validate_refs(source_id, refs)
             # Attach the registered kinds so the engine adapter can normalize readings.
@@ -939,7 +936,7 @@ class Manager:
         for reference in references:
             declaration = self._stream_refs.get(reference)
             if declaration is None:
-                raise ValueError(f"stream {reference!r} is not registered")
+                raise UnregisteredStream(f"stream {reference!r} is not registered")
             if declaration["source_id"] != source:
                 raise ValueError("stream source mismatch")
             kinds[reference] = declaration["value_kind"]
@@ -998,14 +995,7 @@ class Manager:
     def _refuse_held_streams(self, terms) -> None:
         """Refuse a raw graph write that names a stream a deletion holds.
 
-        ``register_streams`` refuses such streams; ``insert_graph`` and
-        ``sparql_update`` could otherwise put their registration or a link
-        to them back, for instance by importing a model exported before the
-        deletion. A generated point (``<stream>__point``) counts as its
-        stream. Raises ``StreamDeleted`` or ``StreamDeleting``, and nothing
-        is written. Removals pass: the triples they could name are already
-        gone or about to go. A repeated ``delete`` clears a registration
-        that returns another way (``Deletions._run``).
+        A registration must wait for retirement to finish.
         """
         refs = set()
         for term in terms:
@@ -1114,14 +1104,8 @@ class Manager:
                                            request_id=request_id, expect=expect)
         return record.to_dict()
 
-    def undelete_stream(self, *, deletion=None, request_id=None, **name) -> dict[str, Any]:
-        """Lift a completed deletion's suspension; restores nothing."""
-        source_id, stream_name, _ = self.deletions.resolve(**name)
-        return self.deletions.undelete(source_id=source_id, stream_name=stream_name,
-                                       deletion=deletion, request_id=request_id).to_dict()
-
     def deleted_streams(self, *, source_id=None) -> list[dict[str, Any]]:
-        """Deletions in progress, failed or completed and not undeleted."""
+        """Deletion requests, including failures and completed retirements."""
         return self.deletions.listing(source_id=source_id)
 
     def validate_graph(self) -> dict[str, str | bool]:

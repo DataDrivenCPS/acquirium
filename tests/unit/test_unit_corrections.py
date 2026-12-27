@@ -365,7 +365,7 @@ def test_a_driver_reports_a_kept_correction_and_keeps_collecting(tmp_path):
         health = driver.health()
         assert health["unit_conflicts"] == [{"source_id": "rig", "stream_name": "t",
                                              "supplied": QUDT + "DEG_C", "retained": QUDT + "DEG_F"}]
-        assert health["streams"] == {"total": 1, "active": 1} and health["suspended"] == []
+        assert health["streams"] == {"total": 1, "active": 1}
         assert collected() == [0.0, 1.0]
         ref = client.stream("rig", "t").stream_uri
         assert stream_unit(client, ref) == QUDT + "DEG_F"
@@ -686,19 +686,18 @@ def test_a_correction_waits_for_an_admitted_write_and_holds_new_ones(tmp_path):
                           "correction written", "second write admitted"]
 
 
-def test_driver_views_name_kept_units_apart_from_suspensions():
+def test_driver_views_show_kept_units_on_active_streams():
     from acquirium.views import driver_inspection
 
     driver = {"name": "scada", "status": "running", "spec": "drivers.py:Scada", "started_at": "now",
-              "sources": ["rig"], "streams": {"active": 2, "total": 2}, "suspended": [],
+              "sources": ["rig"], "streams": {"active": 2, "total": 2},
               "unit_conflicts": [{"source_id": "rig", "stream_name": "t", "supplied": QUDT + "DEG_C",
                                   "retained": None}]}
     lines = driver_inspection(driver)
     assert lines[lines.index("  rig/t") + 1:lines.index("  rig/t") + 3] == [
         f"    Driver supplies    <{QUDT}DEG_C>", "    Server keeps       no unit"]
-    # A kept unit is no suspension: the stream stays active.
     assert lines[4] == "  Streams              2 active of 2 declared"
-    assert lines[-1] == "  Suspended            none"
+    assert "Suspended" not in "\n".join(lines)
 
 
 def test_physical_extent_covers_text_and_cleared_readings(tmp_path):

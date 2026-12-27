@@ -5,31 +5,9 @@ drivers can buffer individual readings, while file and polling drivers can
 submit whole frames. The lifetime of a buffered batch ends when the server
 accepts it into the inbox, and the engine publishes it separately.
 
-Deleted streams. A user can delete a stream a driver reports
-(``acquirium stream delete``). The server then refuses its writes and
-registration until undelete. ``IngestDriver`` handles this the same way for
-polling, event and file drivers, in the code they share:
-
-- A refusal that names deleted streams (``StreamDeletedError``) is the only
-  thing that lets a driver drop rows. The driver suspends those streams,
-  drops their rows from the request and sends the rest under a request ID
-  derived from the original and the streams left out, so a resend after a
-  lost reply is deduplicated. The decision stays with the pending request
-  (``_Delivery``): every resend drops the same rows under the same ID, even
-  after an undelete. A failed file page or ``collect()`` frame is kept and
-  sent again as it was, not read again. The batch's callbacks, and a file
-  driver's cursor, advance only once the rest is accepted. A batch left
-  with no rows is accepted as it is, so it never loops.
-- A stream still being deleted (``StreamDeletingError``), a timeout or any
-  other error leaves the batch to be sent again unchanged; nothing is
-  dropped.
-- While suspended, ``add`` drops a stream's readings and counts them, and
-  registration skips it. The driver refreshes its suspensions from the
-  server at setup and whenever the server's lifecycle revision moves (the
-  runner polls it), so an undelete resumes reporting without a restart: the
-  stream registers again and starts empty. A stream deleted and undeleted
-  between two refreshes registers again too, at the next refresh or the
-  first insert that fails after the revision moved.
+A missing registration invalidates the driver's cache. Register the
+declared channels again and resend the original batch with its original
+request ID. A deletion still in progress leaves the whole batch pending.
 """
 
 from __future__ import annotations
@@ -43,14 +21,14 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from rdflib import URIRef
 
-from acquirium.Client.client import StreamDeletedError, StreamDeletingError
+from acquirium.Client.client import UnregisteredStreamError
 from acquirium.DriverState import DriverState
 from acquirium.internals.models import MAX_REQUEST_ROWS, compute_stream_uri
 from acquirium.internals._log import timed_debug
@@ -87,21 +65,6 @@ class _IngestBatch:
     request_id: str
     rows: list[tuple[str, datetime, str, Any]]
     callbacks: list[Callable[[], None]]
-
-
-@dataclass
-class _Delivery:
-    """One source's part of a delivery that may be sent again.
-
-    ``dropped`` names the streams whose rows were left out because they
-    were deleted. It only grows: once rows are dropped, every resend drops
-    them too and so keeps its request ID, even after an undelete, which
-    starts an empty stream. ``reply`` is the part's accepted result, so a
-    resend after another part failed does not send it again.
-    """
-
-    dropped: set[str] = field(default_factory=set)
-    reply: tuple[dict[str, Any], dict[str, int]] | None = None
 
 
 if TYPE_CHECKING:
@@ -362,9 +325,6 @@ class Driver(ABC):
         ``IngestDriver.health``. A driver that ingests nothing reports nothing."""
         return {}
 
-    def _refresh_suspensions(self) -> None:
-        """Framework hook: the server's stream lifecycle changed."""
-
     def _graph_changed(self) -> None:
         """Framework hook: the server's graph changed."""
 
@@ -427,21 +387,13 @@ class IngestDriver(Driver):
         self._activity_changed = None
         self._declarations: dict[tuple[str, str], dict[str, Any]] = {}
         self._registered: set[tuple[str, str]] = set()
-        # Streams the server deleted, by (source_id, stream_name): when the
-        # driver learned it, the deletion, and how many readings it skipped.
-        # Guarded by the declaration lock.
-        self._suspended: dict[tuple[str, str], dict[str, Any]] = {}
         # Streams whose unit an operator corrected and whose declared unit
         # disagrees, by (source_id, stream_name): the unit this driver
         # supplies and the unit the server keeps. They are still collected
         # and count as active. Guarded by the declaration lock.
         self._unit_conflicts: dict[tuple[str, str], dict[str, Any]] = {}
-        # The server's lifecycle revision as of the last refresh; a refusal
-        # made before it is older than what the refresh found.
-        self._lifecycle_revision = -1
-        # Deliveries sent at least once and not yet accepted as a whole, by
-        # per-source request ID. Guarded by the flush lock, like the batches.
-        self._deliveries: dict[str, _Delivery] = {}
+        # Retain accepted replies until every source in a batch succeeds.
+        self._replies: dict[str, dict] = {}
 
     def declare(
         self,
@@ -535,29 +487,15 @@ class IngestDriver(Driver):
             specs = {
                 key: dict(meta)
                 for key, meta in self._declarations.items()
-                if key not in self._registered and key not in self._suspended
+                if key not in self._registered
             }
 
-        # The server refuses a batch naming deleted streams, or streams
-        # being deleted, as a whole. Suspend the deleted ones, leave the
-        # others for a later call, and register the rest.
-        result = None
-        while specs:
-            try:
-                result = self.aq.register_streams([
-                    {"source_id": source, "stream_name": name, **meta}
-                    for (source, name), meta in specs.items()
-                ])
-            except (StreamDeletedError, StreamDeletingError) as refusal:
-                refused = {(s["source_id"], s["stream_name"]) for s in refusal.streams}
-                if not refused & specs.keys():
-                    raise
-                if isinstance(refusal, StreamDeletedError):
-                    self._suspend(refusal)
-                for key in refused:
-                    specs.pop(key, None)
-                continue
-            break
+        if not specs:
+            return
+        result = self.aq.register_streams([
+            {"source_id": source, "stream_name": name, **meta}
+            for (source, name), meta in specs.items()
+        ])
         with self._declaration_lock:
             self._registered.update(specs)
             # A registration that agrees again clears its stream's warning.
@@ -590,12 +528,6 @@ class IngestDriver(Driver):
         with self._declaration_lock:
             if key not in self._declarations:
                 raise UndeclaredStreamError(f"observation stream {key!r} was not declared")
-            suspended = self._suspended.get(key)
-            if suspended is not None:
-                # Deleted on the server: the reading is skipped, and counted.
-                suspended["skipped"] += 1
-                return
-
         if ts is None:
             ts = datetime.now(timezone.utc)
         elif ts.tzinfo is None:
@@ -726,190 +658,45 @@ class IngestDriver(Driver):
                 for (source,), source_df in df.partition_by("source_id", as_dict=True).items()
             ]
 
-        total, receipts, skipped = 0, [], []
-        for source, payload, source_request_id in batches:
-            # A stable ID lets a request refused for capacity be resent as-is.
-            # Acceptance is durable; a full inbox pushes back with 503.
-            # A caller's ID marks a delivery that may be sent again: keep
-            # what happens to each part until the whole delivery is
-            # accepted (see _Delivery).
-            part = (self._deliveries.setdefault(source_request_id, _Delivery())
-                    if source_request_id else _Delivery())
-            if part.reply is None:
+        total, receipts = 0, []
+        for source, payload, rid in batches:
+            result = self._replies.get(rid)
+            if result is None:
                 try:
-                    with timed_debug(logger, "%s.submit_observations source=%s rows=%d",
-                                     self.__class__.__name__, source, len(payload)):
-                        reply = self._submit(source, payload, source_request_id or str(uuid.uuid4()), part)
-                    if not reply[0].get("ok", True):
-                        raise RuntimeError(f"observation insertion reported failure: {reply[0]!r}")
+                    result = self._submit(source, payload, rid or str(uuid.uuid4()))
+                    if not result.get("ok", True):
+                        raise RuntimeError(f"observation insertion reported failure: {result!r}")
                 except Exception as exc:
                     self._write_result(exc)
                     raise
-                if reply[0].get("receipts"):
-                    self._write_result(None)
-                part.reply = reply
-            result, dropped = part.reply
+                self._write_result(None)
+                if rid and len(batches) > 1:
+                    self._replies[rid] = result
             total += int(result.get("rows_inserted", 0))
-            receipts += result["receipts"]
-            skipped.append((source, dropped))
-        for _, _, source_request_id in batches:
-            self._deliveries.pop(source_request_id, None)
-        # Count the skipped readings once the request is accepted, so a
-        # batch sent again after a failure does not count them twice.
-        with self._declaration_lock:
-            for source, dropped in skipped:
-                for name, count in dropped.items():
-                    entry = self._suspended.get((source, name))
-                    if entry is not None:
-                        entry["skipped"] += count
-        # Drivers return on admission. client.wait(receipts) waits through live evaluation.
+            receipts.extend(result["receipts"])
+        for _, _, rid in batches:
+            self._replies.pop(rid, None)
         return {"ok": True, "rows_inserted": total, "receipts": receipts}
 
-    def _submit(self, source: str, payload: "pl.DataFrame", request_id: str, part: "_Delivery"):
-        """Send one source's rows without the rows of deleted streams.
-
-        Returns the insert result and ``{stream_name: rows dropped}``.
-
-        Rows are dropped for the streams ``part.dropped`` names and the
-        streams suspended now; the decision is added to ``part.dropped``
-        before the request goes out, so a resend after any failure drops
-        the same rows under the same ID, even if a stream was undeleted in
-        between. A ``StreamDeletedError`` suspends the deleted streams it
-        names and sends the remaining rows again. Whenever rows are left
-        out the request ID becomes ``<request_id>~<digest of the streams
-        left out>``: the original ID may already belong to the full payload,
-        accepted before a lost reply, and the same rows left out always give
-        the same ID.
-
-        Any other failure keeps every row. Once per call, a failure that
-        comes with a moved lifecycle revision refreshes the suspensions,
-        registers again what a deletion and undelete the driver missed took
-        out of the graph, and sends again.
-        """
+    def _submit(self, source: str, payload: "pl.DataFrame", request_id: str):
+        """Repair a missing registration once. Other failures leave the batch pending."""
         import polars as pl
 
-        refreshed = False
-        while True:
-            with self._declaration_lock:
-                part.dropped |= {name for (s, name) in self._suspended if s == source}
-            excluded = part.dropped
-            present = set(payload["stream_name"].unique().to_list())
-            left_out = excluded & present
-            dropped = {}
-            if left_out:
-                counts = payload.filter(pl.col("stream_name").is_in(sorted(left_out)))["stream_name"].value_counts()
-                dropped = dict(zip(counts["stream_name"].to_list(), counts["count"].to_list()))
-            remaining = payload.filter(~pl.col("stream_name").is_in(sorted(left_out))) if left_out else payload
-            if remaining.is_empty():
-                # Every row belonged to a deleted stream: nothing to send,
-                # and the batch counts as accepted.
-                return {"ok": True, "rows_inserted": 0, "receipts": []}, dropped
-            rid = request_id
-            if left_out:
-                digest = hashlib.sha256("\0".join(sorted(left_out)).encode()).hexdigest()[:16]
-                rid = f"{request_id}~{digest}"
-            try:
-                if remaining.schema["value"] == pl.Object:
-                    result = self.aq.insert_timeseries_batch(
-                        source, _json_observations(remaining), request_id=rid, wait=0,
-                        retry_for=DRIVER_CAPACITY_RETRY_S,
-                    )
-                else:
-                    result = self.aq.insert_timeseries_arrow(
-                        source, remaining.to_arrow(), request_id=rid, wait=0,
-                        retry_for=DRIVER_CAPACITY_RETRY_S,
-                    )
-                return result, dropped
-            except StreamDeletedError as refusal:
-                newly = self._suspend(refusal, source=source)
-                if not newly - excluded:
-                    # Nothing new to leave out (the refusal predates the
-                    # last refresh): send the batch again later.
-                    raise
-                part.dropped |= newly
-            except StreamDeletingError:
-                raise
-            except Exception:
-                if refreshed or not self._lifecycle_moved():
-                    raise
-                refreshed = True
-                self._refresh_suspensions()
-                self.register_declared()
-
-    def _lifecycle_moved(self) -> bool:
-        """Whether the server's lifecycle revision differs from the one the
-        suspensions were last refreshed at; ``False`` if it cannot be read."""
+        if payload.schema["value"] == pl.Object:
+            send, data = self.aq.insert_timeseries_batch, _json_observations(payload)
+        else:
+            send, data = self.aq.insert_timeseries_arrow, payload.to_arrow()
+        options = dict(request_id=request_id, wait=0, retry_for=DRIVER_CAPACITY_RETRY_S)
         try:
-            revision = self.aq.client.graph_status().get("stream_lifecycle")
-        except Exception:
-            return False
-        return isinstance(revision, int) and revision != self._lifecycle_revision
-
-    def _suspend(self, refusal: StreamDeletedError, *, source: str | None = None) -> set[str]:
-        """Suspend the deleted streams a refusal names, and return the names
-        of those from ``source`` (every source when ``None``).
-
-        A refusal made before the driver's last refresh is older than what
-        that refresh found, which may include an undelete, so it suspends
-        nothing new.
-        """
-        names = set()
-        since = datetime.now(timezone.utc).isoformat()
-        with self._declaration_lock:
-            stale = refusal.revision < self._lifecycle_revision
-            for stream in refusal.streams:
-                if stream["status"] != "deleted":
-                    continue
-                key = (stream["source_id"], stream["stream_name"])
-                if stale and key not in self._suspended:
-                    continue
-                if key not in self._suspended:
-                    logger.warning("%s: stream %s/%s was deleted on the server; skipping its readings "
-                                   "until it is undeleted", type(self).__name__, *key)
-                    self._suspended[key] = {"since": since, "reason": "deleted",
-                                            "request_id": stream["request_id"], "skipped": 0}
-                    self._registered.discard(key)
-                if source is None or key[0] == source:
-                    names.add(key[1])
-        return names
-
-    def _refresh_suspensions(self) -> None:
-        """Make the suspensions match the server's deleted streams.
-
-        Called at setup, before registering, by the runner whenever the
-        server's lifecycle revision moves, and by an insert that failed
-        after it moved. A stream undeleted since is resumed: it registers
-        again on the next insert and starts empty.
-
-        Every stream whose deletion record changed since the last refresh
-        registers again too. A deletion and undelete that both happened
-        between two refreshes leave no suspension to lift, but the deletion
-        removed the registration the driver remembers.
-        """
-        listed = self.aq.client.deleted_streams(
-            since=self._lifecycle_revision if self._lifecycle_revision >= 0 else None)
-        since = datetime.now(timezone.utc).isoformat()
-        deleted = {(r["source_id"], r["stream_name"]): r for r in listed["streams"] if r["status"] == "deleted"}
-        with self._declaration_lock:
-            for record in listed.get("changed", ()):
-                self._registered.discard((record["source_id"], record["stream_name"]))
-            for key in list(self._suspended):
-                if key not in deleted:
-                    logger.info("%s: stream %s/%s was undeleted; reporting it again",
-                                type(self).__name__, *key)
-                    del self._suspended[key]
-                    self._registered.discard(key)
-            for key, record in deleted.items():
-                if key not in self._declarations:
-                    continue
-                if key not in self._suspended:
-                    self._suspended[key] = {"since": since, "reason": "deleted",
-                                            "request_id": record["request_id"], "skipped": 0}
-                    self._registered.discard(key)
-                else:
-                    # Undeleted and deleted again in between: the current deletion.
-                    self._suspended[key]["request_id"] = record["request_id"]
-            self._lifecycle_revision = int(listed["revision"])
+            return send(source, data, **options)
+        except UnregisteredStreamError:
+            # The producer still declares these channels. Preserve the payload
+            # and ID so an earlier delivery with a lost reply stays deduplicated.
+            with self._declaration_lock:
+                for name in payload["stream_name"].unique():
+                    self._registered.discard((source, name))
+            self.register_declared()
+            return send(source, data, **options)
 
     def _write_result(self, error):
         """A failed send may already have reached the server. Keep collection status separate."""
@@ -950,13 +737,7 @@ class IngestDriver(Driver):
                 self._registered.discard(key)
 
     def health(self) -> dict[str, Any]:
-        """The driver's sources, how many declared streams are active, each
-        suspended stream with when the driver learned of it, the deletion's
-        request ID and how many readings it skipped, and each stream whose
-        corrected unit its declaration contradicts (``unit_conflicts``, with
-        the unit ``supplied`` and the unit ``retained``). The runner
-        sends this to the server, which shows it in ``driver list`` and
-        ``driver inspect``."""
+        """Report declared channels, activity and unit conflicts."""
         with self._declaration_lock:
             activity = self._activity.copy()
             keys = set(self._declarations)
@@ -965,12 +746,6 @@ class IngestDriver(Driver):
             else:
                 sources = set()
             sources |= {source for source, _ in keys}
-            suspended = [
-                {"source_id": source, "stream_name": name, **entry}
-                for (source, name), entry in sorted(self._suspended.items())
-            ]
-            # Unlike a suspension, a unit conflict skips nothing: the
-            # stream stays active and its readings are collected as sent.
             unit_conflicts = [
                 {"source_id": source, "stream_name": name, **entry}
                 for (source, name), entry in sorted(self._unit_conflicts.items())
@@ -978,8 +753,7 @@ class IngestDriver(Driver):
         return {
             "activity": activity,
             "sources": sorted(sources),
-            "streams": {"total": len(keys), "active": len(keys - {(s["source_id"], s["stream_name"]) for s in suspended})},
-            "suspended": suspended,
+            "streams": {"total": len(keys), "active": len(keys)},
             "unit_conflicts": unit_conflicts,
         }
 
@@ -1046,13 +820,6 @@ class IngestDriver(Driver):
         )
 
     def _after_setup(self) -> None:
-        # Suspensions first, so a restarted driver does not try to register
-        # streams deleted while it was down.
-        try:
-            self._refresh_suspensions()
-        except Exception:
-            logger.warning("%s: could not read deleted streams; registration will report them",
-                           type(self).__name__, exc_info=True)
         self.register_declared()
 
     def _shutdown(self) -> None:

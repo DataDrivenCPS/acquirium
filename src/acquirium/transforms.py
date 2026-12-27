@@ -860,7 +860,7 @@ class Transforms:
     Escapement, so readers resolve streams and the plan at the same cut.
     """
 
-    def __init__(self, core, graph, catalog, *, converter=None, lock=None, blocked=frozenset):
+    def __init__(self, core, graph, catalog, *, converter=None, lock=None, blocked=None):
         self._blocked = blocked
         self.core, self.graph, self.converter = core, graph, converter
         self.lock = lock if lock is not None else RLock()
@@ -1376,7 +1376,17 @@ class Transforms:
         with self.graph.selection_snapshot(desired, staged[1] if staged else None) as view:
             if staged and staged[0] != view.revision:
                 raise RevisionConflict("the graph changed during registration preview, retry reload")
-            blocked = self._blocked()
+            blocked, retired = self._blocked() if self._blocked else (set(), set())
+            # A literal stream binding survives graph removal. Check only
+            # retired names, including registrations staged by this reload.
+            if retired:
+                refs = " ".join(URIRef(ref).n3() for ref in retired)
+                result = view.sparql_query(f"""
+                    SELECT ?stream WHERE {{
+                        VALUES ?stream {{ {refs} }}
+                        ?stream <{ACQUIRIUM_SOURCE_ID}> ?source ; <{ACQUIRIUM_REF_NAME}> ?name .
+                    }}""")
+                blocked = blocked | (retired - {str(row[0]) for row in result["rows"]})
             if removing is not None:
                 blocked = blocked | {removing}
             plan, records, report = self._compile(declarations, view, previous_plan, blocked)

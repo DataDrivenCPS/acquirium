@@ -695,13 +695,10 @@ class Acquirium:
                       expect: dict | None = None) -> dict[str, Any]:
         """Delete one source stream: its registration and its readings.
 
-        Current queries lose the stream. After undelete, a new
-        registration and write start an empty stream. Snapshots taken before
-        keep the old readings until retention expires, then the storage is
-        reclaimed. Dependent transforms rebind, wait for an input, or lose
-        outputs, as after any graph change. Writes and registrations of the
-        stream are refused until :meth:`undelete_stream`, so drivers stop
-        reporting it.
+        Current queries lose the old stream. Retained snapshots keep their
+        readings. A producer can register the name again as soon as deletion
+        finishes. To keep it absent, stop collecting that channel first.
+        Dependent transforms rebind, wait for inputs or lose outputs.
 
         An installed actor output, transform output or experiment stream is refused, naming
         its owner; nothing changes. Pass a preview's ``expect`` to refuse a
@@ -710,7 +707,7 @@ class Acquirium:
         ``preview``, another stream under the name ``StreamIdentityChanged``.
         Resending with the same nonempty ``request_id`` returns the same record,
         even if the first call joined a deletion under another ID. Use
-        the returned record's ID when lifting the suspension.
+        a fresh ID to delete a later registration.
 
         Returns the deletion record, ``status`` ``"deleted"``. A step that
         cannot finish raises ``StreamDeletionFailed`` with the record; the
@@ -722,21 +719,8 @@ class Acquirium:
             raise StreamDeletionFailed(record)
         return record
 
-    def undelete_stream(self, stream: str | None = None, *, source_id: str | None = None,
-                        stream_name: str | None = None, deletion: str | None = None,
-                        request_id: str | None = None) -> dict[str, Any]:
-        """Let the stream be registered and written again after a completed
-        deletion. Restores nothing: the next write starts an empty stream.
-        ``deletion`` (a record's ``request_id``) refuses the call if the
-        stream's current deletion is another one. Supply a nonempty
-        ``request_id`` to retry the same operation."""
-        return self.client.undelete_stream(stream, source_id=source_id, stream_name=stream_name,
-                                           deletion=deletion, request_id=request_id)
-
     def deleted_streams(self, source_id: str | None = None) -> list[dict[str, Any]]:
-        """Streams being deleted, whose deletion failed, or deleted and not
-        undeleted, with ``status``, ``error``, times and the drivers that
-        report their source."""
+        """Return deletion history. A name may have been registered again."""
         return self.client.deleted_streams(source_id)["streams"]
 
     # ------------------------------------------------------------------

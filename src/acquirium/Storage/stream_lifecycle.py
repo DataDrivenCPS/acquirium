@@ -1,42 +1,11 @@
 """Stream deletion records and the write gate they hold.
 
-Deleting a stream takes several steps that are not one transaction: the
-graph, the transform plan and Escapement each change separately (see
-``acquirium.Server.deletion``). This module owns what makes those steps
-safe to interrupt and to repeat:
+A durable record blocks registration and writes until retirement finishes.
+The gate counts writes already in flight so deletion can drain them before
+removing the registration. A failed step keeps the gate closed for retry.
 
-- **Records.** One row per deletion in the ledger table
-  ``stream_deletions``, written before the first destructive step. A row
-  names the stream (``source_id``, ``stream_name`` and its reference URI),
-  the Escapement stream ID it set out to retire, and how far it got. Its
-  status moves through::
-
-      deleting ──► deleted ──► undeleted
-          │  ▲
-          ▼  │ (delete again)
-        failed
-
-  ``deleting`` and ``failed`` rows block the stream while work remains.
-  A ``deleted`` row is the driver suspension: it outlives restarts and
-  history expiry and is lifted only by undelete, which keeps the row as
-  ``undeleted`` so that a resent deletion or undelete still finds its
-  answer. A deletion refused right after its block, because the stream
-  had changed identity, is kept as ``withdrawn``. At most one row per
-  stream is active (``deleting``, ``failed`` or ``deleted``).
-
-- **The gate.** Every ingest names its stream references in ``admitting``
-  before validating and submitting them. An active row refuses the
-  request: ``StreamDeleting`` while the deletion is still under way, which
-  a caller retries, and ``StreamDeleted`` once it completed, which tells a
-  driver to drop those rows. ``admitting`` also counts requests in flight
-  per reference, so ``drain`` can wait for a write validated just before
-  the block to reach Escapement. Escapement then orders it before the
-  retirement.
-
-- **Revision.** Each change to a row stores a new value of a counter that
-  only grows, across restarts too. Drivers poll it (``graph_status``) and
-  compare it against the ``revision`` of a refusal, so a refusal sent
-  before an undelete never suspends a stream again after it.
+Completed records answer retries by request ID. They never reserve a name.
+The same stream URI may now refer to a different physical stream.
 
 The records are few (one per deletion), so all of them are held in memory
 and the table is read once, at startup, before the server accepts writes.
@@ -54,18 +23,17 @@ from acquirium.Storage.ledger import sql_timestamp
 from acquirium.Storage.metadata_outbox import execute
 from acquirium.Storage.migrations import Migration, migrate
 
-DELETING, FAILED, DELETED, UNDELETED = "deleting", "failed", "deleted", "undeleted"
+DELETING, FAILED, DELETED = "deleting", "failed", "deleted"
 #: A deletion refused before it changed anything; kept as the request's answer.
 WITHDRAWN = "withdrawn"
 #: Statuses that block writes and registration of the stream.
-ACTIVE = frozenset({DELETING, FAILED, DELETED})
+ACTIVE = frozenset({DELETING, FAILED})
 #: The steps of a deletion, in order; ``step`` names the last one finished.
 STEPS = ("blocked", "graph", "plan", "retired")
 
 _COLUMNS = (
     "request_id", "stream_uri", "source_id", "stream_name", "status", "step",
-    "engine_id", "error", "revision", "requested_at", "deleted_at", "undeleted_at",
-    "undelete_request_id",
+    "engine_id", "error", "revision", "requested_at", "deleted_at",
 )
 
 
@@ -82,9 +50,7 @@ def _create(conn) -> None:
             error VARCHAR,
             revision BIGINT NOT NULL,
             requested_at TIMESTAMP NOT NULL,
-            deleted_at TIMESTAMP,
-            undeleted_at TIMESTAMP,
-            undelete_request_id VARCHAR
+            deleted_at TIMESTAMP
         )
     """)
 
@@ -121,8 +87,6 @@ class Deletion:
     revision: int
     requested_at: datetime
     deleted_at: datetime | None = None
-    undeleted_at: datetime | None = None
-    undelete_request_id: str | None = None
 
     @property
     def active(self) -> bool:
@@ -131,54 +95,28 @@ class Deletion:
     def to_dict(self) -> dict:
         """The record as JSON values, with times in ISO 8601 UTC."""
         out = asdict(self)
-        for key in ("requested_at", "deleted_at", "undeleted_at"):
+        for key in ("requested_at", "deleted_at"):
             value = out[key]
             out[key] = value.replace(tzinfo=timezone.utc).isoformat() if value is not None else None
         return out
 
 
-class StreamUnavailable(Exception):
-    """A request named streams that a deletion holds.
+class StreamDeleting(Exception):
+    """An unfinished deletion blocks the entire batch until retry."""
 
-    ``deletions`` are the active records involved. ``revision`` is the
-    lifecycle revision the refusal was made at.
-    """
-
-    code = "stream_unavailable"
-
-    def __init__(self, deletions: Iterable[Deletion], revision: int, message: str):
-        super().__init__(message)
-        self.deletions = list(deletions)
-        self.revision = revision
+    def __init__(self, deletions):
+        super().__init__(f"streams are being deleted; retry later: {_names(deletions)}")
+        self.deletions = deletions
 
     def detail(self) -> dict:
-        """The structured HTTP body: ``error``, ``message``, ``revision`` and
-        ``streams``, each with its ``source_id``, ``stream_name``,
-        ``stream_uri``, ``status`` and deletion ``request_id``."""
-        return {
-            "error": self.code,
-            "message": str(self),
-            "revision": self.revision,
-            "streams": [
-                {"source_id": d.source_id, "stream_name": d.stream_name, "stream_uri": d.stream_uri,
-                 "status": d.status, "request_id": d.request_id}
-                for d in self.deletions
-            ],
-        }
+        return {"error": "stream_deleting", "message": str(self), "streams": [
+            {"source_id": d.source_id, "stream_name": d.stream_name, "stream_uri": d.stream_uri,
+             "status": d.status, "request_id": d.request_id} for d in self.deletions
+        ]}
 
 
-class StreamDeleting(StreamUnavailable):
-    """A deletion of these streams is under way, or failed and awaits a
-    retry. Temporary: resend the same request later, and discard nothing."""
-
-    code = "stream_deleting"
-
-
-class StreamDeleted(StreamUnavailable):
-    """These streams were deleted and stay suspended until undelete. A
-    driver drops their rows and sends the rest under a new request ID."""
-
-    code = "stream_deleted"
+class UnregisteredStream(ValueError):
+    """A producer must register the stream before submitting this batch."""
 
 
 def _names(deletions: Iterable[Deletion]) -> str:
@@ -224,28 +162,22 @@ class StreamLifecycle:
             return self._records.get(self._aliases.get(request_id, request_id))
 
     def remember(self, request_id: str, record: Deletion) -> None:
-        """Persist a second ID without duplicating state or advancing the driver revision."""
+        """Bind a retry to the request it resumed."""
         with self._cond:
             with self._ledger._lock, self._ledger._write_conn() as conn:
                 execute(conn, "INSERT INTO stream_deletion_aliases VALUES (?, ?)",
                         [request_id, record.request_id])
             self._aliases[request_id] = record.request_id
 
-    def undeleted_by(self, request_id: str) -> Deletion | None:
-        """The deletion an undelete request with this ID lifted, if any."""
-        with self._cond:
-            return next((record for record in self._records.values()
-                         if record.undelete_request_id == request_id), None)
-
     def active(self, stream_uri: str) -> Deletion | None:
         """The stream's deletion that blocks it, if any."""
         with self._cond:
             return self._active.get(stream_uri)
 
-    def blocked(self) -> frozenset[str]:
-        """The stream references that cannot bind in a new transform plan."""
+    def blocked(self) -> tuple[set[str], set[str]]:
+        """Return in-flight deletions and names that may have been registered again."""
         with self._cond:
-            return frozenset(self._active)
+            return set(self._active), {r.stream_uri for r in self._records.values() if r.status == DELETED}
 
     def completed(self, stream_uri: str) -> int:
         """How many deletions of this reference completed. A registration
@@ -253,49 +185,28 @@ class StreamLifecycle:
         so a preview records this count as part of the identity it shows."""
         with self._cond:
             return sum(1 for record in self._records.values()
-                       if record.stream_uri == stream_uri and record.status in (DELETED, UNDELETED))
+                       if record.stream_uri == stream_uri and record.status == DELETED)
 
     def listing(self, *, source_id: str | None = None) -> list[Deletion]:
-        """Active records, oldest first, optionally for one source."""
-        with self._cond:
-            records = [record for record in self._active.values()
-                       if source_id is None or record.source_id == source_id]
-        return sorted(records, key=lambda record: (record.requested_at, record.request_id))
-
-    def changed(self, since: int, *, source_id: str | None = None) -> tuple[int, list[Deletion]]:
-        """The revision and every record, of any status, written after
-        revision ``since``. A driver that last looked at ``since`` uses this
-        to find streams whose registration a deletion removed, even when an
-        undelete has lifted the deletion since."""
+        """Return pending and completed requests, newest first."""
         with self._cond:
             records = [record for record in self._records.values()
-                       if record.revision > since and (source_id is None or record.source_id == source_id)]
-            return self.revision, sorted(records, key=lambda record: record.revision)
+                       if record.status != WITHDRAWN and (source_id is None or record.source_id == source_id)]
+        return sorted(records, key=lambda record: record.requested_at, reverse=True)
 
     def unfinished(self) -> list[Deletion]:
-        """Records with work left: ``deleting`` ones, which recovery resumes."""
-        return [record for record in self.listing() if record.status == DELETING]
+        """Snapshot the requests still holding a write gate."""
+        with self._cond:
+            return list(self._active.values())
 
-    # ----- the gate -----
-
-    def _refusal(self, refs: Iterable[str]) -> StreamUnavailable | None:
-        """Called with the condition held."""
-        # Intersect first: a model import passes every node it holds.
+    def _check(self, refs: Iterable[str]) -> None:
         held = [self._active[ref] for ref in sorted(self._active.keys() & set(refs))]
-        if not held:
-            return None
-        deleted = [record for record in held if record.status == DELETED]
-        if deleted:
-            # Definitive first: the caller drops these rows, and a stream
-            # still being deleted is refused again, temporarily, on resend.
-            return StreamDeleted(held, self.revision,
-                                 f"deleted streams cannot be written or registered until undeleted: {_names(deleted)}")
-        return StreamDeleting(held, self.revision,
-                              f"streams are being deleted; retry later: {_names(held)}")
+        if held:
+            raise StreamDeleting(held)
 
     @contextmanager
     def admitting(self, refs: Iterable[str]) -> Iterator[None]:
-        """Admit a write of ``refs``, or raise ``StreamDeleted`` or
+        """Admit a write of ``refs``, or raise
         ``StreamDeleting``. Hold the context until the engine accepted the
         request (or refused it), so ``drain`` covers it."""
         refs = set(refs)
@@ -303,9 +214,7 @@ class StreamLifecycle:
             # A unit correction is deciding whether these streams have
             # readings: this write comes after it.
             self._cond.wait_for(lambda: not any(self._held[ref] > 0 for ref in refs))
-            refusal = self._refusal(refs)
-            if refusal is not None:
-                raise refusal
+            self._check(refs)
             self._inflight.update(refs)
         try:
             yield
@@ -341,9 +250,7 @@ class StreamLifecycle:
         under the semantic lock, which deletion takes to begin, so no
         registration is ever in flight across the block."""
         with self._cond:
-            refusal = self._refusal(refs)
-        if refusal is not None:
-            raise refusal
+            self._check(refs)
 
     def drain(self, stream_uri: str, timeout: float) -> None:
         """Wait until no admitted write of ``stream_uri`` is still on its way

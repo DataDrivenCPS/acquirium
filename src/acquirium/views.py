@@ -614,7 +614,7 @@ def deletion_preview(preview: dict, verbose: bool = False) -> list[str]:
     drivers = preview["drivers"]
     if drivers:
         lines.append(_line("Drivers", ", ".join(driver["name"] for driver in drivers)
-                           + " report this source and will skip the stream"))
+                           + " report this source and may recreate the stream"))
     lines += ["", "Transform impact"]
     impact = deployment_preview(preview["transforms"], verbose) if preview["transforms"] \
         else ["Nothing would change."]
@@ -640,9 +640,7 @@ def deleted_streams(records: list[dict]) -> list[str]:
 
 
 def driver_inspection(driver: dict) -> list[str]:
-    """``driver inspect``: a running driver, its sources, each stream whose
-    corrected unit its declaration contradicts, and each deleted stream it
-    skips, with how to resume it."""
+    """Show driver activity and any disagreement about corrected units."""
     counts = driver.get("streams") or {}
     lines = [f"{driver['name']}  {driver['status']}",
              _line("Spec", driver["spec"]),
@@ -661,16 +659,4 @@ def driver_inspection(driver: dict) -> list[str]:
             lines.append(_line("  Server keeps", f"<{stream['retained']}>" if stream["retained"] else "no unit"))
         lines += ["  Update the driver's declaration to match, or correct the unit again with "
                   "Acquirium.correct_unit.", ""]
-    suspended = driver.get("suspended") or []
-    if not suspended:
-        lines.append(_line("Suspended", "none"))
-        return lines
-    lines += ["", "Suspended streams"]
-    for stream in suspended:
-        lines.append(f"  {stream['source_id']}/{stream['stream_name']}")
-        lines.append(_line("  Reason", f"{stream['reason']} on the server (deletion {stream['request_id']})"))
-        lines.append(_line("  Since", stream["since"]))
-        lines.append(_line("  Skipped", f"{stream['skipped']:,} reading(s), not replayed"))
-    lines += ["", "To report a stream again: acquirium stream undelete STREAM --source SOURCE",
-              "It starts empty; skipped readings stay missing."]
     return lines

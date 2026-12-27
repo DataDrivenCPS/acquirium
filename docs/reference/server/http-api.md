@@ -279,10 +279,10 @@ the returned `expect` and a unique, nonempty `request_id` to
 `POST /streams/delete`. A stale preview returns 409. Retry a lost reply with
 the original ID. Inspect the returned status for an interrupted step.
 
-`GET /streams/deleted` lists outstanding deletions. Filter by `source_id` or
-supply `since` with an earlier lifecycle revision to include changes since
-that revision. To release a name, send its source, stream name, original
-deletion ID as `deletion`, and a new `request_id` to `POST /streams/undelete`.
+`GET /streams/deleted` returns deletion history in `{"streams": [...]}`.
+Filter by `source_id`. An unfinished deletion blocks registration and writes
+with 409 `stream_deleting`. After completion, register again before writing.
+A write to a missing registration returns 400 `stream_unregistered`.
 See [retiring a stream](../client/streams.md#retire-a-source-stream) for
 ownership restrictions and recovery.
 
@@ -662,16 +662,14 @@ List the drivers running on this server. Takes no parameters.
 }
 ```
 
-A running child with a collection or submission failure or suspended streams
-is `degraded`. The `suspended` count excludes streams that keep a corrected
-unit. Those streams count toward `unit_warnings` and continue collecting.
+A running child with a collection or submission failure is `degraded`.
+Streams that keep a corrected unit count toward `unit_warnings` and continue collecting.
 An exited child is `stopped` or `failed: exit code <code>`.
 
 ### `GET /drivers/inspect`
 
 Pass the driver `name` to retrieve process details, declared sources, stream
 counts and the latest [activity report](../drivers/configuration.md#driver-status).
-The `suspended` list includes each deletion ID and skipped row count.
 The `unit_conflicts` list reports supplied and retained units.
 An unknown driver returns 404.
 

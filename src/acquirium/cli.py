@@ -622,7 +622,7 @@ def actor_logs(
 # stream subcommand
 # ---------------------------------------------------------------------------
 
-stream_app = typer.Typer(help="Delete, undelete and list source streams.", add_completion=False)
+stream_app = typer.Typer(help="Delete source streams and review deletion history.", add_completion=False)
 app.add_typer(stream_app, name="stream")
 
 _StreamArg = Annotated[str, typer.Argument(
@@ -654,6 +654,7 @@ def _stream_call(client, call, *args, **kwargs):
 def stream_delete(
     name: _StreamArg,
     source: _SourceOpt = None,
+    request_id: Annotated[Optional[str], typer.Option("--request-id", help="Reuse this ID when retrying a deletion.")] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Show the preview only.")] = False,
     yes: Annotated[bool, typer.Option("--yes", "-y", help="Delete without asking, with the impact at the time.")] = False,
     verbose: Annotated[bool, typer.Option("--verbose", help="List every instance, its ranges and what it depends on.")] = False,
@@ -667,9 +668,8 @@ def stream_delete(
     Shows what the deletion would remove and which transforms it affects,
     then asks before deleting. If the graph or the transforms change while
     you read the preview, the new preview is shown and asked again. Current
-    queries lose the stream at once; drivers stop reporting it until
-    `acquirium stream undelete`. Running this again resumes a deletion that
-    failed.
+    queries lose the stream. A producer can register it again. Stop
+    collecting that channel first to keep it removed.
     """
     import uuid
 
@@ -683,7 +683,8 @@ def stream_delete(
     stream = _stream_name(name, source)
     # One ID for every confirmation of this run: a resend after a lost
     # reply returns the same deletion instead of starting another.
-    request_id = uuid.uuid4().hex
+    if request_id is None:
+        request_id = uuid.uuid4().hex
     if not yes:
         preview = _stream_call(client, client.preview_stream_deletion, **stream)
         while True:
@@ -694,6 +695,7 @@ def stream_delete(
                 typer.echo("Nothing was deleted.")
                 return
             try:
+                typer.echo(f"Deletion request ID: {request_id}", err=True)
                 record = client.delete_stream(**stream, request_id=request_id, expect=preview["expect"])
                 break
             except DeletionPreviewStale as stale:
@@ -706,49 +708,17 @@ def stream_delete(
                 typer.echo(f"Error: {getattr(error, 'detail', error)}", err=True)
                 raise typer.Exit(1)
     else:
+        typer.echo(f"Deletion request ID: {request_id}", err=True)
         record = _stream_call(client, client.delete_stream, **stream, request_id=request_id)
     if as_json:
         typer.echo(json.dumps(record, indent=2))
     label = f"{record['source_id']}/{record['stream_name']}"
     if record["status"] == "failed":
         typer.echo(f"Deleting {label} stopped after {record['step']}: {record['error']}\n"
-                   "The stream stays blocked. Run the same command to resume.", err=True)
+                   f"The stream stays blocked. Retry with --request-id {request_id}.", err=True)
         raise typer.Exit(1)
     if not as_json:
-        typer.echo(f"Deleted {label}. Drivers skip it until "
-                   f"`acquirium stream undelete {record['stream_name']} --source {record['source_id']}`.")
-
-
-@stream_app.command("undelete")
-def stream_undelete(
-    name: _StreamArg,
-    source: _SourceOpt = None,
-    as_json: Annotated[bool, typer.Option("--json", help="Print the raw result document")] = False,
-    config: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to acquirium.toml (for server address)")] = None,
-    server_url: _ServerUrlOpt = None,
-    server_port: _ServerPortOpt = None,
-) -> None:
-    """Let drivers report a deleted stream again.
-
-    Restores nothing: the stream starts empty when a driver registers and
-    writes it again, and observations skipped meanwhile are not replayed.
-    Running drivers resume on their next check, without a restart.
-    """
-    client = _server_client(config, server_url, server_port)
-    stream = _stream_name(name, source)
-    listed = _stream_call(client, client.deleted_streams, source)["streams"]
-    if source is None:
-        matching = [r for r in listed if name in (r["stream_name"], r["stream_uri"])]
-    else:
-        matching = [r for r in listed if r["stream_name"] == name]
-    # Name the deletion being lifted, so a later deletion is never lifted by this call.
-    deletion = matching[0]["request_id"] if len(matching) == 1 else None
-    record = _stream_call(client, client.undelete_stream, **stream, deletion=deletion)
-    if as_json:
-        typer.echo(json.dumps(record, indent=2))
-    else:
-        typer.echo(f"Undeleted {record['source_id']}/{record['stream_name']}; "
-                   "drivers may register and report it again, starting empty.")
+        typer.echo(f"Deleted {label}. A producer may register it again.")
 
 
 @stream_app.command("list")
@@ -760,7 +730,7 @@ def stream_list(
     server_url: _ServerUrlOpt = None,
     server_port: _ServerPortOpt = None,
 ) -> None:
-    """List deleted streams: Deleting, Failed (with the reason) and Deleted."""
+    """Show deletion history, including names that may have been registered again."""
     from acquirium.views import deleted_streams
 
     if not deleted:

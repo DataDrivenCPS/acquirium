@@ -449,9 +449,6 @@ def test_actor_ports_follow_installed_configuration_across_restart(tmp_path):
         actors.failures.clear()
         deployment.reload(manager, actors, {})
         assert manager.delete_stream(**target)["status"] == "deleted"
-        with pytest.raises(deployment.DeploymentError):
-            deployment.reload(manager, actors, config)
-        manager.undelete_stream(**target)
         deployment.reload(manager, actors, config)
         with pytest.raises(OwnedStream):
             manager.delete_stream(**target)
@@ -460,7 +457,7 @@ def test_actor_ports_follow_installed_configuration_across_restart(tmp_path):
 def test_lost_actor_reply_then_deletion_restores_the_published_checkpoint(tmp_path, monkeypatch):
     from requests import ConnectionError
     from acquirium.actor_runner import ActorRunner
-    from acquirium.Storage.stream_lifecycle import StreamDeleted
+    from acquirium.Storage.stream_lifecycle import UnregisteredStream
 
     actor = load_target(f"{actor_file(tmp_path)}:single")
     source = actor.source_id
@@ -483,7 +480,7 @@ def test_lost_actor_reply_then_deletion_restores_the_published_checkpoint(tmp_pa
         monkeypatch.setattr(client.client, "actor_commit", lose_first_reply)
         assert not runner._commit("lost", saved, rows)
         assert len(calls) == 2 and runner.saved == saved and runner.committed_timers == {"tick": 1}
-        with pytest.raises(StreamDeleted):
+        with pytest.raises(UnregisteredStream):
             commit_transition(manager, "a", "mixed", "bad", dict(
                 stream_name=["count", "other"], ts=[2, 2], number=[4.0, 5.0], text=[None, None]))
         assert client.client.actor_checkpoint("a") == saved

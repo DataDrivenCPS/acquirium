@@ -1,4 +1,4 @@
-"""Deleting a source stream: preview, execution, recovery and undelete.
+"""Deleting a source stream: preview, execution, recovery.
 
 A stream lives in three places: its registration in the knowledge graph,
 the transform plan that may bind it, and its Escapement stream. Deleting it
@@ -22,8 +22,7 @@ graph edits and transform installs already share:
 4. **Retire.** Ask Escapement to retire the stream by its recorded ID.
    Escapement admits this against the plan just submitted and orders it
    after every write admitted before it.
-5. **Done.** Mark the record ``deleted``. It stays as the stream's
-   suspension until undelete.
+5. **Done.** Release the gate. A producer can now register a fresh stream.
 
 Each step is idempotent and the record names the last one finished, so
 recovery, and a repeated ``delete`` of a failed deletion, resume from there
@@ -35,7 +34,7 @@ choose what to retire, so an old deletion can never reach a new owner.
 
 Preview runs the same graph lookup and compiles the plan against the graph
 without the stream, then asks Escapement what activating it would do
-(Section B's ``_previews``). It changes nothing and holds no lock while a
+(``_previews``). It changes nothing and holds no lock while a
 user reads it. It records what a confirmation must still find: the
 stream's identity, the graph revision and the plan digest. ``delete``
 rechecks them under the semantic lock and refuses a stale confirmation.
@@ -61,7 +60,7 @@ from acquirium.Storage.graph_registry import (
     SOURCE_GRAPH_PREFIX,
 )
 from acquirium.Storage.stream_lifecycle import (
-    DELETED, DELETING, FAILED, STEPS, UNDELETED, WITHDRAWN, Deletion,
+    DELETED, DELETING, FAILED, STEPS, WITHDRAWN, Deletion,
 )
 from acquirium.transforms import RevisionConflict
 
@@ -70,10 +69,9 @@ logger = logging.getLogger("acquirium.deletion")
 #: How long each wait inside a deletion may take before it fails and can
 #: be retried: the drain of in-flight writes and each engine wait.
 STEP_TIMEOUT = 60.0
-#: What a deletion preview tells the user about gaps.
-GAP_NOTICE = (
-    "Observations a driver skips while the stream is deleted leave a permanent gap: "
-    "undelete starts an empty stream and replays nothing."
+NOTICE = (
+    "A producer can recreate this stream on its next write. "
+    "Stop collecting it at the source first to keep it removed."
 )
 
 
@@ -93,12 +91,6 @@ class StreamIdentityChanged(Exception):
     deleted, or the name now belongs to a later stream."""
 
     code = "stream_identity_changed"
-
-
-class StaleLifecycleRequest(Exception):
-    """An undelete named a deletion that is not the stream's current one."""
-
-    code = "stale_lifecycle_request"
 
 
 class OwnedStream(ValueError):
@@ -140,7 +132,7 @@ class Deletions:
 
         Give ``source_id`` and ``stream_name``, or ``stream``: a stream
         reference URI, a point URI linked to exactly one stream, or a bare
-        stream name that exactly one registered or deleted stream has. An
+        stream name that exactly one registered or retiring stream has. An
         ambiguous name is refused with its candidates, never guessed.
         """
         if source_id is not None and stream_name is not None:
@@ -150,7 +142,7 @@ class Deletions:
         self.m._current_refs()
         refs = self.m._stream_refs
         known = {ref: (attrs["source_id"], attrs["stream_name"]) for ref, attrs in refs.items()}
-        for record in self.lifecycle.listing():
+        for record in self.lifecycle.unfinished():
             known.setdefault(record.stream_uri, (record.source_id, record.stream_name))
         if looks_like_uri(stream):
             if stream in known:
@@ -161,7 +153,7 @@ class Deletions:
             if linked:
                 raise ValueError(f"point {stream} has several streams; name one: "
                                  + ", ".join(f"{known[r][0]}/{known[r][1]}" for r in linked))
-            raise LookupError(f"no registered or deleted stream {stream}")
+            raise LookupError(f"no registered or retiring stream {stream}")
         matches = sorted({(source, name, ref) for ref, (source, name) in known.items()
                           if name == stream and source_id in (None, source)})
         if len(matches) == 1:
@@ -170,7 +162,7 @@ class Deletions:
             raise ValueError(
                 f"stream name {stream!r} is ambiguous; pass a source: "
                 + ", ".join(f"--source {source!r}" for source, _, _ in matches))
-        raise LookupError(f"no registered or deleted stream named {stream!r}")
+        raise LookupError(f"no registered or retiring stream named {stream!r}")
 
     def install_actor_outputs(self, outputs, failed):
         """Keep installed ports across child failure, stopped actors and restart.
@@ -291,7 +283,7 @@ class Deletions:
             "canonical": self._chain(current, ref),
             "transforms": transforms,
             "drivers": self.drivers(source_id),
-            "notice": GAP_NOTICE,
+            "notice": NOTICE,
             "expect": expect,
         }
 
@@ -378,20 +370,10 @@ class Deletions:
     def _run(self, record: Deletion, timeout: float) -> Deletion:
         """Finish ``record`` from its last step. Call with the semantic lock held.
 
-        A completed deletion has nothing left to do, unless its registration
-        came back through a raw graph write the server could not see coming
-        (a ``WHERE``-bound template or a ``LOAD``): then this removes it
-        again and reconciles, so a repeated ``delete`` repairs the graph.
+        A retry must never touch a later registration under the same name.
         """
-        if record.status == DELETED:
-            removal = self.m.graph_store.stream_registration(record.stream_uri)["remove"]
-            if removal:
-                logger.warning("removing %d triple(s) that registered deleted stream %s/%s again",
-                               len(removal), record.source_id, record.stream_name)
-                self.m.graph_store.remove_quads(removal)
-                self.m._sync_stream_refs_from_graph()
-                self.m.transforms.submit()
-            return record
+        if record.status == WITHDRAWN:
+            raise StreamIdentityChanged(record.error)
         if record.status not in (DELETING, FAILED):
             return record
         if record.status == FAILED:
@@ -469,7 +451,7 @@ class Deletions:
         except Refused:
             return self.m.core.engine.snapshot()
 
-    # ----- recovery and undelete -----
+    # ----- recovery -----
 
     def recover(self) -> None:
         """Resume every deletion that is still ``deleting`` or ``failed``.
@@ -477,68 +459,29 @@ class Deletions:
         The blocks themselves were restored when the ledger was opened,
         before the server accepted any request; this only finishes the work.
         """
-        for record in self.lifecycle.listing():
-            if record.status not in (DELETING, FAILED):
-                continue
+        for pending in self.lifecycle.unfinished():
             try:
                 with self.m.transforms.lock:
+                    # A retry may have finished while recovery waited for the lock.
+                    record = self.lifecycle.active(pending.stream_uri)
+                    if record is None or record.request_id != pending.request_id:
+                        continue
                     result = self._run(record, STEP_TIMEOUT)
                 logger.info("resumed deletion of %s/%s: %s", record.source_id, record.stream_name,
                             result.status)
             except Exception:
-                logger.exception("could not resume deletion of %s/%s", record.source_id, record.stream_name)
+                logger.exception("could not resume deletion of %s/%s", pending.source_id, pending.stream_name)
 
     def recover_in_background(self) -> threading.Thread:
         thread = threading.Thread(target=self.recover, name="stream-deletion-recovery", daemon=True)
         thread.start()
         return thread
 
-    def undelete(self, *, source_id: str, stream_name: str, deletion: str | None = None,
-                 request_id: str | None = None) -> Deletion:
-        """Lift a completed deletion's suspension so drivers can report the
-        stream again. Restores nothing: the next registration and write
-        start a new, empty stream.
-
-        ``deletion`` names the deletion request being lifted, as a listing
-        shows it; a request naming any other deletion is refused, so a
-        stale undelete cannot lift a later deletion. ``request_id`` makes a
-        resend return the same record.
-        """
-        ref = str(compute_stream_uri(source_id, stream_name))
-        with self.m.transforms.lock:
-            if request_id is not None:
-                done = self.lifecycle.undeleted_by(request_id)
-                if done is not None:
-                    if done.stream_uri != ref:
-                        raise ValueError(f"undelete request {request_id!r} was made for another stream")
-                    return done
-            if deletion is not None:
-                earlier = self.lifecycle.get(deletion)
-                if earlier is not None and earlier.stream_uri != ref:
-                    raise ValueError(f"deletion {deletion!r} was for another stream")
-                if (earlier is not None and earlier.status == UNDELETED
-                        and (request_id is None or earlier.undelete_request_id == request_id)):
-                    return earlier
-            active = self.lifecycle.active(ref)
-            if active is None:
-                raise LookupError(f"{source_id}/{stream_name} is not deleted")
-            if deletion is not None and active.request_id != deletion:
-                raise StaleLifecycleRequest(
-                    f"{source_id}/{stream_name}'s current deletion is {active.request_id}, not {deletion}; "
-                    "nothing was undeleted")
-            if active.status != DELETED:
-                raise ValueError(
-                    f"{source_id}/{stream_name} is {active.status}: only a completed deletion can be "
-                    "undeleted; repeat the delete to finish it first")
-            return self.lifecycle.update(active, status=UNDELETED, undeleted_at=_now(),
-                                         undelete_request_id=request_id)
-
     def listing(self, *, source_id: str | None = None) -> list[dict[str, Any]]:
-        """Active deletions, ``Deleting``, ``Failed`` and ``Deleted``, with
-        the drivers that report their source."""
+        """Deletion history for this source, including unfinished requests."""
         out = []
         for record in self.lifecycle.listing(source_id=source_id):
             item = record.to_dict()
-            item["drivers"] = self.drivers(record.source_id)
+            item["drivers"] = self.drivers(record.source_id) if record.active else []
             out.append(item)
         return out

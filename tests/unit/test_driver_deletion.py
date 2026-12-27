@@ -1,10 +1,4 @@
-"""Polling, event and file drivers when the server deletes one of their
-streams: one policy in the shared ingest path.
-
-Each test runs drivers in process against an in-process server: the driver
-sends its batch, the server refuses the deleted stream, the driver suspends
-it and sends the rest, and undelete lets it report again.
-"""
+"""Producers retry whole deliveries across source retirement and reply loss."""
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
@@ -92,50 +86,20 @@ def start(cls, client, tmp_path, source, **options):
     return driver
 
 
-def test_polling_driver_suspends_a_deleted_stream_and_resumes_after_undelete(server, tmp_path):
-    manager, http, client = server
+def test_next_poll_starts_a_new_stream_without_disturbing_its_peer(server, tmp_path):
+    manager, _, client = server
     source = "poll-src"
     driver = start(Probe, client, tmp_path, source)
-    acks = []
     driver.tick()
     wait_all(manager)
     assert values(client, source, "t1") == [0.0]
-
-    client.delete_stream(source_id=source, stream_name="t1")
-    # The tick's batch mixes both streams: the server refuses it naming t1,
-    # the driver drops t1's row and sends t2's under a derived request ID.
-    driver.read()
-    driver.when_accepted(lambda: acks.append("tick 1"))
-    result = driver.flush()
-    assert acks == ["tick 1"]
-    assert result["rows_inserted"] == 1
-    wait_all(manager)
-    assert values(client, source, "t2") == [100.0, 101.0]
-    assert values(client, source, "t1") == []
-    health = driver.health()
-    assert health["streams"] == {"total": 2, "active": 1}
-    (suspended,) = health["suspended"]
-    assert (suspended["stream_name"], suspended["reason"], suspended["skipped"]) == ("t1", "deleted", 1)
-    # Later readings of t1 are dropped at add and counted; nothing loops.
-    driver.tick()
-    driver.tick()
-    assert driver.health()["suspended"][0]["skipped"] == 3
-    wait_all(manager)
-    assert values(client, source, "t2") == [100.0, 101.0, 102.0, 103.0]
-
-    # A restarted driver learns of the deletion before it registers.
-    again = start(Probe, client, tmp_path, source)
-    assert [s["stream_name"] for s in again.health()["suspended"]] == ["t1"]
-
-    # Undelete: the next refresh (the runner's lifecycle poll) resumes t1,
-    # which registers again and starts empty.
-    client.undelete_stream(source_id=source, stream_name="t1")
-    assert client.graph_status()["stream_lifecycle"] != driver._lifecycle_revision
-    driver._refresh_suspensions()
-    assert driver.health()["suspended"] == []
-    driver.tick()
-    wait_all(manager)
-    assert values(client, source, "t1") == [4.0]
+    for step in (1, 2):
+        client.delete_stream(source_id=source, stream_name="t1")
+        assert values(client, source, "t1") == []
+        driver.tick()
+        wait_all(manager)
+        assert values(client, source, "t1") == [float(step)]
+        assert values(client, source, "t2") == [100.0 + i for i in range(step + 1)]
 
 
 class Events(EventIngestDriver):
@@ -144,7 +108,7 @@ class Events(EventIngestDriver):
         self.declare("b")
 
 
-def test_event_driver_acknowledges_only_after_the_rest_is_accepted(server, tmp_path):
+def test_event_driver_acknowledges_only_after_the_whole_batch_is_accepted(server, tmp_path):
     manager, http, client = server
     source = "event-src"
     driver = Events(client, config(tmp_path, source))
@@ -170,33 +134,13 @@ def test_event_driver_acknowledges_only_after_the_rest_is_accepted(server, tmp_p
     wait_all(manager)
     assert values(client, source, "b") == [2.0, 4.0]
 
-    # A batch of only the deleted stream is accepted as empty: acknowledged, no loop.
+    assert values(client, source, "a") == [3.0]
+    driver.add("a", 5.0, T0 + timedelta(minutes=2))
     driver.when_accepted(lambda: acked.append("message 2"))
-    with driver._pending_lock:
-        driver._pending.append((source, T0 + timedelta(minutes=2), "a", 5.0))
     driver.flush()
-    assert acked == ["message 1", "message 2"] and driver._queued_rows == 0
-
-
-def test_a_lost_reply_is_deduplicated_under_the_derived_request_id(server, tmp_path):
-    manager, http, client = server
-    source = "lost-src"
-    driver = start(Probe, client, tmp_path, source)
-    driver.tick()
     wait_all(manager)
-    client.delete_stream(source_id=source, stream_name="t1")
-    driver.read()
-    batch_rows = list(driver._pending)
-    replies = []
-    with unreachable(client, replies):
-        with pytest.raises(ConnectionError):
-            driver.flush()
-    accepted = manager.core.engine.status()["accepted"]
-    result = driver.flush()
-    # The resend carried the same derived ID: the engine returned the first receipt.
-    assert manager.core.engine.status()["accepted"] == accepted
-    assert result["receipts"][0]["sequence"] == replies[-1]["receipts"][0]["sequence"]
-    assert batch_rows and len(batch_rows) == 2
+    assert acked == ["message 1", "message 2"] and driver._queued_rows == 0
+    assert values(client, source, "a") == [3.0, 5.0]
 
 
 def test_a_stream_still_being_deleted_is_never_dropped(server, tmp_path):
@@ -213,7 +157,7 @@ def test_a_stream_still_being_deleted_is_never_dropped(server, tmp_path):
         driver.read()
         with pytest.raises(StreamDeletingError):
             driver.flush()
-        assert driver._queued_rows == 2 and driver.health()["suspended"] == []
+        assert driver._queued_rows == 2
     finally:
         manager.lifecycle.withdraw(record, "test")
     driver.flush()
@@ -236,7 +180,7 @@ class Files(FileIngestDriver):
         return FileBatch(frame, len(lines))
 
 
-def test_file_driver_advances_its_cursor_only_after_the_rest_is_accepted(server, tmp_path):
+def test_file_driver_advances_its_cursor_only_after_the_whole_batch_is_accepted(server, tmp_path):
     manager, http, client = server
     source = "file-src"
     watch = tmp_path / "incoming"
@@ -264,156 +208,10 @@ def test_file_driver_advances_its_cursor_only_after_the_rest_is_accepted(server,
     assert driver._cursors[str(page)] == 4
     wait_all(manager)
     assert values(client, source, "y") == [2.0, 4.0]
-    assert values(client, source, "x") == []
-    assert driver.health()["suspended"][0]["skipped"] == 1
-    # A page holding only the deleted stream still moves the cursor.
-    with page.open("a") as out:
-        out.write(json.dumps({"minute": 2, "stream_name": "x", "value": 5}) + "\n")
-    driver.tick()
-    assert driver._cursors[str(page)] == 5
+    assert values(client, source, "x") == [3.0]
 
 
-def test_the_runner_refreshes_suspensions_when_the_lifecycle_moves(server, tmp_path):
-    from acquirium.Drivers.runner import DriverRunner
-
-    manager, http, client = server
-    source = "runner-src"
-    cfg = config(tmp_path, source)
-    runner = DriverRunner(Probe, cfg, client, interval=60)
-    reports = []
-    runner.report_health = reports.append
-    runner.setup()
-    runner._tick()
-    wait_all(manager)
-    deletion = client.delete_stream(source_id=source, stream_name="t2")
-    runner._last_graph_poll = 0
-    runner._poll_graph_version()
-    assert [s["stream_name"] for s in runner.driver.health()["suspended"]] == ["t2"]
-    assert reports[-1]["suspended"][0]["stream_name"] == "t2"
-    client.undelete_stream(source_id=source, stream_name="t2", deletion=deletion["request_id"])
-    runner._last_graph_poll = 0
-    runner._poll_graph_version()
-    assert runner.driver.health()["suspended"] == []
-    assert reports[-1]["suspended"] == []
-    runner._tick()
-    wait_all(manager)
-    assert values(client, source, "t2") == [101.0]
-
-
-# ---------------------------------------------------------------- lifecycle races
-
-
-def test_a_deletion_and_undelete_missed_between_polls_register_again(server, tmp_path):
-    manager, http, client = server
-    for source, refresh in (("missed-refresh", True), ("missed-insert", False)):
-        driver = start(Probe, client, tmp_path, source)
-        driver.tick()
-        wait_all(manager)
-        client.delete_stream(source_id=source, stream_name="t1")
-        client.undelete_stream(source_id=source, stream_name="t1")
-        # Nothing is suspended any more, but the deletion took the
-        # registration the driver remembers out of the graph.
-        if refresh:
-            driver._refresh_suspensions()
-        # Without a refresh, the failed insert finds the lifecycle moved,
-        # refreshes and sends again within the same tick.
-        driver.tick()
-        wait_all(manager)
-        assert values(client, source, "t1") == [1.0]
-        assert values(client, source, "t2") == [100.0, 101.0]
-        assert driver.health()["suspended"] == []
-
-
-def test_dropped_readings_stay_dropped_when_a_lost_reply_is_resent_after_undelete(server, tmp_path):
-    manager, http, client = server
-    source = "resend-src"
-    driver = start(Probe, client, tmp_path, source)
-    driver.tick()
-    wait_all(manager)
-    client.delete_stream(source_id=source, stream_name="t1")
-    driver.read()
-    acked = []
-    driver.when_accepted(lambda: acked.append("batch"))
-    replies = []
-    with unreachable(client, replies), pytest.raises(ConnectionError):
-        driver.flush()
-    # Every send that got through carried the derived ID and got one receipt.
-    assert len({reply["receipts"][0]["sequence"] for reply in replies}) == 1 and acked == []
-    client.undelete_stream(source_id=source, stream_name="t1")
-    driver._refresh_suspensions()
-    driver.register_declared()
-    accepted = manager.core.engine.status()["accepted"]
-    # The resend leaves t1's reading out under the same derived ID: the
-    # engine returns the first receipt and accepts nothing new.
-    result = driver.flush()
-    assert manager.core.engine.status()["accepted"] == accepted
-    assert result["receipts"][0]["sequence"] == replies[0]["receipts"][0]["sequence"]
-    assert acked == ["batch"]
-    driver.tick()
-    wait_all(manager)
-    assert values(client, source, "t1") == [2.0]
-    assert values(client, source, "t2") == [100.0, 101.0, 102.0]
-
-
-def test_repeated_deletions_keep_the_first_decision(server, tmp_path):
-    manager, http, client = server
-    source = "repeat-src"
-    driver = start(Probe, client, tmp_path, source)
-    driver.tick()
-    wait_all(manager)
-    first = client.delete_stream(source_id=source, stream_name="t1")
-    driver.read()
-    replies = []
-    with unreachable(client, replies), pytest.raises(ConnectionError):
-        driver.flush()
-    client.undelete_stream(source_id=source, stream_name="t1", deletion=first["request_id"])
-    driver._refresh_suspensions()
-    driver.register_declared()  # as its next insert would
-    second = client.delete_stream(source_id=source, stream_name="t1")
-    driver._refresh_suspensions()
-    assert driver.health()["suspended"][0]["request_id"] == second["request_id"]
-    client.undelete_stream(source_id=source, stream_name="t1", deletion=second["request_id"])
-    driver._refresh_suspensions()
-    # Registering t1 again reconciles the plan, an engine request of its
-    # own; count from after it.
-    driver.register_declared()
-    accepted = manager.core.engine.status()["accepted"]
-    driver.flush()
-    assert manager.core.engine.status()["accepted"] == accepted
-    driver.tick()
-    wait_all(manager)
-    assert values(client, source, "t1") == [2.0]
-
-
-def test_an_event_driver_resends_after_undelete_without_the_dropped_rows(server, tmp_path):
-    manager, http, client = server
-    source = "event-resend"
-    driver = Events(client, config(tmp_path, source))
-    driver.setup()
-    driver_module.IngestDriver._after_setup(driver)
-    driver.add("a", 1.0, T0)
-    driver.add("b", 2.0, T0)
-    driver.flush()
-    wait_all(manager)
-    client.delete_stream(source_id=source, stream_name="a")
-    acked = []
-    driver.add("a", 3.0, T0 + timedelta(minutes=1))
-    driver.add("b", 4.0, T0 + timedelta(minutes=1))
-    driver.when_accepted(lambda: acked.append("message"))
-    with unreachable(client, []), pytest.raises(ConnectionError):
-        driver.flush()
-    client.undelete_stream(source_id=source, stream_name="a")
-    driver._refresh_suspensions()
-    driver.flush()
-    assert acked == ["message"]
-    driver.add("a", 5.0, T0 + timedelta(minutes=2))
-    driver.flush()
-    wait_all(manager)
-    assert values(client, source, "a") == [5.0]
-    assert values(client, source, "b") == [2.0, 4.0]
-
-
-def test_a_file_page_is_resent_as_it_was_after_undelete(server, tmp_path):
+def test_a_file_page_keeps_its_id_after_registration_and_reply_loss(server, tmp_path):
     manager, http, client = server
     source = "file-resend"
     watch = tmp_path / "incoming"
@@ -433,11 +231,6 @@ def test_a_file_page_is_resent_as_it_was_after_undelete(server, tmp_path):
         driver.tick()
     assert driver._cursors[str(page)] == 2
     assert len({reply["receipts"][0]["sequence"] for reply in replies}) == 1
-    client.undelete_stream(source_id=source, stream_name="x")
-    driver._refresh_suspensions()
-    # Registering t1 again reconciles the plan, an engine request of its
-    # own; count from after it.
-    driver.register_declared()
     accepted = manager.core.engine.status()["accepted"]
     driver.tick()
     assert driver._cursors[str(page)] == 4
@@ -446,7 +239,7 @@ def test_a_file_page_is_resent_as_it_was_after_undelete(server, tmp_path):
         out.write(json.dumps({"minute": 2, "stream_name": "x", "value": 5}) + "\n")
     driver.tick()
     wait_all(manager)
-    assert values(client, source, "x") == [5.0]
+    assert values(client, source, "x") == [3.0, 5.0]
     assert values(client, source, "y") == [2.0, 4.0]
 
 
@@ -490,9 +283,7 @@ def test_a_part_accepted_for_one_source_is_not_sent_again(server, tmp_path):
             driver.flush()
     finally:
         client.insert_timeseries_arrow = send
-    # m1's part was refused, its row dropped, and nothing was left to send.
-    client.undelete_stream(source_id="m1", stream_name="t")
-    driver._refresh_suspensions()
+    # m1 has already been accepted after registration. Only m2 needs a retry.
     down[0] = False
     calls = len(sent)
     client.insert_timeseries_arrow = m2_unreachable
@@ -503,7 +294,7 @@ def test_a_part_accepted_for_one_source_is_not_sent_again(server, tmp_path):
     assert sent[calls:] == ["m2"]
     driver.tick()
     wait_all(manager)
-    assert values(client, "m1", "t") == [2.0]
+    assert values(client, "m1", "t") == [1.0, 2.0]
     assert values(client, "m2", "u") == [0.0, 1.0, 2.0]
 
 
@@ -540,8 +331,8 @@ def test_a_collected_frame_is_kept_while_a_stream_is_being_deleted(server, tmp_p
     assert values(client, source, "c1") == [1.0, 2.0, 3.0]
 
 
-def test_a_changed_subset_after_a_lost_full_reply_is_a_new_write(server, tmp_path):
-    """Document the at-least-once boundary when the retry payload changes."""
+def test_retry_after_deletion_preserves_a_correction_on_another_stream(server, tmp_path):
+    """A lost reply must not turn an accepted batch into a new write."""
     manager, _, client = server
     source = "lost-full"
     driver = start(Probe, client, tmp_path, source)
@@ -555,5 +346,6 @@ def test_a_changed_subset_after_a_lost_full_reply_is_a_new_write(server, tmp_pat
     assert values(client, source, "t2") == [999.0]
     result = driver.flush()
     wait_all(manager)
-    assert result["receipts"][0]["sequence"] != replies[0]["receipts"][0]["sequence"]
-    assert values(client, source, "t2") == [100.0]
+    assert result["receipts"][0]["sequence"] == replies[0]["receipts"][0]["sequence"]
+    assert values(client, source, "t2") == [999.0]
+    assert values(client, source, "t1") == []

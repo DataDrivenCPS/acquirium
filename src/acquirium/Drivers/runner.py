@@ -114,8 +114,7 @@ class DriverRunner:
         self._stop_event.set()
 
     def _poll_graph_version(self) -> None:
-        """Fire on_graph_change() when the server's source generation advances,
-        and refresh stream suspensions when its lifecycle revision moves.
+        """Fire on_graph_change() when the server graph changes.
 
         Polled on its own cadence rather than every tick: graph mutations are
         rare, while the tick interval is the driver's data cadence and may be
@@ -131,15 +130,6 @@ class DriverRunner:
             source_version = int(status["source_version"])
         except Exception:
             return
-        lifecycle = status.get("stream_lifecycle")
-        if lifecycle is not None and lifecycle != getattr(self.driver, "_lifecycle_revision", lifecycle):
-            # A deletion or undelete happened: an undeleted stream resumes
-            # here, without restarting the driver or the server.
-            try:
-                self.driver._refresh_suspensions()
-            except Exception:
-                self.logger.exception("refreshing deleted streams failed")
-            self._send_health()
         if source_version == self.source_version:
             return
         self.source_version = source_version

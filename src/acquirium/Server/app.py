@@ -24,8 +24,8 @@ import uuid
 from acquirium import views
 from acquirium.Server.recompute import RecomputePreviewStale, RecomputeSelectionMismatch, RecomputeTargetChanged
 from acquirium.Server import simulation
-from acquirium.Server.deletion import PreviewStale, StaleLifecycleRequest, StreamIdentityChanged
-from acquirium.Storage.stream_lifecycle import StreamUnavailable
+from acquirium.Server.deletion import PreviewStale, StreamIdentityChanged
+from acquirium.Storage.stream_lifecycle import StreamDeleting, UnregisteredStream
 from acquirium.Server import deployment
 from acquirium.Server.config import load_active_config
 from acquirium.Server.actors import ActorSupervisor, commit_transition, load_checkpoint
@@ -72,14 +72,14 @@ def _engine_http_error(error: Exception) -> HTTPException:
         if isinstance(error, RecomputePreviewStale):
             detail["preview"] = error.preview
         return HTTPException(status_code=409, detail=detail)
-    if isinstance(error, StreamUnavailable):
-        # A structured refusal: ``stream_deleted`` lets a driver drop those
-        # rows, ``stream_deleting`` asks it to resend later.
+    if isinstance(error, UnregisteredStream):
+        return HTTPException(status_code=400, detail={"error": "stream_unregistered", "message": str(error)})
+    if isinstance(error, StreamDeleting):
         return HTTPException(status_code=409, detail=error.detail())
     if isinstance(error, PreviewStale):
         return HTTPException(status_code=409, detail={
             "error": error.code, "message": str(error), "preview": error.preview})
-    if isinstance(error, (StreamIdentityChanged, StaleLifecycleRequest)):
+    if isinstance(error, StreamIdentityChanged):
         return HTTPException(status_code=409, detail={"error": error.code, "message": str(error)})
     if isinstance(error, RevisionConflict):
         return HTTPException(status_code=409, detail=str(error))
@@ -706,7 +706,7 @@ def insert_graph(req: InsertGraphRequest) -> dict[str, Any]:
             source_id=req.source_id,
         )
         return {"ok": True, "embedding_ready": True, **reconciliation}
-    except StreamUnavailable as e:
+    except StreamDeleting as e:
         raise _engine_http_error(e) from e
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -1516,7 +1516,7 @@ def sparql_update(req: SparqlUpdateRequest) -> dict[str, Any]:
             "ok": True,
             **app.state.manager.sparql_update(req.update, source_id=req.source_id),
         }
-    except StreamUnavailable as e:
+    except StreamDeleting as e:
         raise _engine_http_error(e) from e
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -1531,7 +1531,7 @@ def register_streams(body: list[Any] = Body(...)) -> dict[str, Any]:
 
     try:
         return {"ok": True, **app.state.manager.register_streams(decode_streams(body))}
-    except StreamUnavailable as e:
+    except StreamDeleting as e:
         raise _engine_http_error(e) from e
     except (ValueError, TypeError) as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -1551,11 +1551,6 @@ class StreamName(BaseModel):
 class StreamDeleteRequest(StreamName):
     request_id: Optional[str] = Field(default=None, min_length=1)
     expect: Optional[dict[str, Any]] = None
-
-
-class StreamUndeleteRequest(StreamName):
-    deletion: Optional[str] = None
-    request_id: Optional[str] = Field(default=None, min_length=1)
 
 
 @app.post("/streams/delete/preview")
@@ -1579,32 +1574,11 @@ def delete_stream(req: StreamDeleteRequest) -> dict[str, Any]:
     return app.state.manager.delete_stream(request_id=req.request_id, expect=req.expect, **req.name())
 
 
-@app.post("/streams/undelete")
-@_engine_errors
-def undelete_stream(req: StreamUndeleteRequest) -> dict[str, Any]:
-    """Lift a completed deletion so drivers may report the stream again.
-    409 ``stale_lifecycle_request`` when ``deletion`` is not the current one."""
-    return app.state.manager.undelete_stream(deletion=req.deletion, request_id=req.request_id, **req.name())
-
-
 @app.get("/streams/deleted")
 @_engine_errors
-def deleted_streams(source_id: Optional[str] = None, since: Optional[int] = None) -> dict[str, Any]:
-    """Deleting, failed and deleted streams, with the lifecycle revision.
-
-    ``since`` adds ``changed``: every deletion record written after that
-    revision, undeleted ones included, so a driver can register again the
-    streams a deletion and undelete it missed took out of the graph.
-    """
-    m = app.state.manager
-    # The revision is read first, so a transition landing in between shows
-    # up again at the next look rather than being skipped.
-    revision = m.lifecycle.revision
-    out = {"revision": revision, "streams": m.deleted_streams(source_id=source_id)}
-    if since is not None:
-        _, changed = m.lifecycle.changed(since, source_id=source_id)
-        out["changed"] = [record.to_dict() for record in changed]
-    return out
+def deleted_streams(source_id: Optional[str] = None) -> dict[str, Any]:
+    """Deletion history. A completed request does not block future registration."""
+    return {"streams": app.state.manager.deleted_streams(source_id=source_id)}
 
 
 @app.get("/resolve_text")

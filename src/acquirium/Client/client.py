@@ -280,33 +280,20 @@ class ReloadError(HTTPError):
         self.conflicts = list(detail.get("conflicts") or ())
 
 
-class StreamUnavailableError(HTTPError):
-    """The server refused a write or registration because a deletion holds
-    some of its streams (HTTP 409). ``streams`` lists them, each with
-    ``source_id``, ``stream_name``, ``stream_uri``, ``status`` and the
-    deletion's ``request_id``; ``revision`` is the lifecycle revision the
-    refusal was made at. Nothing in the request was accepted."""
+class UnregisteredStreamError(HTTPError):
+    """A stream needs registration before the batch can be accepted."""
 
-    code = "stream_unavailable"
+    code = "stream_unregistered"
+
+
+class StreamDeletingError(HTTPError):
+    """An unfinished deletion blocks this batch. Retry without dropping rows."""
+
+    code = "stream_deleting"
 
     def __init__(self, *args, detail: dict, **kwargs):
         super().__init__(*args, **kwargs)
-        self.streams = list(detail.get("streams", ()))
-        self.revision = int(detail.get("revision", 0))
-
-
-class StreamDeletedError(StreamUnavailableError):
-    """Definitive: these streams were deleted and stay suspended until
-    undelete. A driver drops their rows and resends the rest."""
-
-    code = "stream_deleted"
-
-
-class StreamDeletingError(StreamUnavailableError):
-    """Temporary: a deletion of these streams is under way or failed and
-    awaits a retry. Resend the same request later and discard nothing."""
-
-    code = "stream_deleting"
+        self.streams = list(detail["streams"])
 
 
 class DeletionPreviewStale(HTTPError):
@@ -326,15 +313,9 @@ class StreamIdentityChanged(HTTPError):
     code = "stream_identity_changed"
 
 
-class StaleLifecycleRequest(HTTPError):
-    """An undelete named a deletion that is not the stream's current one."""
-
-    code = "stale_lifecycle_request"
-
-
 _LIFECYCLE_ERRORS = {cls.code: cls for cls in (
-    StreamDeletedError, StreamDeletingError, DeletionPreviewStale, StreamIdentityChanged,
-    StaleLifecycleRequest, UnitRelabelRequired, RecomputePreviewStale, RecomputeTargetChanged,
+    UnregisteredStreamError, StreamDeletingError, DeletionPreviewStale, StreamIdentityChanged,
+    UnitRelabelRequired, RecomputePreviewStale, RecomputeTargetChanged,
     RecomputeSelectionMismatch)}
 
 
@@ -363,7 +344,7 @@ def _raise_for_status(response: requests.Response) -> None:
     cls = _LIFECYCLE_ERRORS.get(structured.get("error")) if isinstance(structured, dict) else None
     if cls is None:
         error = HTTPError(message, response=response, request=response.request)
-    elif cls in (StreamIdentityChanged, StaleLifecycleRequest, UnitRelabelRequired,
+    elif cls in (StreamIdentityChanged, UnregisteredStreamError, UnitRelabelRequired,
                  RecomputeSelectionMismatch, RecomputeTargetChanged):
         error = cls(message, response=response, request=response.request)
     else:
@@ -1033,23 +1014,9 @@ class AcquiriumClient(GraphReads):
         _raise_for_status(response)
         return response.json()
 
-    def undelete_stream(self, stream: str | None = None, *, source_id: str | None = None,
-                        stream_name: str | None = None, deletion: str | None = None,
-                        request_id: str | None = None) -> dict:
-        """Lift a completed deletion's suspension; see ``Acquirium.undelete_stream``."""
-        response = self._http.post(f"{self.base_url}/streams/undelete", json={
-            "stream": stream, "source_id": source_id, "stream_name": stream_name,
-            "deletion": deletion, "request_id": uuid.uuid4().hex if request_id is None else request_id}, timeout=60)
-        _raise_for_status(response)
-        return response.json()
-
-    def deleted_streams(self, source_id: str | None = None, *, since: int | None = None) -> dict:
-        """``{"revision": n, "streams": [...]}``: deletions not undeleted.
-        With ``since``, also ``changed``: every record written after that
-        lifecycle revision, of any status."""
+    def deleted_streams(self, source_id: str | None = None) -> dict:
+        """Return deletion requests, optionally limited to one source."""
         params = {"source_id": source_id} if source_id is not None else {}
-        if since is not None:
-            params["since"] = since
         response = self._http.get(f"{self.base_url}/streams/deleted", params=params, timeout=30)
         _raise_for_status(response)
         return response.json()
