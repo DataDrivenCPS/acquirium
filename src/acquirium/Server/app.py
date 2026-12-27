@@ -532,12 +532,11 @@ async def lifespan(app: FastAPI):
     if config_dir not in sys.path:
         # Appended, so a config-directory file never shadows an installed module.
         sys.path.append(config_dir)
-    server_cfg = _cfg.get("server", {})
     # Use the same formatter as Uvicorn's readiness messages.
     startup = StartupProgress(logging.getLogger("uvicorn.error"), total=6)
     m = Manager.from_env(startup=startup)
     app.state.manager = m
-    app.state.read_batch_size = int(server_cfg.get("read_batch_size", 50_000))
+    app.state.read_batch_size = 50_000
 
     try:
         with startup.phase("Preparing the query graph and indexing stream references"):

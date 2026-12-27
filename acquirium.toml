@@ -26,9 +26,6 @@ data_dir = ".acquirium"
 # Set to true to wipe all data on server startup (useful for development).
 recreate = false
 
-# Number of rows per Arrow RecordBatch in timeseries read responses.
-# read_batch_size = 50000
-
 # Parallel native operator execution.
 engine_workers = 2
 

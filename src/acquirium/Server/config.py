@@ -207,6 +207,8 @@ def load_config(path: Path | None = None, *, discover: bool = True) -> LoadedCon
         selected = selected.expanduser().resolve()
         with selected.open("rb") as config_file:
             data = tomllib.load(config_file)
+        if "read_batch_size" in data.get("server", {}):
+            raise ValueError("Remove [server] read_batch_size. Acquirium batches Arrow responses automatically.")
         directory = selected.parent
         # Existing driver payloads consume this compatibility field.
         data["__config_dir"] = str(directory)
