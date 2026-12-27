@@ -171,32 +171,68 @@ again or wait on the same deployment. A timeout of zero checks once.
 
 ## Recompute installed history
 
-Use `acquirium transform recompute NAME --dry-run` to estimate the direct
-work and possible downstream changes. Repeat `--scope URI` or
-`--range START END` to select several scopes or periods. Ranges include
-the start and exclude the end. Use `-` for an open end. Omitting either
-selection includes all scopes or all history. An empty selection is invalid.
+To rerun the installed calculation for one building on October 1, preview
+the work first. This example uses the hourly scores in `examples/building_pca`.
+Point the CLI at the example server with `--server-url` if needed.
 
-In Python, review the preview before submitting. Save a unique request ID
-for each decision before sending it.
+```sh
+acquirium transform recompute building-pca-score \
+    --scope urn:building-pca:hq --range 2025-10-01 2025-10-02 --dry-run
+```
+
+```text
+Direct
+  building-pca-score   recomputed · ≤ 24 windows · ≤ 11,892 input rows
+                       calculates 1 range from 2025-10-01, replacing ≤ 24 stored rows
+                       1 output stream (score)
+```
+
+Replace `--dry-run` with `--wait` to review the estimate, confirm and wait.
+Each hourly score still reads its full 30-day window. Downstream transforms
+run separately where published scores change.
+
+| Option | Selection |
+| --- | --- |
+| `--scope URI` | One instance. Repeat for several. Omit for all instances. |
+| `--range START END` | Include the start and exclude the end. Repeat for several periods. Use `-` for an open end. Omit for all history. |
+| `--verbose` | Show effective ranges for each instance. |
+| `--yes` | Skip the confirmation prompt. |
+
+### Confirm from Python
+
+Use the same selection for preview and submission. An empty list is invalid.
+Review the direct and potential downstream window counts before continuing.
 
 ```python
-periods = [("2025-10-01", "2025-10-02")]
-preview = acq.preview_recompute("score", ranges=periods)
+name = "building-pca-score"
+scopes = ["urn:building-pca:hq"]
+day = [("2025-10-01", "2025-10-02")]
+preview = client.preview_recompute(name, scopes=scopes, ranges=day)
 print(preview["windows"], preview["potential_windows"])
 ```
 
-After review, confirm the exact selection.
+Save a unique request ID before submitting. Use a new ID for each new run.
 
 ```python
-request_id = "score-october-1-repair-001"
-job = acq.recompute("score", ranges=periods, expect=preview["expect"], request_id=request_id)
+request_id = "hq-oct-1-run-1"
+job = client.recompute(name, scopes=scopes, ranges=day,
+                       expect=preview["expect"], request_id=request_id)
 print(job.wait(timeout=60))
 ```
 
-If the connection drops, check `acq.recomputation(request_id).status()`
-or `acquirium transform recompute-status ID` before retrying. A timeout
-leaves work running. Reuse the same ID and selection for the same request.
-A changed plan can invalidate confirmation even after a successful admission.
-Reattach by ID to check the original work. Review a fresh preview before
-requesting different work.
+A confirmation covers the selection and the installed plan. If the plan
+changes, review a fresh preview. A replacement under the same name also
+requires a new preview.
+
+### Reconnect after an interruption
+
+The server keeps running the job after a timeout or disconnect. After a
+restart, check the same request before deciding whether to retry.
+
+```python
+print(client.recomputation(request_id).status())
+```
+
+From the CLI, run `acquirium transform recompute-status hq-oct-1-run-1`.
+For a resend, reuse the ID and selection. A later plan change can invalidate
+the original confirmation even when the server accepted the first request.

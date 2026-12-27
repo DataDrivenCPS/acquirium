@@ -251,6 +251,7 @@ class Recomputations:
                         f"this preview was of {_describe(expect.get('selection'))}, not of "
                         f"{_describe(_selection(name, scopes, pairs))}; nothing was recomputed. "
                         "Preview the selection you mean to submit.")
+                # Check for replacements first. A fresh estimate cannot authorize a different instance.
                 self._check_targets(name, expect.get("targets"))
             if expect is not None and (expect.get("graph_revision"), expect.get("plan")) != tuple(
                     self._identity().values()):
@@ -261,6 +262,7 @@ class Recomputations:
                 # Admitted under the lock, so no install can change the plan
                 # between resolving the scopes and Escapement taking them.
                 engine.recompute(request_id, instances, pairs, source=SOURCE)
+        # Release the plan lock before estimating the new selection.
         if stale:
             raise RecomputePreviewStale(self.preview(name, scopes, pairs))
         return self.status(request_id)
