@@ -17,13 +17,18 @@ of side effects. It installs nothing and never calls `calculate`.
 
 ### Which edits trigger calculation?
 
-Suppose you edit `remove_outliers()` in `helpers.py`.
+Suppose a weather station reports temperature and humidity. You lower the
+cutoff for rejecting implausible temperatures from 50°C to 45°C.
 
-| Transform | How it uses the helper | What happens on reload |
-| --- | --- | --- |
-| `Cleaning` | Calls it directly | Recalculates its history |
-| `HourlyMean` | Reads the results of `Cleaning` | May recalculate where those results change |
-| `Archive` | Shares a file with `Cleaning` but uses neither calculation | Keeps its results |
+```diff
+ def remove_outliers(temperatures):
+-    return temperatures.filter(temperatures <= 50)
++    return temperatures.filter(temperatures <= 45)
+```
+
+- The **temperature filter** calls this helper, so it reruns on historical readings. A 47°C reading now drops out.
+- **Hourly averages** may change for hours that lost a reading. An hour with only 20°C readings stays the same.
+- **Humidity** keeps its results, even if its transform lives in the same file. It never uses the helper or the filtered temperatures.
 
 Look for `Function changed: helpers.py → remove_outliers` under **Direct**.
 **Potential** estimates downstream work. **Retract** counts stored results
@@ -35,6 +40,34 @@ expression can, even if it produces the same values.
 
 If Python chooses a helper by name at runtime, Acquirium may track the
 entire module. The preview explains when this happens.
+
+### Preview a change to the start date
+
+Suppose `PCAScore` produces one score per hour for Engineering Hall.
+You only want scores from 2025 onward. Edit the start date in the
+transform declaration.
+
+```diff
+-    active_from="2024-01-01T00:00:00Z",
++    active_from="2025-01-01T00:00:00Z",
+```
+
+Check which results would disappear before deploying.
+
+```sh
+acquirium reload --dry-run --verbose
+```
+
+```text
+  PCAScore / Engineering Hall  (rebound)
+    active_from          2024-01-01 → 2025-01-01
+    Retract              2024-01-01 – 2025-01-01
+    Existing output rows 8,784
+```
+
+Here the server has a score for every hour of 2024. Reloading would
+retract **8,784 scores** (366 days × 24 hours). The score at midnight
+UTC on January 1, 2025 stays. The raw sensor readings stay too.
 
 ### Try one transform from Python
 
@@ -64,8 +97,8 @@ on the package version. Keep imports available for previously installed code.
 | `active_until` | Anchor strictly before the end |
 | `scope_active` | Override either bound for a scope URI |
 
-Omit a bound to leave that end open. Moving the start from 2024 to 2025
-retracts 2024 results. A January 2025 window can still read December inputs.
+Omit a bound to leave that end open. A January 2025 window can still read
+December inputs even when output starts in January.
 
 ## Install a configuration
 
