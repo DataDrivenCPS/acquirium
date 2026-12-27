@@ -17,32 +17,34 @@ of side effects. It installs nothing and never calls `calculate`.
 
 ### Which edits trigger calculation?
 
-Suppose a weather station reports temperature and humidity. You lower the
-cutoff for rejecting implausible temperatures from 50°C to 45°C.
-
-```diff
- def remove_outliers(temperatures):
--    return temperatures.filter(temperatures <= 50)
-+    return temperatures.filter(temperatures <= 45)
-```
-
-For one hour of readings, the change flows through the temperature branch.
+Suppose three transforms share one Python file.
 
 ```text
-Weather station
-├─ Temperature → remove_outliers()   → Hourly average
-│  21, 22, 47°C   before: 21, 22, 47 → 30°C
-│                 after:  21, 22     → 21.5°C
-│
-└─ Humidity    → Hourly average        → unchanged
+Raw temperature ──► Filter ──► Hourly average
+
+Raw humidity ─────────────────► Daily maximum
 ```
 
-The filter reruns over history. Only hours whose filtered readings change
-need a new average.
+You edit one line in `Filter` to reject temperatures above 45°C.
 
-Look for `Function changed: helpers.py → remove_outliers` under **Direct**.
-**Potential** estimates downstream work. **Retract** counts stored results
-that would disappear.
+```diff
+-    return readings.filter(readings <= 50)
++    return readings.filter(readings <= 45)
+```
+
+On reload, Acquirium follows the dependencies.
+
+```text
+Raw temperature ──► Filter ──► Hourly average
+                    REBUILD    ONLY IF INPUTS CHANGE
+
+Raw humidity ─────────────────► Daily maximum
+                               UNCHANGED
+```
+
+In the preview, `Filter` appears under **Direct**. The hourly average
+appears under **Potential** because only hours that lose readings need
+a new average. The daily maximum keeps its history.
 
 Acquirium follows the definitions each transform uses, including imported
 helpers. Comments and formatting don't trigger a rebuild. Rewriting an
