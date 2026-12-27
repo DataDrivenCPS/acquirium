@@ -145,6 +145,15 @@ to have no effect. Remove `engine_schema` and `ACQUIRIUM_ENGINE_SCHEMA`.
 Use `live_workers` in place of `engine_workers` and `duckdb_memory_limit` in
 place of `memory_limit`. The server flags obsolete settings at startup.
 
+### Updating an existing configuration
+
+Acquirium manages read batches, storage layout, maintenance and evaluation
+scheduling automatically. If startup flags an obsolete option, remove it
+from the file and environment. **If you created a store with a custom
+partition width**, keep the original server and configuration available.
+[Copy readings](copy-readings.md) into a new store before switching over.
+Do not use `recreate` to resolve a storage mismatch.
+
 ## The [driver] and [[drivers]] sections
 
 These declare the drivers the server starts; they are documented in the

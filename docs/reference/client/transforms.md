@@ -34,13 +34,13 @@ See [Check a server and follow a deployment](../../how-to/observe.md) for a work
 | `acq.drivers[name]` | Driver observation from one listing. `last_attempt`, `last_success` and `last_write` are UTC ISO strings or None. `last_error` and `last_write_error` hold time and exception kind for the last collection and submission failures. `last_rows` counts rows from the last successful collection. `status()` returns a fresh handle or None. |
 | `deployment = acq.reload()` | Mapping with the original report plus attributes `added`, `removed`, `changed`, `unchanged`, `transforms`, `epoch`, `installed`, `failed_actors` and `receipt` (None when no request was needed). A pending install has no epoch or final changed/unchanged breakdown. Dry runs return the preview mapping. |
 | `deployment.status()` | One scoped observation. States are `admitted`, `evaluating`, `building`, `caught_up`, `blocked`, `removed`, `superseded`. |
-| `deployment.wait(timeout=None, *, interval=2)` | Repeat while evaluating or building. Check the returned state before using results. Timeout raises `TimeoutError`. |
+| `deployment.wait(timeout=None)` | Repeat while evaluating or building. Check the returned state before using results. Timeout raises `TimeoutError`. |
 | `t = acq.list_transforms()[name]` | A name on this server. `t.summary` is the original observation. `t.status()` reads a fresh one or returns None. |
-| `t.wait(timeout=None, *, interval=2)` | Same barrier for this transform's observed generation and target, including all runnable scopes. |
+| `t.wait(timeout=None)` | Same barrier for this transform's observed generation and target, including all runnable scopes. |
 | `t.instances(status=None, scope=None)` | Read matching scope details without the shared declaration. Direct `acq.inspect_transform` includes it under `["transform"]["definition"]`. |
 | `t.instance(scope)` | One scope or KeyError. `status()` reads it again. `outputs` maps ports to bound Stream objects. |
 | `t.history(*, after=None, limit=32, scope=None)` | Plan changes by activation epoch. `after` is exclusive. |
-| `t.activity(*, after=None, limit=32, scope=None)` | Recorded changed instances by pass, with commit nanoseconds. Both history calls page over 1–256 epochs by default from the end. |
+| `t.activity(*, after=None, limit=32, scope=None)` | Recorded changed instances by pass, with commit nanoseconds. Both calls fetch the requested number of epochs automatically, starting from the latest range unless you supply `after`. |
 
 Deployment waits track changed runnable scopes and their affected readers.
 An independent scope edit leaves this target valid. Any replacement within

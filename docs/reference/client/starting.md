@@ -120,6 +120,10 @@ Connects to a server that is already running. It does not start a server and `sh
 
 The constructor asks the server whether it is up and retries until `health_timeout` passes.
 
+Pass `health_timeout` and `token` by keyword. The client splits large inserts
+automatically. Finish pending retries with the original client and settings
+before upgrading if you previously customized request sizes.
+
 Acquirium does not check tokens itself. `token` is for a server behind a reverse proxy that does. A token the proxy refuses fails the check above, so the constructor raises `ConnectionError` after `health_timeout`, with `401` in the message.
 
 **Parameters**
