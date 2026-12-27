@@ -1722,6 +1722,7 @@ class Transforms:
         exposes to a change upstream.
         """
         preview = self.core.engine.preview(plan)
+        # Compare against the same plan the engine used to count work.
         base = self.core.engine.snapshot(preview["base"]).plan()
         work = {}
         for (template_id, key), counts in preview["instances"].items():
@@ -1730,6 +1731,7 @@ class Transforms:
         after = {row["id"]: row for row in plan["templates"]}
         rows = {"before": {(row["template"], row["key"]): row for row in base["instances"]},
                 "after": {(row["template"], row["key"]): row for row in plan["instances"]}}
+        # An unchanged reader can still receive new inputs from a changed transform.
         touched = set(names) | {
             template_id for template_id, items in work.items()
             if any(item["change"] != "unchanged" or item["may_change"] for item in items.values())
