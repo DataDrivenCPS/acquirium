@@ -81,7 +81,7 @@ def test_replacement_discovery_physical_inputs_and_history_survive_restart(tmp_p
         configure(tmp_path, "clean.py:clean", "calibrate.py:calibrate")
         installed = client.reload()
         assert installed["transforms"]["added"] == ["calibrate"]
-        assert installed.wait(timeout=30, interval=.05)["state"] == "caught_up"
+        assert installed.wait(timeout=30)["state"] == "caught_up"
         expected = cleaned.with_columns(pl.col("value") + .1)
         assert raw.dataframe().equals(expected)
         # Adding a matching downstream stage did not rebind the cleaner.

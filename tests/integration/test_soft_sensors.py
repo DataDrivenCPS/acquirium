@@ -126,7 +126,7 @@ def test_semantic_python_chain_repairs_the_discovered_outputs(tmp_path):
         # The same names now come from another file: acknowledge the replacement.
         installed = client.reload(allow_replacement=True)
         assert installed["transforms"]["kept"] == sorted([ALARM, HOTTEST, MEAN])
-        assert installed.wait(timeout=30, interval=.05)["state"] == "caught_up"
+        assert installed.wait(timeout=30)["state"] == "caught_up"
         assert_outputs(client, {ALARM_STREAM: [(0, 23), (10, 22.5)]})
     finally:
         aq.shutdown()

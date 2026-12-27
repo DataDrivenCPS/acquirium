@@ -1175,7 +1175,7 @@ def test_reload_does_not_wait_for_unrelated_history_or_follow_replacements(tmp_p
                        captured(source, "Block"), scope="urn:tank")
         configured.append(mean("current", dry))
         current = client.reload()
-        assert current.wait(timeout=30, interval=.05)["state"] == "caught_up"
+        assert current.wait(timeout=30)["state"] == "caught_up"
         configured.append(slow)
         try:
             first = client.reload()
@@ -1203,14 +1203,14 @@ def test_reload_does_not_wait_for_unrelated_history_or_follow_replacements(tmp_p
             assert first.status()["target"] == first.epoch
         finally:
             release.touch()
-        assert first.wait(timeout=30, interval=.05)["state"] == "caught_up"
-        assert second.wait(timeout=30, interval=.05)["state"] == "caught_up"
+        assert first.wait(timeout=30)["state"] == "caught_up"
+        assert second.wait(timeout=30)["state"] == "caught_up"
         configured[1] = mean("slow", wet)
         replacement = client.reload()
         assert replacement.changed == ["slow"]
         assert first.status()["state"] == "superseded"
         assert first.transforms["slow"].wait()["state"] == "superseded"
-        assert replacement.wait(timeout=30, interval=.05)["state"] == "caught_up"
+        assert replacement.wait(timeout=30)["state"] == "caught_up"
 
     with epoch_server(data) as (_, _, reopened):
         # No deployment registry. A new process cannot attest old generations.
@@ -1233,11 +1233,11 @@ def test_disjoint_temporal_edits_on_published_plan(system):
                        scope_active=bounds)
         return Deployment(acq.client, dict(transforms=manager.apply_transforms([item], background=True)))
 
-    install({}).wait(timeout=15, interval=.05)
+    install({}).wait(timeout=15)
     east = {"urn:east": {"active_from": 2000}}
     first = install(east)
     second = install({**east, "urn:west": {"active_until": 2000}})
-    assert first.wait(timeout=15, interval=.05)["state"] == "caught_up"
-    assert second.wait(timeout=15, interval=.05)["state"] == "caught_up"
+    assert first.wait(timeout=15)["state"] == "caught_up"
+    assert second.wait(timeout=15)["state"] == "caught_up"
     install({})
     assert first.status()["state"] == second.status()["state"] == "superseded"

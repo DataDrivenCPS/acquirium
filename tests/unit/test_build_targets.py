@@ -89,9 +89,9 @@ def test_wait_budget_shrinks_and_transport_failures_remain_distinct(monkeypatch)
     monkeypatch.setattr(time, "sleep", lambda delay: now.__setitem__(0, now[0] + delay))
     client.build_progress.side_effect = [dict(state="building"), dict(state="building")]
     with pytest.raises(TimeoutError):
-        deployment.wait(timeout=1, interval=.75)
-    assert now == [1.]
-    assert [c.kwargs["timeout"] for c in client.build_progress.call_args_list] == [1, .25]
+        deployment.wait(timeout=.25)
+    assert now == [.25]
+    assert [c.kwargs["timeout"] for c in client.build_progress.call_args_list] == [.25, .125]
     client.build_progress.side_effect = requests.ConnectionError("offline")
     with pytest.raises(requests.ConnectionError):
         deployment.wait(timeout=1)
