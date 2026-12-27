@@ -32,8 +32,6 @@ START = time_ns(ACTIVE_FROM)
 CONFIG = """[server]
 data_dir = "data"
 exact_only = true
-live_workers = 1
-build_workers = 1
 
 [[drivers]]
 spec = "workshop_driver.py:Pair"
