@@ -184,6 +184,7 @@ def _impact(rows, verbose, *, reasons=None, detail=None) -> list[str]:
     and potential work per transform, each instance under ``verbose``, and
     the warnings. ``reasons(transform, rows)`` gives a changed transform's
     reasons and ``detail(row)`` an instance's own lines."""
+    # Direct and potential work can overlap when both a reader and its input change.
     direct = [row for row in rows if row["kind"]]
     potential = [row for row in rows if _potential(row)]
     lines = ["Summary"]

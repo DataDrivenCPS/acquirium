@@ -149,6 +149,7 @@ def _references(tree, chains, imports):
             path.append(child.attr)
         defs = uses.get(node, ())
         targets = [imports[d.node] for d in defs if d.node in imports and d.node not in globals_]
+        # None sends this read through module lookup, including star imports.
         if not defs or any(d.node in globals_ for d in defs):
             targets.append(None)
         if targets:
@@ -203,6 +204,7 @@ class _Tracker:
                 found = self.modules[name]
                 for index in found.effects:
                     self.track(name, index)
+                # An unused import can still register a plugin when the module loads.
                 for index, target in found.unread_imports:
                     if not self._local(target[1]) and not _runtime(target[1]):
                         self.track(name, index)
@@ -212,6 +214,8 @@ class _Tracker:
                         self.execute(target)
             if self.pending or self.executed - loaded:
                 continue
+            # Even an unused assignment can mutate a shared list on import.
+            # Check for overlap only after following all known imports and reads.
             reach = {(m, i) for m, indices in self.tracked.items() for i in indices}
             for name in sorted(loaded):
                 for i in range(len(self.modules[name].statements)):
@@ -445,6 +449,7 @@ class _Tracker:
         return False
 
     def manifest(self, sequential):
+        # One digest detects a change. Per-definition digests explain it in the preview.
         identity, definitions = {}, {}
         ordered = self.ordered()
         if ordered:

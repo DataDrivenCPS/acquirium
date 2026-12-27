@@ -50,6 +50,7 @@ def adoption(previous, plan, instances):
                 or before.get(key) != after.get(key)):
             changed.add(key[0])
             pending.append(key)
+    # Wait for downstream readers even if their own definitions are unchanged.
     affected = defaultdict(set)
     while pending:
         key = pending.pop()
@@ -89,6 +90,7 @@ def progress(snapshot, state, epoch, generations, *, single=False):
         actual = state["generations"].get(name)
         if actual is None:
             return dict(result, state="removed", transform=name)
+        # A reload in another scope can leave this group valid.
         valid = actual == expected if single else (name, expected) in state["groups"]
         if not valid:
             return dict(result, state="superseded", transform=name)

@@ -375,6 +375,7 @@ def reload(manager, actors, config, *, dry_run=False, allow_replacement=False, c
             with manager.transforms.configuration:
                 try:
                     staged = None
+                    # Preview bindings need the new streams before they exist.
                     if outputs and dry_run:
                         staged = manager.preview_actor_outputs(outputs)
                     elif outputs and manager.register_actor_outputs(outputs)["changed"]:
@@ -394,6 +395,7 @@ def reload(manager, actors, config, *, dry_run=False, allow_replacement=False, c
                 if dry_run:
                     return {"transforms": result, "actors": planned, "conflicts": found}
                 keep()
+            # Actors may read the new outputs. A retry starts them after publication.
             if "receipt" in result:
                 return {"transforms": result, "actors": {"pending": True}, "conflicts": found}
             changes.append("installed the configured transforms")
