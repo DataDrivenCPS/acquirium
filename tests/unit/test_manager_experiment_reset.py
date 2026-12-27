@@ -81,9 +81,8 @@ def test_managed_runtime_refuses_legacy_store_before_making_runtime_dir(tmp_path
 
 
 @pytest.mark.parametrize("setting, value", [
-    ("partition_interval", 0), ("seal_after", -1), ("retention", float("inf")),
-    ("retention", float("nan")), ("seal_after", True), ("stream_groups", 0),
-    ("settlement_rows", 0), ("change_log_rows", -1),
+    ("retention", float("inf")), ("retention", float("nan")), ("retention", True),
+    ("retention", -1), ("retention", 2**63 / 1e9),
 ])
 def test_invalid_storage_policy_precedes_recreate(tmp_path, setting, value):
     original = tmp_path / "keep"
@@ -93,16 +92,14 @@ def test_invalid_storage_policy_precedes_recreate(tmp_path, setting, value):
     assert list(tmp_path.iterdir()) == [original]
 
 
-@pytest.mark.parametrize("age, files", [('"none"', 0), ("0", 1)])
-def test_tier_settings_reach_directory_store(tmp_path, monkeypatch, age, files):
+def test_default_storage_policy_and_unlimited_history(tmp_path, monkeypatch):
     from acquirium.Server.config import load_config
     from tests.unit.test_escapement_core import frame
 
     config = tmp_path / "settings.toml"
     config.write_text(
         '[server]\ndata_dir="data"\nexact_only=true\nduckdb_memory_limit="512MiB"\n'
-        f'partition_interval=3600\nstream_groups=2\nseal_after={age}\nretention="none"\n'
-        'change_log_rows=7\nsettlement_rows=3\n'
+        'retention="none"\n'
     )
     monkeypatch.setattr(graph_store, "BUNDLED_FILES", ())
     monkeypatch.setattr(Manager, "_build_embedding_indexes", lambda self: None)
@@ -118,8 +115,8 @@ def test_tier_settings_reach_directory_store(tmp_path, monkeypatch, age, files):
         core.engine.flush()
         assert (root / "catalog.duckdb").is_file()
         assert core.engine.status()["layout"] == 11
-        assert core.engine.status()["sealed_files"] == files
-        assert len(list(root.rglob("*.parquet"))) == files
+        assert core.engine.status()["sealed_files"] == 1
+        assert len(list(root.rglob("*.parquet"))) == 1
         assert core.engine.status()["retention"] == 0
 
 

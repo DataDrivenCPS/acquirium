@@ -11,7 +11,6 @@ from datetime import datetime
 from pathlib import Path
 import os
 import logging
-import math
 from threading import Lock, RLock
 import pyoxigraph as ox
 from time import perf_counter
@@ -30,7 +29,7 @@ from acquirium.Experiments import ExperimentStore
 from acquirium.ExperimentSamples import EscapementSamples
 from acquirium.internals.atomic_file import canonical_json
 from acquirium.internals.qudt_units import QUDTUnitConverter
-from acquirium.Server.config import OntologySource, check_storage_paths, engine_duration
+from acquirium.Server.config import OntologySource, check_storage_paths, retention_seconds
 from acquirium.internals.models import LogEntry, TimeIntervalModel, compute_stream_uri
 from acquirium.internals.internals_namespaces import *
 
@@ -101,16 +100,9 @@ class Manager:
         experiments_path: str | Path | None = None,
         live_workers: int = 2,
         build_workers: int | None = None,
-        evaluation_row_budget: int | None = None,
-        epoch_requests: int = 128,
         max_pending_requests: int = 100_000,
         duckdb_memory_limit: str | int | None = None,
-        partition_interval: float = 56 * 86400,
-        stream_groups: int = 8,
-        seal_after: float | None = 56 * 86400,
         retention: float | None = 30 * 86400,
-        change_log_rows: int = 1_000_000,
-        settlement_rows: int = 1_000_000,
         drain_timeout: float | None = 10,
         graph_path: str | Path | None = None,
         ontoenv_root: str | Path | None = None,
@@ -129,32 +121,19 @@ class Manager:
         base = Path(data_dir) if data_dir is not None else DEFAULT_DATA_DIR
         target = engine_path or base / "escapement"
         check_storage_paths(base, target)
-        for name, seconds in (("partition_interval", partition_interval),
-                              ("seal_after", seal_after), ("retention", retention)):
-            if seconds is None and name != "partition_interval":
-                continue
-            if (type(seconds) not in (int, float) or not math.isfinite(seconds)
-                    or seconds < 0 or seconds * 1e9 >= 2**63
-                    or (name == "partition_interval" and seconds < 1e-9)):
-                raise ValueError(f"invalid {name} duration in seconds")
-        for name, count in (("stream_groups", stream_groups), ("change_log_rows", change_log_rows),
-                            ("settlement_rows", settlement_rows), ("live_workers", live_workers)):
-            if type(count) is not int or count <= 0:
-                raise ValueError(f"{name} must be a positive integer")
-        # Optional engine overrides: left out of Engine.open when not given,
-        # so Escapement's own defaults apply. An omitted build_workers
-        # inherits live_workers there, and an omitted row budget is
-        # Escapement's 500,000 rows a pass.
+        if retention is not None and (type(retention) not in (int, float)
+                                      or not 0 <= retention < 2**63 / 1e9):
+            raise ValueError("invalid retention duration in seconds")
+        if type(live_workers) is not int or live_workers <= 0:
+            raise ValueError("live_workers must be a positive integer")
+        # Omit unset options so the engine inherits the live pool size for builds.
         engine_overrides: dict[str, int | str] = {}
         if duckdb_memory_limit is not None:
             engine_overrides["memory_limit"] = duckdb_memory_limit
-        for name, key, count in (("build_workers", "build_workers", build_workers),
-                                 ("evaluation_row_budget", "pass_rows", evaluation_row_budget)):
-            if count is None:
-                continue
-            if type(count) is not int or count <= 0:
-                raise ValueError(f"{name} must be a positive integer")
-            engine_overrides[key] = count
+        if build_workers is not None:
+            if type(build_workers) is not int or build_workers <= 0:
+                raise ValueError("build_workers must be a positive integer")
+            engine_overrides["build_workers"] = build_workers
         if recreate:
             # Recreate erases the default directory before Engine.open can
             # reject an older layout. Check the catalog without starting a
@@ -205,14 +184,8 @@ class Manager:
                 self.core = Core(
                     target,
                     workers=live_workers,
-                    epoch_requests=epoch_requests,
                     max_pending=max_pending_requests,
-                    partition_interval=partition_interval,
-                    stream_groups=stream_groups,
-                    seal_after=seal_after,
                     retention=retention,
-                    change_log_rows=change_log_rows,
-                    settlement_rows=settlement_rows,
                     **engine_overrides,
                 )
             # Transform installation and experiment metadata delivery share one
@@ -336,17 +309,9 @@ class Manager:
             experiments_path=os.getenv("ACQUIRIUM_EXPERIMENTS_PATH"),
             live_workers=positive_setting("live_workers", os.getenv("ACQUIRIUM_LIVE_WORKERS")) or 2,
             build_workers=positive_setting("build_workers", os.getenv("ACQUIRIUM_BUILD_WORKERS")),
-            evaluation_row_budget=positive_setting(
-                "evaluation_row_budget", os.getenv("ACQUIRIUM_EVALUATION_ROW_BUDGET")),
-            epoch_requests=int(os.getenv("ACQUIRIUM_EPOCH_REQUESTS", "128")),
             max_pending_requests=int(os.getenv("ACQUIRIUM_MAX_PENDING_REQUESTS", "100000")),
             duckdb_memory_limit=os.getenv("ACQUIRIUM_DUCKDB_MEMORY_LIMIT"),
-            partition_interval=engine_duration("partition_interval", 56 * 86400),
-            stream_groups=int(os.getenv("ACQUIRIUM_STREAM_GROUPS", "8")),
-            seal_after=engine_duration("seal_after", 56 * 86400),
-            retention=engine_duration("retention", 30 * 86400),
-            change_log_rows=int(os.getenv("ACQUIRIUM_CHANGE_LOG_ROWS", "1000000")),
-            settlement_rows=int(os.getenv("ACQUIRIUM_SETTLEMENT_ROWS", "1000000")),
+            retention=retention_seconds(),
             drain_timeout=float(os.getenv("ACQUIRIUM_DRAIN_TIMEOUT", "10")),
             graph_path=os.getenv("ACQUIRIUM_GRAPH_PATH"),
             ontoenv_root=os.getenv("ACQUIRIUM_ONTOENV_ROOT"),

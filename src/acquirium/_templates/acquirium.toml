@@ -17,10 +17,6 @@ port = 8000
 ### Default root for the graph, readings, experiment ledger and embedding cache.
 data_dir = ".acquirium"
 
-### Escapement owns a directory with its catalog and Parquet segments.
-### Migrate older stores into a fresh directory before switching servers.
-# engine_path = ".acquirium/escapement"
-
 ### The experiment ledger defaults to .acquirium/experiments.duckdb.
 # experiments_path = "postgresql://user:password@localhost:5432/acquirium"
 
