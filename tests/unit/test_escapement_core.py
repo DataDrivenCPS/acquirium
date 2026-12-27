@@ -111,28 +111,34 @@ def test_epoch_arrow_transport_repairs_and_follows_versions(epoch_core, tmp_path
     assert table["until"].to_pylist() == [latest.epoch, None, latest.epoch]
 
 
-def test_configured_retention_advances_and_drops_expired_history(tmp_path):
-    core = Core(tmp_path / "retention", retention=0)
-    try:
-        first = core.wait(core.ingest("gateway", "first", frame([1001], [1])).receipt).epoch
-        second = core.ingest("gateway", "latest", frame([1001], [2])).receipt
-        core.wait(second)
-        latest, = core.epochs_of([second.sequence])
-        # The evaluator still needs its source cursor after the pass publishes.
+def test_old_measurements_survive_version_cleanup_and_restart(tmp_path):
+    from contextlib import closing
+
+    store = tmp_path / "history"
+    for key in ("retention", "history_epochs"):
+        with pytest.raises(ValueError, match=key):
+            Core(store, **{key: 1})
+    assert not store.exists()
+    with closing(Core(store)) as core:
+        first = core.wait(core.ingest("gateway", "first", frame([1, 1001], [99, 1])).receipt).epoch
+        core.wait(core.ingest("gateway", "latest", frame([1001], [2])).receipt)
+        assert value(core.engine.snapshot(first), "urn:sensor", 1001) == 1
         core.engine.flush()
-        assert core.engine.status()["retention"] == latest
-        assert value(core.engine.snapshot(), "urn:sensor", 1001) == 2
+        # Advance cleanup without waiting for the engine's age cutoff.
+        floor = core.engine.prune(core.engine.status()["published"])
+        assert floor == core.engine.status()["evaluated"] > first
+    with closing(Core(store)) as core:
         with pytest.raises(Refused, match="retention"):
             core.engine.snapshot(first)
         with pytest.raises(Refused, match="retention"):
             core.engine.snapshot().versions(after=first)
-        # The retention epoch itself stays readable, and no version was
-        # replaced after it.
-        assert core.engine.snapshot(latest).epoch == latest
-        with pa.RecordBatchReader.from_stream(core.engine.snapshot().versions(after=latest)) as reader:
+        assert core.engine.snapshot(floor).epoch == floor
+        with pa.RecordBatchReader.from_stream(core.engine.snapshot().versions(after=floor)) as reader:
             assert reader.read_all().num_rows == 0
-    finally:
-        core.close()
+        assert value(core.engine.snapshot(), "urn:sensor", 1) == 99
+        assert value(core.engine.snapshot(), "urn:sensor", 1001) == 2
+        with pa.RecordBatchReader.from_stream(core.engine.snapshot().versions()) as reader:
+            assert reader.read_all()["number"].to_pylist() == [99, 2]
 
 
 def test_pages_preserve_nanoseconds_and_return_more_than_ten_thousand(core):

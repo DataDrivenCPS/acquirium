@@ -13,9 +13,6 @@ exact_only = true
 # graph store and the embedding cache.
 data_dir = ".acquirium"
 
-# Keep previous versions for 30 days. Current readings stay available.
-# retention = "30d"
-
 # RDF graph store path (Oxigraph).  Defaults to {data_dir}/.oxigraph.
 # graph_path = ".acquirium/.oxigraph"
 

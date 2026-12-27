@@ -21,7 +21,7 @@ from tests.transform_helpers import captured, declare, deploy, stream_input
 from acquirium.transforms import Output
 
 SERVER = '[server]\ndata_dir="data"\nexact_only=true\n'
-VARIABLES = ("ACQUIRIUM_LIVE_WORKERS", "ACQUIRIUM_BUILD_WORKERS", "ACQUIRIUM_EVALUATION_ROW_BUDGET",
+VARIABLES = ("ACQUIRIUM_RETENTION", "ACQUIRIUM_HISTORY_EPOCHS", "ACQUIRIUM_LIVE_WORKERS", "ACQUIRIUM_BUILD_WORKERS", "ACQUIRIUM_EVALUATION_ROW_BUDGET",
              "ACQUIRIUM_DUCKDB_MEMORY_LIMIT", "ACQUIRIUM_ENGINE_WORKERS", "ACQUIRIUM_MEMORY_LIMIT", "ACQUIRIUM_ENGINE_SCHEMA")
 
 
@@ -63,10 +63,11 @@ def start(tmp_path, monkeypatch):
     return started
 
 
-def test_defaults_leave_the_engine_defaults(start):
+def test_default_resources_and_engine_managed_history(start):
     manager, settings = start()
     with closing(manager):
         assert settings["workers"] == 2
+        assert "retention" not in settings and "history_epochs" not in settings
         assert "memory_limit" not in settings and "schema" not in settings
         # Omitted overrides are left out, so Escapement's defaults apply:
         # build workers inherit the live count, and the budget is 500,000.
@@ -87,13 +88,13 @@ def test_automatic_settings_fail_explicitly(start, key):
         start("", {variable: "1"})
 
 
-@pytest.mark.parametrize("raw, expected", [
-    ('"30d"', 2592000), ('"1h30m"', 5400), ('"none"', None), ("0", 0), ("60.5", 60.5),
-])
-def test_retention_reaches_engine(start, raw, expected):
-    manager, settings = start(f"retention = {raw}")
-    with closing(manager):
-        assert settings["retention"] == expected
+@pytest.mark.parametrize("key", ["retention", "history_epochs"])
+def test_version_policy_is_internal(start, key):
+    with pytest.raises(ValueError, match=key):
+        start(f"{key} = 1")
+    variable = f"ACQUIRIUM_{key.upper()}"
+    with pytest.raises(ValueError, match=variable):
+        start("", {variable: "1"})
 
 
 def test_explicit_settings_are_forwarded(start):
