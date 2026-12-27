@@ -9,12 +9,12 @@ class TransformHandle:
         self.summary = summary
         self.name = summary["name"]
 
-    def wait(self, timeout=None, *, interval=2.0):
+    def wait(self, timeout=None):
         """Wait for this observation's installation and input epoch, all its scopes."""
         def read(**options):
             return self.client.build_progress(self.summary["target"],
                                               {self.name: self.summary["generation"]}, single=True, **options)
-        return wait_for(read, timeout, interval)
+        return wait_for(read, timeout)
 
 
 def handles(client, summaries):
@@ -32,18 +32,17 @@ def deadline_for(timeout):
     return time.monotonic() + timeout if timeout else None
 
 
-def wait_for(read, timeout, interval):
+def wait_for(read, timeout):
     """Pass the remaining budget to requests and reject late replies.
 
     Requests limits connection and read inactivity separately. A response
     can keep arriving beyond either limit, so check again after decoding.
     """
-    import math
     import time
     import requests
 
-    if not math.isfinite(interval) or interval <= 0:
-        raise ValueError("interval must be positive and finite")
+    # Check short installs promptly and avoid polling long builds at the same rate.
+    interval = 0.125
     deadline = deadline_for(timeout)
     while True:
         options = {}
@@ -66,6 +65,7 @@ def wait_for(read, timeout, interval):
         if timeout == 0 or left == 0:
             break
         time.sleep(min(interval, left))
+        interval = min(2.0, interval * 2)
     raise TimeoutError("Wait timed out. Server work continues.")
 
 
@@ -109,6 +109,6 @@ class Deployment(dict):
                         published=self.client.engine_status(**options)["applied"] >= self.receipt["sequence"])
         return self.client.build_progress(self.epoch, self.generations, **options)
 
-    def wait(self, timeout=None, *, interval=2.0):
+    def wait(self, timeout=None):
         """Return a terminal observation, including blockers. Timeout leaves work intact."""
-        return wait_for(self._read, timeout, interval)
+        return wait_for(self._read, timeout)
