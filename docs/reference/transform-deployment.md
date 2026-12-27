@@ -26,9 +26,19 @@ cutoff for rejecting implausible temperatures from 50°C to 45°C.
 +    return temperatures.filter(temperatures <= 45)
 ```
 
-- The **temperature filter** calls this helper, so it reruns on historical readings. A 47°C reading now drops out.
-- **Hourly averages** may change for hours that lost a reading. An hour with only 20°C readings stays the same.
-- **Humidity** keeps its results, even if its transform lives in the same file. It never uses the helper or the filtered temperatures.
+For one hour of readings, the change flows through the temperature branch.
+
+```text
+Weather station
+├─ Temperature → remove_outliers()   → Hourly average
+│  21, 22, 47°C   before: 21, 22, 47 → 30°C
+│                 after:  21, 22     → 21.5°C
+│
+└─ Humidity    → Hourly average        → unchanged
+```
+
+The filter reruns over history. Only hours whose filtered readings change
+need a new average.
 
 Look for `Function changed: helpers.py → remove_outliers` under **Direct**.
 **Potential** estimates downstream work. **Retract** counts stored results
