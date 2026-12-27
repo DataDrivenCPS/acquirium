@@ -4,7 +4,6 @@ The fixture is a soft-sensor file with three transforms that share helper
 modules, the way a developer keeps several sensors in one file. Each case
 edits one thing and checks which transforms' fingerprints change.
 """
-import importlib.util
 import itertools
 import json
 from pathlib import Path
@@ -15,6 +14,7 @@ import pytest
 
 from acquirium.capture import capture
 from acquirium.fingerprint import fingerprint
+from tests.transform_helpers import captured, load
 
 SENSORS = '''\
 """Soft sensors for one building."""
@@ -91,22 +91,16 @@ def write_fixture(directory):
         (directory / f"{name}.py").write_text(text)
 
 
-def manifests(directory):
-    """Capture each transform of ``sensors.py`` as it is now, and return its
-    fingerprint manifest by class name."""
-    path = directory / "sensors.py"
-    # Import the helpers as they are now, not as an earlier load cached them.
-    for name in ("helpers", "shared", "scoring"):
+def manifests(directory, names=NAMES):
+    """Use the same capture path for shared helpers and single-file transforms."""
+    for name in ("helpers", "shared", "scoring", "calibration"):
         sys.modules.pop(name, None)
-    spec = importlib.util.spec_from_file_location(f"sensors_{next(_loads)}", path)
-    module = importlib.util.module_from_spec(spec)
-    sys.path.insert(0, str(directory))
-    try:
-        spec.loader.exec_module(module)
-        functions = {name: capture(getattr(module, name)) for name in NAMES}
-    finally:
-        sys.path.remove(str(directory))
-    return {name: fingerprint(function.to_dict(), read) for name, function in functions.items()}
+    module = load(directory / "sensors.py")
+    return {name: fingerprint(capture(getattr(module, name)).to_dict(), read) for name in names}
+
+
+def changed(before, after):
+    return {name for name in before if before[name]["fingerprint"] != after[name]["fingerprint"]}
 
 
 def read(spec):
@@ -121,6 +115,8 @@ def edit(directory, file, old, new):
 
 
 @pytest.mark.parametrize("file, old, new, rebuilt", [
+    # A global shadowed by a method parameter cannot affect that calculation.
+    ("sensors.py", "SCALE = 2.0", "SCALE = 2.0\ninputs = 10", set()),
     # One transform's own calculation.
     ("sensors.py", '* scoring.weight()', '* scoring.weight() + 1', {"Score"}),
     # A function no transform uses.
@@ -156,8 +152,22 @@ def test_an_edit_changes_only_the_transforms_that_reach_it(tmp_path, file, old, 
     if old == "SCALE = 2.0\n":
         (tmp_path / file).write_text((tmp_path / file).read_text() + "\nSCALE = 2.0\n")
     after = manifests(tmp_path)
-    changed = {name for name in NAMES if before[name]["fingerprint"] != after[name]["fingerprint"]}
-    assert changed == rebuilt
+    assert changed(before, after) == rebuilt
+
+
+@pytest.mark.parametrize("statement", [
+    "from calibration import tolerance",
+    "from calibration import tolerance as tolerance",
+])
+def test_reexport_tracks_the_original_definition(tmp_path, statement):
+    write_fixture(tmp_path)
+    (tmp_path / "calibration.py").write_text(SHARED)
+    (tmp_path / "shared.py").write_text(statement)
+    before = manifests(tmp_path)
+    edit(tmp_path, "calibration.py", "return 1.0", "return 2.0")
+    after = manifests(tmp_path)
+    assert changed(before, after) == {"Cleaning"}
+    assert set(after["Cleaning"]["definitions"]["calibration.py"]) == {"tolerance"}
 
 
 def test_the_manifest_names_what_each_transform_reaches(tmp_path):
@@ -235,7 +245,7 @@ def test_top_level_statements_count_for_every_transform_of_their_module(tmp_path
     # A configuration call at load time can change any calculation.
     edit(tmp_path, "helpers.py", "def mean(values):", "np_settings = {}\nnp_settings.update(precise=True)\n\n\ndef mean(values):")
     after = manifests(tmp_path)
-    assert {name for name in NAMES if before[name]["fingerprint"] != after[name]["fingerprint"]} == set(NAMES)
+    assert changed(before, after) == set(NAMES)
     assert "(top level)" in after["Cleaning"]["definitions"]["helpers.py"]
 
 
@@ -253,8 +263,6 @@ class T(aq.Transform):
 def fingerprint_of(directory, body, reads="VALUE", name="T"):
     """The fingerprint of class ``name`` in a module of ``body`` and a class
     ``T`` returning ``reads``."""
-    from tests.transform_helpers import captured
-
     path = directory / f"m{next(_loads)}.py"
     path.write_text("import acquirium as aq\n" + body + CLASS.replace("READS", reads))
     return fingerprint(captured(path, name).to_dict(), read)
@@ -355,21 +363,11 @@ score = Score(name="score", for_each=wave, inputs={"wave": wave})
     ('window = aq.FixedBucket("1h")', 'window = aq.FixedBucket("2h")', {"Cleaning"}),
 ])
 def test_ordinary_transforms_in_one_file_stay_independent(tmp_path, old, new, rebuilt):
-    from tests.transform_helpers import captured
-
-    path = tmp_path / "ordinary.py"
-
-    def fingerprints():
-        path.write_text(text)
-        return {name: fingerprint(captured(path, name).to_dict(), read)["fingerprint"]
-                for name in ("Cleaning", "Score")}
-
-    text = ORDINARY
-    before = fingerprints()
-    assert old in text
-    text = ORDINARY.replace(old, new)
-    after = fingerprints()
-    assert {name for name in before if before[name] != after[name]} == rebuilt
+    names = ("Cleaning", "Score")
+    (tmp_path / "sensors.py").write_text(ORDINARY)
+    before = manifests(tmp_path, names)
+    edit(tmp_path, "sensors.py", old, new)
+    assert changed(before, manifests(tmp_path, names)) == rebuilt
 
 
 def test_a_library_imported_for_its_effect_is_pinned_for_every_transform(tmp_path):
@@ -399,7 +397,7 @@ def test_in_place_update_through_load_time_alias(tmp_path):
     before = manifests(tmp_path)
     edit(tmp_path, "sensors.py", "alias += [2.0]", "alias += [3.0]")
     after = manifests(tmp_path)
-    assert {name for name in NAMES if before[name]["fingerprint"] != after[name]["fingerprint"]} == {"Hourly"}
+    assert changed(before, after) == {"Hourly"}
 
 
 def test_only_declaration_imports_can_ignore_release_changes(tmp_path):
