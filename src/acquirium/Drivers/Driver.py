@@ -354,7 +354,7 @@ class IngestDriver(Driver):
     max_buffered_rows: int = 100_000
     # Polling drivers keep one batch until the tick ends. Event drivers
     # also cut batches on the producer side to enforce their row limit.
-    flush_rows: int | None = None
+    _batch_rows: int | None = None
 
     def __init__(self, aq: "Acquirium", config: dict) -> None:
         super().__init__(aq, config)
@@ -521,7 +521,7 @@ class IngestDriver(Driver):
                 )
             # A busy sender may still be admitting an earlier batch. Cut the
             # full prefix here so its successor gets its own clock and ID.
-            if len(self._pending) == self.flush_rows:
+            if len(self._pending) == self._batch_rows:
                 self._queue_pending()
             self._pending.append((source, ts, str(stream_name), value))
             self._pending_changed()
@@ -991,22 +991,25 @@ class EventIngestDriver(IngestDriver):
     restarts a pending batch's clock. Ticks also flush partial batches.
     """
 
-    flush_idle: float = 0.02
-    flush_delay: float = 0.1
-    flush_rows: int = MAX_REQUEST_ROWS
+    #: Seconds from the first pending event until the batch is ready to send.
+    batch_interval: float = 0.1
+    _idle_seconds = 0.02
+    _batch_rows = MAX_REQUEST_ROWS
     flush_retry: float = 1.0
 
     def __init__(self, aq: "Acquirium", config: dict) -> None:
         super().__init__(aq, config)
         options = config.get("driver", {})
-        for key in ("flush_delay", "flush_idle"):
-            value = options.get(key, getattr(self, key))
-            if type(value) not in (int, float) or not 0 < value <= threading.TIMEOUT_MAX:
-                raise ValueError(f"driver.{key} must be a positive, finite number of seconds")
-            setattr(self, key, float(value))
-        self.flush_rows = options.get("flush_rows", self.flush_rows)
-        if type(self.flush_rows) is not int or not 1 <= self.flush_rows <= MAX_REQUEST_ROWS:
-            raise ValueError(f"driver.flush_rows must be an integer from 1 to {MAX_REQUEST_ROWS}")
+        for key in ("flush_delay", "flush_idle", "flush_rows"):
+            if key in options:
+                raise ValueError(
+                    f"Remove driver.{key}. Set driver.batch_interval in seconds "
+                    "to control how long events are buffered."
+                )
+        interval = options.get("batch_interval", self.batch_interval)
+        if type(interval) not in (int, float) or not 0 < interval <= threading.TIMEOUT_MAX:
+            raise ValueError("driver.batch_interval must be a positive, finite number of seconds")
+        self.batch_interval = float(interval)
 
         self._changed = threading.Condition(self._pending_lock)
         self._first_pending = self._last_pending = 0.0
@@ -1023,7 +1026,7 @@ class EventIngestDriver(IngestDriver):
         if len(self._pending) + len(self._on_accepted) == 1:
             self._first_pending = self._last_pending
             self._changed.notify()
-        elif len(self._pending) == self.flush_rows:
+        elif len(self._pending) == self._batch_rows:
             self._changed.notify()
 
     def tick(self) -> None:
@@ -1046,10 +1049,10 @@ class EventIngestDriver(IngestDriver):
                 if self._stopping.is_set():
                     return
                 if self._pending or self._on_accepted:
-                    deadline = min(self._first_pending + self.flush_delay,
-                                   self._last_pending + self.flush_idle)
+                    deadline = min(self._first_pending + self.batch_interval,
+                                   self._last_pending + self._idle_seconds)
                     remaining = deadline - time.monotonic()
-                    if len(self._pending) >= self.flush_rows or remaining <= 0:
+                    if len(self._pending) >= self._batch_rows or remaining <= 0:
                         self._queue_pending()
                     elif not self._ready:
                         self._changed.wait(remaining)

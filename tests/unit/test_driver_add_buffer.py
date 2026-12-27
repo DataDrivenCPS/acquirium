@@ -174,7 +174,7 @@ def eventually(condition, timeout=5.0):
 
 
 def test_event_driver_sends_a_burst_without_waiting_for_a_tick(tmp_path):
-    driver = make_driver(Events, tmp_path, flush_delay=60, flush_idle=0.02)
+    driver = make_driver(Events, tmp_path, batch_interval=60)
     try:
         for value in (21.5, 22.0, 22.5):  # as if from a broker callback
             driver.add("temp", value)
@@ -186,14 +186,42 @@ def test_event_driver_sends_a_burst_without_waiting_for_a_tick(tmp_path):
         driver._shutdown()
 
 
-@pytest.mark.parametrize(("option", "value"), [
-    ("flush_rows", 0), ("flush_rows", True), ("flush_rows", 10_001), ("flush_rows", 2.5),
-    ("flush_delay", float("inf")), ("flush_delay", -1), ("flush_delay", "0.1"),
-    ("flush_idle", False), ("flush_idle", float("nan")), ("flush_idle", 0),
-])
-def test_invalid_event_limits_fail_before_startup(tmp_path, option, value):
-    with pytest.raises(ValueError, match=option):
-        make_driver(Events, tmp_path, **{option: value})
+@pytest.mark.parametrize("value", [float("inf"), -1, "0.1", False, True, float("nan"), 0])
+def test_invalid_batch_interval_fails_before_startup(tmp_path, value):
+    with pytest.raises(ValueError, match="driver.batch_interval"):
+        make_driver(Events, tmp_path, batch_interval=value)
+
+
+@pytest.mark.parametrize("option", ["flush_delay", "flush_idle", "flush_rows"])
+def test_removed_batch_options_are_not_silently_ignored(tmp_path, option):
+    with pytest.raises(ValueError, match=rf"{option}.*batch_interval"):
+        make_driver(Events, tmp_path, **{option: 1})
+
+
+class SmallBatches(Events):
+    """Exercise full batches with two samples and keep the idle timer out of the way."""
+
+    _batch_rows = 2
+    _idle_seconds = 120
+
+
+@pytest.mark.parametrize(("options", "seconds"), [({}, 0.1), ({"batch_interval": 0.01}, 0.01)])
+def test_continuous_events_use_interval_from_first_sample(tmp_path, monkeypatch, options, seconds):
+    """Observe the sender's deadline without relying on thread scheduling."""
+    clock = MagicMock()
+    monkeypatch.setattr(import_module("acquirium.Drivers.Driver"), "time", clock)
+    driver = Events(make_aq(), {"driver": options, "server": {"data_dir": str(tmp_path)}})
+    driver.setup()
+    clock.monotonic.return_value = 0.0
+    driver.add("temp", 1.0)
+    # Keep the burst active until just before the expected deadline.
+    for i in range(1, 10):
+        clock.monotonic.return_value = seconds * i / 10
+        driver.add("temp", float(i))
+    wait = MagicMock(side_effect=lambda timeout: driver._stopping.set())
+    monkeypatch.setattr(driver._changed, "wait", wait)
+    driver._flush_promptly()
+    wait.assert_called_once_with(pytest.approx(seconds / 10))
 
 
 def test_pending_deadline_keeps_running_during_an_earlier_send(tmp_path, monkeypatch):
@@ -201,7 +229,7 @@ def test_pending_deadline_keeps_running_during_an_earlier_send(tmp_path, monkeyp
     clock = MagicMock()
     clock.monotonic.return_value = 0.0
     monkeypatch.setattr(import_module("acquirium.Drivers.Driver"), "time", clock)
-    driver = make_driver(Events, tmp_path, flush_rows=2, flush_delay=60, flush_idle=120)
+    driver = make_driver(SmallBatches, tmp_path, batch_interval=60)
     entered, release, accepted = Event(), Event(), Event()
 
     def send(source, table, **kwargs):
@@ -236,7 +264,7 @@ def test_pending_deadline_keeps_running_during_an_earlier_send(tmp_path, monkeyp
 
 def test_event_queue_counts_in_flight_rows_and_sends_full_batches_before_tail(tmp_path):
     """Rows arriving during a slow send stay bounded and keep their order."""
-    driver = make_driver(Events, tmp_path, flush_rows=2, flush_delay=60, flush_idle=60)
+    driver = make_driver(SmallBatches, tmp_path, batch_interval=60)
     driver.max_buffered_rows = 5
     started, release, second = Event(), Event(), Event()
 
@@ -270,7 +298,7 @@ def test_event_queue_counts_in_flight_rows_and_sends_full_batches_before_tail(tm
 
 
 def test_event_sender_retries_without_another_callback_or_tick(tmp_path):
-    driver = make_driver(Events, tmp_path, flush_rows=2, flush_delay=60, flush_idle=60)
+    driver = make_driver(SmallBatches, tmp_path, batch_interval=60)
     driver.flush_retry = 0.01
     accepted = Event()
     submit = driver.aq.insert_timeseries_arrow
@@ -289,7 +317,7 @@ def test_event_sender_retries_without_another_callback_or_tick(tmp_path):
 
 def test_full_batches_preserve_retry_order_and_acknowledgments(tmp_path):
     """A failed middle batch must retain its ID and prevent the tail passing it."""
-    driver = Events(make_aq(), {"driver": {"flush_rows": 2}, "server": {"data_dir": str(tmp_path)}})
+    driver = SmallBatches(make_aq(), {"driver": {}, "server": {"data_dir": str(tmp_path)}})
     driver.setup()  # Keep the background sender stopped to make each drain explicit.
     driver.max_buffered_rows = 5
     accepted = []

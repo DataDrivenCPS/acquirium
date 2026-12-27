@@ -9,7 +9,7 @@ Drivers are configured in the server's configuration file, `acquirium.toml`. The
 | [How the tables are combined](#how-the-tables-are-combined) | What a driver sees in `self.config` |
 | [Keys of a `[[drivers]]` entry](#keys-of-a-drivers-entry) | `spec`, `name` |
 | [Keys read for every driver](#keys-read-for-every-driver) | `interval`, `graph_poll_interval`, `driver_id`, `insert_batch_rows` |
-| [Event buffering](#event-buffering) | `flush_delay`, `flush_idle`, `flush_rows` |
+| [Event buffering](#event-buffering) | `batch_interval` |
 | [Connection keys](#connection-keys) | `server_url`, `server_port`, `use_ssl` |
 | [The `spec` value](#the-spec-value) | How a driver class is named |
 | [Driver status](#driver-status) | Process status and activity |
@@ -73,26 +73,22 @@ The data directory used by [`self.data_dir()`](helpers.md#driverdata_dir) comes 
 
 ## Event buffering
 
-[`EventIngestDriver`](base-classes.md#eventingestdriver) and its subclasses,
-including MQTT, read these settings from `[driver]` or a `[[drivers]]` entry.
-The first limit reached makes a batch ready. A tick also sends any partial batch.
+Event drivers such as MQTT group observations into batches to reduce requests.
+By default, a batch is ready to send 100 ms after its first observation.
+The driver sends sooner when a burst ends, a batch fills or the driver ticks.
 
-| Key | Type | Default | Meaning |
-|---|---|---:|---|
-| `flush_delay` | positive number | `0.1` | Seconds from the first pending item, including time spent sending a previous batch |
-| `flush_idle` | positive number | `0.02` | Seconds of quiet after a burst |
-| `flush_rows` | integer | `10000` | Maximum rows per driver batch, from 1 to 10,000 |
-
-For example, twenty 1 kHz sensors produce about 2,000 observations every
-100 ms. These settings send a batch when it reaches that size, reaches
-100 ms of age or sees 20 ms of quiet.
+If readings need to arrive sooner during continuous traffic, lower
+`batch_interval` in `[driver]` or the relevant `[[drivers]]` entry.
+For example, allow 10 ms of buffering per batch.
 
 ```toml
 [driver]
-flush_delay = 0.100
-flush_idle = 0.020
-flush_rows = 2000
+batch_interval = 0.01
 ```
+
+Use a positive number of seconds. Shorter intervals can increase request
+volume. Longer intervals let [event drivers](base-classes.md#eventingestdriver)
+combine more readings at the cost of freshness.
 
 The driver keeps collecting while its single sender waits for admission.
 A busy sender can delay delivery beyond the timer. Each sample keeps its
