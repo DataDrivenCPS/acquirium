@@ -1,68 +1,14 @@
-"""Identify the calculation a transform class performs, apart from the code it ships with.
+"""Identify the calculation inside a captured transform bundle.
 
-Capture (``acquirium.capture``) packs a transform's whole file and every
-local module it imports: that bundle is what a worker runs, and it is kept
-byte for byte. Several transforms can share one file, so the bundle changes
-whenever any of them is edited. The fingerprint narrows identity to what can
-change this transform's results: the definitions it reaches from its class,
-in the modules of its bundle, and the installed distributions those
-definitions use. The server computes it from the captured files when it
-installs or previews a transform, and keeps an installed transform's wrapper
-while the fingerprint and runtime stay the same (``Transforms._function``).
+Workers receive complete files. To avoid rebuilding unrelated transforms,
+Beniget resolves each read to its Python bindings within a file. We follow
+those bindings across captured imports, including re-exports, starting at
+the transform class. A dynamic lookup can require the whole module.
 
-How the definitions are found
------------------------------
-
-Each module of the bundle is parsed once into its top-level statements,
-leaving out an ``if __name__ == "__main__":`` block, which never runs on a
-worker. A statement that only defines names (``def``, ``class``,
-``import``, or an assignment to plain names) belongs to the names it binds.
-Tracking starts at the transform's class, and for every tracked statement:
-
-1. every global name it reads is resolved in its module: to the statements
-   that bind it there, which are tracked in turn; to a builtin; or to a
-   name bound inside the statement itself;
-2. a name bound by an import is followed into what it imports. A local
-   module's attribute (``helpers.remove_outliers``, or ``from helpers import
-   remove_outliers``) tracks that one definition there. A distribution is
-   recorded by name; the server pins its version. The standard library and
-   Acquirium belong to the runtime, which the wrapper pins as a whole.
-
-Every other top-level statement (a configuration call, a loop, a
-conditional import, an assignment to an attribute or an item) can change
-any definition as the module loads. Those statements are tracked for every
-transform whose bundle executes their module, which is the transform's file
-and each module it imports at load time or reaches by tracking. So is an
-import no code of its module reads, of an installed distribution: it is
-there for what importing does (registering a plugin, say), so the
-distribution is recorded for every such transform.
-
-A definition can run code as the module loads too: an assignment's value,
-a class body, decorators and default arguments. That code can change any
-object of the bundle it can reach: objects it passes to a call, the object
-whose method it calls, what a local function or decorator it calls can
-reach (including names it declares ``global``), and anything it stores
-into. Library code is assumed to change nothing of the bundle but the
-arguments it is given, and constructing a local class runs nothing of the
-bundle unless the class defines a construction hook, a decorator or a
-metaclass. Such a definition is tracked for a transform when what it can
-reach, found by the same tracking from those starting points, shares a
-statement other than an import with what the transform tracks.
-
-The fingerprint hashes the normalized syntax trees (``ast.dump`` without
-source positions) of the tracked statements, with the transform's name and
-calling convention and the names of the distributions it uses. Comments and
-formatting are not in the tree, so they change nothing; renaming a local
-variable or rewriting an expression does. When a transform's tracked
-statements only define names once each, without running code that reaches
-the bundle as the module loads, their order cannot change what they
-compute: each definition is hashed by its own statements, so moving one
-within its file changes nothing. Otherwise, when a tracked name is bound
-more than once or a tracked statement has effects, order can matter
-(``X = 1; VALUE = X; X = 2``), and every module the transform tracks is
-hashed in source order, with the imports that load its local modules. The
-manifest beside it lists each tracked definition's own digest, so a
-preview can name the definitions that changed.
+Importing also runs code. Statements with side effects and definitions
+whose initialization can mutate tracked objects join the calculation.
+The manifest records normalized syntax, significant statement order and
+external dependencies so preview and deployment make the same decision.
 """
 
 from __future__ import annotations
@@ -74,6 +20,8 @@ from hashlib import sha256
 from importlib import util
 from pathlib import Path
 import sys
+
+import beniget
 
 from acquirium.capture import _distribution
 from acquirium.internals.atomic_file import canonical_json
@@ -88,6 +36,7 @@ _IMPLICIT = set(dir(builtins)) | {
 TOP_LEVEL = "(top level)"
 WHOLE = "(whole module)"
 ORDER = "(statement order)"
+_IMPORT = (ast.Import, ast.ImportFrom)
 # Methods through which constructing or subclassing a class runs its code.
 _HOOKS = {"__init__", "__new__", "__call__", "__init_subclass__", "__post_init__",
           "__set_name__", "__class_getitem__"}
@@ -104,54 +53,114 @@ def fingerprint(function, read) -> dict:
     whole. Raises ``ValueError`` for a dynamic import of a computed name.
     """
     path = Path(function["path"])
-    modules = {"": _module("", path.name, read(function), None)}
+    modules = {"": _module(path.name, read(function), None)}
     for helper in function.get("helpers", ()):
         name, origin = helper["name"], Path(helper["path"])
         package = name if origin.name == "__init__.py" else name.rpartition(".")[0] or None
         label = name.replace(".", "/") + ("/__init__.py" if origin.name == "__init__.py" else ".py")
-        modules[name] = _module(name, label, read(helper), package)
+        modules[name] = _module(label, read(helper), package)
     tracker = _Tracker(modules, function["entrypoint"])
     tracker.run()
     return tracker.manifest(function.get("sequential", False))
 
 
-class _Module:
-    """One captured file: its top-level statements and what each binds."""
+class _Bindings(beniget.DefUseChains):
+    def warn(self, msg, node):
+        # The bundle can refer to names supplied by the worker. Unresolved
+        # reads widen the fingerprint below, without printing to CLI stdout.
+        pass
 
-    def __init__(self, name, label, source, package):
+
+class _Module:
+    """Analyze a captured file once, without importing or executing it."""
+
+    def __init__(self, label, source, package):
         tree = ast.parse(source)
-        self.name, self.label, self.package = name, label, package
-        self.statements = [s for s in tree.body if not _main_guard(s)]
-        self.dumps = [ast.dump(s, include_attributes=False) for s in self.statements]
-        # Top-level name -> indices of the statements that bind it.
-        self.binds = {}
-        # Indices of the statements that run for every transform.
-        self.effects = []
-        # Indices of "from ... import *" statements.
-        self.stars = []
-        for index, statement in enumerate(self.statements):
-            for name in _bound(statement):
-                self.binds.setdefault(name, []).append(index)
-            if not _defines(statement):
-                self.effects.append(index)
-            if isinstance(statement, ast.ImportFrom) and any(a.name == "*" for a in statement.names):
-                self.stars.append(index)
-        # Imports none of whose names the module reads anywhere: there for
-        # what importing does.
+        tree.body = [s for s in tree.body if not _main_guard(s)]
+        self.label = label
+        self.statements = tree.body
+        self.dumps = [ast.dump(s) for s in tree.body]
+        chains = _Bindings()
+        chains.visit(tree)
+        # Cache only the resolved reads so the cyclic analysis graph can be freed.
+        imports = {alias: target for node in ast.walk(tree) if isinstance(node, _IMPORT)
+                   for alias, target in zip(node.names, _targets(node, package))}
+        self.refs = _references(tree, chains, imports)
+        self.hooks = {cls for cls in chains.locals if isinstance(cls, ast.ClassDef)
+                      and any(d.name() in _HOOKS for d in chains.locals[cls])}
+        self.loads = {}
+        self.binds, self.targets = {}, {}
+        self.bound, self.effects, self.stars, self.unread_imports = [], [], [], []
         read = _read_names(tree)
-        self.unread_imports = [
-            index for index, statement in enumerate(self.statements)
-            if isinstance(statement, (ast.Import, ast.ImportFrom))
-            and not any(a.name == "*" for a in statement.names)
-            and not _bound(statement) & read
-        ]
+        # Include every binding of a global. Reading it during import can
+        # see a different assignment from reading it later in calculate().
+        bindings = {d.node: d.name() for d in chains.locals[tree]}
+        for i, statement in enumerate(tree.body):
+            names, loads = set(), set()
+            for node in _load_time(statement):
+                if node in bindings:
+                    names.add(bindings[node])
+                if isinstance(node, _IMPORT):
+                    for alias in node.names:
+                        target = imports[alias]
+                        if alias in bindings:
+                            self.targets.setdefault(bindings[alias], []).append(target)
+                        loads.add(alias.name if isinstance(node, ast.Import) else target[1])
+                        if target[0] == "from":
+                            loads.add(f"{target[1]}.{target[2]}")
+                        if target[0] == "star":
+                            self.stars.append((i, target))
+            if loads:
+                self.loads[i] = loads
+            self.bound.append(sorted(names))
+            for key in names:
+                self.binds.setdefault(key, []).append(i)
+            if not _defines(statement):
+                self.effects.append(i)
+            if isinstance(statement, _IMPORT) and not names & read:
+                self.unread_imports.extend((i, imports[a]) for a in statement.names if a.name != "*")
+
+    def references(self, expression):
+        """Yield resolved references in a statement or a load-time subexpression."""
+        for node in ast.walk(expression):
+            yield from self.refs.get(node, ())
+
+
+def _references(tree, chains, imports):
+    """Map reads to module bindings or imports local to a method.
+
+    A parameter named like a global must not pull that global into the
+    calculation. Keep the path after each name so reading helpers.f only
+    follows f, even if helpers is itself an alias or a re-export.
+    """
+    globals_ = {d.node for d in chains.locals[tree]}
+    parents = {node.value: node for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+    uses = beniget.UseDefChains(chains).chains
+    refs = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Global):
+            refs[node] = [(name, (), None) for name in node.names]
+        if not isinstance(node, ast.Name) or not isinstance(node.ctx, ast.Load):
+            continue
+        path = []
+        child = node
+        while child in parents:
+            child = parents[child]
+            path.append(child.attr)
+        defs = uses.get(node, ())
+        targets = [imports[d.node] for d in defs if d.node in imports and d.node not in globals_]
+        if not defs or any(d.node in globals_ for d in defs):
+            targets.append(None)
+        if targets:
+            refs[node] = [(node.id, tuple(path), target) for target in targets]
+    return refs
 
 
 @lru_cache(maxsize=256)
-def _module(name, label, source: bytes, package) -> _Module:
+def _module(label, source: bytes, package) -> _Module:
     """Parse a module once per distinct source: a reload fingerprints every
     transform of a file from the same bytes. Trackers only read it."""
-    return _Module(name, label, source, package)
+    return _Module(label, source, package)
 
 
 class _Tracker:
@@ -173,63 +182,45 @@ class _Tracker:
         self.pending = []
         # (module, index) -> what the statement's load-time code reaches.
         self._touched = {}
+        self.followed = set()
 
     def run(self):
         if self.entrypoint is not None:
             entry = self.modules[""]
             if self.entrypoint not in entry.binds:
                 raise ValueError(f"{entry.label} does not define {self.entrypoint!r} at its top level")
-            self.define("", self.entrypoint)
-        self.drain()
-        # Definitions whose load-time code reaches what the transform tracks
-        # join it, until none is left; each brings what it uses.
-        while self.load and self.reaching():
-            self.drain()
-
-    def drain(self):
-        done = set()
-        while self.pending or (self.load and self.executed - done):
+            self.use("", self.entrypoint, (), entry.label)
+        # Loading a module can pull in more modules. A definition whose
+        # initializer touches a tracked object can in turn add new reads.
+        loaded = set()
+        while True:
             while self.pending:
-                module, index = self.pending.pop()
-                self.analyze(module, index)
+                self.analyze(*self.pending.pop())
             if not self.load:
-                continue
-            # A module that runs contributes its top-level statements.
-            for name in sorted(self.executed - done):
-                done.add(name)
+                return
+            for name in sorted(self.executed - loaded):
+                loaded.add(name)
                 found = self.modules[name]
                 for index in found.effects:
                     self.track(name, index)
-                for index in found.unread_imports:
-                    self.imported_for_effect(name, index)
-                for target in _load_imports(found):
-                    self.execute(target)
-
-    def imported_for_effect(self, module, index):
-        """Record the distributions an import nobody reads loads, and
-        track the import with the module's effects."""
-        found = self.modules[module]
-        external = [target for target in _targets(found.statements[index], found.package)
-                    if not self._local(_imported(target, self._local)) and not _runtime(target[1])]
-        if external:
-            self.track(module, index)
-            for target in external:
-                self._external(target[1])
-
-    def reaching(self):
-        """Track each definition of a running module whose load-time code
-        reaches a statement already tracked. Whether any was added."""
-        reach = {(module, index) for module, indices in self.tracked.items() for index in indices}
-        added = False
-        for name in sorted(self.executed):
-            for index, statement in enumerate(self.modules[name].statements):
-                if index in self.tracked[name] or not _defines(statement):
-                    continue
-                touched = self.touched(name, index)
-                if touched is None or touched & reach:
-                    self.track(name, index)
-                    added = True
-        return added
+                for index, target in found.unread_imports:
+                    if not self._local(target[1]) and not _runtime(target[1]):
+                        self.track(name, index)
+                        self._external(target[1])
+                for imports in found.loads.values():
+                    for target in sorted(imports):
+                        self.execute(target)
+            if self.pending or self.executed - loaded:
+                continue
+            reach = {(m, i) for m, indices in self.tracked.items() for i in indices}
+            for name in sorted(loaded):
+                for i in range(len(self.modules[name].statements)):
+                    if i not in self.tracked[name]:
+                        touched = self.touched(name, i)
+                        if touched is None or touched & reach:
+                            self.track(name, i)
+            if not self.pending:
+                return
 
     def touched(self, module, index):
         """The statements, imports aside, whose objects the load-time code
@@ -250,7 +241,7 @@ class _Tracker:
                 else:
                     result = frozenset(
                         (name, i) for name, indices in reach.tracked.items() for i in indices
-                        if not isinstance(self.modules[name].statements[i], (ast.Import, ast.ImportFrom))
+                        if not isinstance(self.modules[name].statements[i], _IMPORT)
                     )
             self._touched[key] = result
         return self._touched[key]
@@ -264,7 +255,7 @@ class _Tracker:
             if isinstance(node, ast.Call):
                 seeds += self.callee(found, node.func)
                 for argument in [*node.args, *(keyword.value for keyword in node.keywords)]:
-                    seeds += _uses(argument, found.package)
+                    seeds += _uses(found, argument)
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 # A decorator is called with what it decorates, and a class
                 # statement runs its bases' subclass hooks and its metaclass.
@@ -274,13 +265,13 @@ class _Tracker:
                     for base in node.bases:
                         seeds += self.callee(found, base)
                     for keyword in node.keywords:
-                        seeds += _uses(keyword.value, found.package)
+                        seeds += _uses(found, keyword.value)
             elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
                 # The AST marks the target as a store, but += can modify
                 # the previous value in place through an unrelated alias.
                 seeds.append((node.target.id, None))
             elif isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, (ast.Store, ast.Del)):
-                seeds += _uses(node.value, found.package)
+                seeds += _uses(found, node.value)
         return seeds
 
     def callee(self, found, function, seen=None):
@@ -290,14 +281,14 @@ class _Tracker:
         already being checked, against a class bound twice."""
         chain = _chain(function)
         if chain is None:
-            return _uses(function, found.package)
+            return _uses(found, function)
         root, attributes = chain[0], chain[1:] or None
         if root not in found.binds:
             return [] if root in _IMPLICIT else [(root, attributes)]
         statements = [found.statements[i] for i in found.binds[root]]
-        if all(isinstance(s, (ast.Import, ast.ImportFrom)) for s in statements):
-            imported = [_imported(target, self._local) for target in _binding_imports(found, root)]
-            return [(root, attributes)] if any(map(self._local, imported)) else []
+        if all(isinstance(s, _IMPORT) for s in statements):
+            if not any(self._local(t[1]) for t in found.targets.get(root, ())):
+                return []
         seen = set() if seen is None else seen
         if attributes is None and all(isinstance(s, ast.ClassDef) and not self.hooks(found, s, seen)
                                       for s in statements):
@@ -308,19 +299,19 @@ class _Tracker:
         """Whether constructing or subclassing local class ``cls`` can run
         code of the bundle: through a construction hook, a decorator or a
         class keyword (a metaclass) of its own or of a base."""
-        if id(cls) in seen:
+        if cls in seen or cls in found.hooks or cls.decorator_list or cls.keywords:
             return True
-        seen.add(id(cls))
-        if cls.decorator_list or cls.keywords or any(_bound(s) & _HOOKS for s in cls.body):
-            return True
+        seen.add(cls)
         return any(self.callee(found, base, seen) for base in cls.bases)
 
     def use(self, module, name, attributes, where):
         """Track what a top-level ``name`` of ``module`` refers to."""
         found = self.modules[module]
         if name in found.binds:
-            self.define(module, name)
-            for target in _binding_imports(found, name):
+            self.names[module].add(name)
+            for index in found.binds[name]:
+                self.track(module, index)
+            for target in found.targets.get(name, ()):
                 self.follow(target, attributes, f"{where} uses {name} as a value")
         elif name not in _IMPLICIT:
             self.unresolved(module, name, f"{where} uses {name}, which is not defined at its top level")
@@ -329,18 +320,6 @@ class _Tracker:
         if index not in self.tracked[module]:
             self.tracked[module].add(index)
             self.pending.append((module, index))
-
-    def define(self, module, name):
-        """Track the statements binding ``name`` in ``module``."""
-        if name in self.names[module] or module in self.whole:
-            return
-        self.names[module].add(name)
-        found = self.modules[module]
-        if name not in found.binds:
-            self.unresolved(module, name, f"{name} is not defined at its top level")
-            return
-        for index in found.binds[name]:
-            self.track(module, index)
 
     def widen(self, module, reason):
         """Track every statement of ``module``."""
@@ -355,10 +334,9 @@ class _Tracker:
         found = self.modules[module]
         if found.stars:
             # The name may come from a star import: track what each brings.
-            for index in found.stars:
+            for index, target in found.stars:
                 self.track(module, index)
-                for target in _targets(found.statements[index], found.package):
-                    self.follow(target, None, f"{found.label} imports * from {target[1]}")
+                self.follow(target, (), f"{found.label} imports * from {target[1]}")
         else:
             self.widen(module, reason)
 
@@ -374,35 +352,40 @@ class _Tracker:
         found = self.modules[module]
         statement = found.statements[index]
         where = _where(found, statement)
-        refs = _References(found.package)
-        refs.visit(statement)
-        if refs.dynamic_scope:
-            self.widen(module, f"{where} {refs.dynamic_scope}")
-        for computed in refs.refused:
-            raise ValueError(
-                f"{found.label}, line {computed.lineno}: {where} imports a module whose name is "
-                "computed at run time, so its code cannot be captured; import the module with an "
-                "import statement instead"
-            )
-        for literal in refs.literal_imports:
-            self.follow(("module", literal), None, f"{where} imports {literal} by name")
-        # A top-level import binds names for others to use; only its own
-        # nested imports (inside a function) bind names for this statement.
-        top_import = isinstance(statement, (ast.Import, ast.ImportFrom))
-        for name, attributes in refs.uses:
-            nested = refs.imports.get(name, []) if not top_import else []
-            for target in nested:
-                self.follow(target, attributes, f"{where} uses {name} as a value")
-            if name in found.binds:
-                self.define(module, name)
-                for target in _binding_imports(found, name):
-                    self.follow(target, attributes, f"{where} uses {name} as a value")
-            elif not nested and name not in _IMPLICIT and name not in refs.local:
-                self.unresolved(module, name, f"{where} uses {name}, which is not defined at its top level")
+        for name, attrs, target in found.references(statement):
+            if target is not None:
+                self.follow(target, attrs, f"{where} uses {name} as a value")
+            else:
+                self.use(module, name, attrs, where)
+        for node in ast.walk(statement):
+            if isinstance(node, ast.Attribute):
+                chain = _chain(node)
+                if chain and ("__dict__" in chain or chain[:2] == ["sys", "modules"]):
+                    self.widen(module, f"{where} reads {'.'.join(chain)}")
+            if not isinstance(node, ast.Call):
+                continue
+            chain = _chain(node.func) or []
+            if chain in (["globals"], ["eval"], ["exec"], ["vars"], ["locals"]):
+                self.widen(module, f"{where} calls {chain[0]}()")
+            elif chain == ["__import__"] or chain[-1:] == ["import_module"]:
+                first = node.args[0] if node.args else None
+                if not isinstance(first, ast.Constant) or not isinstance(first.value, str):
+                    raise ValueError(
+                        f"{found.label}, line {node.lineno}: {where} imports a module whose name is "
+                        "computed at run time, so its code cannot be captured; import the module with an "
+                        "import statement instead"
+                    )
+                self.follow(("module", first.value), (), f"{where} imports {first.value} by name")
 
     def follow(self, target, attributes, reason):
         """Track what ``target``, an import, provides to a use of
         ``attributes`` on it (``None`` for a use of the value itself)."""
+        # A re-export is another import. Follow each path once even if
+        # modules import one another, preserving distinct attribute reads.
+        key = target, tuple(attributes or ())
+        if key in self.followed:
+            return
+        self.followed.add(key)
         kind, base = target[0], target[1]
         if base.partition(".")[0] == "acquirium":
             # Only the declaration surface is covered by source identity
@@ -414,38 +397,24 @@ class _Tracker:
             }:
                 self.distributions.add("acquirium")
             return
-        if kind == "from":
-            name = target[2]
-            submodule = f"{base}.{name}"
-            if self._local(submodule):
-                target, kind, base = ("module", submodule), "module", submodule
-            else:
-                if self._local(base):
-                    self.execute(base)
-                    self.define(base, name)
-                else:
-                    self._external(base)
-                return
-        if kind == "star":
-            if self._local(base):
-                self.widen(base, reason)
-            else:
-                self._external(base)
-            return
         if not self._local(base):
             self._external(base)
             return
         self.execute(base)
-        # Walk the attributes through submodules to a definition.
-        module = base
-        for attribute in attributes or ():
-            if self._local(f"{module}.{attribute}"):
-                module = f"{module}.{attribute}"
-                self.execute(module)
-                continue
-            self.define(module, attribute)
+        if kind == "star":
+            self.widen(base, reason)
             return
-        self.widen(module, reason)
+        # Both "from pkg import f" and "pkg.f" can select a submodule
+        # or a name exported by the package.
+        path = (*target[2:], *(attributes or ()))
+        for i, name in enumerate(path):
+            child = f"{base}.{name}"
+            if not self._local(child):
+                self.use(base, name, path[i + 1:], reason)
+                return
+            self.execute(child)
+            base = child
+        self.widen(base, reason)
 
     def _local(self, module):
         return module in self.modules and module != ""
@@ -483,9 +452,8 @@ class _Tracker:
             # load-time code runs among the others'.
             for name in self.executed:
                 found = self.modules[name]
-                for index, statement in enumerate(found.statements):
-                    if isinstance(statement, (ast.Import, ast.ImportFrom)) and any(
-                            target in self.executed for target in _load_imports_of(statement, found.package)):
+                for index, imports in found.loads.items():
+                    if isinstance(found.statements[index], _IMPORT) and imports & self.executed:
                         self.tracked[name].add(index)
         for name, module in self.modules.items():
             indices = sorted(self.tracked[name])
@@ -510,7 +478,7 @@ class _Tracker:
                 # Which statement comes where, so that a preview can tell a
                 # reordering from an edit.
                 definitions[module.label][ORDER] = _digest(
-                    [sorted(_bound(module.statements[i])) for i in indices])
+                    [module.bound[i] for i in indices])
             else:
                 identity[name] = {"definitions": named, "other": other}
         if self.whole:
@@ -570,27 +538,6 @@ def _plain(target):
     return isinstance(target, (ast.Tuple, ast.List)) and all(_plain(t) for t in target.elts)
 
 
-_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda,
-           ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
-
-
-def _module_level(statement):
-    """The nodes of a top-level statement that run in the module's scope:
-    not the bodies of the functions, classes and comprehensions it holds."""
-    stack = [statement]
-    while stack:
-        node = stack.pop()
-        yield node
-        if node is not statement and isinstance(node, _SCOPES):
-            continue
-        if node is statement and isinstance(node, _SCOPES):
-            # Decorators, defaults and bases run at module level; bodies do not.
-            stack.extend(getattr(node, "decorator_list", []))
-            stack.extend(getattr(node, "bases", []))
-            continue
-        stack.extend(ast.iter_child_nodes(node))
-
-
 def _load_time(statement):
     """The nodes of a top-level statement that run as its module loads:
     everything but the bodies of the functions and lambdas it defines. Their
@@ -611,11 +558,8 @@ def _load_time(statement):
             stack.extend(ast.iter_child_nodes(node))
 
 
-def _uses(expression, package):
-    """The global names ``expression`` reads, as ``(name, attributes)``."""
-    refs = _References(package)
-    refs.visit(expression)
-    return [(name, attributes) for name, attributes in refs.uses if name not in refs.local]
+def _uses(module, expression):
+    return [(name, attrs) for name, attrs, _ in module.references(expression)]
 
 
 def _read_names(tree):
@@ -628,45 +572,14 @@ def _read_names(tree):
     return read
 
 
-def _imported(target, local):
-    """The module an import target loads: a submodule named by ``from``
-    when it is one of the bundle's (``local``), else the base."""
-    if target[0] == "from" and local(f"{target[1]}.{target[2]}"):
-        return f"{target[1]}.{target[2]}"
-    return target[1]
-
-
 def _runtime(module):
     """Whether ``module`` belongs to the runtime the wrapper pins whole."""
     top = (module or "").split(".")[0]
     return top in sys.stdlib_module_names or top in ("__future__", "acquirium")
 
 
-def _bound(statement):
-    """The names a top-level statement binds in its module."""
-    names = set()
-    for node in _module_level(statement):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            names.add(node.name)
-        elif isinstance(node, ast.Import):
-            names.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            names.update(alias.asname or alias.name for alias in node.names if alias.name != "*")
-        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            names.add(node.id)
-        elif isinstance(node, ast.ExceptHandler) and node.name:
-            names.add(node.name)
-        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
-            names.add(node.name)
-        elif isinstance(node, ast.MatchMapping) and node.rest:
-            names.add(node.rest)
-    return names
-
-
 def _targets(node, package):
-    """What an import statement imports, as ``("module", name)`` for each
-    ``import name``, ``("from", base, name)`` and ``("star", base)``, keyed
-    by the name each binds (``None`` for a star)."""
+    """Yield one resolved import target per alias, in source order."""
     if isinstance(node, ast.Import):
         for alias in node.names:
             # "import a.b" binds a; "import a.b as c" binds the submodule.
@@ -681,36 +594,6 @@ def _base(node, package):
     if not node.level:
         return node.module
     return util.resolve_name("." * node.level + (node.module or ""), package)
-
-
-def _binding_imports(module, name):
-    """The imports that bind ``name`` at the top level of ``module``."""
-    for index in module.binds[name]:
-        for node in _module_level(module.statements[index]):
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
-                for alias, target in zip(node.names, _targets(node, module.package)):
-                    bound = alias.asname or (alias.name.split(".")[0] if isinstance(node, ast.Import)
-                                             else alias.name)
-                    if bound == name:
-                        yield target
-
-
-def _load_imports(module):
-    """The modules a module imports as it loads: every import statement
-    outside its functions and classes, including the submodules ``import
-    a.b`` runs."""
-    for statement in module.statements:
-        yield from _load_imports_of(statement, module.package)
-
-
-def _load_imports_of(statement, package):
-    for node in _module_level(statement):
-        if isinstance(node, ast.Import):
-            yield from (alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            base = _base(node, package)
-            yield base
-            yield from (f"{base}.{alias.name}" for alias in node.names if alias.name != "*")
 
 
 def _where(module, statement):
@@ -729,82 +612,3 @@ def _chain(node):
         return None
     parts.append(node.id)
     return parts[::-1]
-
-
-class _References(ast.NodeVisitor):
-    """The global names one statement reads, and what it binds itself.
-
-    ``uses`` lists ``(name, attributes)``: ``attributes`` is the chain read
-    from the name (``helpers.f`` gives ``["f"]``), or ``None`` when the name
-    is used as a value. ``local`` holds every name bound anywhere inside the
-    statement, and ``imports`` the imports among them. A name bound both
-    locally and at the top level is resolved at the top level as well, which
-    can only track more.
-    """
-
-    def __init__(self, package):
-        self.package = package
-        self.uses, self.local, self.imports = [], set(), {}
-        self.literal_imports, self.refused = [], []
-        self.dynamic_scope = None
-
-    def visit_Name(self, node):
-        if isinstance(node.ctx, ast.Load):
-            self.uses.append((node.id, None))
-        else:
-            self.local.add(node.id)
-
-    def visit_Attribute(self, node):
-        chain = _chain(node)
-        if chain is None:
-            self.generic_visit(node)
-            return
-        # A module's namespace read as a mapping: any of its names.
-        if "__dict__" in chain[1:] or chain[:2] == ["sys", "modules"]:
-            self.dynamic_scope = f"reads {'.'.join(chain)}"
-        self.uses.append((chain[0], chain[1:]))
-
-    def visit_FunctionDef(self, node):
-        self.local.add(node.name)
-        self.generic_visit(node)
-
-    visit_AsyncFunctionDef = visit_ClassDef = visit_FunctionDef
-
-    def visit_arg(self, node):
-        self.local.add(node.arg)
-        self.generic_visit(node)
-
-    def visit_ExceptHandler(self, node):
-        if node.name:
-            self.local.add(node.name)
-        self.generic_visit(node)
-
-    def visit_Import(self, node):
-        for alias, target in zip(node.names, _targets(node, self.package)):
-            bound = alias.asname or alias.name.split(".")[0]
-            self.local.add(bound)
-            self.imports.setdefault(bound, []).append(target)
-
-    def visit_ImportFrom(self, node):
-        for alias, target in zip(node.names, _targets(node, self.package)):
-            if alias.name == "*":
-                continue
-            bound = alias.asname or alias.name
-            self.local.add(bound)
-            self.imports.setdefault(bound, []).append(target)
-
-    def visit_Global(self, node):
-        # A function that assigns a global changes what other code reads.
-        self.uses.extend((name, None) for name in node.names)
-
-    def visit_Call(self, node):
-        chain = _chain(node.func) or []
-        if chain in (["globals"], ["eval"], ["exec"], ["vars"], ["locals"]):
-            self.dynamic_scope = f"calls {chain[0]}()"
-        elif chain == ["__import__"] or chain[-1:] == ["import_module"]:
-            first = node.args[0] if node.args else None
-            if isinstance(first, ast.Constant) and isinstance(first.value, str):
-                self.literal_imports.append(first.value)
-            else:
-                self.refused.append(node)
-        self.generic_visit(node)

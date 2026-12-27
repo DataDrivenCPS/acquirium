@@ -9,6 +9,11 @@ calculation can leave others in the same file unchanged. The server follows
 the definitions each class uses, including imports and code that runs when
 a module loads. If that dependency is unclear, it tracks the whole module.
 
+If `helpers.py` re-exports `double` from `calibration.py`, changing
+`calibration.double` rebuilds transforms that use `helpers.double`.
+A method parameter or local variable named `double` does not depend on
+the helper just because it has the same name.
+
 The worker checks its Python version, Polars, PyArrow, relevant library versions
 and installed Acquirium source code. A CLI-only upgrade can reuse a calculation
 that only uses the supported declaration classes. Other package calls and

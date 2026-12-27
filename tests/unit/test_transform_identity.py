@@ -59,7 +59,10 @@ def test_one_edit_rebuilds_only_what_it_reaches(tmp_path):
     code.mkdir()
     sensors, helpers = code / "sensors.py", code / "helpers.py"
     sensors.write_text(SENSORS)
-    helpers.write_text(HELPERS)
+    # The public helper module re-exports the calculation from another file.
+    implementation = code / "calibration.py"
+    implementation.write_text(HELPERS)
+    helpers.write_text("from calibration import double\n")
     raw = str(compute_stream_uri("probe", "temperature"))
 
     def declarations(score_window=None):
@@ -107,7 +110,7 @@ def test_one_edit_rebuilds_only_what_it_reaches(tmp_path):
         # Edit Score, and a helper nothing uses. Preview names only Score,
         # and the definition that changed.
         edit(sensors, "+ OFFSET)", "+ OFFSET * 2)")
-        edit(helpers, "return 0", "return 1")
+        edit(implementation, "return 0", "return 1")
         found = preview(manager, declarations())
         report, score = found["score"]
         assert (score["change"], score["reasons"]) == ("redefined", ["function_changed"])
@@ -138,10 +141,10 @@ def test_one_edit_rebuilds_only_what_it_reaches(tmp_path):
 
         # A helper Cleaning uses: Cleaning is redefined, and Alarm, which
         # reads it, may change through it.
-        edit(helpers, "return 2 * x", "return 3 * x")
+        edit(implementation, "return 2 * x", "return 3 * x")
         found = preview(manager, declarations())
         report, cleaning = found["cleaning"]
-        assert (cleaning["change"], report["code"]["changed"]) == ("redefined", ["helpers.py → double"])
+        assert (cleaning["change"], report["code"]["changed"]) == ("redefined", ["calibration.py → double"])
         alarm = found["alarm"][1]
         assert (alarm["change"], alarm["may_change"]) == ("unchanged", True)
         assert alarm["affected_by"] == [{"transform": "cleaning", "scope": SCOPE}]
@@ -152,7 +155,7 @@ def test_one_edit_rebuilds_only_what_it_reaches(tmp_path):
         text = "\n".join(shown)
         assert text.startswith("Deployment preview\n  1 redefined · 1 potentially affected downstream · 1 unchanged")
         assert "  cleaning             redefined · ≤ 1 window · ≤ 1 input row" in text
-        assert "Function changed: helpers.py → double" in text
+        assert "Function changed: calibration.py → double" in text
         assert "Potential downstream work: only where what it reads changes\n" \
                "  alarm                1 instance via cleaning · ≤ 1 window" in text
         manager.apply_transforms(declarations())
