@@ -1,8 +1,5 @@
-"""`acquirium transform list --watch` and `inspect --watch`: successive
-snapshots of a build, as the viewer shows them, until Ctrl+C."""
-
-import time
-from unittest.mock import Mock
+"""The list viewer polls summaries. Inspect follows one transform's instances."""
+from unittest.mock import Mock, call
 
 import click
 import pytest
@@ -14,173 +11,88 @@ HOUR = 3600 * 10**9
 JAN_1 = 1_735_689_600 * 10**9  # 2025-01-01 UTC
 
 
-def instance(scope, status, *, version="v1", failure=None, **extra):
-    """An installed instance as ``Transforms.inspect`` reports it."""
-    item = {"scope": scope, "status": status, "inputs": {}, "id": f"op:{scope}", "version": version,
-            "outputs": {}, "parameters": {}, **extra}
-    if failure is not None:
-        item["failure"] = failure
-    return item
+@pytest.fixture
+def client(monkeypatch):
+    client = Mock()
+    monkeypatch.setattr(cli, "_server_client", lambda *args: client)
+    return client
 
 
-def transform(name, *instances, error=None):
-    return {"name": name, "status": "active", "error": error, "instances": list(instances)}
-
-
-def snapshots():
-    """Three inspections two seconds apart while Cleaning backfills."""
-    held = {"frontier": JAN_1, "reflects": 4, "reason": "held", "by": [["cleaning", "hall"]]}
-    failed = {"frontier": JAN_1 + 3 * HOUR, "reflects": 4, "reason": "failed", "kind": "function",
-              "message": "ValueError: no readings", "windows": [[JAN_1 + 3 * HOUR, JAN_1 + 4 * HOUR]]}
-    return [
-        # The first snapshot is a baseline: nothing has been seen to move.
-        [transform("cleaning",
-                   instance("hall", "backfilling", failure={"frontier": JAN_1, "reflects": 4, "reason": "backfilling"}),
-                   instance("library", "active")),
-         transform("hourly", instance("hall", "stale", failure=held)),
-         transform("alarm", instance("library", "failed", failure=failed)),
-         transform("score", instance("hall", "active"))],
-        # Cleaning's frontier advances, and Hourly follows it.
-        [transform("cleaning",
-                   instance("hall", "backfilling",
-                            failure={"frontier": JAN_1 + 5 * HOUR, "reflects": 4, "reason": "backfilling"}),
-                   instance("library", "active")),
-         transform("hourly", instance("hall", "stale", failure={**held, "frontier": JAN_1 + 2 * HOUR})),
-         transform("alarm", instance("library", "failed", failure=failed)),
-         transform("score", instance("hall", "active"))],
-        # Score is redeployed, and a correction sends Hourly's frontier back:
-        # both start over. Cleaning finishes.
-        [transform("cleaning", instance("hall", "active"), instance("library", "active")),
-         transform("hourly", instance("hall", "stale", failure=held)),
-         transform("alarm", instance("library", "failed", failure=failed)),
-         transform("score", instance("hall", "activating", version="v2",
-                                     failure={"frontier": None, "reflects": 5, "reason": "activating"}))],
-    ]
-
-
-def watch(monkeypatch, frames, args, interval=2):
-    """Run the CLI with ``args`` against ``frames``, one interval apart, then
-    press Ctrl+C; return the output and the requests made."""
-    requests, clock = [], (n * interval for n in range(50))
-    frames = iter(frames)
-
-    class Client:
-        _http = Mock()
-        base_url = "http://test"
-
-        def list_transforms(self):
-            requests.append("list")
-            return {"transforms": next(frames)}
-
-        def inspect_transform(self, name, *, definition):
-            assert not definition
-            requests.append(("inspect", name))
-            return {"transform": next(t for t in next(frames) if t["name"] == name)}
-
-    shown = []
-
-    def sleep(seconds):
-        assert seconds == interval
-        shown.append(None)
-        if len(shown) == len(snapshots()):
-            raise KeyboardInterrupt
-
-    monkeypatch.setattr(cli, "_server_client", lambda *args: Client())
-    monkeypatch.setattr(time, "monotonic", lambda: next(clock))
-    monkeypatch.setattr(time, "sleep", sleep)
-    result = CliRunner().invoke(cli.app, args)
+def watch(monkeypatch, client, args, frames, interval):
+    """Interrupt after the last refresh. Verify the timer and connection cleanup."""
+    sleep = Mock(side_effect=[None] * (frames - 1) + [KeyboardInterrupt])
+    monkeypatch.setattr("time.sleep", sleep)
+    result = CliRunner().invoke(cli.app, ["transform", *args, "--watch"])
     assert result.exit_code == 0, result.output
-    Client._http.close.assert_called_once()
-    return result.output, requests
+    assert sleep.call_args_list == [call(interval)] * frames
+    client._http.close.assert_called_once()
+    assert result.output.count(f"Refreshing every {interval:g}s") == frames
+    assert result.output.rstrip().endswith("Ctrl+C to exit")
+    return [" ".join(frame.split()) for frame in result.output.split("Acquirium — Transform status")[1:]]
 
 
-def table(output, frame):
-    """The rows of one frame's table, as lists of cells."""
-    frames = output.split("Acquirium — Transform status")[1:]
-    lines = frames[frame].split("\n")[2:]
-    rows = []
-    for line in lines[1:]:
-        if not line.strip():
-            break
-        rows.append(line.split())
-    return rows, frames[frame]
+def summary(**counts):
+    return {"transforms": [dict(name="score", instances=sum(counts.values()), instance_statuses=counts)]}
 
 
-def test_list_watch_shows_progress_holds_and_failures_until_interrupted(monkeypatch):
-    output, requests = watch(monkeypatch, snapshots(), ["transform", "list", "--watch"])
-    # Ctrl+C stops the viewer after three reads; it never asks the server
-    # to do anything but report.
-    assert requests == ["list", "list", "list"]
-    assert output.count("Refreshing every 2s") == 3 and output.rstrip().endswith("Ctrl+C to exit")
-
-    rows, first = table(output, 0)
-    assert rows[0] == ["cleaning", "hall", "Backfilling", "2025-01-01", "—"]
-    assert rows[2] == ["hourly", "hall", "Waiting", "2025-01-01", "—"]
-    assert rows[3][:3] == ["alarm", "library", "Failed"]
-    assert "2 current · 1 backfilling · 1 waiting · 1 failed" in first
-    assert "hourly / hall waits on cleaning / hall" in first
-    assert "alarm / library failed at 2025-01-01 03:00 – 2025-01-01 04:00: ValueError: no readings" in first
-
-    # Two seconds later both frontiers have moved on.
-    rows, _ = table(output, 1)
-    assert rows[0] == ["cleaning", "hall", "Backfilling", "2025-01-01", "05:00", "0s", "ago"]
-    assert rows[2] == ["hourly", "hall", "Waiting", "2025-01-01", "02:00", "0s", "ago"]
-
-    # Cleaning became current, which is progress too. Hourly moved back and
-    # Score was replaced, so neither has progress to show yet.
-    rows, third = table(output, 2)
-    assert rows[0] == ["cleaning", "hall", "Current", "—", "0s", "ago"]
-    assert rows[2] == ["hourly", "hall", "Waiting", "2025-01-01", "—"]
-    assert rows[4] == ["score", "hall", "Activating", "—", "—"]
-    assert "2 current · 1 activating · 1 waiting · 1 failed" in third
-
-
-def test_inspect_watch_follows_one_transform_with_its_bounds(monkeypatch):
-    frames = [[transform("cleaning", instance("hall", "backfilling", active_from=JAN_1,
-                                              failure={"frontier": JAN_1 + k * HOUR, "reflects": 4,
-                                                       "reason": "backfilling"}))]
-              for k in (1, 1, 3)]
-    output, requests = watch(monkeypatch, frames, ["transform", "inspect", "cleaning", "--watch"])
-    assert requests == [("inspect", "cleaning")] * 3
-    rows, frame = table(output, 2)
-    assert frame.split("\n")[2].split() == ["Transform", "Scope", "Status", "Active", "Next", "window", "Progress"]
-    # The second snapshot saw no advance; the third did, at once.
-    assert rows[0] == ["cleaning", "hall", "Backfilling", "2025-01-01", "–", "unbounded",
-                       "2025-01-01", "03:00", "0s", "ago"]
-    assert table(output, 1)[0][0][-1] == "—"
-
-
-def test_summary_accounts_for_stale_scopes():
-    from acquirium.views import summary_table
-
-    header, row = summary_table([dict(name="score", instances=3, instance_statuses={"active": 2, "stale": 1})])
-    counts = dict(zip(header.split()[2:], map(int, row.split()[2:]), strict=True))
-    assert counts["Stale"] == 1 and sum(counts.values()) == 3
-
-
-def test_one_shot_list_uses_server_counts(monkeypatch):
-    class Client:
-        base_url = "http://test"
-
-        def list_transforms(self):
-            return {"transforms": [{"name": "cleaning", "status": "active", "active_plan": "acquirium:x",
-                                    "error": None, "warnings": [],
-                                    "instances": 2, "instance_statuses": {"active": 2}}]}
-
-    monkeypatch.setattr(cli, "_server_client", lambda *args: Client())
+def test_one_shot_list_accounts_for_stale_scopes(client):
+    client.list_transforms.return_value = summary(active=2, stale=1)
     result = CliRunner().invoke(cli.app, ["transform", "list"])
-    assert result.output.splitlines()[1].split()[:3] == ["cleaning", "2", "2"]
+    assert result.exit_code == 0, result.output
+    header, row = result.output.splitlines()
+    fields = dict(zip(header.split(), row.split(), strict=True))
+    assert fields.pop("Transform") == "score" and fields.pop("Instances") == "3"
+    assert fields["Current"] == "2" and fields["Stale"] == "1"
+    assert sum(map(int, fields.values())) == 3
 
 
-@pytest.mark.parametrize("command,option,seconds", [
-    (["list"], "-n", 0.5),
-    (["inspect", "cleaning"], "--interval", 5),
-])
-def test_watch_interval_controls_sleep_and_heading(monkeypatch, command, option, seconds):
-    output, requests = watch(monkeypatch, snapshots(),
-                             ["transform", *command, "--watch", option, str(seconds)], seconds)
-    assert len(requests) == 3
-    assert output.count(f"Refreshing every {seconds:g}s") == 3
+@pytest.mark.parametrize("options, interval", [([], 2), (["-n", ".5"], .5)])
+def test_list_watch_reads_only_counts(client, monkeypatch, options, interval):
+    frames = [summary(active=1, backfilling=1), summary(active=2)]
+    client.list_transforms.side_effect = frames
+    first, last = watch(monkeypatch, client, ["list", *options], len(frames), interval)
+    assert "Instances Current Activating Building" in first
+    assert "score 2 1 0 1" in first and "score 2 2 0 0" in last
+    assert client.list_transforms.call_args_list == [call()] * len(frames)
+    client.inspect_transform.assert_not_called()
+
+
+def inspection(hour, held_hour, version="v1"):
+    """A build advances, a correction reopens work and a scope gets replaced."""
+    def scope(name, status, version="v1", **extra):
+        return dict(scope=name, id=name, status=status, version=version, **extra)
+
+    failed = dict(reason="failed", message="ValueError: no readings", windows=[[JAN_1 + 3 * HOUR, JAN_1 + 4 * HOUR]])
+    held = dict(reason="held", by=[["cleaning", "hall"]], frontier=JAN_1 + held_hour * HOUR)
+    building = dict(reason="backfilling", frontier=JAN_1 + hour * HOUR) if hour is not None else None
+    return {"transform": dict(name="score", instances=[
+        scope("hall", "backfilling" if building else "active", active_from=JAN_1, failure=building),
+        scope("library", "active"),
+        scope("gym", "held", failure=held, paused_upstream=["cleaning"]),
+        scope("lab", "failed", failure=failed),
+        scope("office", "active" if version == "v1" else "activating", version=version),
+    ])}
+
+
+@pytest.mark.parametrize("options, interval", [([], 2), (["--interval", "5"], 5)])
+def test_inspect_watch_tracks_progress_and_resets(client, monkeypatch, options, interval):
+    frames = [inspection(0, 0), inspection(0, 0), inspection(5, 2), inspection(None, 0, "v2")]
+    client.inspect_transform.side_effect = frames
+    first, same, moved, last = watch(monkeypatch, client, ["inspect", "score", *options], len(frames), interval)
+    assert client.inspect_transform.call_args_list == [call("score", definition=False)] * len(frames)
+    client.list_transforms.assert_not_called()
+    assert "Transform Scope Status Active Next window Progress" in first
+    assert "2 current · 1 backfilling · 1 held · 1 failed" in first
+    assert "score / gym waits on cleaning / hall (paused)" in first
+    assert "score / lab failed at 2025-01-01 03:00 – 2025-01-01 04:00: ValueError: no readings" in first
+    assert "score hall Backfilling 2025-01-01 – unbounded 2025-01-01 —" in first
+    assert same == first
+    assert "score hall Backfilling 2025-01-01 – unbounded 2025-01-01 05:00 0s ago" in moved
+    assert "score gym Held all 2025-01-01 02:00 0s ago" in moved
+    assert "score hall Current 2025-01-01 – unbounded — 0s ago" in last
+    assert "score gym Held all 2025-01-01 —" in last
+    assert "score office Activating all — —" in last
+    assert "2 current · 1 activating · 1 held · 1 failed" in last
 
 
 @pytest.mark.parametrize("args", [

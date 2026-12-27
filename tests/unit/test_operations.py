@@ -8,13 +8,39 @@ import requests
 from typer.testing import CliRunner
 
 from acquirium import cli
-from acquirium.operations import health, observe
+from acquirium.operations import health, observe, status
 from tests.epoch_helpers import epoch_server
 
 
-@pytest.mark.parametrize("failed,check,code", [(0, True, 0), (2, False, 0), (2, True, 1)])
-def test_check_reports_faults_without_treating_progress_as_failure(monkeypatch, failed, check, code):
+@pytest.fixture
+def client(monkeypatch):
     client = Mock(base_url="http://localhost")
+    client._http.get.return_value.status_code = 200
+    monkeypatch.setattr(cli, "_server_client", lambda *args: client)
+    return client
+
+
+@pytest.mark.parametrize("component, malformed", [
+    ("drivers", [None]),
+    ("actors", dict(running=[], stopped=["pump"], failed=["pump"], failures={"pump": None})),
+])
+def test_bad_component_preserves_engine_fault(client, component, malformed):
+    sample = observe({component: lambda: malformed, "engine": lambda: {"fault": "disk error"}})
+    assert component in sample["unavailable"]
+    assert [error["code"] for error in sample["errors"]] == ["fault"]
+
+    # The client also tolerates malformed sections from another server version.
+    client._http.get.return_value.json.return_value = dict(
+        sample, drivers=[{}], transforms=[{}], memory={"server": {}, "descendants": []},
+        actors={"failed": [], "running": 1, "stopped": []})
+    partial = status(client)
+    assert {"drivers", "actors", "memory", "transforms"} <= partial.unavailable.keys()
+    assert partial.exit_code(True) == 3
+    assert "disk error" in repr(partial)
+
+
+@pytest.mark.parametrize("failed,check,code", [(0, True, 0), (2, False, 0), (2, True, 1)])
+def test_check_reports_faults_without_treating_progress_as_failure(client, failed, check, code):
     counts = dict(failed=failed, backfilling=40, paused=2)
     memory = dict(server=dict(pid=1, rss_bytes=42, peak_rss_bytes=99), descendants=[])
     report = observe(dict(engine=lambda: dict(pending=1, evaluated=4, eligible=5), uptime=lambda: 1,
@@ -24,9 +50,7 @@ def test_check_reports_faults_without_treating_progress_as_failure(monkeypatch, 
                           transforms=lambda: [dict(name="mean", instances=42 + failed, instance_statuses=counts,
                                                                  paused={"state": "paused", "since": 1})]))
     assert health(report) == ("errors" if failed else "warnings")
-    client._http.get.return_value.status_code = 200
     client._http.get.return_value.json.return_value = report
-    monkeypatch.setattr(cli, "_server_client", lambda *args: client)
     result = CliRunner().invoke(cli.app, ["status", "--json"] + (["--check"] if check else []))
     assert result.exit_code == code
     assert {i["severity"] for i in json.loads(result.stdout)["issues"]} == (
@@ -35,10 +59,8 @@ def test_check_reports_faults_without_treating_progress_as_failure(monkeypatch, 
     client._http.close.assert_called_once()
 
 
-def test_unreachable_and_invalid_viewer_options(monkeypatch):
-    client = Mock(base_url="http://localhost")
+def test_unreachable_and_invalid_viewer_options(client):
     client._http.get.side_effect = requests.ConnectionError("offline")
-    monkeypatch.setattr(cli, "_server_client", lambda *args: client)
     run = CliRunner()
     for options in (["-n", "1"], ["--watch", "-n", "nan"], ["--watch", "-n", "0"]):
         assert run.invoke(cli.app, ["status", *options]).exit_code == 2
@@ -48,10 +70,8 @@ def test_unreachable_and_invalid_viewer_options(monkeypatch):
     assert not json.loads(result.stdout)["reachable"]
 
 
-def test_status_watch_stops_before_the_next_read(monkeypatch):
-    client = Mock(base_url="http://localhost")
+def test_status_watch_stops_before_the_next_read(client, monkeypatch):
     client._http.get.side_effect = requests.ConnectionError("offline")
-    monkeypatch.setattr(cli, "_server_client", lambda *args: client)
     delay = Mock(side_effect=KeyboardInterrupt)
     monkeypatch.setattr("time.sleep", delay)
     result = CliRunner().invoke(cli.app, ["status", "--watch", "-n", ".25"])
@@ -101,21 +121,15 @@ def test_history_page_before_reading_retention_keeps_its_boundary():
     assert [e["action"] for e in first["events"]] == ["installed", "removed"]
 
 
-def test_partial_engine_response_keeps_other_fields_and_reports_missing_counters(monkeypatch):
-    client = Mock(base_url="http://localhost")
-    response = client._http.get.return_value
-    response.status_code = 200
-    response.json.return_value = dict(reachable=True, observed_at="2026-12-21", engine=dict(pending=3),
-                                      drivers=[], unavailable={}, issues=[], errors=[])
-    monkeypatch.setattr(cli, "_server_client", lambda *args: client)
+def test_partial_engine_response_keeps_other_fields_and_reports_missing_counters(client):
+    client._http.get.return_value.json.return_value = dict(
+        reachable=True, observed_at="2026-12-21", engine=dict(pending=3), drivers=[], unavailable={}, issues=[], errors=[])
     result = CliRunner().invoke(cli.app, ["status", "--check"])
     assert result.exit_code == 3
     assert "Drivers   0" in result.output and "missing evaluated, eligible" in result.output
 
 
-def test_reload_empty_message_depends_on_all_preview_sections(monkeypatch):
-    client = Mock(base_url="http://localhost")
-    monkeypatch.setattr(cli, "_server_client", lambda *args: client)
+def test_reload_empty_message_depends_on_all_preview_sections(client):
     preview = dict(transforms={"transforms": []}, actors={})
     client.reload.return_value = preview
 

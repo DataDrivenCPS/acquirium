@@ -26,11 +26,7 @@ from acquirium.transforms import output_reference
 from acquirium.Storage.stream_lifecycle import StreamDeleting
 from requests import HTTPError
 from tests.epoch_helpers import epoch_server, readings
-
-S223 = "http://data.ashrae.org/standard223#"
-TURBIDITY = "http://qudt.org/vocab/quantitykind/Turbidity"
-NTU = "http://qudt.org/vocab/unit/NTU"
-MINUTE = 60_000_000_000
+from tests.plant import MINUTE, NTU, TURBIDITY, Plant, install
 
 CLASSES = '''import polars as pl
 
@@ -92,47 +88,6 @@ def system(server, classes):
         manager.apply_transforms([])
 
 
-class Plant:
-    """Two tanks under ``ns``, each with a turbidity property, and their
-    streams ``t1`` and ``t2`` from source ``source``, written at 0 and 1 minute."""
-
-    def __init__(self, manager, client, ns, *, write=True, second=True):
-        self.manager, self.client = manager, client
-        self.ns, self.source = f"urn:{ns}#", f"{ns}-source"
-        T = self.ns
-        client.insert_graph(f"""
-            <{T}tank1> a <{T}Tank> ; <{S223}hasProperty> <{T}p1> .
-            <{T}tank2> a <{T}Tank> ; <{S223}hasProperty> <{T}p2> .
-        """, source_id=f"{ns}-model")
-        names = ["t1", "t2"] if second else ["t1"]
-        client.register_streams([
-            dict(source_id=self.source, stream_name=name, property_uri=f"{T}p{name[1]}", unit=NTU,
-                 quantity_kind=TURBIDITY) for name in names])
-        if write:
-            for name, rows in (("t1", [(0, 1.0), (MINUTE, 3.0)]), ("t2", [(0, 5.0), (MINUTE, 7.0)]))[:len(names)]:
-                self.write(name, rows)
-
-    def ref(self, name):
-        return str(compute_stream_uri(self.source, name))
-
-    def write(self, name, rows):
-        result = self.manager.insert_timeseries_batch(self.source, {name: rows})
-        self.manager.core.wait(result.receipt)
-        return result
-
-    def tanks(self):
-        return self.client.query().entity(f"{self.ns}Tank", alias="tank")
-
-    def turbidity(self):
-        return self.tanks().measurement(alias="turbidity", quantity_kind=TURBIDITY)
-
-    def values(self, ref, **options):
-        return self.client.client.timeseries_df(ref, **options)["value"].to_list()
-
-    def triples(self, subject):
-        return triples(self.manager, subject)
-
-
 def triples(manager, subject):
     """What the asserted data graphs say about ``subject``."""
     rows = manager.graph_store.sparql_query(
@@ -150,10 +105,6 @@ def engine_id_at(manager, epoch, ref):
         return manager.core.engine.snapshot(epoch).describe([ref])[0]["id"]
     except NotFound:
         return None
-
-
-def install(manager, *transforms):
-    return manager.apply_transforms(list(transforms))["transforms"]
 
 
 def statuses(manager, name):
@@ -259,8 +210,8 @@ def test_delete_removes_the_stream_and_dependents_reconcile_then_rebind(system):
     assert engine_id(manager, plant.ref("t1")) is None
     assert plant.values(plant.ref("t1")) == []
     # Registration and its link are gone; the plant property and t2 stay.
-    assert plant.triples(plant.ref("t1")) == set()
-    p1 = plant.triples(f"{plant.ns}p1")
+    assert triples(manager, plant.ref("t1")) == set()
+    p1 = triples(manager, f"{plant.ns}p1")
     assert not any(p == str(HAS_EXTERNAL_REFERENCE) for p, _ in p1) and p1
     assert plant.values(plant.ref("t2")) == [5.0, 7.0]
     # The dependent instance waits and its output is retracted; tank2 is unaffected.
@@ -507,7 +458,7 @@ def test_an_interrupted_deletion_keeps_the_block_across_restart_and_resumes(tmp_
         manager.deletions._retire(replace(old_record, request_id="forgotten"), 10)
         assert engine_id(manager, plant.ref("t1")) == fresh
         assert plant.values(plant.ref("t1")) == [42.0]
-        assert plant.triples(plant.ref("t1"))
+        assert triples(manager, plant.ref("t1"))
 
 
 def test_cli_previews_asks_again_when_stale_and_lists_deletions(system, monkeypatch):

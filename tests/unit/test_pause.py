@@ -1,19 +1,17 @@
-"""Pausing and resuming a transform (``Server/pause.py``): nothing of a
-paused transform is evaluated while writes go on, its readers wait behind
-it, the pause survives reloads, redefinitions and restarts, removal ends
-it, and a resume catches up to what a fresh build would hold.
-
-The transforms here append a line to a file each time they evaluate a
-window, so a test counts executions across the worker processes.
-"""
-import importlib.util
+"""Count evaluations across workers to verify pause, catch-up and restart behavior."""
+import json
 import sys
+import threading
+from unittest.mock import Mock
 
 import pytest
 from requests import HTTPError
+from typer.testing import CliRunner
 
+from acquirium import cli
 from tests.epoch_helpers import epoch_server
-from tests.unit.test_stream_deletion import Plant, install
+from tests.plant import Plant, install
+from tests.transform_helpers import load
 
 HOUR = 3_600_000_000_000
 
@@ -63,10 +61,7 @@ def classes(tmp_path_factory):
     calls.write_text("")
     path = root / "pause_classes.py"
     path.write_text(CLASSES.format(calls=str(calls)))
-    spec = importlib.util.spec_from_file_location("pause_classes", path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["pause_classes"] = module
-    spec.loader.exec_module(module)
+    module = load(path)
 
     def take():
         """The evaluations since the last call, by transform."""
@@ -74,12 +69,14 @@ def classes(tmp_path_factory):
         calls.write_text("")
         return {name: lines.count(name) for name in ("counted", "doubled")}
     module.take = take
-    yield module
-    sys.modules.pop("pause_classes", None)
+    # Wider inherits calculate, so capture needs the class module to find its file.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(sys.modules, module.__name__, module)
+        yield module
 
 
 @pytest.fixture(scope="module")
-def server(tmp_path_factory, classes):
+def server(tmp_path_factory):
     with epoch_server(tmp_path_factory.mktemp("pause") / "data", read_batch_size=1) as opened:
         yield opened
 
@@ -99,12 +96,12 @@ def built(manager):
     manager.core.wait_for(manager.core.engine.status()["accepted"], built=True)
 
 
-def deployed(manager, client, module, ns, hours=3):
+def deployed(manager, client, module, ns):
     """Two tanks with hourly readings, ``Counted`` over them and ``Doubled``
     reading it, built. Returns the plant and both transforms."""
     plant = Plant(manager, client, ns, write=False)
     for name, base in (("t1", 1.0), ("t2", 5.0)):
-        plant.write(name, [(hour * HOUR, base + hour) for hour in range(hours)])
+        plant.write(name, [(hour * HOUR, base + hour) for hour in range(3)])
     counted = module.Counted(name=f"{ns}-counted", for_each=plant.tanks(),
                              inputs={"turbidity": plant.turbidity()})
     doubled = module.Doubled(name=f"{ns}-doubled", for_each=plant.tanks(),
@@ -157,6 +154,14 @@ def test_a_paused_transform_waits_and_resume_catches_up(system):
     held = [i for i in reader["instances"] if i.get("paused_upstream")]
     assert held and all(i["paused_upstream"] == [counted.name] for i in held)
 
+    from acquirium.views import Progress, transform_status
+
+    # Render the same real inspections the CLI receives.
+    frame = "\n".join(transform_status(list(listed.values()), Progress(), 0.0))
+    assert f"{counted.name} is paused since epoch {status['since']}" in frame
+    assert f"waits on {counted.name} / {plant.ns}tank1 (paused)" in frame
+    assert "2 paused" in frame
+
     resumed = client.resume(counted.name)
     assert resumed["state"] == "running"
     built(manager)
@@ -168,18 +173,17 @@ def test_a_paused_transform_waits_and_resume_catches_up(system):
     # correction once, and its reader not at all, since the mean came back
     # the same.
     assert module.take() == {"counted": 4, "doubled": 3}
-    assert by_name(client)[counted.name]["status"] == "active"
-    assert by_name(client)[doubled.name]["paused_upstream"] == []
+    listed = by_name(client)
+    assert listed[counted.name]["status"] == "active"
+    assert listed[doubled.name]["paused_upstream"] == []
 
 
 def test_a_pause_reaches_the_build_an_install_is_waiting_for(system):
     """An install holds the transforms lock while it waits for its build,
     and a pause sent meanwhile must not wait behind it: Escapement's
     admission, not the lock, checks the name."""
-    import threading
-
     manager, client, module = system
-    plant, counted, doubled = deployed(manager, client, module, "pz-held")
+    _, counted, _ = deployed(manager, client, module, "pz-held")
     done = []
     with manager.transforms.lock:
         sender = threading.Thread(target=lambda: done.append(manager.pauses.pause(counted.name)))
@@ -192,11 +196,8 @@ def test_a_pause_reaches_the_build_an_install_is_waiting_for(system):
 
 def test_pause_is_idempotent_and_refuses_unknown_names(system):
     manager, client, module = system
-    plant, counted, doubled = deployed(manager, client, module, "pz-idem")
-    with pytest.raises(HTTPError) as unknown:
-        client.pause("pz-nothing")
-    assert unknown.value.response.status_code == 404
-    for operation in (client.resume, client.client.pause_status):
+    _, counted, _ = deployed(manager, client, module, "pz-idem")
+    for operation in (client.pause, client.resume, client.client.pause_status):
         with pytest.raises(HTTPError) as missing:
             operation("pz-nothing")
         assert missing.value.response.status_code == 404
@@ -243,9 +244,7 @@ def test_a_pause_survives_a_restart(tmp_path, classes):
     with epoch_server(data) as (manager, http, client):
         assert manager.core.engine.pauses()[counted.name]["since"] == since
         assert by_name(client)[counted.name]["status"] == "paused"
-        plant = Plant.__new__(Plant)
         plant.manager, plant.client = manager, client
-        plant.ns, plant.source = "urn:pz-restart#", "pz-restart-source"
         plant.write("t1", [(3 * HOUR, 4.0)])
         manager.core.wait_for(manager.core.engine.status()["accepted"])
         assert module.take() == {"counted": 0, "doubled": 0}
@@ -257,13 +256,8 @@ def test_a_pause_survives_a_restart(tmp_path, classes):
 
 
 def test_cli_pauses_lists_and_resumes(system, monkeypatch):
-    import json
-
-    from typer.testing import CliRunner
-    from acquirium import cli
-
     manager, client, module = system
-    plant, counted, doubled = deployed(manager, client, module, "pz-cli")
+    plant, counted, _ = deployed(manager, client, module, "pz-cli")
     monkeypatch.setattr(cli, "_server_client", lambda *args: client.client)
     runner = CliRunner()
 
@@ -283,10 +277,6 @@ def test_cli_pauses_lists_and_resumes(system, monkeypatch):
 
 
 def test_interrupted_pause_does_not_claim_success(monkeypatch):
-    from unittest.mock import Mock
-    from typer.testing import CliRunner
-    from acquirium import cli
-
     client = Mock()
     client.pause.side_effect = KeyboardInterrupt
     monkeypatch.setattr(cli, "_server_client", lambda *args: client)
@@ -295,22 +285,6 @@ def test_interrupted_pause_does_not_claim_success(monkeypatch):
     assert not result.stdout
     assert "Pause unconfirmed" in result.stderr and "transform list" in result.stderr
     client.pause.assert_called_once_with("score", wait=True)
-
-
-def test_the_watch_view_marks_paused_transforms_and_what_waits_on_them():
-    from acquirium.views import Progress, transform_status
-
-    transforms = [
-        {"name": "up", "paused": {"state": "paused", "since": 7}, "error": None, "instances": [
-            {"scope": "s", "status": "paused", "failure": {"reason": "paused", "frontier": 0}}]},
-        {"name": "down", "paused": None, "error": None, "instances": [
-            {"scope": "s", "status": "stale", "paused_upstream": ["up"],
-             "failure": {"reason": "held", "frontier": 0, "by": [["up", "s"]]}}]},
-    ]
-    frame = "\n".join(transform_status(transforms, Progress(), 0.0))
-    assert "up is paused since epoch 7" in frame
-    assert "waits on up / s (paused)" in frame
-    assert "1 paused" in frame
 
 
 @pytest.mark.parametrize("invalid", [-1, float("nan"), float("inf")])

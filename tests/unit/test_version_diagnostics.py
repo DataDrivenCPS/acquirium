@@ -42,29 +42,28 @@ class Fake:
             def log_message(self, *args):
                 pass
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.port = self.server.server_address[1]
+        self.http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+        self.port = self.http.server_address[1]
 
     def client(self):
         return AcquiriumClient(server_url="127.0.0.1", server_port=self.port)
 
-    def close(self):
-        self.server.shutdown()
-        self.server.server_close()
-
 
 @pytest.fixture
 def fake(request):
-    servers = []
-
     def start(version, routes=None):
-        servers.append(Fake(version, routes))
-        return servers[-1]
+        server = Fake(version, routes)
+        request.addfinalizer(server.http.server_close)
+        request.addfinalizer(server.http.shutdown)
+        return server
 
-    yield start
-    for server in servers:
-        server.close()
+    return start
+
+
+def reports(document):
+    """Exercise both exports, including fields outside the embedded Markdown."""
+    return diagnostics.report(document), json.dumps(diagnostics.report_document(document))
 
 
 def mismatches(caught):
@@ -119,30 +118,35 @@ def test_skipping_the_health_check_moves_the_check_to_the_first_request(fake):
     assert server.requests == ["/startup"]
 
 
-def test_version_option_reads_local_metadata_without_a_server():
+@pytest.fixture
+def offline_port():
+    # Keep the port reserved without listening so another test cannot claim it.
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    result = CliRunner().invoke(app, ["--version", "--help"], env={"ACQUIRIUM_SERVER_PORT": str(port)})
+        yield str(sock.getsockname()[1])
+
+
+def test_version_option_reads_local_metadata_without_a_server(offline_port):
+    result = CliRunner().invoke(app, ["--version", "--help"], env={"ACQUIRIUM_SERVER_PORT": offline_port})
     assert result.exit_code == 0
     assert result.output.startswith(f"acquirium {acquirium_version()} (escapement-db ")
     assert "Python" in result.output
 
 
-def test_doctor_reports_an_unreachable_server_and_exits_nonzero():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    runner = CliRunner()
-    text = runner.invoke(app, ["doctor", "--server-url", "127.0.0.1", "--server-port", str(port)])
+def test_doctor_reports_an_unreachable_server_and_exits_nonzero(offline_port):
+    def doctor(*options):
+        return CliRunner().invoke(app, ["doctor", "--server-url", "127.0.0.1", "--server-port", offline_port, *options])
+
+    text = doctor()
     assert text.exit_code == 1
     assert "unreachable: could not connect" in text.output
     assert f"Acquirium              {acquirium_version()}" in text.output
-    document = runner.invoke(app, ["doctor", "--json", "--server-url", "127.0.0.1", "--server-port", str(port)])
+    document = doctor("--json")
+    assert document.exit_code == 1
     parsed = json.loads(document.output)
     assert parsed["server"]["reachable"] is False
     assert parsed["client"]["acquirium"] == acquirium_version()
-    report = runner.invoke(app, ["doctor", "--report", "--server-url", "127.0.0.1", "--server-port", str(port)])
+    report = doctor("--report")
     assert report.exit_code == 0
     assert "could not be reached" in report.output and "### Reproduction steps" in report.output
 
@@ -218,8 +222,7 @@ def test_a_report_keeps_credentials_connection_strings_and_readings_out(fake):
             "streams": {"active": 4, "total": 4}, "unit_warnings": 1}]},
     })
     document = diagnostics.collect(server.client(), transform="clean")
-    text = diagnostics.report(document)
-    as_json = json.dumps(diagnostics.report_document(document))
+    text, as_json = reports(document)
     for leaked in ("hunter2", "db.internal", "abc123", "eyJhbGciOi", "73.25", "70.5", "99.125", "-4.5e3",
                    "12.5", "Traceback", "drivers.py:Boiler"):
         assert leaked not in text, leaked
@@ -243,6 +246,9 @@ def test_a_report_keeps_credentials_connection_strings_and_readings_out(fake):
     ("https://user:pw@example.com/x failed", "https://<credentials>@example.com/x failed"),
     ("api_key='k-1' user=ops", "api_key=<redacted> user=<redacted>"),
     ("probe_2 read 41 at urn:tank:3", "probe_2 read <n> at urn:tank:3"),
+    ('client_secret="not public"', "client_secret=<redacted>"),
+    ("APP_CLIENT_SECRET=private", "APP_CLIENT_SECRET=<redacted>"),
+    ("clientSecret: private", "clientSecret=<redacted>"),
     ("first line\nsecond 42", "first line"),
 ])
 def test_scrub(text, expected):
@@ -273,7 +279,6 @@ def test_a_running_server_reports_its_versions_layout_and_resources(ac):
 
 
 def test_memory_scopes_stay_separate(monkeypatch):
-    import json
     import psutil
     from acquirium.Server.app import _descendant_memory, _server_memory
     from acquirium.diagnostics import _memory_lines
@@ -312,8 +317,7 @@ def test_doctor_reads_one_sample_and_only_the_requested_target(fake):
     assert facts["engine"]["pending"] == 3
     assert facts["observed_at"] == sample["observed_at"] != general["generated_at"]
     assert [(issue["code"], issue["name"]) for issue in facts["issues"]] == [("setup", "pump")]
-    for output in ("\n".join(diagnostics.doctor(general)), diagnostics.report(general),
-                   json.dumps(diagnostics.report_document(general))):
+    for output in ("\n".join(diagnostics.doctor(general)), *reports(general)):
         assert "actor pump" in output and "failed to start: bad configuration" in output
         assert "Health: ok" not in output
     assert diagnostics.report_document(general)["health"] == "errors"
@@ -324,7 +328,7 @@ def test_doctor_reads_one_sample_and_only_the_requested_target(fake):
     assert "actors" in target["server"]["unavailable"]
     assert diagnostics.report_document(target)["health"] == "incomplete"
     assert "3 request(s) pending" in "\n".join(diagnostics.doctor(target))
-    for output in (diagnostics.report(target), json.dumps(diagnostics.report_document(target))):
+    for output in reports(target):
         assert "clean" in output
         assert all(secret not in output for secret in ("config.py", "example.org", "private_key"))
 
@@ -343,7 +347,7 @@ def test_report_scrubs_quoted_credentials_and_unavailable_components_in_both_for
             """{'password': 'private password'} access_token=private_token"""
         )},
     }
-    for report in (diagnostics.report(document), json.dumps(diagnostics.report_document(document))):
+    for report in reports(document):
         assert "private" not in report
         assert "123.45" not in report and "second line" not in report
         assert "reading <n> failed" in report
