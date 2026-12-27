@@ -56,6 +56,7 @@ def _spans(shape, ranges, *, inputs):
         first = shape.align(start)
         if first >= end:
             continue
+        # The end is exclusive even when it falls exactly on the grid.
         last = shape.align(end) - (shape.step or 1)
         lo = first - (shape.before if inputs else 0)
         hi = last + shape.width + (shape.after if inputs else 0)
@@ -142,6 +143,7 @@ def _freshness(baseline, instance, shape, selected, behind):
 def batches(transforms, transform, scope, ranges, size, baseline=None):
     """Validate and pin before HTTP headers. The response closes the generator."""
     proposal = BindingSpec.from_dict(transform)
+    # Keep inputs and stored results on one snapshot across every page.
     snapshot, installed, plan, instances = transforms.trial_bindings(proposal)
     try:
         name = proposal.name

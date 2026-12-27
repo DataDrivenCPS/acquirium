@@ -91,6 +91,7 @@ def _windows(shape, ranges, batches):
             times = pages[0].times
             first = int(times[bisect_left(times, left)])
             if first > anchor + right:
+                # Jump to the first window whose right edge can reach this reading.
                 anchor = shape.align(first - right)
                 continue
             stop = min(_END, anchor + right + 1)
@@ -261,6 +262,7 @@ def _compare(reader, baseline, results, ports):
     del pages
     compared = {}
     empty = pl.DataFrame(schema=_SCHEMA)
+    # Keep ports and timestamps from both sides so additions and removals survive.
     for port in sorted(results.keys() | baseline["outputs"].keys()):
         stream = baseline["outputs"].get(port)
         stored = by_stream.pop((stream,), empty).select("time", "value", "text")
@@ -307,6 +309,7 @@ def stored(client, transform, scope, parameters, ranges, compare):
         reader.read_next_batch()  # Header, including when no windows exist.
         if baseline is not None:
             _warn_incomplete(info["baseline"])
+        # Run the proposed class here so trial code never executes on the server.
         inputs = _inputs(reader, info["bindings"])
         results = _evaluate(
             cls, proposal.name, info["scope"], {**info["parameters"], **parameters},

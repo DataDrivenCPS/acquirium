@@ -5,6 +5,14 @@ It never installs code, writes results or runs downstream transforms. Use an
 independent calculation. A sequential calculation needs the previous state
 from an actual deployment.
 
+```text
+Sensor history ──► Proposed calculation ──► Local results
+                   simulate                 No writes
+
+Sensor history ──► Installed calculation ──► Published scores ──► Readers
+                   recompute                                    If scores change
+```
+
 ## Start with a frame
 
 ```python
@@ -44,6 +52,10 @@ changes = client.simulate(proposal, ranges=[("2025-10-01", "2025-10-02")],
 print(changes["mean"].filter(pl.col("status") != "unchanged"))
 ```
 
+Read `stored` and `simulated` side by side. The `difference` column gives
+the simulated value minus the stored value for numeric pairs. A timestamp
+on only one side appears as `added` or `removed`.
+
 Choose one `scope=` if several match. The server resolves bindings and
 applies activity bounds to anchors. It streams physical inputs and, for a
 comparison, stored results from the same snapshot. A warning means the
@@ -58,4 +70,4 @@ failing window.
 
 Use [deployment preview](transform-deployment.md) to check the full graph
 before installing. To replace stored history with the installed calculation,
-use recomputation.
+see [Recompute installed history](transform-deployment.md#recompute-installed-history).
