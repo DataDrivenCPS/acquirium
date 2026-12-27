@@ -312,11 +312,17 @@ def test_doctor_reads_one_sample_and_only_the_requested_target(fake):
     assert facts["engine"]["pending"] == 3
     assert facts["observed_at"] == sample["observed_at"] != general["generated_at"]
     assert [(issue["code"], issue["name"]) for issue in facts["issues"]] == [("setup", "pump")]
+    for output in ("\n".join(diagnostics.doctor(general)), diagnostics.report(general),
+                   json.dumps(diagnostics.report_document(general))):
+        assert "actor pump" in output and "failed to start: bad configuration" in output
+        assert "Health: ok" not in output
+    assert diagnostics.report_document(general)["health"] == "errors"
     server.requests.clear()
     sample["actors"]["failed"] = [None]
     target = diagnostics.collect(client, transform="clean")
     assert server.requests == ["/diagnostics", "/transforms/clean?definition=False"]
     assert "actors" in target["server"]["unavailable"]
+    assert diagnostics.report_document(target)["health"] == "incomplete"
     assert "3 request(s) pending" in "\n".join(diagnostics.doctor(target))
     for output in (diagnostics.report(target), json.dumps(diagnostics.report_document(target))):
         assert "clean" in output
@@ -329,9 +335,11 @@ def test_report_scrubs_quoted_credentials_and_unavailable_components_in_both_for
         "generated_at": "now",
         "client": dict.fromkeys(("acquirium", "escapement", "python", "implementation", "os", "machine"), "test"),
         "server": {"reachable": True, "startup": {"unavailable": reason},
+                   "issues": [{"severity": "error", "component": "actor", "name": "meter",
+                               "message": "failed to start client_secret=private_value reading 123.45"}],
                    "drivers": {"unavailable": reason}, "transforms": {"unavailable": reason}},
         "target": {"kind": "driver", "name": "demo", "error": (
-            r"""{"token": "private token", "api_key": "escaped \"private value"} """
+            r"""{"client_secret": "private value", "token": "private token", "api_key": "escaped \"private value"} """
             """{'password': 'private password'} access_token=private_token"""
         )},
     }
@@ -340,3 +348,4 @@ def test_report_scrubs_quoted_credentials_and_unavailable_components_in_both_for
         assert "123.45" not in report and "second line" not in report
         assert "reading <n> failed" in report
         assert "token=<redacted>" in report and "password=<redacted>" in report
+        assert "actor meter" in report and "client_secret=<redacted>" in report

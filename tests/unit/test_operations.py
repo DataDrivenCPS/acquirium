@@ -8,7 +8,7 @@ import requests
 from typer.testing import CliRunner
 
 from acquirium import cli
-from acquirium.operations import observe
+from acquirium.operations import health, observe
 from tests.epoch_helpers import epoch_server
 
 
@@ -23,6 +23,7 @@ def test_check_reports_faults_without_treating_progress_as_failure(monkeypatch, 
                           actors=lambda: dict(running=[], failed=[], stopped=[]),
                           transforms=lambda: [dict(name="mean", instances=42 + failed, instance_statuses=counts,
                                                                  paused={"state": "paused", "since": 1})]))
+    assert health(report) == ("errors" if failed else "warnings")
     client._http.get.return_value.status_code = 200
     client._http.get.return_value.json.return_value = report
     monkeypatch.setattr(cli, "_server_client", lambda *args: client)

@@ -201,11 +201,30 @@ def validated(payload):
     return result
 
 
+def health(data):
+    """Use the same sample for status, doctor and shareable reports."""
+    if not data.get("reachable"):
+        return "unreachable"
+    if data.get("unavailable") or "issues" not in data:
+        return "incomplete"
+    severities = {item["severity"] for item in data["issues"]}
+    if "error" in severities:
+        return "errors"
+    return "warnings" if "warning" in severities else "ok"
+
+
+def issue_lines(data):
+    """Include the affected component and name alongside each reason."""
+    for item in data.get("issues", ()):
+        subject = f"{item['component']} {item.get('name') or ''}".rstrip()
+        yield f"{item['severity'].upper()}  {subject}  {item['message']}"
+
+
 def render(data):
     """Reuse doctor's process labels without collecting diagnostics."""
     from acquirium.diagnostics import _memory_lines
 
-    lines = [f"Acquirium   {'Running' if data.reachable else 'Unreachable'}   {data.observed_at or ''}"]
+    lines = [f"Acquirium   {health(data).capitalize()}   {data.observed_at or ''}"]
     if data.uptime is not None:
         lines.append(f"Uptime      {int(data.uptime) // 3600}h {int(data.uptime) // 60 % 60}m")
     if data.memory and "memory" not in data.unavailable:
@@ -228,8 +247,7 @@ def render(data):
         lines.append(f"Transforms   {len(data.transforms)} installed")
         if data.transforms:
             lines.extend(summary_table(data.transforms))
-    for item in data.issues:
-        lines.append(f"{item['severity'].upper()}  {item['component']} {item.get('name') or ''}  {item['message']}")
+    lines.extend(issue_lines(data))
     lines.extend(f"Unavailable  {key}  {why}" for key, why in data.unavailable.items())
     return lines
 

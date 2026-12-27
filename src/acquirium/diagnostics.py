@@ -19,7 +19,7 @@ import re
 from typing import Any
 
 from acquirium.Client.client import get_json
-from acquirium.operations import validated
+from acquirium.operations import health, issue_lines, validated
 from acquirium.internals.versions import environment, package_version
 
 #: Transform statuses that need attention, in the order a report lists them.
@@ -220,7 +220,7 @@ def doctor(document: dict) -> list[str]:
         lines.append(_row("Health", f"unreachable: {server.get('error')}"))
         return lines
     versions = server.get("versions") or {}
-    lines.append(_row("Health", "ok"))
+    lines.append(_row("Health", health(server)))
     if server.get("observed_at"):
         lines.append(_row("Observed", server["observed_at"]))
     lines.append(_row("Acquirium", versions.get("acquirium") or "unknown"))
@@ -243,8 +243,6 @@ def doctor(document: dict) -> list[str]:
         lines += ["", "Resources"] + [_row(name, _resource(name, entry))
                                       for name, entry in server["resources"].items()]
     lines += [""] + _component_lines(server)
-    for issue in server.get("issues", []):
-        lines.append(_row(issue["code"] if "code" in issue else issue["component"], issue["message"]))
     target = document.get("target")
     if target:
         lines += ["", f"{target['kind'].capitalize()} {target['name']}"]
@@ -266,7 +264,7 @@ def _mismatch(document):
 def _component_lines(server, *, scrubbed=False):
     """Counts and the components needing attention, for transforms, actors and drivers."""
     clean = scrub if scrubbed else (lambda text: text)
-    lines = []
+    lines = [_row("Issue", clean(line)) for line in issue_lines(server)]
     transforms = server.get("transforms")
     if isinstance(transforms, dict):
         lines.append(_row("Transforms", f"unknown ({clean(transforms['unavailable'])})"))
@@ -384,16 +382,22 @@ _USERINFO = re.compile(r"\b([a-z][a-z0-9+.-]*://)[^/\s@]*@", re.IGNORECASE)
 # A quoted value can contain escaped delimiters, or end at the truncation
 # boundary. In the latter case redact the rest of the line.
 _SECRET = re.compile(
-    r"""\b(password|passwd|pwd|secret|(?:access[_-]?|refresh[_-]?)?token|api[_-]?key|"""
-    r"""access[_-]?key|private[_-]?key|user(?:name)?|dsn|dbname|host)["']?\s*[=:]\s*"""
+    r"""\b((?:[a-z0-9]+[_-])*(?:password|passwd|pwd|(?:client)?secret|(?:access|refresh)?token|api[_-]?key|"""
+    r"""access[_-]?key|private[_-]?key|user(?:name)?|dsn|dbname|host))["']?\s*[=:]\s*"""
     r"""(?:"(?:\\.|[^"\\])*(?:"|\\?$)|'(?:\\.|[^'\\])*(?:'|\\?$)|\S+)""", re.IGNORECASE)
 _BEARER = re.compile(r"\b(Bearer|Basic)\s+\S+", re.IGNORECASE)
 _TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?")
 _NUMBER = re.compile(r"(?<![\w:/.#-])[-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?(?![\w:/.#-])")
 
 
+def _redact_credentials(value):
+    """Use one set of credential rules for free text and structured fields."""
+    value = _SECRET.sub(r"\1=<redacted>", value)
+    return _BEARER.sub(r"\1 <redacted>", value)
+
+
 def scrub(text) -> str:
-    """One line of free text, safe to paste into a bug report.
+    """Reduce free text to one line for review before sharing.
 
     Keeps the first line only, since later lines of an error can hold a
     traceback or a printed frame of readings. Removes connection strings,
@@ -405,8 +409,7 @@ def scrub(text) -> str:
     line = _first_line(text)[:300]
     line = _CONNECTION.sub("<connection string>", line)
     line = _USERINFO.sub(r"\1<credentials>@", line)
-    line = _SECRET.sub(lambda match: f"{match.group(1)}=<redacted>", line)
-    line = _BEARER.sub(lambda match: f"{match.group(1)} <redacted>", line)
+    line = _redact_credentials(line)
     stamps = []
 
     def keep(match):
@@ -464,7 +467,7 @@ def _markdown(document: dict) -> str:
             lines.append("")
         startup = server.get("startup") or {}
         lines += ["### Server and deployment status", "",
-                  f"- Health: ok", f"- Startup: {scrub(_startup_line(startup))}",
+                  f"- Health: {health(server)}", f"- Startup: {scrub(_startup_line(startup))}",
                   f"- Engine: {scrub(_engine_line(server.get('engine'))) if server.get('engine') else 'unknown'}"]
         failure = startup.get("failure")
         if failure and not startup.get("resolved"):
@@ -511,6 +514,7 @@ def report_document(document: dict) -> dict:
     return {"markdown": _markdown(document), "client": document["client"],
             "server": {key: document["server"].get(key) for key in (
                 "reachable", "versions", "environment", "storage", "resources")},
+            "health": health(document["server"]),
             "status": [line.strip() for line in _component_lines(document["server"], scrubbed=True)
                        if line.strip()] if document["server"].get("reachable") else [],
             "target": None if not document.get("target") else {
@@ -534,8 +538,7 @@ def _export(document):
         if isinstance(value, list):
             return [clean(item) for item in value]
         if isinstance(value, str):
-            value = _SECRET.sub(r"\1=<redacted>", value)
-            value = _BEARER.sub(r"\1 <redacted>", value)
+            value = _redact_credentials(value)
             return _PRIVATE.sub("<redacted>", _CONNECTION.sub("<connection string>", value))
         return value
 
@@ -545,7 +548,10 @@ def _export(document):
     env = ("python", "implementation", "os", "machine")
     versions = ("acquirium", "escapement")
     server = document["server"]
-    safe = select(server, ("reachable", "error", "engine", "startup", "actors", "transforms", "drivers"))
+    safe = select(server, ("reachable", "error", "engine", "startup", "actors", "transforms", "drivers", "issues"))
+    # Keep the incomplete health state without exporting raw lookup errors.
+    if server.get("unavailable"):
+        safe["unavailable"] = True
     for key, names in (("environment", env), ("versions", versions), ("storage", ("layout",))):
         safe[key] = select(server.get(key) or {}, names)
     resources = server.get("resources") or {}
