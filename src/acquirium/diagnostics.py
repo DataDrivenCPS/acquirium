@@ -550,8 +550,8 @@ def _export(document):
         safe[key] = select(server.get(key) or {}, names)
     resources = server.get("resources") or {}
     safe["resources"] = {key: select(resources[key], ("value", "default"))
-                         for key in ("live_workers", "build_workers", "evaluation_row_budget",
-                                     "duckdb_memory_limit", "epoch_requests", "max_pending_requests")
+                         for key in ("live_workers", "build_workers",
+                                     "duckdb_memory_limit", "max_pending_requests")
                          if isinstance(resources.get(key), dict)}
     return clean(dict(generated_at=document["generated_at"], client=select(document["client"], env + versions),
                       server=safe, target=document.get("target")))

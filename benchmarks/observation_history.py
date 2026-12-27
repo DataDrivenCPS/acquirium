@@ -226,7 +226,7 @@ live = Live(name="live", inputs={"reading": aq.Stream.from_source("live", "0")})
             for name in ("average", "live"):
                 print(f'[[transforms]]\nspec = "{module}:{name}"', file=config)
         deployment = Deployment(target, target.reload())
-        assert deployment.wait(timeout=600, interval=.2)["state"] == "caught_up"
+        assert deployment.wait(timeout=600)["state"] == "caught_up"
         check_means(target, args.rows)
         experiment(target, process, deployment, args.rows, args.cycles)
 

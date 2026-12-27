@@ -607,3 +607,35 @@ def test_summary_handles_follow_names_and_retained_changes(system, monkeypatch):
     assert handle.status()["epoch"] > handle.summary["epoch"]
     assert [e["action"] for e in handle.history(after=before)["events"]] == [
         "installed", "removed", "installed"]
+
+
+@pytest.mark.parametrize("kind", ["history", "activity"])
+@pytest.mark.parametrize("after, start, end", [(None, 100, 700), (0, 0, 600), (200, 200, 700)])
+def test_transform_history_paging_keeps_first_boundary(kind, after, start, end):
+    """An empty middle page and concurrent writes must not change the range."""
+    from unittest.mock import Mock
+    from acquirium.Client.observations import TransformHandle
+
+    calls = []
+
+    def observe(path, **params):
+        assert path == "transforms/meter" and params["scope"] == "hall" and params["kind"] == kind
+        latest = 900 if calls else 700
+        count = params["limit"]
+        assert 1 <= count <= 256
+        left = latest - count if params["after"] is None else params["after"]
+        right = min(latest, left + count)
+        calls.append((left, right))
+        return dict(after=left, through=right, latest=latest, retention=0,
+                    events=[i for i in (start + 1, end, end + 1) if left < i <= right],
+                    unavailable=[i for i in (start + 2, end - 1) if left < i <= right])
+
+    client = Mock()
+    client.observation.side_effect = observe
+    handle = TransformHandle(client, {"name": "meter"})
+    result = getattr(handle, kind)(after=after, limit=600, scope="hall")
+    assert result == dict(after=start, through=end, latest=700, retention=0,
+                          events=[start + 1, end], unavailable=[start + 2, end - 1])
+    assert sum(right - left for left, right in calls) == end - start
+    with pytest.raises(ValueError, match="limit"):
+        getattr(handle, kind)(limit=0)

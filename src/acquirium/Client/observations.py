@@ -81,14 +81,41 @@ class TransformHandle:
         return Instance(self, rows[0])
 
     def history(self, *, after=None, limit=32, scope=None):
-        """Changes over the last limit epochs, or the page following after."""
-        return self.client.observation(f"transforms/{quote(self.name, safe='')}", kind="history",
-                                       after=after, limit=limit, scope=scope)
+        """Plan changes in the latest limit epochs or the range following after."""
+        return self._records("history", after, limit, scope)
 
     def activity(self, *, after=None, limit=32, scope=None):
-        """Recorded pass outcomes for changed outputs or maintenance records."""
-        return self.client.observation(f"transforms/{quote(self.name, safe='')}", kind="activity",
-                                       after=after, limit=limit, scope=scope)
+        """Recorded pass outcomes in the latest limit epochs or the range following after."""
+        return self._records("activity", after, limit, scope)
+
+    def _records(self, kind, after, limit, scope):
+        """Keep the first published boundary even as new writes arrive between requests."""
+        if type(limit) is not int or limit < 1:
+            raise ValueError("limit must be a positive number of epochs")
+
+        page_size = 256
+
+        def page(cursor, count):
+            return self.client.observation(f"transforms/{quote(self.name, safe='')}", kind=kind,
+                                           after=cursor, limit=min(count, page_size), scope=scope)
+
+        first = page(after, limit)
+        if limit <= page_size:
+            return first
+
+        # With no cursor we already have the tail. Otherwise we have the
+        # beginning. Fetch only the missing epochs, including empty pages.
+        latest = first["latest"]
+        if after is None:
+            start, end = max(0, latest - limit), first["after"]
+        else:
+            start, end = first["through"], min(latest, after + limit)
+        extra = [page(i, end - i) for i in range(start, end, page_size)]
+        pages = extra + [first] if after is None else [first] + extra
+        return dict(first, after=pages[0]["after"], through=pages[-1]["through"],
+                    retention=max(p["retention"] for p in pages),
+                    events=[event for p in pages for event in p["events"]],
+                    unavailable=[epoch for p in pages for epoch in p["unavailable"]])
 
 
 class Instance:
