@@ -99,8 +99,7 @@ limits. With a `state_codec`, the actor first stores encoded bytes under
 `actor-state/<name>/`. The checkpoint records the digest, size, codec and
 dependency versions. A missing or corrupt file or incompatible runtime
 prevents startup. Restore the matching backup and environment before retrying.
-Set `[server] actor_state_max_bytes` or `ACQUIRIUM_ACTOR_STATE_MAX_BYTES`
-to a positive integer to change the 64 MiB limit for newly encoded files.
+Newly encoded checkpoint files are limited to 64 MiB.
 Only use codecs such as PickleCodec with trusted state.
 
 Reload registers output streams before installing the transform plan.

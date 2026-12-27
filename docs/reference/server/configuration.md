@@ -128,8 +128,7 @@ Check the environment when a config edit appears to have no effect.
 
 Each `[[actors]]` entry names a declaration with `spec = "file.py:instance"`.
 The server registers the output streams and publishes the transform plan
-before it starts the children. Set `actor_state_max_bytes` under `[server]`
-to limit each encoded state file. See [Actors and timers](../actors.md).
+before it starts the children. See [Actors and timers](../actors.md).
 
 ## The [driver] and [[drivers]] sections
 

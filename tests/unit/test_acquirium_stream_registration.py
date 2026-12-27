@@ -253,7 +253,6 @@ def test_register_streams_matching_unit_lands_on_reference():
 def test_insert_timeseries_batch_delegates_chunking_to_receipt_aware_client():
     aq = Acquirium.__new__(Acquirium)
     aq.client = MagicMock()
-    aq.insert_batch_rows = 3
     aq.client.insert_timeseries_batch.return_value = {"ok": True, "rows_inserted": 4, "receipts": [{}, {}]}
     ts = datetime(2026, 4, 28, tzinfo=timezone.utc)
     streams = {"temp": [(ts, 1.0), (ts, 2.0)], "rh": [(ts, 3.0), (ts, 4.0)]}
@@ -264,7 +263,7 @@ def test_insert_timeseries_batch_delegates_chunking_to_receipt_aware_client():
     call = aq.client.insert_timeseries_batch.call_args
     assert call.args == ("source-a", streams)
     assert call.kwargs["request_id"] == "readings"
-    assert call.kwargs["batch_rows"] == 3
+    assert "batch_rows" not in call.kwargs
     assert reply == {"ok": True, "rows_inserted": 4, "batches": 2, "receipts": [{}, {}]}
 
 

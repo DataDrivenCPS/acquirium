@@ -33,7 +33,7 @@ def test_config_installs_the_sine_driver_and_python_threshold(tmp_path):
                     {"source_id": "batch-probe", "stream_name": "sample", "value_kind": "numeric"},
                 ])
                 inserted = self.aq.insert_timeseries_batch(
-                    "batch-probe", {"sample": [(0, 1.0), (1000, 2.0), (2000, 3.0)]},
+                    "batch-probe", {"sample": [(i, float(i)) for i in range(10_001)]},
                 )
                 Path(__file__).with_name("batch-count").write_text(str(len(inserted["receipts"])))
         """))
@@ -41,8 +41,7 @@ def test_config_installs_the_sine_driver_and_python_threshold(tmp_path):
     config = tmp_path / "acquirium.toml"
     contents = (config.read_text()
                 .replace("interval = 1.0", "interval = 0.05")
-                .replace("publish.py:SineWaveDriver", "publish.py:ConfiguredSineWaveDriver")
-                .replace("[[drivers]]", "[driver]\ninsert_batch_rows = 100\n\n[[drivers]]\ninsert_batch_rows = 2"))
+                .replace("publish.py:SineWaveDriver", "publish.py:ConfiguredSineWaveDriver"))
     config.write_text(contents + '\n[[transforms]]\nspec = "sine_threshold.py:high_wave"\n')
 
     client = aq.init(config, timeout=60)

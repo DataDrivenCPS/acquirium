@@ -8,7 +8,7 @@ Drivers are configured in the server's configuration file, `acquirium.toml`. The
 |---|---|
 | [How the tables are combined](#how-the-tables-are-combined) | What a driver sees in `self.config` |
 | [Keys of a `[[drivers]]` entry](#keys-of-a-drivers-entry) | `spec`, `name` |
-| [Keys read for every driver](#keys-read-for-every-driver) | `interval`, `graph_poll_interval`, `driver_id`, `insert_batch_rows` |
+| [Keys read for every driver](#keys-read-for-every-driver) | `interval`, `driver_id` |
 | [Event buffering](#event-buffering) | `batch_interval` |
 | [Connection keys](#connection-keys) | `server_url`, `server_port`, `use_ssl` |
 | [The `spec` value](#the-spec-value) | How a driver class is named |
@@ -61,9 +61,7 @@ These keys can be set in `[driver]` or in a `[[drivers]]` entry.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `interval` | `float` | `10.0` | Seconds between ticks. Event drivers also send buffered observations between ticks. Must be greater than zero |
-| `graph_poll_interval` | `float` | the larger of `interval` and `10.0` | Seconds between two checks for a change of the graph. See [`on_graph_change`](hooks.md#driveron_graph_change). Must be greater than zero |
 | `driver_id` | `str` | none | Name of the driver's [state file](state.md). Without it the file is named after the class |
-| `insert_batch_rows` | `int` | `10000` | Largest number of rows per request of `self.aq.insert_timeseries_batch`. It does not change `add` or `insert_observations` |
 
 Note that without `driver_id` the state file is `<ClassName>.json`. If the `[driver]` table itself has a `spec` key, the file is `<ClassName>_<hash of that spec>.json`.
 

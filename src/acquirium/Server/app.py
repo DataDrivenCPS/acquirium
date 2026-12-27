@@ -22,7 +22,7 @@ from datetime import datetime
 import uuid
 
 from acquirium.Server import deployment
-from acquirium.Server.config import load_active_config, positive_setting
+from acquirium.Server.config import load_active_config
 from acquirium.Server.actors import ActorSupervisor, commit_transition, load_checkpoint
 from acquirium.Server.manager import Manager
 from acquirium.transforms import RevisionConflict
@@ -458,7 +458,6 @@ async def lifespan(app: FastAPI):
     if config_dir not in sys.path:
         # Appended, so a config-directory file never shadows an installed module.
         sys.path.append(config_dir)
-    state_limit = positive_setting("actor_state_max_bytes", os.getenv("ACQUIRIUM_ACTOR_STATE_MAX_BYTES"))
     # Use the same formatter as Uvicorn's readiness messages.
     startup = StartupProgress(logging.getLogger("uvicorn.error"), total=6)
     m = Manager.from_env(startup=startup)
@@ -495,7 +494,7 @@ async def lifespan(app: FastAPI):
     # Actors run as child processes too. Encoded actor states live beside
     # the engine's data; an actor's directory there also records that it
     # has run (see reconcile).
-    actors = ActorSupervisor(m.core, supervisor, directory=m.data_dir, max_state_bytes=state_limit)
+    actors = ActorSupervisor(m.core, supervisor, directory=m.data_dir)
     app.state.actors = actors
 
     # Once the server answers /health, start configured drivers, then install

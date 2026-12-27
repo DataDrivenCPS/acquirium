@@ -97,14 +97,14 @@ class _Checkpoints:
     codec or other library versions rather than guessing.
     """
 
-    def __init__(self, actor: Actor, directory: Path, max_state_bytes=None):
+    def __init__(self, actor: Actor, directory: Path):
         from acquirium.ObjectCodecs import codec_path
 
         codec = type(actor).state_codec
         self.actor, self.root = actor, directory.parent
         if state_directory(self.root, actor.name) != directory:
             raise ValueError("Actor state directory must match the actor name")
-        self.max_bytes = MAX_STATE_BYTES if max_state_bytes is None else max_state_bytes
+        self.max_bytes = MAX_STATE_BYTES
         self.codec = None if codec is None else codec()
         self.codec_path = None if codec is None else codec_path(codec)
         self.runtime = None if codec is None else _state_runtime(actor)
@@ -212,9 +212,9 @@ class ActorRunner:
 
     graph_poll_interval = GRAPH_POLL_INTERVAL
 
-    def __init__(self, actor: Actor, client, directory: Path, *, max_state_bytes=None):
+    def __init__(self, actor: Actor, client, directory: Path):
         self.actor, self.client = actor, client
-        self.checkpoints = _Checkpoints(actor, directory, max_state_bytes)
+        self.checkpoints = _Checkpoints(actor, directory)
         self.queries = any(isinstance(value, Query) for value in actor.bindings.values())
         self.graph_handler = getattr(actor, "on_graph_change", None) if self.queries else None
         self.halt = Event()
@@ -469,7 +469,7 @@ def _start(payload: dict) -> ActorRunner:
         for label, value in payload["inputs"].items()
     }
     runner = ActorRunner(cls(name=payload["name"], inputs=inputs), client,
-                         Path(payload["directory"]), max_state_bytes=payload["max_state_bytes"])
+                         Path(payload["directory"]))
     runner.setup()
     return runner
 
