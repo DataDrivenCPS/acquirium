@@ -46,19 +46,15 @@ class DriverRunner:
         acquirium_cli: Acquirium,
         interval: float,
     ):
+        for key in ("graph_poll_interval", "insert_batch_rows"):
+            if key in driver_cfg.get("driver", {}):
+                raise ValueError(f"Remove driver.{key}. Graph checks and request splitting are automatic.")
         self.driver: Driver = driver_cls(acquirium_cli, driver_cfg)
         self.acquirium_cli = acquirium_cli
         self.interval = float(interval)
         if self.interval <= 0:
             raise ValueError("driver interval must be greater than zero")
-        configured_poll = driver_cfg.get("driver", {}).get("graph_poll_interval")
-        self.graph_poll_interval = (
-            float(configured_poll)
-            if configured_poll is not None
-            else max(self.interval, DEFAULT_GRAPH_POLL_INTERVAL)
-        )
-        if self.graph_poll_interval <= 0:
-            raise ValueError("graph_poll_interval must be greater than zero")
+        self.graph_poll_interval = max(self.interval, DEFAULT_GRAPH_POLL_INTERVAL)
         self._last_graph_poll = 0.0
         self.source_version = 0
         self.logger = logging.getLogger(
@@ -178,7 +174,6 @@ def _start(payload: dict) -> DriverRunner:
     """
     from acquirium.cli import _import_driver_class
     from acquirium.Client.acquirium import Acquirium
-    from acquirium.internals.models import MAX_REQUEST_ROWS
 
     config = payload["config"]
     base_dir = config.get("__config_dir", os.getcwd())
@@ -187,7 +182,6 @@ def _start(payload: dict) -> DriverRunner:
         server_url=payload["server_url"],
         server_port=payload["server_port"],
         use_ssl=payload["use_ssl"],
-        insert_batch_rows=config.get("driver", {}).get("insert_batch_rows", MAX_REQUEST_ROWS),
     )
     runner = DriverRunner(driver_cls, config, aq, payload["interval"])
     runner.setup()

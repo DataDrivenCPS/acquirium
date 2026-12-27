@@ -30,7 +30,7 @@ stop()                  when the driver is stopped
 
 Note that an exception raised in `tick()` is written to the log and the loop continues. An exception raised in `setup()` stops the driver from starting, and the start request reports the error. An exception raised in `on_graph_change()` is written to the log.
 
-The graph is checked every `graph_poll_interval` seconds, see [Configuration](configuration.md).
+The driver checks for graph changes automatically every 10 seconds or once per tick for slower drivers.
 
 ## `Driver.setup`
 

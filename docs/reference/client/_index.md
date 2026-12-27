@@ -33,7 +33,6 @@ The query builder returned by `acq.query()` is described in the [query reference
 | [`Acquirium.address`](starting.md#acquiriumaddress) | property | Address of the server |
 | [`Acquirium.client`](starting.md#other-attributes) | attribute | The lower-level HTTP client |
 | [`Acquirium.study`](starting.md#other-attributes) | attribute | Entry point for experiments |
-| [`Acquirium.insert_batch_rows`](starting.md#other-attributes) | attribute | Largest number of rows sent in one insert request |
 | [`Acquirium.register_streams`](streams.md#acquiriumregister_streams) | method | Register streams and their metadata |
 | [`Acquirium.stream`](streams.md#acquiriumstream) | method | Return a handle for one stream |
 | [`Acquirium.reference_uri`](streams.md#acquiriumreference_uri) | method | The `stream_uri` of a `source_id` and `stream_name` pair |

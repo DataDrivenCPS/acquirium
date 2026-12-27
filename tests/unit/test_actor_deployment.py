@@ -309,24 +309,12 @@ def test_snapshot_cannot_reinstall_old_plan_between_actor_registration_and_reloa
         assert manager.engine_snapshot(timeout=0)[1]
 
 
-def test_actor_codec_limit_is_validated_and_sent_to_the_child(tmp_path):
-    """Reject bad limits before spawning and pass the exact file limit on setup."""
-    from acquirium.Server.actors import ActorSupervisor
-    from acquirium.Server.config import load_config, positive_setting
+def test_actor_checkpoint_limit_is_internal():
+    from acquirium.Server.config import check_removed_settings
+    from acquirium.actor_runner import MAX_STATE_BYTES
 
-    children = Mock()
-    children.children.return_value = []
-    config = tmp_path / "acquirium.toml"
-    config.write_text("[server]\nactor_state_max_bytes = 4096\n")
-    env = {}
-    load_config(config).apply_server_env(env)
-    setting = positive_setting("actor_state_max_bytes", env["ACQUIRIUM_ACTOR_STATE_MAX_BYTES"])
-    for invalid in (0, -1, True, 0.5):
-        with pytest.raises(ValueError, match="actor_state_max_bytes"):
-            ActorSupervisor(Mock(), children, directory=tmp_path, max_state_bytes=invalid)
-    children.start_child.assert_not_called()
-    bag = load_target(f"{actor_file(tmp_path)}:Bag")(name="bag")
-    supervisor = ActorSupervisor(Mock(), children, directory=tmp_path, max_state_bytes=setting)
-    assert not supervisor.reconcile([bag])["failed"]
-    payload = children.start_child.call_args.args[2]
-    assert payload["max_state_bytes"] == 4096
+    assert MAX_STATE_BYTES == 64 * 1024 * 1024
+    with pytest.raises(ValueError, match="actor_state_max_bytes"):
+        check_removed_settings({"actor_state_max_bytes": 4096}, {})
+    with pytest.raises(ValueError, match="ACQUIRIUM_ACTOR_STATE_MAX_BYTES"):
+        check_removed_settings({}, {"ACQUIRIUM_ACTOR_STATE_MAX_BYTES": "4096"})

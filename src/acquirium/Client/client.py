@@ -1042,7 +1042,7 @@ class AcquiriumClient(GraphReads):
                                             wait=wait, timeout=timeout, retry_for=retry_for)
 
     def insert_timeseries_batch(self, source_id, streams, *, request_id=None, replace=(), wait=30,
-                                timeout=60, retry_for=CAPACITY_RETRY_S, batch_rows=MAX_REQUEST_ROWS) -> WriteResult:
+                                timeout=60, retry_for=CAPACITY_RETRY_S) -> WriteResult:
         """Upsert ``{stream_name: rows}``. Each stream named in ``replace`` holds
         exactly its supplied rows afterwards.
 
@@ -1055,15 +1055,13 @@ class AcquiriumClient(GraphReads):
         replace = set(replace)
         if replace - streams.keys():
             raise ValueError(f"replace names streams not in the insert: {sorted(replace - streams.keys())}")
-        if not 0 < batch_rows <= MAX_REQUEST_ROWS:
-            raise ValueError(f"batch_rows must be between 1 and {MAX_REQUEST_ROWS}")
         from acquirium.internals.timestamps import times_ns
         # Convert every timestamp to UTC nanoseconds before splitting, so an
         # invalid one fails the call before any request is sent, and naive
         # and aware datetimes never reach the server as differing text.
         streams = {name: list(zip(times_ns(timestamp for timestamp, _ in rows), (value for _, value in rows)))
                    for name, rows in streams.items()}
-        chunks = list(_insert_chunks(streams, replace, size=batch_rows))
+        chunks = list(_insert_chunks(streams, replace, size=MAX_REQUEST_ROWS))
 
         def send(chunk, request_id, wait):
             payload = [StreamInsert(source_id=source_id, stream_name=name, values=rows, replace=clear,

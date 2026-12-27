@@ -55,10 +55,7 @@ class ActorSupervisor:
     configuration while the server was down still has its checkpoint deleted.
     """
 
-    def __init__(self, core, children, *, directory: Path, max_state_bytes: int | None = None):
-        if max_state_bytes is not None and (type(max_state_bytes) is not int or max_state_bytes < 1):
-            raise ValueError("actor_state_max_bytes must be a positive integer")
-        self.max_state_bytes = max_state_bytes
+    def __init__(self, core, children, *, directory: Path):
         self.core = core
         self.children = children
         self.directory = Path(directory) / STATE_DIRECTORY
@@ -182,8 +179,7 @@ class ActorSupervisor:
         self.children.start_child(
             actor.source_id, "acquirium.actor_runner",
             {"file": str(path), "class": type(actor).__name__, "name": actor.name, "inputs": inputs,
-             "function": identity["function"], "directory": str(folder),
-             "max_state_bytes": self.max_state_bytes},
+             "function": identity["function"], "directory": str(folder)},
             setup_timeout=SETUP_TIMEOUT,
             details={"kind": "actor", "spec": f"{path}:{type(actor).__name__}"},
         )
