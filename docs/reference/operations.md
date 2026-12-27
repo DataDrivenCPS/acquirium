@@ -1,13 +1,74 @@
 # Inspect a running server
 
-Start with a single observation. For example, run these commands against
-the server configured in `acquirium.toml`.
+Run `acquirium status` to check the server configured in `acquirium.toml`.
+Use `acquirium transform inspect NAME` for one calculation and
+`acquirium doctor` for versions, resource settings and reported problems.
+
+## Start with the symptom
+
+Suppose a building sends temperature readings through a driver named
+`thermometer`. A calculation named `hourly-mean` averages those readings.
+Another calculation, `anomaly-score`, uses the averages to flag unusual
+temperatures. Replace these example names with the ones on your server.
+
+| What you see | What to check |
+| --- | --- |
+| A chart stopped updating | Run `acquirium driver inspect thermometer` and compare the last successful delivery with the latest reading below. |
+| Results are arriving late | Run `acquirium status --watch`. Check whether pending writes and background builds are decreasing. |
+| One calculation stopped | Run `acquirium transform inspect anomaly-score`. Look for a failure, missing input or paused upstream calculation. |
+| A calculation needs to wait until a quieter period | Pause it as shown below. Other calculations can keep running. |
+| You need help diagnosing a failure | Run `acquirium doctor --report > report.md` and review the file before sharing it. |
+
+A driver can successfully deliver old readings. With `acq` connected to
+the server, check the timestamp of the latest event in the building’s
+temperature stream.
+
+```python
+temperature = acq.stream("building", "temperature")
+print(temperature.latest_timestamp())
+print(temperature.age())
+```
+
+## Pause one calculation
+
+To defer scoring while keeping hourly averages current, pause the calculation
+that produces scores. Use `acquirium transform list` to find its installed name.
+
+```sh
+acquirium transform pause anomaly-score --wait
+acquirium transform inspect anomaly-score
+```
+
+```text
+Temperature readings ──► hourly-mean ──► anomaly-score
+still arriving          still updating   paused
+```
+
+The pause applies to every instance of `anomaly-score`. Work in progress
+finishes before `--wait` returns. Previous scores stay available. Calculations
+that need new scores wait too. If you interrupt the command, check
+`acquirium transform list` to see whether the pause took effect.
+
+```sh
+acquirium transform resume anomaly-score
+acquirium transform list --watch
+```
+
+Resume starts catch-up. Watch until the calculation is current.
+Ctrl+C closes the viewer. A pause survives a restart or reload unless
+you remove the calculation from the configuration.
+
+## Check server health
 
 ```sh
 acquirium status
 acquirium status --check --json
 acquirium status --watch --interval 2
 ```
+
+Status and doctor use the same health rules. Each command takes a new
+sample. An incomplete sample still shows known failures and identifies
+missing observations. Intentional pauses are informational.
 
 The server samples each component independently. Pending writes and
 historical builds show progress. A failed actor setup, a process exit with
@@ -40,8 +101,8 @@ no age. A successful driver poll alone says nothing about event time.
 
 ```sh
 acquirium doctor
-acquirium doctor --transform score --report
-acquirium doctor --driver meter --report --json
+acquirium doctor --transform anomaly-score --report > report.md
+acquirium doctor --driver thermometer --report --json
 ```
 
 Doctor collects version, storage and resource information with one
@@ -51,7 +112,8 @@ adds one separate inspection that may reflect later changes. Older
 servers without a combined observation require separate requests.
 
 Without a reachable server, doctor still prints local facts and exits 1.
-Report mode can generate a report offline. It selects fields locally and
-removes credentials, paths and numeric readings from error text. Check
-names and free text before sharing. Ordinary JSON diagnostics may contain
+Report mode also works offline. It prints Markdown to standard output.
+The shell redirection above saves it to `report.md`. Acquirium filters
+common credentials, paths and readings. Review names and free text for
+sensitive details before sharing. Ordinary JSON diagnostics may contain
 sensitive configuration details. Nothing is sent to an issue tracker.
