@@ -44,6 +44,10 @@ MAX_WAIT = 30.0
 APPLY_TIMEOUT = 30.0
 
 
+class UnknownTransform(LookupError):
+    """No installed calculation can answer this pause request."""
+
+
 class Pauses:
     """The server's paused transforms: see the module overview."""
 
@@ -60,8 +64,8 @@ class Pauses:
             if "is not a template" not in str(error):
                 raise
             if name in self.m.transforms.state["transforms"]:
-                raise LookupError(f"transform {name!r} has no installed plan to pause") from None
-            raise LookupError(f"unknown transform {name!r}") from None
+                raise UnknownTransform(f"transform {name!r} has no installed plan to pause") from None
+            raise UnknownTransform(f"unknown transform {name!r}") from None
         self.m.core.engine.snapshot(after=receipt, derived=False, timeout=APPLY_TIMEOUT)
 
     def pause(self, name: str, wait: float | None = None) -> dict[str, Any]:
@@ -91,6 +95,14 @@ class Pauses:
                 pass
         found = engine.pauses().get(name)
         if found is None:
+            # Absence from the pause registry alone cannot establish that
+            # a name exists. An install may have published before adoption.
+            names, pending = self.m.transforms.installed()
+            if pending:
+                plan = engine.snapshot().plan() or {}
+                names = [row["id"] for row in plan.get("templates", ())]
+            if name not in names:
+                raise UnknownTransform(f"unknown transform {name!r}")
             return {"transform": name, "state": "running", "since": None}
         return {"transform": name, "state": found["state"], "since": found["since"]}
 

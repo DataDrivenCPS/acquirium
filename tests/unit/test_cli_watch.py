@@ -150,6 +150,14 @@ def test_inspect_watch_follows_one_transform_with_its_bounds(monkeypatch):
     assert table(output, 1)[0][0][-1] == "—"
 
 
+def test_summary_accounts_for_stale_scopes():
+    from acquirium.views import summary_table
+
+    header, row = summary_table([dict(name="score", instances=3, instance_statuses={"active": 2, "stale": 1})])
+    counts = dict(zip(header.split()[2:], map(int, row.split()[2:]), strict=True))
+    assert counts["Stale"] == 1 and sum(counts.values()) == 3
+
+
 def test_one_shot_list_uses_server_counts(monkeypatch):
     class Client:
         base_url = "http://test"

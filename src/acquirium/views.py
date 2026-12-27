@@ -707,12 +707,13 @@ def _position(failure):
 
 def summary_table(transforms):
     """One line per installation, including scopes without runnable bindings."""
-    states = ["active", "activating", "backfilling", "held", "failed", "paused", "waiting", "ambiguous", "pending"]
-    rows = [["Transform", "Instances", "Current", "Activating", "Building", "Held", "Failed",
-             "Paused", "Unmatched", "Ambiguous", "Pending"]]
+    columns = {"active": "Current", "activating": "Activating", "backfilling": "Building",
+               "held": "Held", "stale": "Stale", "failed": "Failed", "paused": "Paused",
+               "waiting": "Unmatched", "ambiguous": "Ambiguous", "pending": "Pending"}
+    rows = [["Transform", "Instances", *columns.values()]]
     for item in transforms:
         counts = item["instance_statuses"]
-        rows.append([item["name"], f"{item['instances']:,}", *(f"{counts.get(k, 0):,}" for k in states)])
+        rows.append([item["name"], f"{item['instances']:,}", *(f"{counts.get(k, 0):,}" for k in columns)])
     widths = [max(map(len, column)) for column in zip(*rows)]
     lines = ["  ".join(cell.rjust(width) if i else cell.ljust(width)
                        for i, (cell, width) in enumerate(zip(row, widths))) for row in rows]

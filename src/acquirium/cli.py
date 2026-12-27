@@ -536,8 +536,9 @@ def transform_pause(
     try:
         status = _pause_call(client, client.pause, name, wait=wait)
     except KeyboardInterrupt:
-        typer.echo(f"\nStopped waiting; {name} stays paused.")
-        return
+        # The interrupt may precede admission or arrive while work drains.
+        typer.echo(f"\nPause unconfirmed. Check {name!r} with `acquirium transform list`.", err=True)
+        raise typer.Exit(130)
     if as_json:
         typer.echo(json.dumps(status, indent=2))
         return

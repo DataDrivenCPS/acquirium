@@ -27,6 +27,7 @@ from acquirium import views
 from acquirium.Server.recompute import RecomputePreviewStale, RecomputeSelectionMismatch, RecomputeTargetChanged
 from acquirium.Server import simulation
 from acquirium.Server.deletion import PreviewStale, StreamIdentityChanged
+from acquirium.Server.pause import UnknownTransform
 from acquirium.Storage.stream_lifecycle import StreamDeleting, UnregisteredStream
 from acquirium.Server import deployment
 from acquirium.Server.config import load_active_config
@@ -74,6 +75,8 @@ def _engine_http_error(error: Exception) -> HTTPException:
         if isinstance(error, RecomputePreviewStale):
             detail["preview"] = error.preview
         return HTTPException(status_code=409, detail=detail)
+    if isinstance(error, UnknownTransform):
+        return HTTPException(status_code=404, detail=str(error))
     if isinstance(error, UnregisteredStream):
         return HTTPException(status_code=400, detail={"error": "stream_unregistered", "message": str(error)})
     if isinstance(error, StreamDeleting):
@@ -892,10 +895,7 @@ def pause_transform(name: str, wait: float = Query(0, ge=0, allow_inf_nan=False)
     then ``paused``. ``wait`` seconds (at most 30) first wait for
     ``paused``. Writes go on being accepted. Pausing a paused transform
     changes nothing; an unknown transform is 404."""
-    try:
-        return app.state.manager.pauses.pause(name, wait=wait)
-    except LookupError as error:
-        raise HTTPException(status_code=404, detail=str(error)) from error
+    return app.state.manager.pauses.pause(name, wait=wait)
 
 
 @app.get("/transforms/{name}/pause")
@@ -912,10 +912,7 @@ def resume_transform(name: str) -> dict[str, Any]:
     """Resume a paused transform once the resume is applied, without
     waiting for the catch-up it starts. Resuming a running transform
     changes nothing; an unknown transform is 404."""
-    try:
-        return app.state.manager.pauses.resume(name)
-    except LookupError as error:
-        raise HTTPException(status_code=404, detail=str(error)) from error
+    return app.state.manager.pauses.resume(name)
 
 
 @app.get("/observations/transforms/{name}")

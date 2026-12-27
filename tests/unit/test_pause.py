@@ -196,8 +196,10 @@ def test_pause_is_idempotent_and_refuses_unknown_names(system):
     with pytest.raises(HTTPError) as unknown:
         client.pause("pz-nothing")
     assert unknown.value.response.status_code == 404
-    with pytest.raises(HTTPError):
-        client.resume("pz-nothing")
+    for operation in (client.resume, client.client.pause_status):
+        with pytest.raises(HTTPError) as missing:
+            operation("pz-nothing")
+        assert missing.value.response.status_code == 404
     assert client.resume(counted.name)["state"] == "running"
     first = client.pause(counted.name, wait=True)
     again = client.pause(counted.name, wait=5)
@@ -278,6 +280,21 @@ def test_cli_pauses_lists_and_resumes(system, monkeypatch):
     assert unknown.exit_code == 1 and "Unknown transform" in unknown.output
     resumed = runner.invoke(cli.app, ["transform", "resume", counted.name])
     assert resumed.exit_code == 0 and f"{counted.name}: running" in resumed.output
+
+
+def test_interrupted_pause_does_not_claim_success(monkeypatch):
+    from unittest.mock import Mock
+    from typer.testing import CliRunner
+    from acquirium import cli
+
+    client = Mock()
+    client.pause.side_effect = KeyboardInterrupt
+    monkeypatch.setattr(cli, "_server_client", lambda *args: client)
+    result = CliRunner().invoke(cli.app, ["transform", "pause", "score", "--wait", "--json"])
+    assert result.exit_code == 130
+    assert not result.stdout
+    assert "Pause unconfirmed" in result.stderr and "transform list" in result.stderr
+    client.pause.assert_called_once_with("score", wait=True)
 
 
 def test_the_watch_view_marks_paused_transforms_and_what_waits_on_them():
