@@ -91,22 +91,10 @@ def declaration_location(spec: str, *, base_dir: Path) -> str:
     return f"{shown}:{target_name}"
 
 
-# Declaration files and the modules beside them.
-#
-# A file spec runs as a top-level module named by its stem, from a directory
-# appended to ``sys.path``, so its sibling imports work and it never shadows
-# an installed module. A process has one module of each name, so two
-# configured files with one stem, ``fletcher/cleaning.py`` and
-# ``mete/cleaning.py``, take turns at the name ``cleaning``: the file loaded
-# last is the one ``import cleaning`` and ``sys.modules`` give. Nothing
-# installed depends on that name afterwards. A transform's code reaches its
-# workers as the captured files themselves (``acquirium.capture``), and a
-# loaded declaration's functions keep the module they were defined in.
-#
-# ``_DIRECTORIES`` holds the directory of every declaration file loaded: a
-# module from one of them is declaration code, which another declaration
-# file may take the name of; any other module with the name is installed
-# code, which it may not.
+# Declaration files load by stem. The last file loaded owns the import name,
+# but existing functions keep their globals and workers use captured files.
+# Only modules from these directories can be replaced by other declarations.
+# Search them after installed packages to avoid shadowing installed code.
 _DIRECTORIES: set[Path] = set()
 
 

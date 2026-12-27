@@ -1,15 +1,8 @@
-"""Declaration conflicts and invalid declarations on a real local server.
-
-Two researchers share a server. Fletcher installed ``clean_temperature``
-and the ``model_trainer`` actor; Mete's configuration declares the same
-names from his own files. Each test writes the configuration a deployment
-would, changes it, and reloads, checking what the server installs, what
-it keeps running and what it reports through Python, the CLI and its log.
-"""
+"""Check declaration conflicts across preview, reload and restart."""
 
 import json
 import re
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pytest
@@ -49,7 +42,7 @@ COUNTER = '''import acquirium as aq
 
 
 class Counter(aq.Actor):
-    """Counts its ticks; the count is its checkpointed state."""
+    """Checkpoint the number of ticks."""
 
     outputs = {"count": aq.Output()}
     timers = {"tick": "100ms"}
@@ -71,8 +64,12 @@ def write(directory, relative, source):
     return relative
 
 
-def configure(directory, transforms=(), actors=()):
+def configure(directory, version=None, *, transforms=(), actors=()):
     """Write acquirium.toml listing these [[transforms]] and [[actors]] specs."""
+    if version:
+        cleaner, trainer = version
+        transforms = [cleaner, *transforms]
+        actors = [trainer, *actors]
     config = directory / "acquirium.toml"
     text = '[server]\ndata_dir = "data"\nexact_only = true\n'
     text += "".join(f"\n[[transforms]]\nspec = {json.dumps(spec)}\n" for spec in transforms)
@@ -102,39 +99,62 @@ def plan(client):
     return client.engine_snapshot()["plan"]
 
 
-def test_conflicting_reload_is_refused_until_acknowledged(tmp_path):
-    fletcher = [write(tmp_path, "fletcher/fletcher_cleaning.py", CLEANING) + ":cleaner"]
-    fletcher_actor = [write(tmp_path, "fletcher/fletcher_training.py", COUNTER + f'trainer = Counter(name="{ACTOR}")\n') + ":trainer"]
-    mete = [write(tmp_path, "mete/mete_cleaning.py", CLEANING) + ":cleaner"]
-    mete_actor = [write(tmp_path, "mete/mete_training.py", COUNTER + f'trainer = Counter(name="{ACTOR}")\n') + ":trainer"]
-    config = configure(tmp_path, fletcher, fletcher_actor)
-    client = aq.init(config, timeout=180)
+@contextmanager
+def server(config):
     try:
+        yield aq.init(config, timeout=180)
+    finally:
+        aq.shutdown()
+
+
+def declarations(directory, folder, factor=None, prefix=""):
+    """Write a transform and actor, optionally sharing a local scaling factor."""
+    cleaner = CLEANING
+    counter = COUNTER
+    if factor is not None:
+        write(directory, f"{folder}/factors.py", f"FACTOR = {factor}\n")
+        helper = "from factors import FACTOR\n"
+        cleaner = helper + CLEANING.replace("* 2", "* FACTOR")
+        counter = helper + COUNTER.replace("tick.scheduled_at, self.state + 1", "tick.scheduled_at, FACTOR")
+    trainer = counter + f'trainer = Counter(name="{ACTOR}")\n'
+    return (write(directory, f"{folder}/{prefix}cleaning.py", cleaner) + ":cleaner",
+            write(directory, f"{folder}/{prefix}training.py", trainer) + ":trainer")
+
+
+def preview_conflicts(client, current, proposed):
+    """Preview must identify both file moves without changing the installed plan."""
+    cleaner, trainer = current
+    new_cleaner, new_trainer = proposed
+    installed = plan(client)
+    conflicts = client.reload(dry_run=True)["conflicts"]
+    assert conflicts == [
+        {"kind": "actor", "name": ACTOR, "installed": trainer, "proposed": new_trainer},
+        {"kind": "transform", "name": TRANSFORM, "installed": cleaner, "proposed": new_cleaner},
+    ]
+    assert plan(client) == installed
+    return conflicts
+
+
+def test_conflicting_reload_is_refused_until_acknowledged(tmp_path):
+    v1 = declarations(tmp_path, "v1")
+    v2 = declarations(tmp_path, "v2", prefix="new_")
+    config = configure(tmp_path, v1)
+    with server(config) as client:
         client.register_streams([{"source_id": "lab", "stream_name": "temperature", "value_kind": "numeric"}])
         client.insert_timeseries("lab", "temperature", [(0, 21.0), (SECOND, 22.0)])
         wait_for_count(client, ACTOR, 2)
         installed = plan(client)
 
-        # Mete's configuration names the same transform and actor from his files.
-        configure(tmp_path, mete, mete_actor)
+        configure(tmp_path, v2)
+        conflicts = preview_conflicts(client, v1, v2)
 
-        # A dry run lists both conflicts with both locations and changes nothing.
-        preview = client.reload(dry_run=True)
-        assert preview["conflicts"] == [
-            {"kind": "actor", "name": ACTOR, "installed": "fletcher/fletcher_training.py:trainer",
-             "proposed": "mete/mete_training.py:trainer"},
-            {"kind": "transform", "name": TRANSFORM, "installed": "fletcher/fletcher_cleaning.py:cleaner",
-             "proposed": "mete/mete_cleaning.py:cleaner"},
-        ]
-        assert plan(client) == installed
-
-        # Installing refuses both before any change; Fletcher's actor keeps counting.
+        # Rejection leaves the current actor running.
         before = len(counts(client, ACTOR))
         with pytest.raises(ReloadError) as refused:
             client.reload()
         report = refused.value.report
         assert (report["error"], report["stage"]) == ("declaration_conflict", "rejected")
-        assert report["conflicts"] == preview["conflicts"]
+        assert report["conflicts"] == conflicts
         assert report["deployment"] == {"transforms": [TRANSFORM], "pending": False,
                                         "actors": {"running": [ACTOR], "stopped": []}}
         assert "acquirium reload --allow-replacement" in str(refused.value)
@@ -146,66 +166,59 @@ def test_conflicting_reload_is_refused_until_acknowledged(tmp_path):
         text = CliRunner().invoke(cli.app, ["reload", *address])
         assert text.exit_code == 1
         assert "Declaration conflicts" in text.output
-        assert re.search(r"Transform\s+clean_temperature\s+Installed\s+fletcher/fletcher_cleaning.py:cleaner"
-                         r"\s+Proposed\s+mete/mete_cleaning.py:cleaner", text.output)
+        assert re.search(r"Transform\s+clean_temperature\s+Installed\s+v1/cleaning.py:cleaner"
+                         r"\s+Proposed\s+v2/new_cleaning.py:cleaner", text.output)
         assert "acquirium reload --allow-replacement" in text.output
         document = CliRunner().invoke(cli.app, ["reload", "--json", *address])
         assert document.exit_code == 1
-        assert json.loads(document.stdout)["conflicts"] == preview["conflicts"]
+        assert json.loads(document.stdout)["conflicts"] == conflicts
 
         # A failing install with the acknowledgment records no new location.
-        configure(tmp_path, mete + [write(tmp_path, "mete/broken.py", "raise RuntimeError('typo')\n") + ":x"],
-                  mete_actor)
+        bad = write(tmp_path, "v2/broken.py", "raise RuntimeError('typo')\n") + ":x"
+        configure(tmp_path, v2, transforms=[bad])
         with pytest.raises(ReloadError) as broken:
             client.reload(allow_replacement=True)
-        assert broken.value.report["declaration"]["location"] == "mete/broken.py:x"
+        assert broken.value.report["declaration"]["location"] == bad
         assert broken.value.report["declaration"]["line"] == 1
-        configure(tmp_path, mete, mete_actor)
-        assert client.reload(dry_run=True)["conflicts"] == preview["conflicts"]
+        configure(tmp_path, v2)
+        assert client.reload(dry_run=True)["conflicts"] == conflicts
 
-        # Acknowledging replaces both. The move alone recomputes nothing: the
-        # instance definitions are those already built, and the actor keeps
-        # running from its committed count.
+        # Moving unchanged code keeps the calculation and actor state.
         accepted = client.reload(allow_replacement=True)
-        assert accepted["conflicts"] == preview["conflicts"]
+        assert accepted["conflicts"] == conflicts
         assert accepted["actors"]["kept"] == [ACTOR]
         replaced = plan(client)
         assert replaced["instances"] == installed["instances"]
         assert ([row["definition"] for row in replaced["templates"]]
                 == [row["definition"] for row in installed["templates"]])
-        assert replaced["templates"][0]["annotations"]["location"] == "mete/mete_cleaning.py:cleaner"
+        assert replaced["templates"][0]["annotations"]["location"] == "v2/new_cleaning.py:cleaner"
         values = wait_for_count(client, ACTOR, len(counts(client, ACTOR)) + 1)
         assert values == list(range(1, len(values) + 1))
 
-        # The acknowledgment applied once; Mete's locations are now the installed ones.
+        # Approval applies once. Switching back requires another approval.
         assert client.reload()["conflicts"] == []
-        # Fletcher reloading his own configuration is now the conflict.
-        configure(tmp_path, fletcher, fletcher_actor)
-        assert {item["proposed"] for item in client.reload(dry_run=True)["conflicts"]} == {
-            fletcher[0], fletcher_actor[0]}
+        configure(tmp_path, v1)
+        preview_conflicts(client, v2, v1)
 
         # Two declarations of one name in a proposal are refused even with the acknowledgment.
-        configure(tmp_path, mete + fletcher, mete_actor)
+        configure(tmp_path, v2, transforms=[v1[0]])
         with pytest.raises(ReloadError) as duplicate:
             client.reload(allow_replacement=True)
         assert duplicate.value.report["error"] == "duplicate_declaration"
-        assert "fletcher/fletcher_cleaning.py:cleaner" in str(duplicate.value)
+        assert "v1/cleaning.py:cleaner" in str(duplicate.value)
         assert plan(client) == replaced
 
         # Removing both forgets their locations, so anyone may reuse the names.
         configure(tmp_path)
         client.reload()
-        configure(tmp_path, fletcher, fletcher_actor)
+        configure(tmp_path, v1)
         result = client.reload()
         assert result["conflicts"] == [] and result["transforms"]["added"] == [TRANSFORM]
         assert result["actors"]["added"] == [ACTOR]
 
         # Equivalent spellings of one file are one location.
-        absolute = str(tmp_path / "fletcher" / "fletcher_cleaning.py") + ":cleaner"
-        configure(tmp_path, ["./fletcher//fletcher_cleaning.py:cleaner"], [absolute.replace("cleaning", "training").replace(":cleaner", ":trainer")])
+        configure(tmp_path, ("./v1//cleaning.py:cleaner", f"{tmp_path}/v1/training.py:trainer"))
         assert client.reload()["conflicts"] == []
-    finally:
-        aq.shutdown()
 
 
 def checkpoints(directory):
@@ -216,31 +229,23 @@ def checkpoints(directory):
 
 
 def test_startup_conflict_keeps_transforms_and_stops_every_actor(tmp_path):
-    # The same file name in another directory: a move a restart can load.
-    trainer = COUNTER + f'trainer = Counter(name="{ACTOR}")\n'
-    fletcher = [write(tmp_path, "fletcher/cleaning.py", CLEANING) + ":cleaner"]
-    actors = [write(tmp_path, "fletcher/training.py", trainer) + ":trainer",
-              write(tmp_path, "shared/heartbeat.py", COUNTER + f'beat = Counter(name="{HEARTBEAT}")\n') + ":beat"]
-    mete = [write(tmp_path, "mete/cleaning.py", CLEANING) + ":cleaner"]
-    mete_actors = [write(tmp_path, "mete/training.py", trainer) + ":trainer", actors[1]]
-    config = configure(tmp_path, fletcher, actors)
-    client = aq.init(config, timeout=180)
-    try:
+    v1 = declarations(tmp_path, "v1")
+    v2 = declarations(tmp_path, "v2")
+    beat = COUNTER + f'beat = Counter(name="{HEARTBEAT}")\n'
+    heartbeat = write(tmp_path, "shared/heartbeat.py", beat) + ":beat"
+    config = configure(tmp_path, v1, actors=[heartbeat])
+    with server(config) as client:
         client.register_streams([{"source_id": "lab", "stream_name": "temperature", "value_kind": "numeric"}])
         client.insert_timeseries("lab", "temperature", [(0, 21.0)])
         wait_for_count(client, ACTOR, 3)
         wait_for_count(client, HEARTBEAT, 3)
         installed = plan(client)
-    finally:
-        aq.shutdown()
     saved = checkpoints(tmp_path)
     assert all(saved.values())
 
-    # Mete's configuration replaces the transform and the trainer. The
-    # heartbeat's own entry is unchanged.
-    configure(tmp_path, mete, mete_actors)
-    client = aq.init(config, timeout=180)
-    try:
+    # The heartbeat is unchanged but must stop along with the conflicting actor.
+    configure(tmp_path, v2, actors=[heartbeat])
+    with server(config) as client:
         status = client.client.startup_status()
         assert status["installed"] and not status["resolved"]
         failure = status["failure"]
@@ -251,18 +256,15 @@ def test_startup_conflict_keeps_transforms_and_stops_every_actor(tmp_path):
         assert status["deployment"] == {"transforms": [TRANSFORM], "pending": False,
                                         "actors": {"running": [], "stopped": [HEARTBEAT, ACTOR]}}
         assert plan(client) == installed
-        log =(tmp_path / "data" / ".runtime" / "server.log").read_text()
+        log = (tmp_path / "data" / ".runtime" / "server.log").read_text()
         assert "The server started without installing its configuration" in log
-        assert "mete/cleaning.py:cleaner" in log and "Actors stopped" in log
-    finally:
-        aq.shutdown()
+        assert "v2/cleaning.py:cleaner" in log and "Actors stopped" in log
     # Nothing ran: both checkpoints, with their timer progress, are as they were.
     assert checkpoints(tmp_path) == saved
 
     # Restart again, then accept the replacement on reload: both actors
     # resume from their checkpoints, the trainer counting on from its state.
-    client = aq.init(config, timeout=180)
-    try:
+    with server(config) as client:
         assert client.client.startup_status()["failure"]["conflicts"]
         last = json.loads(saved[ACTOR][0])["state"]
         result = client.reload(allow_replacement=True)
@@ -272,29 +274,23 @@ def test_startup_conflict_keeps_transforms_and_stops_every_actor(tmp_path):
         values = wait_for_count(client, ACTOR, last + 2)
         assert values == list(range(1, len(values) + 1))
         assert plan(client)["instances"] == installed["instances"]
-    finally:
-        aq.shutdown()
 
-    # A second restart finds Mete's locations recorded and starts every actor.
-    client = aq.init(config, timeout=180)
-    try:
+    # The accepted locations survive restart.
+    with server(config) as client:
         status = client.client.startup_status()
         assert status["failure"] is None and status["error"] is None
         assert status["deployment"]["actors"] == {"running": [HEARTBEAT, ACTOR], "stopped": []}
-    finally:
-        aq.shutdown()
 
 
 def test_invalid_declarations_report_the_first_entry_and_what_remains(tmp_path):
     good = [write(tmp_path, "good_cleaning.py", CLEANING) + ":cleaner"]
-    config = configure(tmp_path, good)
-    client = aq.init(config, timeout=180)
-    try:
+    config = configure(tmp_path, transforms=good)
+    with server(config) as client:
         installed = plan(client)
         # Two invalid entries: the first one listed is the one reported.
         first = write(tmp_path, "first_bad.py", "x = 1\n\ndef broken(:\n    pass\n") + ":x"
         second = write(tmp_path, "second_bad.py", "raise RuntimeError('second')\n") + ":x"
-        configure(tmp_path, good + [first, second])
+        configure(tmp_path, transforms=good + [first, second])
         with pytest.raises(ReloadError) as error:
             client.reload()
         declaration = error.value.report["declaration"]
@@ -313,7 +309,7 @@ def test_invalid_declarations_report_the_first_entry_and_what_remains(tmp_path):
         ).replace(TRANSFORM, "lab_mean")) + ":cleaner"
         client.register_streams([{"source_id": "lab", "stream_name": name, "value_kind": "numeric",
                                   "quantity_kind": kind} for name in ("probe_1", "probe_2")])
-        configure(tmp_path, good + [ambiguous])
+        configure(tmp_path, transforms=good + [ambiguous])
         with pytest.raises(ReloadError) as error:
             client.reload()
         declaration = error.value.report["declaration"]
@@ -331,47 +327,7 @@ def test_invalid_declarations_report_the_first_entry_and_what_remains(tmp_path):
         assert "ambiguous.py:cleaner" in text and "Input" in text and "reading" in text
         log = (tmp_path / "data" / ".runtime" / "server.log").read_text()
         assert "ambiguous.py:cleaner" in log and "Reload rejected" in log
-    finally:
-        aq.shutdown()
 
-
-# ── Same file names in different directories ────────────────────────────
-
-SAME_NAME_CLEANING = f'''import acquirium as aq
-from factors import FACTOR
-
-
-class Scaled(aq.Transform):
-    inputs = ("reading",)
-    outputs = {{"doubled": aq.Output()}}
-    window = aq.Pointwise()
-
-    def calculate(self, inputs, context):
-        return {{"doubled": inputs["reading"]["value"][0] * FACTOR}}
-
-
-cleaner = Scaled(name="{TRANSFORM}", inputs={{"reading": aq.Stream.from_source("lab", "temperature")}})
-'''
-
-SAME_NAME_TRAINING = f'''import acquirium as aq
-from factors import FACTOR
-
-
-class Counter(aq.Actor):
-    """Publishes its file's FACTOR on every tick."""
-
-    outputs = {{"count": aq.Output()}}
-    timers = {{"tick": "100ms"}}
-
-    def initial_state(self):
-        return 0
-
-    def on_timer(self, tick):
-        return aq.Transition(self.state + 1, {{"count": [(tick.scheduled_at, FACTOR)]}})
-
-
-trainer = Counter(name="{ACTOR}")
-'''
 
 UNRELATED = '''import acquirium as aq
 
@@ -389,14 +345,6 @@ unrelated = PlusOne(name="unrelated", inputs={"reading": aq.Stream.from_source("
 '''
 
 
-def owner(directory, folder, factor):
-    """Write ``folder``'s cleaning.py and training.py, which import the
-    ``factors.py`` beside them, and return their specs."""
-    write(directory, f"{folder}/factors.py", f"FACTOR = {factor}\n")
-    return ([write(directory, f"{folder}/cleaning.py", SAME_NAME_CLEANING) + ":cleaner"],
-            [write(directory, f"{folder}/training.py", SAME_NAME_TRAINING) + ":trainer"])
-
-
 def built(client, ref):
     """``ref``'s values once every accepted request has published and built."""
     client.wait({"sequence": client.engine_status()["accepted"]}, built=True, timeout=120)
@@ -404,48 +352,30 @@ def built(client, ref):
 
 
 def factor_now(client):
-    """The FACTOR of the actor that is running: the value it publishes next."""
-    import time
-
-    known = len(counts(client, ACTOR))
-    deadline = time.monotonic() + 30
-    while len(values := counts(client, ACTOR)) <= known:
-        assert time.monotonic() < deadline, values
-        time.sleep(0.05)
-    return values[-1]
+    """Read the first tick after the reload."""
+    return wait_for_count(client, ACTOR, len(counts(client, ACTOR)) + 1)[-1]
 
 
 def test_same_named_files_in_other_directories_replace_on_a_running_server(tmp_path):
-    """G1's example as written: ``fletcher/cleaning.py:cleaner`` replaced by
-    ``mete/cleaning.py:cleaner``, each importing its own ``factors.py``,
-    on a running server, in both directions and across a restart. An
-    unrelated transform keeps working throughout."""
+    """Each version loads its own factors.py, including after a restart."""
     plus_one = output_reference("unrelated", "unrelated", "plus_one")
-    fletcher, fletcher_actor = owner(tmp_path, "fletcher", 2)
-    mete, mete_actor = owner(tmp_path, "mete", 3)
-    unrelated = [write(tmp_path, "shared/unrelated.py", UNRELATED) + ":unrelated"]
-    config = configure(tmp_path, fletcher + unrelated, fletcher_actor)
-    client = aq.init(config, timeout=180)
-    try:
+    v1 = declarations(tmp_path, "v1", 2)
+    v2 = declarations(tmp_path, "v2", 3)
+    unrelated = write(tmp_path, "shared/unrelated.py", UNRELATED) + ":unrelated"
+
+    def select(version):
+        return configure(tmp_path, version, transforms=[unrelated])
+
+    config = select(v1)
+    with server(config) as client:
         client.register_streams([{"source_id": "lab", "stream_name": "temperature", "value_kind": "numeric"}])
         client.insert_timeseries("lab", "temperature", [(0, 21.0), (SECOND, 22.0)])
         assert built(client, DOUBLED) == [42.0, 44.0]
         assert factor_now(client) == 2
         unrelated_template = next(row for row in plan(client)["templates"] if row["id"] == "unrelated")
 
-        # Mete's files have the same names. A dry run names both locations.
-        configure(tmp_path, mete + unrelated, mete_actor)
-        installed = plan(client)
-        preview = client.reload(dry_run=True)
-        assert preview["conflicts"] == [
-            {"kind": "actor", "name": ACTOR, "installed": "fletcher/training.py:trainer",
-             "proposed": "mete/training.py:trainer"},
-            {"kind": "transform", "name": TRANSFORM, "installed": "fletcher/cleaning.py:cleaner",
-             "proposed": "mete/cleaning.py:cleaner"},
-        ]
-        assert plan(client) == installed
-
-        # A normal reload refuses; Fletcher's calculation and actor keep running.
+        select(v2)
+        preview_conflicts(client, v1, v2)
         with pytest.raises(ReloadError) as refused:
             client.reload()
         assert refused.value.report["error"] == "declaration_conflict"
@@ -453,23 +383,23 @@ def test_same_named_files_in_other_directories_replace_on_a_running_server(tmp_p
         assert built(client, DOUBLED) == [42.0, 44.0, 46.0]
         assert factor_now(client) == 2
 
-        # Accepted without a restart: Mete's code, with Mete's helper, runs.
+        # Accept the new code without restarting.
         client.reload(allow_replacement=True)
         assert built(client, DOUBLED) == [63.0, 66.0, 69.0]
         assert factor_now(client) == 3
         assert next(row for row in plan(client)["templates"] if row["id"] == TRANSFORM)["annotations"][
-            "location"] == "mete/cleaning.py:cleaner"
+            "location"] == "v2/cleaning.py:cleaner"
         assert client.reload()["conflicts"] == []
 
-        # And back, and forth again.
-        configure(tmp_path, fletcher + unrelated, fletcher_actor)
+        # Switching back also requires approval.
+        select(v1)
         with pytest.raises(ReloadError):
             client.reload()
         assert built(client, DOUBLED) == [63.0, 66.0, 69.0]
         client.reload(allow_replacement=True)
         assert built(client, DOUBLED) == [42.0, 44.0, 46.0]
         assert factor_now(client) == 2
-        configure(tmp_path, mete + unrelated, mete_actor)
+        select(v2)
         client.reload(allow_replacement=True)
         assert built(client, DOUBLED) == [63.0, 66.0, 69.0]
         assert factor_now(client) == 3
@@ -477,29 +407,23 @@ def test_same_named_files_in_other_directories_replace_on_a_running_server(tmp_p
         # The unrelated transform was never rebuilt and kept its outputs.
         assert built(client, plus_one) == [22.0, 23.0, 24.0]
         assert next(row for row in plan(client)["templates"] if row["id"] == "unrelated") == unrelated_template
-    finally:
-        aq.shutdown()
 
     # A restart keeps the accepted location, and an ordinary reload agrees.
-    client = aq.init(config, timeout=180)
-    try:
+    with server(config) as client:
         assert next(row for row in plan(client)["templates"] if row["id"] == TRANSFORM)["annotations"][
-            "location"] == "mete/cleaning.py:cleaner"
+            "location"] == "v2/cleaning.py:cleaner"
         assert client.reload()["conflicts"] == []
         assert built(client, DOUBLED) == [63.0, 66.0, 69.0]
         assert factor_now(client) == 3
 
         # The same code and helper moved to another same-named file: the
         # move is a replacement, and rebuilds nothing.
-        team, team_actor = owner(tmp_path, "team", 3)
-        configure(tmp_path, team + unrelated, team_actor)
+        select(declarations(tmp_path, "copy", 3))
         before = plan(client)
         client.reload(allow_replacement=True)
         after = plan(client)
         assert after["instances"] == before["instances"]
         assert [row["definition"] for row in after["templates"]] == [row["definition"] for row in before["templates"]]
         assert next(row for row in after["templates"] if row["id"] == TRANSFORM)["annotations"][
-            "location"] == "team/cleaning.py:cleaner"
+            "location"] == "copy/cleaning.py:cleaner"
         assert built(client, DOUBLED) == [63.0, 66.0, 69.0]
-    finally:
-        aq.shutdown()

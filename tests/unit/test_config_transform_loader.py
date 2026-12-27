@@ -1,4 +1,4 @@
-"""File specs in ``[[transforms]]`` import by file stem, so a stem must name one file."""
+"""Declaration files can share a stem and still load their own helpers."""
 import sys
 from pathlib import Path
 
@@ -10,9 +10,7 @@ _APP_SOURCE = "class {name}:\n    pass\n"
 
 
 def test_files_with_one_stem_in_two_directories_take_turns_at_the_name(tmp_path: Path, monkeypatch):
-    """A file may take the stem another declaration file used, never an
-    installed module's (below): the file loaded last is the module the
-    name gives, and each loaded target keeps its own file's code."""
+    """Each loaded target keeps its own code when another file takes the same import name."""
     monkeypatch.setattr(sys, "path", list(sys.path))
     for folder, name in (("a", "First"), ("b", "Second")):
         (tmp_path / folder).mkdir()
@@ -35,11 +33,9 @@ def test_files_with_one_stem_in_two_directories_take_turns_at_the_name(tmp_path:
 
 
 def test_files_with_one_stem_import_the_helpers_beside_them(tmp_path: Path, monkeypatch):
-    """Two same-named files with same-named helpers each get their own
-    helper while they load, as their captured bundles do, and a helper
-    named like an installed module never displaces it."""
+    """Sibling helpers stay local to each version. Installed modules take precedence."""
     monkeypatch.setattr(sys, "path", list(sys.path))
-    for folder, value in (("fletcher", 1), ("mete", 2)):
+    for folder, value in (("v1", 1), ("v2", 2)):
         (tmp_path / folder).mkdir()
         (tmp_path / folder / "_test_cleaning_helpers.py").write_text(f"THRESHOLD = {value}\n")
         (tmp_path / folder / "_test_cleaning.py").write_text(
@@ -47,41 +43,40 @@ def test_files_with_one_stem_import_the_helpers_beside_them(tmp_path: Path, monk
             "def current():\n    return _test_cleaning_helpers.THRESHOLD\n")
         (tmp_path / folder / "colorsys.py").write_text("raise RuntimeError('shadowed an installed module')\n")
     try:
-        assert load_target("fletcher/_test_cleaning.py:threshold", base_dir=tmp_path) == 1
-        fletcher = load_target("fletcher/_test_cleaning.py:current", base_dir=tmp_path)
-        assert load_target("mete/_test_cleaning.py:threshold", base_dir=tmp_path) == 2
-        mete = load_target("mete/_test_cleaning.py:current", base_dir=tmp_path)
+        assert load_target("v1/_test_cleaning.py:threshold", base_dir=tmp_path) == 1
+        v1 = load_target("v1/_test_cleaning.py:current", base_dir=tmp_path)
+        assert load_target("v2/_test_cleaning.py:threshold", base_dir=tmp_path) == 2
+        v2 = load_target("v2/_test_cleaning.py:current", base_dir=tmp_path)
         # Each loaded function keeps the helper its file imported.
-        assert (fletcher(), mete()) == (1, 2)
-        assert load_target("fletcher/_test_cleaning.py:threshold", base_dir=tmp_path) == 1
+        assert (v1(), v2()) == (1, 2)
+        assert load_target("v1/_test_cleaning.py:threshold", base_dir=tmp_path) == 1
     finally:
         for name in ("_test_cleaning", "_test_cleaning_helpers"):
             sys.modules.pop(name, None)
 
 
 def test_a_load_that_installs_nothing_restores_the_import_state(tmp_path: Path, monkeypatch):
-    """A dry run or a refused reload runs the files it checks; afterwards
-    the names give the running declarations' modules again."""
+    """A preview restores the previous modules and search path."""
     from acquirium.Server.config import declaration_imports
 
     monkeypatch.setattr(sys, "path", list(sys.path))
-    for folder, name in (("fletcher", "First"), ("mete", "Second")):
+    for folder, name in (("v1", "First"), ("v2", "Second")):
         (tmp_path / folder).mkdir()
         (tmp_path / folder / "_test_stem.py").write_text(_APP_SOURCE.format(name=name) + "import _test_stem_helper\n")
-        (tmp_path / folder / "_test_stem_helper.py").write_text(f"WHO = {folder!r}\n")
+        (tmp_path / folder / "_test_stem_helper.py").write_text(f"VERSION = {folder!r}\n")
     try:
-        load_target("fletcher/_test_stem.py:First", base_dir=tmp_path)
+        load_target("v1/_test_stem.py:First", base_dir=tmp_path)
         before = {name: sys.modules[name] for name in ("_test_stem", "_test_stem_helper")}
         path = list(sys.path)
         with declaration_imports():
-            load_target("mete/_test_stem.py:Second", base_dir=tmp_path)
-            assert sys.modules["_test_stem_helper"].WHO == "mete"
+            load_target("v2/_test_stem.py:Second", base_dir=tmp_path)
+            assert sys.modules["_test_stem_helper"].VERSION == "v2"
         assert {name: sys.modules[name] for name in before} == before and sys.path == path
         with declaration_imports() as keep:
-            load_target("mete/_test_stem.py:Second", base_dir=tmp_path)
+            load_target("v2/_test_stem.py:Second", base_dir=tmp_path)
             keep()
-        assert sys.modules["_test_stem_helper"].WHO == "mete"
-        assert sys.path == path + [str(tmp_path / "mete")]
+        assert sys.modules["_test_stem_helper"].VERSION == "v2"
+        assert sys.path == path + [str(tmp_path / "v2")]
     finally:
         for name in ("_test_stem", "_test_stem_helper"):
             sys.modules.pop(name, None)
@@ -116,16 +111,16 @@ def test_app_file_uses_cwd_and_can_import_siblings(tmp_path: Path, monkeypatch):
 def test_declaration_locations_name_one_file_however_it_is_spelled(tmp_path: Path):
     from acquirium.Server.config import declaration_location
 
-    (tmp_path / "fletcher").mkdir()
-    (tmp_path / "fletcher" / "cleaning.py").write_text("cleaner = 1\n")
-    (tmp_path / "linked").symlink_to(tmp_path / "fletcher")
-    spellings = ["fletcher/cleaning.py:cleaner", "./fletcher//cleaning.py:cleaner",
-                 f"{tmp_path}/fletcher/cleaning.py:cleaner", "linked/cleaning.py:cleaner",
-                 "fletcher/../fletcher/cleaning.py:cleaner"]
+    (tmp_path / "v1").mkdir()
+    (tmp_path / "v1" / "cleaning.py").write_text("cleaner = 1\n")
+    (tmp_path / "linked").symlink_to(tmp_path / "v1")
+    spellings = ["v1/cleaning.py:cleaner", "./v1//cleaning.py:cleaner",
+                 f"{tmp_path}/v1/cleaning.py:cleaner", "linked/cleaning.py:cleaner",
+                 "v1/../v1/cleaning.py:cleaner"]
     # Every spelling resolves to the same file, written relative to the config directory.
-    assert {declaration_location(spec, base_dir=tmp_path) for spec in spellings} == {"fletcher/cleaning.py:cleaner"}
+    assert {declaration_location(spec, base_dir=tmp_path) for spec in spellings} == {"v1/cleaning.py:cleaner"}
     # A different target in the same file is a different declaration.
-    assert declaration_location("fletcher/cleaning.py:other", base_dir=tmp_path) == "fletcher/cleaning.py:other"
+    assert declaration_location("v1/cleaning.py:other", base_dir=tmp_path) == "v1/cleaning.py:other"
     # A file outside the configuration's directory keeps its absolute path.
     outside = tmp_path.parent / f"{tmp_path.name}_outside.py"
     assert declaration_location(f"{outside}:x", base_dir=tmp_path) == f"{outside.resolve().as_posix()}:x"
