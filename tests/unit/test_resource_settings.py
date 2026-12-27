@@ -1,4 +1,4 @@
-"""Resource settings: worker pools, the evaluation row budget and DuckDB's memory limit.
+"""Resource settings: worker pools and DuckDB's memory limit.
 
 Each case starts a manager the way ``acquirium server`` does, from a TOML
 file applied to the environment, and checks what reaches ``Engine.open``.
@@ -71,33 +71,55 @@ def test_defaults_leave_the_engine_defaults(start):
         # Omitted overrides are left out, so Escapement's defaults apply:
         # build workers inherit the live count, and the budget is 500,000.
         assert "build_workers" not in settings
-        assert "pass_rows" not in settings
+        assert {"pass_rows", "epoch_requests", "partition_interval", "stream_groups",
+                "seal_after", "change_log_rows", "settlement_rows"}.isdisjoint(settings)
+
+
+@pytest.mark.parametrize("key", [
+    "evaluation_row_budget", "epoch_requests", "partition_interval", "stream_groups",
+    "seal_after", "change_log_rows", "settlement_rows",
+])
+def test_automatic_settings_fail_explicitly(start, key):
+    with pytest.raises(ValueError, match=key):
+        start(f"{key} = 1")
+    variable = f"ACQUIRIUM_{key.upper()}"
+    with pytest.raises(ValueError, match=variable):
+        start("", {variable: "1"})
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ('"30d"', 2592000), ('"1h30m"', 5400), ('"none"', None), ("0", 0), ("60.5", 60.5),
+])
+def test_retention_reaches_engine(start, raw, expected):
+    manager, settings = start(f"retention = {raw}")
+    with closing(manager):
+        assert settings["retention"] == expected
 
 
 def test_explicit_settings_are_forwarded(start):
     manager, settings = start(
-        'live_workers = 3\nbuild_workers = 1\nevaluation_row_budget = 20000\n'
+        'live_workers = 3\nbuild_workers = 1\n'
         'duckdb_memory_limit = "512MiB"\n'
     )
     with closing(manager):
         assert (settings["workers"], settings["build_workers"]) == (3, 1)
-        assert settings["pass_rows"] == 20000
+        assert "pass_rows" not in settings
         assert settings["memory_limit"] == "512MiB"
 
 
 def test_the_environment_overrides_the_file(start):
     manager, settings = start(
         "live_workers = 3\nbuild_workers = 3\n",
-        {"ACQUIRIUM_BUILD_WORKERS": "1", "ACQUIRIUM_EVALUATION_ROW_BUDGET": "1000"},
+        {"ACQUIRIUM_BUILD_WORKERS": "1"},
     )
     with closing(manager):
-        assert (settings["workers"], settings["build_workers"], settings["pass_rows"]) == (3, 1, 1000)
+        assert (settings["workers"], settings["build_workers"]) == (3, 1)
 
 
 @pytest.mark.parametrize("server, environ, message", [
     ("live_workers = 0\n", {}, "live_workers must be a positive integer"),
     ("build_workers = -1\n", {}, "build_workers must be a positive integer"),
-    ("evaluation_row_budget = 2.5\n", {}, "evaluation_row_budget must be a positive integer"),
+    ("evaluation_row_budget = 2.5\n", {}, "Remove evaluation_row_budget"),
     ("live_workers = true\n", {}, "live_workers must be a positive integer"),
     ("", {"ACQUIRIUM_BUILD_WORKERS": "two"}, "build_workers must be a positive integer"),
     ('engine_schema = "old"\n', {}, "Remove engine_schema"),
