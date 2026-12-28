@@ -47,8 +47,10 @@ Test the calculation on a small local frame before installing it:
 import polars as pl
 from examples.transformation.wave_calculations import BucketMean
 
-frame = pl.DataFrame({"time": [0, 1_000_000_000, 4_000_000_000],
-                      "value": [0.0, 1.0, 0.25]})
+frame = pl.DataFrame({
+    "time": ["2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z", "2026-01-01T00:00:04Z"],
+    "value": [0.0, 1.0, 0.25],
+})
 result = BucketMean.simulate(inputs={"wave": frame})
 assert result["mean"]["value"].to_list() == [0.5, 0.25]
 ```
@@ -184,15 +186,20 @@ Preview raising the alarm limit from `0.5` to `0.6` before editing the file:
 ```python
 from examples.transformation.wave_calculations import HighMean, mean, wave
 
-higher = HighMean(name="high-mean", for_each=wave, inputs={"mean": mean.output("mean")},
-                  parameters={"limit": 0.6})
+higher = HighMean(
+    name="high-mean",
+    for_each=wave,
+    inputs={"mean": mean.output("mean")},
+    parameters={"limit": 0.6},
+)
 for report in client.preview(mean, higher):
-    print(report["name"], [(i["scope"], i["work"]["change"]) for i in report["instances"]])
+    for instance in report["instances"]:
+        print(report["name"], instance["scope"], instance["work"]["change"])
 ```
 
 ```text
-wave-mean [('urn:example:sine-wave', 'unchanged')]
-high-mean [('urn:example:sine-wave', 'redefined')]
+wave-mean urn:example:sine-wave unchanged
+high-mean urn:example:sine-wave redefined
 ```
 
 Both transforms share `wave_calculations.py`, yet changing only `high-mean`'s

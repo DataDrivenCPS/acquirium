@@ -143,15 +143,18 @@ last Python line again a few seconds later to see new results.
 
 ## See the derived stream update
 
-Pick a timestamp where the sine wave is at or below 0.5, then overwrite that
-reading with `0.9` and wait for evaluation to catch up:
+The driver starts at `0.0`, below the threshold. Read the first sample
+from the source stream and reuse its timestamp to correct the value.
+The driver can keep writing new samples while you work.
 
 ```python
-low_row = wave.dataframe().filter(wave.dataframe()["wave__ns1:sine-wave"] <= 0.5).row(0, named=True)
-t_low = low_row["time"]
+signal = client.stream("sine-wave", "signal")
+first = signal.dataframe(limit=1)
+t0 = first["time"][0]
 
-client.wait(client.insert_timeseries("sine-wave", "signal", [(t_low, 0.9)]))
-print(high.dataframe().filter(high.dataframe()["time"] == t_low))
+change = client.insert_timeseries("sine-wave", "signal", [(t0, 0.9)])
+client.wait(change)
+print(high.dataframe(start=t0, end=t0))
 ```
 
 ```text
@@ -170,8 +173,9 @@ next read reflects the update. Correct the reading back to `0.0`, wait again,
 and `high-wave` retracts that output row:
 
 ```python
-client.wait(client.insert_timeseries("sine-wave", "signal", [(t_low, 0.0)]))
-print(high.dataframe().filter(high.dataframe()["time"] == t_low).height)  # 0
+change = client.insert_timeseries("sine-wave", "signal", [(t0, 0.0)])
+client.wait(change)
+print(high.dataframe(start=t0, end=t0).height)  # 0
 ```
 
 When you're finished, stop the server with Ctrl-C in the first terminal, and
