@@ -116,3 +116,6 @@ intact. The reload command exits with code 1. Fix the cause and rerun
 result includes `actors.failed` by name. At startup, `GET /startup` reports
 the initial deployment result and error. `installed` means the attempt finished.
 Development mode with `--reload` disables managed child processes.
+
+Inputs in the same view share one request per grouped read. Two labels for
+the same stream still produce separate labeled rows at the same snapshot.

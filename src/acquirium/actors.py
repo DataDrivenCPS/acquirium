@@ -80,7 +80,7 @@ class InputSnapshot:
              end: Timestamp | None = None) -> pl.DataFrame:
         """Read a named input over [start, end), with stream URIs for query inputs."""
         binding = self._inputs[name]
-        frame = self._read_streams(binding, time_ns(start), time_ns(end))
+        frame = self.query(name).dataframe(start=start, end=end).drop("input")
         return frame.drop("stream_uri") if binding.metadata is None else frame
 
     def metadata(self, name: str) -> pl.DataFrame:
@@ -89,21 +89,6 @@ class InputSnapshot:
         if binding.metadata is None:
             return pl.DataFrame({"stream_uri": binding.streams})
         return binding.metadata.clone()
-
-    def _read_streams(self, binding: _BoundInput, start: int | None,
-                      end: int | None) -> pl.DataFrame:
-        if not binding.streams:
-            return pl.DataFrame(schema=_STREAM_SCHEMA)
-        frame = self._client.timeseries_df_many(
-            list(dict.fromkeys(binding.streams)), view=binding.view, epoch=self.epoch,
-            start_ns=start, end_ns=end, value_mode="typed",
-        ).rename({"uri": "stream_uri", "ts": "time", "number": "value"}).select(*_STREAM_SCHEMA)
-        if frame.is_empty():
-            return frame
-        # Typed pages can interleave labels. Reassemble in binding order,
-        # including repeated positions and aliases of the same stage.
-        parts = frame.partition_by("stream_uri", as_dict=True)
-        return pl.concat([parts[(uri,)] for uri in binding.streams if (uri,) in parts])
 
     def query(self, *names: str) -> SnapshotQuery:
         """Defer reading the selected inputs, or all inputs in declaration order."""
@@ -124,11 +109,28 @@ class SnapshotQuery:
     def dataframe(self, *, start: Timestamp | None = None, end: Timestamp | None = None) -> pl.DataFrame:
         """Collect [start, end) with both the input name and requested URI."""
         lo, hi = time_ns(start), time_ns(end)
-        frames = [
-            self._snapshot._read_streams(self._snapshot._inputs[name], lo, hi)
-            .select(pl.lit(name).alias("input"), *_STREAM_SCHEMA)
-            for name in self._names
-        ]
+        # A view selects the physical stage. Within a view we can fetch
+        # each URI once, even when several input labels share it.
+        bindings = {name: self._snapshot._inputs[name] for name in self._names}
+        groups = {}
+        for binding in bindings.values():
+            if binding.streams:
+                groups.setdefault(binding.view, {}).update(dict.fromkeys(binding.streams))
+        parts = {}
+        for view, uris in groups.items():
+            rows = self._snapshot._client.timeseries_df_many(
+                list(uris), view=view, epoch=self._snapshot.epoch,
+                start_ns=lo, end_ns=hi, value_mode="typed",
+            ).rename({"uri": "stream_uri", "ts": "time", "number": "value"}).select(*_STREAM_SCHEMA)
+            parts[view] = rows.partition_by("stream_uri", as_dict=True)
+
+        # Restore declaration order and repeated positions after deduplication.
+        frames = []
+        for name, binding in bindings.items():
+            for uri in binding.streams:
+                frame = parts[binding.view].get((uri,))
+                if frame is not None:
+                    frames.append(frame.select(pl.lit(name).alias("input"), *_STREAM_SCHEMA))
         return pl.concat(frames) if frames else pl.DataFrame(schema={"input": pl.String, **_STREAM_SCHEMA})
 
 
