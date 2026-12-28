@@ -434,7 +434,7 @@ def transform_recompute(
     """
     import uuid
 
-    from acquirium.Client.client import RecomputePreviewStale
+    from acquirium.Client.client import RecomputePreviewStale, Recomputation
     from acquirium.views import recompute_preview
 
     if dry_run and yes:
@@ -455,8 +455,8 @@ def transform_recompute(
                 typer.echo("Nothing was recomputed.")
                 return
             try:
-                handle = client.recompute(name, scope, ranges, request_id=request_id,
-                                          expect=preview["expect"])
+                status = client._submit_recompute(name, scope, ranges, request_id=request_id,
+                                                   expect=preview["expect"])
                 break
             except RecomputePreviewStale as stale:
                 typer.echo("\nThe graph or the transforms changed since this preview. Review it again:\n")
@@ -465,16 +465,15 @@ def transform_recompute(
                 typer.echo(f"Error: {getattr(error, 'detail', error)}", err=True)
                 raise typer.Exit(1)
     else:
-        handle = _stream_call(client, client.recompute, name, scope, ranges, request_id=request_id)
+        status = _stream_call(client, client._submit_recompute, name, scope, ranges, request_id=request_id)
     if not wait:
-        status = handle.status()
         if as_json:
             typer.echo(json.dumps(status, indent=2))
         else:
             typer.echo(f"Recomputation {request_id} admitted. Follow it with "
                        f"`acquirium transform recompute-status {request_id}`.")
         return
-    _recompute_wait(client, handle, as_json)
+    _recompute_wait(client, Recomputation(client, request_id), as_json)
 
 
 def _recompute_ranges(pairs) -> Optional[list[tuple]]:
@@ -517,7 +516,8 @@ def transform_recompute_status(
     """Show a recomputation's progress: per scope, the windows done, the
     ranges left, and anything superseded, skipped or held by a failure."""
     client = _server_client(config, server_url, server_port)
-    handle = _stream_call(client, client.recomputation, request_id)
+    from acquirium.Client.client import Recomputation
+    handle = Recomputation(client, request_id)
     if wait:
         _recompute_wait(client, handle, as_json)
         return

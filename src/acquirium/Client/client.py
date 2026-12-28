@@ -969,10 +969,15 @@ class AcquiriumClient(GraphReads):
             request_id = uuid.uuid4().hex
         elif not request_id:
             raise ValueError("request_id must not be empty")
+        initial = self._submit_recompute(name, scopes, ranges, request_id=request_id, expect=expect)
+        return Recomputation(self, request_id, initial)
+
+    def _submit_recompute(self, name, scopes, ranges, *, request_id, expect=None):
+        """Return the admission observation without a second status request."""
         body = {**_recompute_body(name, scopes, ranges), "request_id": request_id, "expect": expect}
         response = self._http.post(f"{self.base_url}/transforms/recompute", json=body, timeout=60)
         _raise_for_status(response)
-        return Recomputation(self, request_id, response.json())
+        return response.json()
 
     def recomputation(self, request_id: str) -> Recomputation:
         """The handle of a recomputation admitted earlier, by its request ID."""
