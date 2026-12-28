@@ -321,7 +321,7 @@ acquirium status [--verbose] [--check] [--json] [--config PATH] [--server-url HO
 acquirium status --watch [--verbose] [-n SECONDS]
 ```
 
-Read [operational facts](../../how-to/observe.md) in one request.
+Each refresh makes one request. See [example output for all four modes](../../how-to/observe.md#read-status-output).
 Text watch uses the same two-second delay and `--interval` as transform
 watch. One-shot output can be JSON. A complete observation exits 0 even
 when errors are present, or 1 with `--check` if errors are reported.
