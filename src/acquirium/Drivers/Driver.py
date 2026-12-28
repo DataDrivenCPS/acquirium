@@ -26,7 +26,6 @@ from rdflib import URIRef
 from acquirium.DriverState import DriverState
 from acquirium.internals.models import compute_stream_uri
 from acquirium.internals._log import timed_debug
-from acquirium.internals._names import accepts_old_names, warn_deprecated
 
 logger = logging.getLogger("acquirium.driver")
 
@@ -124,7 +123,6 @@ def _json_observations(frame: "pl.DataFrame") -> dict:
     return streams
 
 
-@accepts_old_names
 class Driver(ABC):
     """Base class for data-collection / processing drivers.
 
@@ -331,7 +329,6 @@ def _sanitize_filename(name: str) -> str:
     return result
 
 
-@accepts_old_names
 class IngestDriver(Driver):
     """Driver base for sources that emit canonical timeseries observations.
 
@@ -650,9 +647,6 @@ class IngestDriver(Driver):
                 schema = {"source_id": pl.Utf8, **schema}
             return pl.DataFrame(schema=schema)
 
-        if "ref_name" in observations.columns and "stream_name" not in observations.columns:
-            warn_deprecated("ref_name", "stream_name")
-            observations = observations.rename({"ref_name": "stream_name"})
         missing = {"ts", "stream_name", "value"} - set(observations.columns)
         if missing:
             raise ValueError(

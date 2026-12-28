@@ -10,6 +10,7 @@ from requests import HTTPError
 
 from acquirium.internals.timestamps import to_timestamp
 from acquirium.Client.streams import Stream, _after_ns
+from acquirium.internals.timestamps import time_ns
 from acquirium.Experiments import Study, StudyService
 from acquirium.internals.models import compute_stream_uri
 
@@ -329,7 +330,7 @@ def test_resumed_run_keeps_historical_and_live_stream_annotations(study_api):
     study_api.client.timeseries_df.return_value = _stream_frame(uri, [(start, 1.0)])
     assert historical.dataframe().rows() == [(start, 1.0)]
     assert historical.stream == Stream(uri)
-    study_api.client.timeseries_df.assert_called_once_with(uri, start=start.isoformat(), end_ns=_after_ns(end))
+    study_api.client.timeseries_df.assert_called_once_with(uri, start_ns=time_ns(start), end_ns=_after_ns(end))
 
     # Closing and retrospectively annotating are still possible after completion.
     live.close(T0.replace(day=3))
@@ -558,7 +559,7 @@ def test_recorded_stream_reads_after_its_accepted_receipt():
     client.timeseries_df.return_value = _stream_frame("urn:volume", [(T0, 10.0)])
     assert str(recorded) == "urn:volume"
     assert recorded.dataframe(limit=5).rows() == [(T0, 10.0)]
-    client.timeseries_df.assert_called_once_with("urn:volume", start=None, end_ns=None, after=5, limit=5)
+    client.timeseries_df.assert_called_once_with("urn:volume", start_ns=None, end_ns=None, after=5, limit=5)
 
 
 def test_http_observation_routes_distinguish_missing_and_foreign_variables(ac):
@@ -796,7 +797,7 @@ def test_stream_handles_name_a_stream_and_a_range():
     client.timeseries_df.return_value = pl.DataFrame()
     empty = interval.dataframe()
     assert (empty.height, empty.schema["time"], empty.schema["value"]) == (0, pl.Datetime("us", "UTC"), pl.Float64)
-    client.timeseries_df.assert_called_once_with(by_name.stream_uri, start=T0.isoformat(), end_ns=_after_ns(T0.replace(day=2)))
+    client.timeseries_df.assert_called_once_with(by_name.stream_uri, start_ns=time_ns(T0), end_ns=_after_ns(T0.replace(day=2)))
     with pytest.raises(RuntimeError, match="not bound"):
         Stream("urn:x").dataframe()
 

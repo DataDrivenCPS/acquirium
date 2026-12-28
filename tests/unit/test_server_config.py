@@ -121,3 +121,12 @@ def test_activate_round_trips_the_selected_config(monkeypatch, tmp_path):
     assert active.path == loaded.path
     assert active.data == loaded.data
     assert active.fingerprint == loaded.fingerprint
+
+
+def test_read_batching_is_automatic(tmp_path):
+    import pytest
+
+    config = tmp_path / "acquirium.toml"
+    config.write_text("[server]\nread_batch_size = 500\n")
+    with pytest.raises(ValueError, match="Remove .*read_batch_size"):
+        load_config(config)

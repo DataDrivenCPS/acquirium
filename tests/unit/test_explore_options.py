@@ -25,9 +25,9 @@ def make_client(pattern_rows, lookup_rows):
 
     def respond(sparql, include_dependencies=True, wait_for_fresh=False):
         if sparql.startswith("SELECT ?v ?opt"):
-            return {"columns": ["v", "opt"], "rows": lookup_rows}
+            return {"columns": ["v", "opt"], "rows": lookup_rows, "datatypes": [["iri", "iri"]] * len(lookup_rows)}
         return {"columns": ["v0", "v1", "ext1", "unit1", "extunit1"],
-                "rows": pattern_rows}
+                "rows": pattern_rows, "datatypes": [["iri", "iri", "iri", None, None]] * len(pattern_rows)}
 
     client.sparql_query.side_effect = respond
     client.compact_uri.side_effect = lambda x: str(x).rsplit("#", 1)[-1]
@@ -136,6 +136,7 @@ def test_metadata_types_sparse_column_from_all_rows():
     rows.append(["urn:p#ro1", "urn:p#m150", "urn:p#ref", None, None, "CPU usage"])
     client.sparql_query.return_value = {
         "columns": ["v0", "v1", "ext1", "unit1", "extunit1", "lbl1"], "rows": rows,
+        "datatypes": [["iri", "iri", "iri", None, None, None]] * len(rows),
     }
     client.compact_uri.side_effect = lambda x: str(x).rsplit("#", 1)[-1]
     meta = base(client).metadata()

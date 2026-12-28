@@ -210,7 +210,8 @@ class TestQueryUsesRegistry:
         def responder(sparql, include_dependencies=True):
             if sparql.startswith("SELECT ?v ?opt"):
                 assert f"<{ATTR_NS}last_cleaned>" in sparql
-                return {"columns": ["v", "opt"], "rows": [["urn:p#a", "1999"], ["urn:p#b", "1999"]]}
+                return {"columns": ["v", "opt"], "rows": [["urn:p#a", "1999"], ["urn:p#b", "1999"]],
+                        "datatypes": [["iri", None]] * 2}
             return {"columns": ["v0"], "rows": [["urn:p#a"], ["urn:p#b"]]}
         df = Query(client=make_client(responder=responder)).entity(CLS_A, alias="ro").options("last_cleaned")
         assert df["last_cleaned"].to_list() == ["1999"] and df["count"].to_list() == [2]

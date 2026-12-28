@@ -20,7 +20,15 @@ class _TestTransport:
     def get(self, *args, stream=False, **kwargs):
         if (params := kwargs.get("params")) is not None:
             kwargs["params"] = {key: value for key, value in params.items() if value is not None}
-        response = self.http.get(*args, **kwargs)
+        return self._streamed(self.http.get(*args, **kwargs), stream)
+
+    def post(self, *args, stream=False, **kwargs):
+        return self._streamed(self.http.post(*args, **kwargs), stream)
+
+    @staticmethod
+    def _streamed(response, stream):
+        """Give a buffered response the ``raw`` body and context manager of
+        a streamed requests response."""
         if stream:
             response.raw = BytesIO(response.content)
             return nullcontext(response)

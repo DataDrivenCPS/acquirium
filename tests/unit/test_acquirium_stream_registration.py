@@ -541,3 +541,8 @@ def test_registration_accepts_plain_json_from_other_languages():
     assert decoded["metadata"]["installed"].isoformat() == "2026-01-02"
     with pytest.raises(ValueError, match="unknown value object"):
         decode_streams([{"metadata": {"x": {"@value": "1", "@kind": "odd"}}}])
+
+@pytest.mark.parametrize("key", ["ref_name", "point_uri"])
+def test_reject_obsolete_registration_fields_before_creating_a_property(key):
+    with pytest.raises(ValueError, match="property_uri and stream_name"):
+        _registrar().plan([{"source_id": "meter", "stream_name": "power", key: "old"}])

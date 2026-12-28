@@ -45,7 +45,7 @@ def make_client(responder):
 def empty_res(sparql, include_dependencies=True, wait_for_fresh=False):
     if "?opt" in sparql:
         return {"columns": ["opt", "count"], "rows": []}
-    return {"columns": ["uri"], "rows": []}
+    return {"columns": ["uri"], "rows": [], "datatypes": []}
 
 
 class TestFacetsSelection:
@@ -68,7 +68,7 @@ class TestFallbackChain:
 
         def responder(sparql, include_dependencies=True, wait_for_fresh=False):
             if sparql.startswith("SELECT ?v ?opt"):  # one lookup for every attribute
-                return {"columns": ["v", "opt", "p"],  # all four carry Water
+                return {"columns": ["v", "opt", "p"], "datatypes": [["iri"] * 3] * len(nodes),  # all four carry Water
                         "rows": [[n, "urn:m#Water", OF_MEDIUM] for n in nodes]}
             if sparql.startswith("SELECT DISTINCT ?v0"):  # pattern execute
                 return {"columns": ["v0", "v1"],
@@ -137,7 +137,7 @@ class TestSummaryObject:
 
         def responder(sparql, include_dependencies=True, wait_for_fresh=False):
             if sparql.startswith("SELECT ?v ?opt"):
-                return {"columns": ["v", "opt", "p"],
+                return {"columns": ["v", "opt", "p"], "datatypes": [["iri"] * 3] * len(nodes),
                         "rows": [[n, "urn:qk#PH", HAS_QUANTITY_KIND] for n in nodes]}
             if sparql.startswith("SELECT DISTINCT ?v0"):
                 return {"columns": ["v0", "v1"],

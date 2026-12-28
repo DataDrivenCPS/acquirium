@@ -52,8 +52,6 @@ A [`StreamAnnotation`](#streamannotation).
 - `requests.HTTPError` (400): when `stream_uri` is empty, `end` is before `start`, or a metadata key is not valid.
 - `requests.HTTPError` (404): when the run does not exist.
 
-The deprecated keyword `ref_uri` is accepted in place of `stream_uri` and emits a `FutureWarning`.
-
 **Example**
 
 ```python
@@ -185,8 +183,6 @@ One annotation. Get it from [`Experiment.annotate_stream`](#experimentannotate_s
 | `range_end` | `datetime \| None` | The end of the interval, or `None` while it is open |
 | `metadata` | `dict` | The fields given at creation |
 | `created_at` | `datetime` | When the annotation was saved, in UTC |
-
-The deprecated attribute `ref_uri` returns `stream_uri` and emits a `FutureWarning`.
 
 **Example**
 

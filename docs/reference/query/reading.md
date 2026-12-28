@@ -176,7 +176,7 @@ A query without a measurement node returns an empty `DataObject`.
   - `"float"`: text that reads as a number becomes a number. Other text stays text.
   - `"int"`: as `"float"`, and number columns are returned as integers. Fractions are cut off, with a `UserWarning`.
   - `"str"`: every value is returned as text.
-- `value_mode` (`str`, default `"default"`): which stored values of a stream are read. `"default"` follows the kind of the stream. `"numeric"` reads only numeric values, `"text"` only text values, and `"coalesce"` both, as text.
+- `value_mode` (`str`, default `"default"`): which stored values of a stream are read. `"default"` follows the kind of the stream. `"numeric"` reads only numeric values, `"text"` only text values, and `"coalesce"` both, as text. `"typed"` keeps both kinds separate before query casts and unit conversions.
 
 **Returns**
 
@@ -214,7 +214,7 @@ Runs the query, fetches the time series of the matched streams and returns them 
   - `"wide"`: a `time` column and one column per property. The column is named `<alias>__<label>`, with the CURIE of the property when it has no label.
   - `"narrow"`: one row per reading, with the columns `data_alias`, `property_id`, `time`, `value_numeric` and `value_text`.
 - `start`, `end`, `limit`, `order`, `include_dependencies`, `cast_value`, `value_mode`: as in [`Query.data`](#querydata).
-- `include_stream` (`bool`, default `False`): in the narrow layout, add a `stream` column with the stream of each reading. `include_ref=` is the deprecated name of this parameter.
+- `include_stream` (`bool`, default `False`): in the narrow layout, add a `stream` column with the stream of each reading.
 - `compact` (`bool`, default `True`): `True` shows CURIEs and labels. With `False`, the narrow layout has full URIs and these columns: `data_alias`, `property_uri`, `stream_uri`, one `entity__<alias>` column per entity node, `time`, `value_numeric` and `value_text`.
 
 **Returns**

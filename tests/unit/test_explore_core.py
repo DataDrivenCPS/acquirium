@@ -435,6 +435,7 @@ class TestMetadataCompaction:
             "columns": ["v0", "v1"],
             "rows": [["urn:t#a1", "urn:t#p1"], ["urn:t#a1", "urn:t#p2"],
                      ["urn:t#a2", "urn:t#p1"], ["urn:t#a2", None]],
+            "datatypes": [["iri", "iri"]] * 3 + [["iri", None]],
         }
         client.compact_uri.side_effect = lambda u: "t:" + str(u).rsplit("#", 1)[-1]
         meta = Query(client=client).entity(CLS_A, alias="a").measurement(alias="m").metadata()
@@ -506,7 +507,8 @@ class TestDisplay:
     def _client(self, rows):
         from unittest.mock import MagicMock
         client = MagicMock()
-        client.sparql_query.return_value = {"columns": ["v0"], "rows": [[row] for row in rows]}
+        client.sparql_query.return_value = {"columns": ["v0"], "rows": [[row] for row in rows],
+                                            "datatypes": [["iri"]] * len(rows)}
         client.compact_uri.side_effect = lambda u: "t:" + str(u).rsplit("#", 1)[-1]
         return client
 

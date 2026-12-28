@@ -7,6 +7,7 @@ A stream is one series of timestamped values. It is identified by a `source_id` 
 | Item | Purpose |
 |---|---|
 | [`Acquirium.register_streams`](#acquiriumregister_streams) | Register streams and their metadata |
+| [`Acquirium.read`](#acquiriumread) | Read several streams at one snapshot |
 | [`Acquirium.stream`](#acquiriumstream) | Return a handle for one stream |
 | [`Acquirium.reference_uri`](#acquiriumreference_uri) | The `stream_uri` of a `source_id` and `stream_name` pair |
 | [`Stream`](#stream) | Handle for one stream |
@@ -62,8 +63,6 @@ Keys of a stream dictionary:
 - `metadata` (`dict`, optional): more metadata for the property, with the same rules as [`insert_metadata`](metadata.md#acquiriuminsert_metadata). A key that repeats one of the keys above, such as `unit`, must have the same value.
 - `properties` (`dict`, optional): extra graph statements for the stream, as a mapping of predicate URI to value.
 
-The old key `point_uri` is accepted for `property_uri`. The old key `ref_name` is deprecated: it is accepted for `stream_name` with a `FutureWarning`.
-
 A stream registered without `property_uri` holds one `unit`, `quantity_kind`, `medium` and `substance`. Registering it again with another value replaces the old one.
 
 When `property_uri` already has metadata in the graph, the values in the call are compared with it:
@@ -83,7 +82,6 @@ When `property_uri` already has metadata in the graph, the values in the call ar
 - `ValueError`: when a value conflicts with the property's metadata, as described above.
 - `ValueError`: when `metadata` and the stream give different values for the same key.
 - `ValueError`: when `property_uri` is omitted and the stream is already connected to several properties.
-- `TypeError`: when a stream gives both an old key and its new name, such as `ref_name` and `stream_name`.
 
 **Example**
 
@@ -219,7 +217,41 @@ Two handles are equal when their `stream_uri` is equal. `str(stream)` returns th
 
 **Attributes**
 
-- `stream_uri` (`str`): the URI of the stream. `ref_uri` is a deprecated name for it and emits a `FutureWarning`.
+- `stream_uri` (`str`): the URI of the stream.
+
+## `Acquirium.read`
+
+Read several streams together when a write could arrive between separate
+requests. Suppose a pump reports flow every minute and its operating mode
+only when it changes.
+
+```python
+flow = acq.stream("pump", "flow")
+mode = acq.stream("pump", "mode")
+readings = acq.read([flow, mode])
+print(readings.columns)
+```
+
+```text
+['time', 'stream_uri', 'number', 'text']
+```
+
+Use `acq.read([flow, mode], shape="wide")` for one row per timestamp.
+For example, if only flow reported at 10:01, the result looks like this.
+
+| time (UTC) | flow | mode |
+|---|---:|---|
+| 10:00 | 1.5 | AUTO |
+| 10:01 | 2.5 | null |
+
+Wide reads align exact times without filling gaps. A stream with both
+numbers and text gets a separate `_text` column for text. Ambiguous or
+reserved names use stream URIs. Repeated handles read the stream once.
+
+Both shapes accept the same inclusive `start` and `end` as `Stream.dataframe`.
+`order` and `limit` apply to each stream before alignment. Use `epoch` to
+revisit a snapshot, `after` to wait through a write, or `view="raw"` to
+read original samples.
 
 ## `Stream.between`
 
@@ -264,19 +296,20 @@ Reads the values of the stream.
 **Parameters**
 
 - `start` (`datetime` or `str`, optional): only values at or after this time. A value without a time zone is taken as UTC.
-- `end` (`datetime` or `str`, optional): only values at or before this time.
+- `end` (`datetime` or `str`, optional): include the entire final microsecond. For finer bounds, use seven to nine fractional digits. For example, setting both bounds to `"2026-01-01T00:00:00.000000123Z"` selects only that nanosecond.
 - `limit` (`int`, optional): largest number of rows to return.
 - `order` (`str`, default `"asc"`): `"asc"` for oldest first, `"desc"` for newest first.
 - `timeout` (`float`, default `60.0`): seconds to wait for the server.
 - `value_mode` (`str`, default `"default"`): which values are returned.
-  - `"default"`: the values of the stream's kind. A text value in a numeric stream is returned as null.
+  - `"default"`: only the values of the stream's kind.
   - `"numeric"`: only the numeric values.
   - `"text"`: only the text values.
   - `"coalesce"`: every value, as text.
+  - `"typed"` returns `time` (UTC nanoseconds), `number` (nullable Float64) and `text` (nullable String). Each sample sets one value column.
 
 **Returns**
 
-A Polars `DataFrame` with the columns `time` (UTC) and `value`. `value` is `f64` for a numeric stream and `str` for a text stream. A stream with no values, or one that does not exist, gives an empty frame.
+A Polars `DataFrame`. Modes other than `"typed"` return `time` (UTC nanoseconds) and `value` (`f64` for numbers or `str` for text). A stream with no values, or one that does not exist, gives an empty frame.
 
 **Raises**
 

@@ -115,7 +115,7 @@ Here `start`, `end`, `limit` and `order` select from the values the object alrea
 - `end` (`datetime | str | None`, default `None`): keep readings at or before this time.
 - `limit` (`int | None`, default `None`): keep at most this many readings per stream, counted in the direction of `order`.
 - `order` (`str`, default `"asc"`): `"asc"` sorts oldest first, `"desc"` newest first.
-- `include_stream` (`bool`, default `False`): in the narrow layout, add a `stream` column with the stream of each reading. `include_ref=` is the deprecated name of this parameter.
+- `include_stream` (`bool`, default `False`): in the narrow layout, add a `stream` column with the stream of each reading.
 - `compact` (`bool`, default `True`): `True` shows CURIEs and labels. With `False`, the narrow layout has full URIs and these columns: `data_alias`, `property_uri`, `stream_uri`, one `entity__<alias>` column per entity node, `time`, `value_numeric` and `value_text`.
 - `streams` (`int | str | Stream | list | None`, default `None`): keep only these streams. A stream is given by its number in the `stream` column of [`DataObject.stream_info`](data-object-info.md#dataobjectstream_info), its stream URI, or a `Stream` from `acq.stream(source_id, stream_name)`. A list can mix them.
 
@@ -270,6 +270,12 @@ DataObject.convert_to(to_unit, *, from_unit=None, alias=None)
 ```
 
 Returns a new `DataObject` with values converted to another unit. The original object is not changed. Each property is converted from its own unit, so an alias with properties in different units ends up in one unit.
+
+With `value_mode="coalesce"`, the object keeps numbers numeric until it
+displays them as strings. Calling `convert_to()` before or after reading a
+frame gives the same result. For example, 2,000 W displayed in kW becomes
+`"2.0"`. Stored strings such as `"003000"` and `"fault"` keep their spelling
+unless you explicitly request a numeric cast.
 
 **Parameters**
 

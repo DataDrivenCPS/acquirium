@@ -10,7 +10,6 @@ import polars as pl
 
 from acquirium.Drivers.Driver import FileBatch, FileIngestDriver
 from acquirium.Drivers.tabular import to_observations
-from acquirium.internals._names import accepts_old_names
 
 logger = logging.getLogger("acquirium.csv_ingest")
 
@@ -19,7 +18,6 @@ HEADER_SCAN_LIMIT = 100
 RAGGED_MODES = ("ignore", "skip", "error")
 
 
-@accepts_old_names
 class CSVIngestDriver(FileIngestDriver):
     """Watches a directory for CSV and TSV files and ingests new rows.
 

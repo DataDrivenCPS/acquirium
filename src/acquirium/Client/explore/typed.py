@@ -63,9 +63,10 @@ def parse_cell(value: Any, datatype: Optional[str]) -> Any:
 
 
 def result_datatypes(res: dict) -> List[List[Optional[str]]]:
-    """The ``datatypes`` matrix of a row result, or all ``None`` (every cell
-    unknown) from a server or test double that sends none."""
-    return res.get("datatypes") or [[None] * len(res.get("columns", [])) for _ in res.get("rows", [])]
+    """Require typed SELECT results so URI-shaped literals stay text."""
+    if "datatypes" not in res:
+        raise ValueError("Missing datatypes in SELECT result")
+    return res["datatypes"]
 
 
 # The Python kind each XSD datatype parses to (see parse_cell); anything

@@ -15,7 +15,6 @@ An app declares its output streams in the class attribute `outputs` and fills th
 ```python
 import acquirium as aq
 
-
 class Example(aq.App):
     grouping = "all_matches"
     outputs = {
@@ -113,8 +112,6 @@ The declaration of one output stream. `output.stream` and `output.named` create 
 **Parameters**
 
 The parameters are described under [`output.stream`](#outputstream). `stream_name` is described under [`output.named`](#outputnamed).
-
-The old name `point_uri` is accepted for `property_uri`.
 
 **Raises**
 

@@ -204,7 +204,7 @@ On an empty query it matches every such property in the plant. After an entity i
 - `nearest` (`bool | None`, default `None`): with a direction, `True` keeps the properties of the first place that has a match, and `False` keeps every match within `max_depth`. When it is `None`, it is `True` with a direction. Without a direction it has no effect.
 - `include_connection_points` (`bool`, default `True`): also match properties on the connection points of the entity (inlets and outlets). `False` keeps only the properties on the entity itself. It cannot be `False` with a direction.
 - `uri` (`str | URIRef | None`, default `None`): the URI of one property to match.
-- `stream` (`str | Stream | list | None`, default `None`): keep only the given streams. A stream URI, a `Stream` from `acq.stream(source_id, stream_name)`, or a list of either. An empty list matches nothing. `ref=` is the deprecated name of this parameter.
+- `stream` (`str | Stream | list | None`, default `None`): keep only the given streams. A stream URI, a `Stream` from `acq.stream(source_id, stream_name)`, or a list of either. An empty list matches nothing.
 - `**attrs`: attribute filters on the measurement node, such as `quantity_kind="pressure"`.
 
 With a direction, the method adds a second node named `<entity alias>_<direction>_entity`. It holds the node each property was found on.

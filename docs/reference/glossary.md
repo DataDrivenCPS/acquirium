@@ -23,13 +23,12 @@ This is a reference for the vocabulary of the other guides.
 | Turtle | the text format RDF is written in (`.ttl` files, graph inserts) | `model.ttl` |
 | SPARQL | the query language for RDF graphs; every `Query` compiles to it | `q.to_sparql()` |
 
-
 ## The plant model
 
 | term | meaning | example |
 |---|---|---|
 | entity | a thing in the plant: equipment, a system, a connection point | `wbs:RO`, `wbs:RO-in` |
-| property | a node representing one measured or computed quantity (`s223:Property`); older versions called it a point | `wbs:P1-out-pressure` |
+| property | a node representing one measured or computed quantity (`s223:Property`) | `wbs:P1-out-pressure` |
 | connection point | the inlet or outlet of a piece of equipment; most properties hang off one | `wbs:RO-in` |
 | reference node | the RDF node linking a property to its stream, through `ref:hasExternalReference` | `urn:acquirium#399ce39c-...` |
 | label | a property's display name (`rdfs:label`), shown in place of its CURIE in results | `"P1 outlet pressure"` |
@@ -47,9 +46,7 @@ This is a reference for the vocabulary of the other guides.
 ### Stream identifiers
 
 A stream carries three identifiers, and the third is computed from the first
-two. Older versions called the last two `ref_name` and `ref_uri`; the client
-still accepts those names and warns that they are deprecated. `point_uri` is
-accepted as another name for `property_uri`.
+two.
 
 | identifier | meaning | example |
 |---|---|---|
@@ -77,18 +74,16 @@ accepted as another name for `property_uri`.
 | `max_depth` | how many hops a traversal may take | `related("tank", max_depth=1)` |
 | `nearest` | keep only the closest match per source instead of every match in range; along a direction, the first place (own connection points, pipe, entity with its connection points, ...) holding a match | `related("pump", nearest=False)` |
 
-
 ## Data
 
 | term | meaning | example |
 |---|---|---|
 | observation | one reading: a timestamp and a value on one stream | `(2026-08-08 05:51:47, 7e6)` |
 | `value_kind` | whether a stream is numeric or text; declared at registration or inferred from its first numeric value | `"numeric"` |
-| `value_mode` | which of the two value columns a read returns | `"default"`, `"numeric"`, `"text"`, `"coalesce"` |
+| `value_mode` | how a read selects and represents values | `"default"`, `"numeric"`, `"text"`, `"coalesce"`, `"typed"` |
 | `cast_value` | a client-side cast applied after the values arrive | `"float"`, `"int"`, `"str"`, `None` |
 | wide | one column per property, aligned on the timestamp | `time, m__wbs:RO-in-pressure, ...` |
 | narrow | one row per reading, with its property in its own column | `data_alias, property_id, time, value_numeric, ...` |
-
 
 ## Experiments
 

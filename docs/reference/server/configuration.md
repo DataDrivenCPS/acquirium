@@ -33,7 +33,6 @@ timeseries_backend = "duckdb"        # or "timescale" (requires pg_dsn)
 | `embedding_model` | `"BAAI/bge-small-en-v1.5-fp32"` | model for the text matcher index |
 | `exact_only` | `false` | index concepts without embedding them; see below |
 | `recreate` | `false` | wipe the data directory and start fresh; see below |
-| `read_batch_size` | `50000` | rows per Arrow batch on timeseries reads |
 | `materialization_workers` | `2` | maximum app transformations that run concurrently in the in-process pool |
 | `materialization_poll_seconds` | `0.25` | idle delay between checks for durable materialization work; must be positive |
 | `materialization_error_log_seconds` | `30.0` | minimum delay between repeated materialization failure logs; must be positive |
@@ -157,7 +156,7 @@ A running server also serves the generated OpenAPI schema at `/docs` and
 | liveness | `GET /health`, `GET /graph_version`, `GET /embedding_status` |
 | graph | `POST /insert_graph`, `GET /export_graph`, `POST /sparql_update`, `POST /validate_graph`, `GET /namespace/list` |
 | sparql | `GET /sparql` (standards-compatible), `GET\|POST /sparql_json` (legacy `{columns, rows}`) |
-| timeseries | `POST /insert_timeseries`, `POST /insert_timeseries_arrow`, `GET /timeseries`, `POST /timeseries_info` |
+| timeseries | `POST /insert_timeseries`, `POST /insert_timeseries_arrow`, `GET /timeseries`, `POST /timeseries`, `POST /timeseries_info` |
 | resolution | `GET /resolve_text`, `POST /resolve_record`, `POST /resolve_unit`, `POST /resolve_conversion`, `POST /conversion_factors` |
 | drivers | `POST /drivers/start`, `POST /drivers/stop`, `GET /drivers/list` |
 | apps | `GET /apps`, `GET /apps/{name}`, `PUT /apps/{name}`, `POST /apps/check`, `DELETE /apps/{name}`, `POST /apps/{name}/reprocess`, `GET /materialization/dag` |
@@ -167,7 +166,7 @@ The conventions across all of them:
 
 - Almost every failure is an HTTP 400 with the reason in `detail`.
   404 is reserved for an unknown driver or app.
-- `GET /timeseries` streams Arrow record batches, not JSON.
+- GET and POST on `/timeseries` stream Arrow record batches.
 - `/sparql_json` accepts POST with a JSON body because resolved traversal
   queries exceed URL length limits; the client always POSTs.
 - `GET /sparql` is the SPARQL 1.1 endpoint for outside tools, with content

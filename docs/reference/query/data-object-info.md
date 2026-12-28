@@ -36,7 +36,7 @@ Returns one row per matched property and entity. It lists every matched property
 
 **Parameters**
 
-- `include_stream_uris` (`bool`, default `False`): add the columns `stream_uri`, `source_id` and `stream_name`, with one row per stream. `include_ref_uris=` is the deprecated name of this parameter.
+- `include_stream_uris` (`bool`, default `False`): add the columns `stream_uri`, `source_id` and `stream_name`, with one row per stream.
 
 **Returns**
 

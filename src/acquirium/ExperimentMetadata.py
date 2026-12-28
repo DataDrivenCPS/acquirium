@@ -27,7 +27,7 @@ EXPERIMENT = Namespace("urn:acquirium:experiment:")
 RESERVED_METADATA_KEYS = frozenset({
     "study_id", "run_id", "variable_id", "annotation_id", "role", "kind",
     "status", "created_at", "started_at", "finished_at", "range_start", "range_end",
-    "ref_uri", "stream_uri", "label",
+    "stream_uri", "label",
 })
 
 
@@ -214,9 +214,7 @@ def run_record(item):
 
 def annotation_record(item):
     fields = {key: item.get(key) for key in ("annotation_id", "run_id", "range_start", "range_end", "created_at")}
-    # The graph field keeps its original name, so annotations written before
-    # the ``stream_uri`` name stay queryable alongside new ones.
-    fields["ref_uri"] = item.get("stream_uri")
+    fields["stream_uri"] = item.get("stream_uri")
     fields["study_id"] = item["template_id"]
     return annotation_uri(item["annotation_id"]), EXPERIMENT.StreamAnnotation, fields, item["metadata"]
 

@@ -14,7 +14,7 @@ The three methods share these rules:
 
 - A stream holds one value per timestamp. Inserting a value at a timestamp that already has one overwrites it, so sending the same rows twice is safe.
 - A timestamp without a time zone is taken as UTC.
-- A value is a number, a string or `None`. In a numeric stream a string is stored as text and reads back as null by default. In a text stream a number is stored as text.
+- A value is a number, a string or `None`. Numeric streams parse numeric strings and keep other text for `value_mode="typed"` or `"text"`. Text streams store numbers as text. Missing values are skipped.
 - A stream registered without a `value_kind` becomes numeric when it receives its first number.
 
 The examples on this page use the streams registered on the [Streams](streams.md) page and these two timestamps:
