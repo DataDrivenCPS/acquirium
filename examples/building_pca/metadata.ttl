@@ -1,0 +1,5 @@
+@prefix s223: <http://data.ashrae.org/standard223#> .
+@prefix b: <urn:building-pca:> .
+
+b:hq a b:Building ;
+    s223:hasProperty b:supply-temp, b:return-temp, b:flow, b:power .

@@ -91,6 +91,42 @@ class Rolling:
 
 
 @dataclass(frozen=True)
+class WindowShape:
+    """The geometry Acquirium gives Escapement for independent inputs.
+
+    Every input drives, and every role reads the same span. Instant anchors
+    have no step. Point bodies own one nanosecond, buckets own one step.
+    See Escapement's docs/windows.md, "Window arithmetic".
+    """
+
+    step: int | None
+    origin: int
+    width: int
+    before: int
+    after: int
+
+    @classmethod
+    def of(cls, window):
+        """Check the window before compiling a plan or selecting trial rows."""
+        spec = window.to_dict()
+        if any(value % 1000 for key, value in spec.items() if key.endswith("_ns")):
+            raise ValueError("transform windows must have microsecond precision")
+        if any(not -(2**63) <= value < 2**63 for key, value in spec.items() if key.endswith("_ns")):
+            raise ValueError("transform window exceeds signed nanoseconds")
+        step = spec.get("step_ns", spec.get("width_ns"))
+        before, after = spec.get("lookback_ns", 0), spec.get("lookahead_ns", 0)
+        if step is not None and step <= 0:
+            raise ValueError("transform bucket width or rolling step must be positive")
+        if before < 0 or after < 0:
+            raise ValueError("transform lookback and lookahead must be nonnegative")
+        return cls(step, spec.get("origin_ns", 0), spec.get("width_ns", 1), before, after)
+
+    def align(self, start):
+        """First possible anchor at or after start, even before the origin."""
+        return start if self.step is None else start + (self.origin - start) % self.step
+
+
+@dataclass(frozen=True)
 class PythonFunction:
     """A calculation class identified by its whole file, class name, and captured imports.
 

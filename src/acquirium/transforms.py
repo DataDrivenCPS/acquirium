@@ -30,7 +30,7 @@ activation, and the adopted state changes only once that plan publishes.
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field, replace
 import functools
 from graphlib import CycleError, TopologicalSorter
@@ -46,7 +46,7 @@ from time import monotonic
 from typing import Any, Mapping
 
 from acquirium.transform_spec import (
-    FixedBucket, Pointwise, PythonFunction, Rolling, duration, is_simple_name,
+    FixedBucket, Pointwise, PythonFunction, Rolling, WindowShape, duration, is_simple_name,
 )
 from escapement import Receipt, Timeout
 from rdflib import Graph, Literal, RDF, RDFS, URIRef
@@ -239,14 +239,11 @@ def _window_from_dict(window):
 
 
 @dataclass(frozen=True, kw_only=True)
-class Declaration:
-    """A transform as the server compiles, stores and recompiles it.
+class BindingSpec:
+    """Everything the graph compiler needs, without executable code.
 
-    This is the only form the compiler works with: ``aq.Transform`` and
-    ``aq.CanonicalTransform`` build one with ``declaration()``, a client sends its
-    ``to_dict`` form, and the plan annotation stores that form, which
-    ``from_dict`` reads back. Building one validates it. A canonical transform
-    is a transform whose one port is a ``Replacement`` of its one input.
+    A trial sends only this part of the declaration. Only a Declaration
+    with a captured PythonFunction can reach plan activation.
 
     ``inputs`` maps each input label to its selection, and ``collections``
     lists the labels that accept more than one stream. ``active_from`` and
@@ -262,7 +259,6 @@ class Declaration:
     name: str
     inputs: Mapping[str, Selection]
     outputs: Mapping[str, Output | Replacement]
-    function: PythonFunction
     window: Pointwise | FixedBucket | Rolling
     # The for_each query of a scoped transform; None for one instance.
     scope: Selection | None = None
@@ -284,8 +280,6 @@ class Declaration:
             )
         if not isinstance(self.window, (Pointwise, FixedBucket, Rolling)):
             raise ValueError("window must be aq.Pointwise(), aq.FixedBucket(...) or aq.Rolling(...)")
-        if not isinstance(self.function, PythonFunction):
-            raise ValueError(f"transform {self.name!r} requires a PythonFunction")
         if not isinstance(self.inputs, Mapping) or not self.inputs:
             raise ValueError("a transform declares at least one input")
         for label, selection in self.inputs.items():
@@ -304,7 +298,7 @@ class Declaration:
             if (len(self.inputs) != 1 or len(self.outputs) != 1 or replaced != list(self.inputs)
                     or self.collections):
                 raise ValueError("a replacement port replaces its transform's one input, which is not a collection")
-            if self.function.sequential or self.scope is not None:
+            if self.scope is not None:
                 raise ValueError("a replacement port cannot use sequential calculations or for_each")
         if not isinstance(self.attach, bool):
             raise ValueError("attach is True or False")
@@ -319,9 +313,7 @@ class Declaration:
             raise ValueError("scope_parameters map scope URIs to parameters")
         for scope, values in self.scope_parameters.items():
             _json_parameters(values, f"scope_parameters[{scope!r}]")
-        window = self.window.to_dict()
-        if any(value % 1000 for key, value in window.items() if key.endswith("_ns")):
-            raise ValueError("transform windows must have microsecond precision")
+        WindowShape.of(self.window)
         self._check_active()
 
     def _check_active(self):
@@ -373,7 +365,6 @@ class Declaration:
             outputs={port: {"replaces": spec.of, "unit": spec.unit, "label": spec.label}
                      if isinstance(spec, Replacement) else asdict(spec)
                      for port, spec in self.outputs.items()},
-            function=self.function.to_dict(),
             window=self.window.to_dict(),
             parameters=dict(self.parameters),
             scope_parameters={str(scope): dict(values) for scope, values in self.scope_parameters.items()},
@@ -388,7 +379,12 @@ class Declaration:
     @classmethod
     def from_dict(cls, data):
         """Read the ``to_dict`` form back, validating it."""
-        required = {"name", "scope", "inputs", "outputs", "function", "window",
+        return cls(**cls._fields(data))
+
+    @staticmethod
+    def _fields(data):
+        """Parse the common binding fields of a trial or a stored declaration."""
+        required = {"name", "scope", "inputs", "outputs", "window",
                     "parameters", "scope_parameters", "attach"}
         optional = {"active_from", "active_until", "scope_active"}
         if not isinstance(data, Mapping) or not required <= set(data) <= required | optional:
@@ -403,11 +399,10 @@ class Declaration:
             if label in inputs:
                 raise ValueError(f"input {label!r} is declared twice")
             inputs[label] = _selection_from_dict(item)
-        return cls(
+        return dict(
             name=data["name"],
             inputs=inputs,
             outputs={key: _output_from_dict(item) for key, item in data["outputs"].items()},
-            function=PythonFunction.from_dict(data["function"]),
             window=_window_from_dict(data["window"]),
             scope=None if data["scope"] is None else _selection_from_dict(data["scope"]),
             collections=tuple(collections),
@@ -418,6 +413,34 @@ class Declaration:
             active_until=data.get("active_until"),
             scope_active=data.get("scope_active", {}),
         )
+
+
+@dataclass(frozen=True, kw_only=True)
+class Declaration(BindingSpec):
+    """A deployable transform, stored in the plan alongside its compiled bindings."""
+
+    function: PythonFunction
+
+    def __post_init__(self):
+        super().__post_init__()
+        if not isinstance(self.function, PythonFunction):
+            raise ValueError(f"transform {self.name!r} requires a PythonFunction")
+        self.function.to_dict()
+        if self.function.sequential and self.claimed():
+            raise ValueError("a replacement port cannot use sequential calculations or for_each")
+
+    def to_dict(self):
+        """Include the captured function in deployment previews and installations."""
+        return {**super().to_dict(), "function": self.function.to_dict()}
+
+    @classmethod
+    def from_dict(cls, data):
+        """Require a captured calculation even when the bindings alone are valid."""
+        if not isinstance(data, Mapping) or "function" not in data:
+            raise ValueError("transform declaration requires a function")
+        fields = dict(data)
+        function = PythonFunction.from_dict(fields.pop("function"))
+        return cls(**cls._fields(fields), function=function)
 
 
 _ACTIVE_KEYS = {"active_from", "active_until"}
@@ -451,6 +474,12 @@ def _scoped(declarations, name):
         return False
     (selection,) = declaration.inputs.values()
     return _scoped(declarations, selection.upstream) if selection.upstream else True
+
+
+def _ports(outputs):
+    """Value kinds the calculation adapter enforces. Replacements accept both."""
+    return {port: None if isinstance(spec, Replacement) else spec.value_kind
+            for port, spec in sorted(outputs.items())}
 
 
 def _roles(declaration):
@@ -561,20 +590,12 @@ def _definition(transform) -> Declaration:
 
 
 def _window_and_roles(declaration):
-    spec = declaration.window.to_dict()
-    if spec["kind"] == "pointwise":
-        window = {"anchors": {"instant": {}}, "body": "point"}
-    elif spec["kind"] == "fixed":
-        window = {
-            "anchors": {"grid": {"origin": spec.get("origin_ns", 0), "step": spec["width_ns"]}},
-            "body": "bucket",
-        }
-    else:
-        window = {
-            "anchors": {"grid": {"origin": spec.get("origin_ns", 0), "step": spec["step_ns"]}},
-            "body": "point",
-        }
-    reach = {"span": {"before": spec.get("lookback_ns", 0), "after": spec.get("lookahead_ns", 0)}}
+    """All Acquirium inputs drive and read the same span around the body."""
+    shape = WindowShape.of(declaration.window)
+    anchors = ({"instant": {}} if shape.step is None else
+               {"grid": {"origin": shape.origin, "step": shape.step}})
+    window = {"anchors": anchors, "body": "point" if shape.width == 1 else "bucket"}
+    reach = {"span": {"before": shape.before, "after": shape.after}}
     roles = {label: {"reach": reach, "driving": True, "reads": "bound"} for label in declaration.inputs}
     return window, roles
 
@@ -1300,8 +1321,7 @@ class Transforms:
         # The worker checks each port's results against its value kind (None
         # for a replacement, which keeps numbers and text) and builds each
         # input's frame from its role.
-        ports = {port: None if isinstance(spec, Replacement) else spec.value_kind
-                 for port, spec in sorted(declaration.outputs.items())}
+        ports = _ports(declaration.outputs)
         roles = _roles(declaration)
         sequential = declaration.function.sequential
         window = declaration.window.to_dict()
@@ -1344,6 +1364,57 @@ class Transforms:
             "digest": digest,
         }, [(module, digest, f"<acquirium:{declaration.name}>", False, code_text)], runtime, code, declaration.function
 
+    def _bindings(self, declarations, previous_plan, staged=None):
+        """Resolve trials and deployments against a single graph revision."""
+        desired = {_source_id(name) for name in declarations}
+        with self.graph.selection_snapshot(desired, staged[1] if staged else None) as view:
+            if staged and staged[0] != view.revision:
+                raise RevisionConflict("the graph changed during registration preview, retry reload")
+            plan, records, report = self._compile(declarations, view, previous_plan)
+            return plan, records, report, view.revision
+
+    def trial_bindings(self, proposal):
+        """Resolve a proposal at one published epoch without adopting or refreshing.
+
+        An install can hold the semantic lock while waiting for a backfill.
+        Read the declarations from the snapshot instead. The graph has no
+        historical reads, so check its monotonic revision spans both the
+        pin and the compilation. A racing edit invalidates the whole read.
+        """
+        revision = self.graph.graph_status()["source_version"]
+        snapshot = self.core.engine.snapshot()
+        try:
+            installed = snapshot.plan()
+            plan, instances = self._trial_plan(proposal, installed)
+            if self.graph.graph_status()["source_version"] != revision:
+                raise RevisionConflict("metadata changed while resolving the simulation, retry the request")
+            return snapshot, installed, plan, instances
+        finally:
+            # The return value owns the pin on success. On a binding error
+            # an HTTP exception can keep this frame alive past the request.
+            del snapshot
+
+    def _trial_plan(self, proposal, installed):
+        """Compile a binding report against the declarations visible at the pin."""
+        declarations = {row["id"]: _declared(row) for row in installed["templates"]}
+        # Readers of the proposal have no part in a trial. In particular,
+        # one may refer to a port the proposal removes. Deployment preview
+        # still checks the complete graph and diagnoses that broken link.
+        readers = defaultdict(set)
+        for name, declaration in declarations.items():
+            for selection in (*declaration.inputs.values(), declaration.scope):
+                if selection is not None:
+                    for dependency in selection.depends_on:
+                        readers[dependency].add(name)
+        pending = [proposal.name]
+        while pending:
+            for reader in readers.pop(pending.pop(), ()):
+                if declarations.pop(reader, None) is not None:
+                    pending.append(reader)
+        declarations[proposal.name] = proposal
+        plan, _, report, _ = self._bindings(declarations, installed)
+        return plan, report[proposal.name]["instances"]
+
     def _candidate(self, declarations, *, redeploy=(), state=None, locations=None, staged=None):
         """Return ``(plan, wrappers, revision, report)``: a candidate plan,
         the module bytes it needs (see ``_function``), the graph revision it
@@ -1355,11 +1426,7 @@ class Transforms:
         if not declarations:
             empty = {"templates": [], "instances": [], "bindings": []}
             return empty, [], self.graph.graph_status()["source_version"], {}
-        desired = {_source_id(name) for name in declarations}
-        with self.graph.selection_snapshot(desired, staged[1] if staged else None) as view:
-            if staged and staged[0] != view.revision:
-                raise RevisionConflict("the graph changed during registration preview, retry reload")
-            plan, records, report = self._compile(declarations, view, state["plan"])
+        plan, records, report, revision = self._bindings(declarations, state["plan"], staged)
 
         old_templates = {row["id"]: row for row in (state["plan"] or {}).get("templates", [])}
         old_declarations = state["transforms"]
@@ -1403,7 +1470,7 @@ class Transforms:
                     **({"location": locations[name]} if locations.get(name) else {}),
                 },
             })
-        return plan, wrappers, view.revision, report
+        return plan, wrappers, revision, report
 
     def _adopt(self, plan, revision=None):
         """Project the published outputs and return the verified graph revision.
@@ -1628,6 +1695,10 @@ class Transforms:
         if duplicates:
             raise ValueError(f"two declarations are named {', '.join(map(repr, duplicates))}")
         return dict(zip(names, definitions))
+
+    def plan_digest(self):
+        """The digest captured at adoption, including the initial empty state."""
+        return self.state.get("digest") or _plan_id(self.state["plan"])
 
     def installed(self):
         """``(names, pending)``: the adopted transforms, and whether a plan

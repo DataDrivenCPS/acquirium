@@ -168,3 +168,71 @@ the original target valid.
 
 A timeout leaves server work running. Call `deployment.status()` to check
 again or wait on the same deployment. A timeout of zero checks once.
+
+## Recompute installed history
+
+To rerun the installed calculation for one building on October 1, preview
+the work first. This example uses the hourly scores in `examples/building_pca`.
+Point the CLI at the example server with `--server-url` if needed.
+
+```sh
+acquirium transform recompute building-pca-score \
+    --scope urn:building-pca:hq --range 2025-10-01 2025-10-02 --dry-run
+```
+
+```text
+Direct
+  building-pca-score   recomputed · ≤ 24 windows · ≤ 11,892 input rows
+                       calculates 1 range from 2025-10-01, replacing ≤ 24 stored rows
+                       1 output stream (score)
+```
+
+Replace `--dry-run` with `--wait` to review the estimate, confirm and wait.
+Omit both flags to get the request ID immediately after confirmation.
+Use `acquirium transform recompute-status ID` to check progress later.
+Each hourly score still reads its full 30-day window. Downstream transforms
+run separately where published scores change.
+
+| Option | Selection |
+| --- | --- |
+| `--scope URI` | One instance. Repeat for several. Omit for all instances. |
+| `--range START END` | Include the start and exclude the end. Repeat for several periods. Use `-` for an open end. Omit for all history. |
+| `--verbose` | Show effective ranges for each instance. |
+| `--yes` | Skip the confirmation prompt. |
+
+### Confirm from Python
+
+Use `start` and `end` for one half-open interval or `ranges` for several.
+Review the direct and potential downstream window counts before continuing.
+
+```python
+name = "building-pca-score"
+scopes = ["urn:building-pca:hq"]
+preview = client.preview_recompute(name, scopes=scopes, start="2025-10-01", end="2025-10-02")
+print(preview)
+```
+
+Save a unique request ID before submitting. Use a new ID for each new run.
+
+```python
+request_id = "hq-oct-1-run-1"
+job = preview.run(request_id=request_id)
+print(job.wait(timeout=60))
+```
+
+A confirmation covers the selection and the installed plan. If the plan
+changes, review a fresh preview. A replacement under the same name also
+requires a new preview.
+
+### Reconnect after an interruption
+
+The server keeps running the job after a timeout or disconnect. After a
+restart, check the same request before deciding whether to retry.
+
+```python
+print(client.recomputation(request_id).status())
+```
+
+From the CLI, run `acquirium transform recompute-status hq-oct-1-run-1`.
+For a resend, reuse the ID and selection. A later plan change can invalidate
+the original confirmation even when the server accepted the first request.
