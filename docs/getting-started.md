@@ -38,13 +38,19 @@ import acquirium as aq
 acq = aq.init(exact_only=True)    # start Acquirium
 
 # write one temperature reading
+t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 acq.register_streams([
     {"source_id": "check", "stream_name": "temperature", "value_kind": "numeric"}
 ])
-acq.insert_timeseries("check", "temperature", [(datetime(2026, 1, 1, tzinfo=timezone.utc), 21.5)])
+acq.insert_timeseries("check", "temperature", [(t0, 21.5)])
 
 # read it back
-print(acq.stream("check", "temperature").dataframe()["value"].to_list())
+stream = acq.stream("check", "temperature")
+print(stream.dataframe()["value"].to_list())
+
+# correct the reading at the same timestamp and read again
+acq.insert_timeseries("check", "temperature", [(t0, 22.0)])
+print(stream.dataframe()["value"].to_list())
 
 aq.shutdown()                     # stop Acquirium
 ```
@@ -54,12 +60,14 @@ Then run it:
 ```bash
 python check.py
 ```
-The server prints its local address. The script should print `[21.5]`
-and stop the server. The data remains in the local `.acquirium` directory.
+The server prints its local address. The script prints `[21.5]`, then `[22.0]`,
+and stops the server. The data remains in the local `.acquirium` directory.
 
 ## Moving on with the tutorial
 
-The tutorial pages are numbered. Please follow them in number order.
+Follow the numbered tutorials for streams, metadata, and plant queries, or jump
+ahead to [Build your first soft sensor](tutorials/advanced/first-soft-sensor.md)
+to calculate a derived stream from live readings.
 
 ```{button-ref} tutorials/fundamentals
 :ref-type: doc

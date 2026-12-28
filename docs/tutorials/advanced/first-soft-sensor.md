@@ -139,9 +139,43 @@ Compare the timestamps with the input table. The three readings above 0.5
 appear at their original times. Installing checks the readings already stored,
 and the server keeps evaluating new readings after you exit Python, and
 installs the transform again whenever it restarts. Run the
-last Python line again a few seconds later to see new results. When you're
-finished, stop the server with Ctrl-C in the first terminal, and remove the
-`[[transforms]]` entry if you want to start the tutorial over.
+last Python line again a few seconds later to see new results.
+
+## See the derived stream update
+
+Pick a timestamp where the sine wave is at or below 0.5, then overwrite that
+reading with `0.9` and wait for evaluation to catch up:
+
+```python
+low_row = wave.dataframe().filter(wave.dataframe()["wave__ns1:sine-wave"] <= 0.5).row(0, named=True)
+t_low = low_row["time"]
+
+client.wait(client.insert_timeseries("sine-wave", "signal", [(t_low, 0.9)]))
+print(high.dataframe().filter(high.dataframe()["time"] == t_low))
+```
+
+```text
+shape: (1, 2)
+┌────────────────────────────────┬──────────────────────┐
+│ time                           ┆ high__high-wave high │
+│ ---                            ┆ ---                  │
+│ datetime[ns, UTC]              ┆ f64                  │
+╞════════════════════════════════╪══════════════════════╡
+│ 2026-11-27 22:37:46.337206 UTC ┆ 0.9                  │
+└────────────────────────────────┴──────────────────────┘
+```
+
+`client.wait(...)` waits until live evaluation finishes for that write so the
+next read reflects the update. Correct the reading back to `0.0`, wait again,
+and `high-wave` retracts that output row:
+
+```python
+client.wait(client.insert_timeseries("sine-wave", "signal", [(t_low, 0.0)]))
+print(high.dataframe().filter(high.dataframe()["time"] == t_low).height)  # 0
+```
+
+When you're finished, stop the server with Ctrl-C in the first terminal, and
+remove the `[[transforms]]` entry if you want to start the tutorial over.
 
 ## Next steps
 

@@ -35,21 +35,18 @@ temperature of *every* tank, use the graph to find the matching streams.
 
 | I want to… | Start here |
 |---|---|
-| Explore files on my laptop | [Simulate on local frames](how-to/simulate-transforms.md#develop-on-local-frames) without a server |
-| Write readings and correct a mistake | [Work through one stream](how-to/correct-a-reading.md) |
-| Find sensors by equipment, location or units | [Explore a model](how-to/explore-a-model.md) and [build a query](reference/query/building.md) |
+| Write, read, and correct readings | [Get started](getting-started.md) and [correct a reading](how-to/correct-a-reading.md) |
+| Learn streams, metadata, and queries step by step | [Follow the tutorials](tutorials/_index.md) |
+| Calculate a derived stream on live data | [Build your first soft sensor](tutorials/advanced/first-soft-sensor.md) |
+| Write a transform with custom windows and parameters | [Write a soft sensor](how-to/write-soft-sensors.md) |
+| Try a transform locally before deploying | [Try a transform before deployment](how-to/simulate-transforms.md) |
+| Find sensors by equipment, location, or units | [Explore a model](how-to/explore-a-model.md) and [build a query](reference/query/building.md) |
 | Collect readings continuously | [Write a driver](tutorials/advanced/writing-a-driver.md) |
-| Keep a calculation current after late data | [Define a transform](how-to/write-soft-sensors.md) |
-| Run on a timer and remember state | [Define an actor](reference/actors.md) |
+| Run on a timer and keep state | [Define an actor](reference/actors.md) |
 | Compare repeated runs of a model | [Record experiments](how-to/record-experiments.md) |
-| Diagnose a running server | [Follow a deployment](how-to/observe.md) and [interpret status](reference/server/cli.md#acquirium-status) |
-| Upgrade a server | [Back up, rehearse and cut over](reference/server/storage-migrations.md) |
-| Find a command, method or endpoint | [Client methods](reference/client/_index.md#all-items) · [CLI](reference/server/cli.md) · [HTTP](reference/server/http-api.md) |
-
-## Soft sensors
-
-- [Build your first soft sensor](tutorials/advanced/first-soft-sensor.md) by detecting high readings on a live signal.
-- [Write a soft sensor](how-to/write-soft-sensors.md) using your own streams, windows, and parameters.
+| Diagnose a server or follow a deployment | [Check a server](how-to/observe.md) and [interpret status](reference/server/cli.md#acquirium-status) |
+| Upgrade a server | [Back up, rehearse, and cut over](reference/server/storage-migrations.md) |
+| Look up a method, CLI command, or endpoint | [Client methods](reference/client/_index.md#all-items) · [CLI](reference/server/cli.md) · [HTTP](reference/server/http-api.md) |
 
 ## Get help and contribute
 
