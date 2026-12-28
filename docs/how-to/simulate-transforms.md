@@ -30,10 +30,11 @@ times, signals = readings()
 start = pd.Timestamp("2025-09-01", tz="UTC").value
 end = pd.Timestamp("2025-10-02", tz="UTC").value
 keep = (times >= start) & (times < end)
-df = pl.DataFrame({"time": times[keep], **{
-    str(aq.Stream.from_source(SOURCE, name)): values[keep]
-    for name, values in signals.items()
-}})
+columns = {"time": times[keep]}
+for name, values in signals.items():
+    stream_uri = str(aq.Stream.from_source(SOURCE, name))
+    columns[stream_uri] = values[keep]
+df = pl.DataFrame(columns)
 day = [("2025-10-01", "2025-10-02")]
 local = PCAScore.simulate(
     inputs={"sensors": df}, parameters={"components": 2}, ranges=day,
@@ -77,14 +78,20 @@ config = Path(scratch.name) / "acquirium.toml"
 spec = str(Path("declarations.py").resolve()) + ":transforms"
 config.write_text(f"[[transforms]]\nspec = {json.dumps(spec)}\n")
 client = aq.init(config, data_dir=scratch.name, exact_only=True)
-client.register_streams([
-    dict(source_id=SOURCE, stream_name=name, property_uri=f"urn:building-pca:{name}",
-         value_kind="numeric", data_source=SOURCE)
-    for name in signals
-])
+streams = []
+batch = {}
+for name, values in signals.items():
+    streams.append({
+        "source_id": SOURCE,
+        "stream_name": name,
+        "property_uri": f"urn:building-pca:{name}",
+        "value_kind": "numeric",
+        "data_source": SOURCE,
+    })
+    batch[name] = list(zip(times[keep].tolist(), values[keep].tolist()))
+
+client.register_streams(streams)
 client.insert_graph_file("metadata.ttl", source_id="building-pca-layout")
-batch = {name: list(zip(times[keep].tolist(), values[keep].tolist()))
-         for name, values in signals.items()}
 result = client.insert_timeseries_batch(SOURCE, batch)
 client.wait(result, built=True, timeout=120)
 ```
@@ -97,7 +104,7 @@ still be catching up.
 ```python
 print(client.scopes(score))
 print(client.scopes("building-pca-score", ready_only=True))
-(building,) = client.scopes(score, ready_only=True)
+building = client.scopes(score, ready_only=True)[0]
 trial = client.simulate(score, scope=building, ranges=day)
 assert trial["score"].equals(local["score"])
 ```
@@ -187,7 +194,7 @@ the chosen parameters on the instance. Simulation overrides are never
 saved. The example keeps two components on `score` in `declarations.py`.
 
 ```python
-(report,) = client.preview(score)
+report = client.preview(score)[0]
 print(report["warnings"])
 for instance in report["instances"]:
     print(instance["scope"], instance.get("work"))
