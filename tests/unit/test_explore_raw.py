@@ -10,7 +10,7 @@ from acquirium.Client.explore.typed import XSD
 
 def make_client():
     client = MagicMock()
-    client.base_url = "http://test:8000"
+    client.base_url = "http://raw-unit.test:8000"
     client.graph_version.return_value = 1
     client.sparql_query.side_effect = lambda sparql, include_dependencies=True, wait_for_fresh=False: (
         {"columns": ["p", "dt"], "rows": [[f"{ATTR_NS}unit.raw", XSD + "string"]]}
