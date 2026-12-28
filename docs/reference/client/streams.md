@@ -62,8 +62,6 @@ Keys of a stream dictionary:
 - `metadata` (`dict`, optional): more metadata for the property, with the same rules as [`insert_metadata`](metadata.md#acquiriuminsert_metadata). A key that repeats one of the keys above, such as `unit`, must have the same value.
 - `properties` (`dict`, optional): extra graph statements for the stream, as a mapping of predicate URI to value.
 
-The old key `point_uri` is accepted for `property_uri`. The old key `ref_name` is deprecated: it is accepted for `stream_name` with a `FutureWarning`.
-
 A stream registered without `property_uri` holds one `unit`, `quantity_kind`, `medium` and `substance`. Registering it again with another value replaces the old one.
 
 When `property_uri` already has metadata in the graph, the values in the call are compared with it:
@@ -83,7 +81,6 @@ When `property_uri` already has metadata in the graph, the values in the call ar
 - `ValueError`: when a value conflicts with the property's metadata, as described above.
 - `ValueError`: when `metadata` and the stream give different values for the same key.
 - `ValueError`: when `property_uri` is omitted and the stream is already connected to several properties.
-- `TypeError`: when a stream gives both an old key and its new name, such as `ref_name` and `stream_name`.
 
 **Example**
 
@@ -219,7 +216,7 @@ Two handles are equal when their `stream_uri` is equal. `str(stream)` returns th
 
 **Attributes**
 
-- `stream_uri` (`str`): the URI of the stream. `ref_uri` is a deprecated name for it and emits a `FutureWarning`.
+- `stream_uri` (`str`): the URI of the stream.
 
 ## `Stream.between`
 

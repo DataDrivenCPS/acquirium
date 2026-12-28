@@ -17,7 +17,6 @@ from acquirium.Client.streams import Stream, inclusive_bounds
 from acquirium.Storage.values import normalize_value_mode
 from acquirium.internals.timestamps import to_timestamp as _utc
 from acquirium.replacements import QUERY_VIEWS, input_view
-from acquirium.internals._names import accepts_old_names
 
 if TYPE_CHECKING:
     from acquirium.Client.explore.core import Query
@@ -392,7 +391,6 @@ class _StreamStats:
         self.info = None
 
 
-@accepts_old_names
 @dataclass
 class DataObject:
     """Lazy, alias-driven structured access to sensor data.

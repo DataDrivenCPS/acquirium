@@ -243,7 +243,7 @@ Converts a dataframe to the form that is sent to the server. `insert_observation
 
 - `ValueError`: when `ts`, `stream_name` or `value` is missing.
 
-Note that values are sent as text and the server stores numeric streams as numbers. A column named `ref_name` is accepted as a deprecated name for `stream_name`.
+Note that values are sent as text and the server stores numeric streams as numbers.
 
 **Example**
 

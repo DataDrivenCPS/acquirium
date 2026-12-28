@@ -86,11 +86,10 @@ class TestMetadataTyping:
         # a plain literal that happens to look like a URI is not compacted
         assert df["e.name"].to_list() == ["x", "urn:not-a-node"]
 
-    def test_without_datatypes_everything_is_string_as_before(self):
+    def test_missing_datatypes_cannot_identify_nodes(self):
         res = {"columns": ["v0", "attr0_year"], "rows": [["urn:p#a", "2019"]]}
-        df = Query(client=make_client(res)).entity(CLS_A, alias="e").metadata()
-        assert df.schema == {"e": pl.String, "e.year": pl.String}
-        assert df["e"].to_list() == ["p:a"]
+        with pytest.raises(ValueError, match="Missing datatypes"):
+            Query(client=make_client(res)).entity(CLS_A, alias="e").metadata()
 
     def test_mixed_int_and_string_column_is_object(self):
         res = {"columns": ["v0", "attr0_year"], "rows": [["urn:p#a", "2019"], ["urn:p#b", "2015"]],

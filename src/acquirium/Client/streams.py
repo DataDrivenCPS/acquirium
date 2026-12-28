@@ -9,7 +9,6 @@ import polars as pl
 
 from acquirium.internals.timestamps import time_ns
 from acquirium.internals.timestamps import to_timestamp as _utc
-from acquirium.internals._names import accepts_old_names
 from acquirium.internals.models import compute_stream_uri
 
 
@@ -35,7 +34,6 @@ def samples_frame(frame: pl.DataFrame) -> pl.DataFrame:
     return frame.select(pl.col("ts").alias("time"), *columns)
 
 
-@accepts_old_names
 @dataclass(frozen=True)
 class Stream:
     """One stored stream, identified by its reference URI.

@@ -53,7 +53,6 @@ from acquirium.ExperimentDeclarations import (
     FORMAT, Declaration, prepare_declaration, validate_declaration,
     stream_keys as _stream_keys, stream_key as _stream_key,
 )
-from acquirium.internals._names import accepts_old_names
 
 UTC = timezone.utc
 logger = logging.getLogger("acquirium.experiments")
@@ -1183,7 +1182,6 @@ class Point:
     """A deliberately small semantic handle; storage only needs its URI."""
     uri: str
 
-@accepts_old_names
 @dataclass
 class StreamAnnotation:
     """A run's claim on a time interval of an existing stream."""
@@ -1220,7 +1218,6 @@ class StreamAnnotation:
             options.setdefault("end", self.range_end)
         return self.stream.dataframe(**options)
 
-@accepts_old_names
 @dataclass(frozen=True)
 class Observation:
     """One persisted value recorded for a variable in an Experiment."""
@@ -1633,7 +1630,6 @@ class ExperimentOutputs(Mapping):
         variable.record(value)
 
 
-@accepts_old_names
 class Experiment:
     """One current or historical execution of a Study."""
     def __init__(self, study: "Study", item: dict[str, Any] | str):
@@ -2112,7 +2108,6 @@ class ObservationCollection:
         return _selection_repr("ObservationCollection", self.study, details, attributes=attributes)
 
 
-@accepts_old_names
 class Study:
     """Reusable variable declarations plus a single active Experiment."""
     def __init__(self, ac: Any, item: dict, variables: list[dict[str, Any]] | None = None):
@@ -2234,7 +2229,6 @@ class Study:
         )
         return [StreamAnnotation.from_item(item, self.client) for item in items]
 
-@accepts_old_names
 class StudyService:
     """Top-level `ac.study` entry point; `define` is idempotent by study name."""
     def __init__(self, ac: Any): self.ac = ac

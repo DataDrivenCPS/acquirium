@@ -41,7 +41,6 @@ from acquirium.Client.explore.typed import (
 from acquirium.Client.query_graph import DataNodeInfo, QueryEdge, QueryGraph, QueryNode
 from acquirium.internals.atomic_file import canonical_json
 from acquirium.internals.internals_namespaces import OUTPUT_SCOPE, S223
-from acquirium.internals._names import accepts_old_names, warn_deprecated
 
 if TYPE_CHECKING:
     from acquirium.Client.client import AcquiriumClient
@@ -117,7 +116,6 @@ def _iso(v: "datetime | str | None") -> "str | None":
     return v.isoformat() if isinstance(v, datetime) else v
 
 
-@accepts_old_names
 @dataclass(frozen=True)
 class Query:
     """Immutable explore query, bound to an Acquirium client when it runs.
@@ -683,7 +681,7 @@ class Query:
 
             q.measurement(alias="turbidity").measurement(frm="turbidity", transform="spikes", port="count")
 
-        ``ref`` keeps only the given streams: a reference URI, a
+        ``stream`` keeps only the given streams: a reference URI, a
         :class:`~acquirium.Client.streams.Stream`, or a list of either (an
         empty list matches nothing)::
 
@@ -697,11 +695,7 @@ class Query:
         g = self.query_graph
         instance_uri = self._normalize_instance_uri(uri)
         if "ref" in attrs:
-            # the deprecated name of ``stream=``
-            if stream is not None:
-                raise TypeError("got both 'ref' and 'stream'; use 'stream' only")
-            warn_deprecated("ref", "stream")
-            stream = attrs.pop("ref")
+            raise TypeError("Use stream= to select a stream")
         refs = self._normalize_refs(stream)
 
         if isinstance(frm, (list, tuple)) and direction is not None:
@@ -1384,7 +1378,7 @@ class Query:
                 if r[oi] is None or r[vi] is None:
                     continue
                 dt = d[oi] if oi < len(d) else None
-                if dt == IRI or (dt is None and _is_uri(str(r[oi]))):
+                if dt == IRI:
                     value: Any = self._compact_uri_safe(str(r[oi]))
                 else:
                     value = parse_cell(r[oi], dt)
@@ -1736,8 +1730,7 @@ class Query:
         datatype each value carries in the graph: an integer is ``Int64``,
         a date ``Date``, a boolean ``Boolean``, a plain string ``String``.
         A column mixing integers and floats is ``Float64``; any other
-        mixture is ``String``. A server that sends no datatypes (older
-        servers, test doubles) yields string columns, as before.
+        mixture is ``String``.
 
         A list attribute (``tags`` written as a list) is one ``pl.List``
         cell per node, elements in the order they were written; a node that
@@ -1759,10 +1752,6 @@ class Query:
             res = self.execute(include_dependencies=include_dependencies)
             cols = res.get("columns", [])
             rows = res.get("rows", [])
-            # a server that sends no datatypes leaves every cell unknown, and
-            # a URI-looking string is then taken for a node; one that does
-            # marks nodes "iri", so a literal that looks like a URI stays text
-            typed = bool(res.get("datatypes"))
             datatypes = result_datatypes(res)
             # list attributes: value column -> column holding each element's predicate
             registry = self.registry
@@ -1782,10 +1771,9 @@ class Query:
             compacted: Dict[str, str] = {}   # one compactor call per distinct URI
 
             def cell(value: Any, datatype: Optional[str]) -> Any:
-                # a node, or a cell whose kind is unknown and looks like one
                 if value is None:
                     return None
-                if datatype == IRI or (not typed and isinstance(value, str) and _is_uri(value)):
+                if datatype == IRI:
                     uri = str(value)
                     if uri not in compacted:
                         compacted[uri] = self._compact_uri_safe(uri)

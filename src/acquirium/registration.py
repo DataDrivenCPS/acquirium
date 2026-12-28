@@ -138,6 +138,8 @@ def _split_stream_metadata(stream: dict) -> tuple[dict, dict]:
     with different values is an error. Everything else (user attributes,
     other built-ins) is written on the point by the metadata builder.
     """
+    if "point_uri" in stream or "ref_name" in stream:
+        raise ValueError("Use property_uri and stream_name for stream registration")
     meta = dict(stream.get("metadata") or {})
     merged = {k: v for k, v in stream.items() if k != "metadata"}
     rest: dict = {}

@@ -24,7 +24,6 @@ from acquirium.Storage.values import normalize_value_mode
 from rdflib import Graph
 from rdflib.namespace import NamespaceManager
 import logging
-from acquirium.internals._names import accepts_old_names, new_names
 logger = logging.getLogger(__name__)
 
 DEFAULT_HEALTH_REQUEST_TIMEOUT = 30.0
@@ -162,7 +161,6 @@ def _base_url(server_url: str, server_port: int, use_ssl: bool) -> str:
     return server_url.rstrip("/")
 
 
-@accepts_old_names
 class AcquiriumClient(GraphReads):
     # 127.0.0.1 rather than "localhost": the server listens on IPv4 only, and
     # "localhost" resolves to ::1 first on most systems. The failed IPv6
@@ -526,17 +524,7 @@ class AcquiriumClient(GraphReads):
             },
         )
         _raise_for_status(response)
-        payload = response.json()
-        if "boolean" in payload:
-            return {"columns": [], "rows": [[bool(payload["boolean"])]]}
-        if "head" not in payload or "results" not in payload:
-            return payload
-        columns = payload["head"].get("vars", [])
-        rows = [
-            [binding.get(column, {}).get("value") for column in columns]
-            for binding in payload["results"].get("bindings", [])
-        ]
-        return {"columns": columns, "rows": rows}
+        return response.json()
 
     def sparql_snapshot(self, query: str, *, include_dependencies: bool, stream_columns: list[str]):
         """Resolve query rows and stream views at one epoch."""
@@ -868,8 +856,6 @@ class AcquiriumClient(GraphReads):
         """
         from acquirium.registration import encode_streams
 
-        # ``point_uri`` and the deprecated ``ref_name`` are still accepted
-        streams = [new_names(stream) for stream in streams]
         response = self._http.post(f"{self.base_url}/streams/register", json=encode_streams(streams))
         try:
             _raise_for_status(response)

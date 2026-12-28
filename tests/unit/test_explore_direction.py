@@ -60,10 +60,9 @@ class FakeClient:
         self.base_url = f"fake://{uuid4().hex}"
 
     def sparql_query(self, sparql: str, include_dependencies: bool = True) -> dict:
-        res = self.graph.query(sparql)
-        cols = [str(v) for v in res.vars]
-        return {"columns": cols,
-                "rows": [[None if r[i] is None else str(r[i]) for i in range(len(cols))] for r in res]}
+        from acquirium.Storage.graph_store import sparql_results_to_rows
+
+        return sparql_results_to_rows(self.graph.query(sparql).serialize(format="json"))
 
     def graph_version(self) -> int:
         return 1

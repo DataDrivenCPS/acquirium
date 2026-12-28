@@ -117,8 +117,6 @@ Acquirium.resolve_property_metadata(fields, min_score=0.6)
 
 Matches the metadata text of one property to URIs. All the fields are matched together, so a quantity kind helps to choose between two units with the same symbol. [`register_streams`](streams.md#acquiriumregister_streams) does this for the text it receives, so calling this method is only needed to see what a text matches before registering.
 
-`resolve_point_metadata` is an older name for the same method.
-
 **Parameters**
 
 - `fields` (`dict`): maps a field name to its text. The names `unit`, `quantity_kind`, `medium` and `substance` are each matched against their own vocabulary. Any other name is matched against all terms. A value that is `None` or already a URI is returned unchanged.

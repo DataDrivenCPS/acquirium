@@ -184,8 +184,6 @@ Description of one input stream. Found in `StreamSet.streams` and `StreamSet.str
 
 Note that the remaining fields (`value_kind`, `quantity_kind`, `medium`, `substance`, `properties`) are not filled in for inputs. They keep their defaults, so `value_kind` reads `"numeric"` for a text stream too. Check the type of the `value` column to tell the two apart.
 
-The old names `ref_uri` and `point_uri` are accepted for `stream_uri` and `property_uri`; `ref_uri` is deprecated.
-
 **Example**
 
 ```python

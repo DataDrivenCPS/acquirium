@@ -265,8 +265,6 @@ One recorded value. An observation cannot be changed.
 
 A table is stored as `<label>.parquet` with the content type `application/vnd.apache.parquet`. An object is stored as the label plus the suffix of its codec.
 
-The deprecated attribute `ref_uri` returns `stream_uri` and emits a `FutureWarning`.
-
 **Example**
 
 ```python

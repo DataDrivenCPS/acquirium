@@ -40,16 +40,6 @@ def compute_stream_uri(source_id: str, stream_name: str) -> URIRef:
     return ACQUIRIUM_NS[stream_uri_str]
 
 
-compute_handle = compute_stream_uri
-
-
-def compute_ref_uri(source_id: str, ref_name: str) -> URIRef:
-    """Deprecated name of :func:`compute_stream_uri`."""
-    from acquirium.internals._names import warn_deprecated
-    warn_deprecated("compute_ref_uri", "compute_stream_uri")
-    return compute_stream_uri(source_id, ref_name)
-
-
 class TimeseriesInfo(BaseModel):
     row_count: int
     earliest: datetime | None = None
