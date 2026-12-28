@@ -4,18 +4,18 @@ title: Write a soft sensor
 
 Use an Acquirium transform to keep a derived stream up to date as source data
 arrives or is corrected. The example below calculates a four-second mean
-and publishes an alarm when the mean exceeds a limit. Adapt its queries,
+and raises an alarm when the mean exceeds a limit. Adapt its queries,
 window, and outputs to your own streams.
 
 If you haven't installed a transform before, start with [Build your first soft
-sensor](../tutorials/advanced/first-soft-sensor.md).
+sensor](../tutorials/advanced/first-soft-sensor.md). All commands below run from
+the repository root.
 
 ## Transform classes
 
 Save this as `examples/transformation/wave_calculations.py`, beside the
 sine-wave server's configuration. Each class declares its input labels, its
-output ports and its window, and `calculate` returns a dict with a value for
-every port.
+output ports, and its window; `calculate` returns a dict with every port.
 
 ```python
 import acquirium as aq
@@ -41,17 +41,11 @@ class HighMean(aq.Transform):
         return {"alarm": value if value is not None and value > limit else None}
 ```
 
-`inputs` maps each label to a Polars frame of the window's readings, whose
-`time` column holds the original UTC sample timestamps. Each value returned
-is stamped at `context["output_time"]`, the timestamp chosen by the window.
-Returning `None` clears the result for that port and timestamp.
-
-Try the calculation on a small frame before installing it. The class method
-applies the four-second windows and checks the results locally.
+Test the calculation on a small local frame before installing it:
 
 ```python
 import polars as pl
-from wave_calculations import BucketMean
+from examples.transformation.wave_calculations import BucketMean
 
 frame = pl.DataFrame({"time": [0, 1_000_000_000, 4_000_000_000],
                       "value": [0.0, 1.0, 0.25]})
@@ -59,18 +53,16 @@ result = BucketMean.simulate(inputs={"wave": frame})
 assert result["mean"]["value"].to_list() == [0.5, 0.25]
 ```
 
-You can also [try stored readings and compare results](simulate-transforms.md).
-Installing captures the whole file, the local modules it imports, and the
-versions of the libraries it uses. Reloading after a change to a definition
-the calculation uses recalculates its history. See the
-[calculation reference](../reference/transforms/transform-class.md#calculations) for the
-frame columns and context fields.
+See [Try a transform before deployment](simulate-transforms.md) to run on
+stored readings, and the
+[calculation reference](../reference/transforms/transform-class.md#calculations)
+for frame columns, context fields, and code-capture rules.
 
 ## Bind the classes to streams
 
-A class says what to calculate. An instance says which streams each input
-reads and which entity or measurement it runs for. Add the instances to the
-end of `wave_calculations.py`:
+A class defines *what* to calculate; an instance binds it to *which* streams
+and scopes. Add the instances to the end of
+`examples/transformation/wave_calculations.py`:
 
 ```python
 wave = aq.Query().measurement(alias="wave", uri="urn:example:sine-wave")
@@ -83,37 +75,31 @@ high = HighMean(
 transforms = [mean, high]
 ```
 
-`aq.Query()` builds a query without a client; the server resolves any text in
-it, such as `"tank"`, and runs it when it installs the transforms.
-
-`for_each` names what each instance is for: one instance per match of the
-query's last node. A query that ends at a measurement, as here, gives one
-instance per stream. One that ends at an entity, such as
-`aq.Query().entity("tank", alias="tank")`, gives one per tank. Without
-`for_each`, the transform has one instance. See [scopes](../reference/transforms/inputs.md#scopes).
+`aq.Query()` builds a client-free query that the server resolves on install.
+`for_each` creates one instance per match of its last node (one per stream
+here, or one per tank for `aq.Query().entity("tank", alias="tank")`). Omit
+`for_each` for a single global instance. See
+[scopes](../reference/transforms/inputs.md#scopes).
 
 | Use case | Window | Result timestamp |
 | --- | --- | --- |
 | Convert or check each reading | `aq.Pointwise()` | The sample timestamp |
 | Summarize regular intervals | `aq.FixedBucket("4s")` | The start of each bucket |
-| Calculate a moving statistic | `aq.Rolling(lookback="4s", step="2s")` | Each point on the configured time grid |
-
-Fixed buckets update as readings arrive. A rolling window can include
-`lookahead` when a result needs later samples, as it does for interpolation.
-A correction revisits each window that reads the affected sample.
+| Calculate a moving statistic | `aq.Rolling(lookback="4s", step="2s")` | Each grid point |
 
 ## Install the transforms
 
 [Start the sine-wave server](../tutorials/advanced/first-soft-sensor.md#start-the-server)
-from the repository root. Then list `transforms` in
-`examples/transformation/acquirium.toml`:
+from the repository root, then list `transforms` in
+`examples/transformation/acquirium.toml` (replacing any earlier `[[transforms]]`
+entries if starting fresh):
 
 ```toml
 [[transforms]]
 spec = "wave_calculations.py:transforms"
 ```
 
-Install it on the running server, and read the results:
+Reload the server and query both derived streams:
 
 ```sh
 uv run --locked acquirium reload --config examples/transformation/acquirium.toml
@@ -123,43 +109,55 @@ uv run --locked acquirium reload --config examples/transformation/acquirium.toml
 import acquirium as aq
 
 client = aq.Acquirium(server_url="127.0.0.1", server_port=8000)
-print(client.query().measurement(alias="mean", transform="wave-mean").dataframe().tail())
-print(client.query().measurement(alias="alarm", transform="high-mean").dataframe().tail())
+print(client.query().measurement(alias="mean", transform="wave-mean").dataframe().tail(3))
+print(client.query().measurement(alias="alarm", transform="high-mean").dataframe().tail(3))
 ```
 
-The server installs the transforms again whenever it starts. A reload installs
-exactly what the configuration lists: removing the entry and reloading
-removes both transforms.
+```text
+shape: (3, 2)
+┌─────────────────────────┬──────────────────────┐
+│ time                    ┆ mean__wave-mean mean │
+│ ---                     ┆ ---                  │
+│ datetime[ns, UTC]       ┆ f64                  │
+╞═════════════════════════╪══════════════════════╡
+│ 2026-12-17 09:00:00 UTC ┆ 0.603553             │
+│ 2026-12-17 09:00:04 UTC ┆ -0.603553            │
+│ 2026-12-17 09:00:08 UTC ┆ 0.603553             │
+└─────────────────────────┴──────────────────────┘
+shape: (2, 2)
+┌─────────────────────────┬────────────────────────┐
+│ time                    ┆ alarm__high-mean alarm │
+│ ---                     ┆ ---                    │
+│ datetime[ns, UTC]       ┆ f64                    │
+╞═════════════════════════╪════════════════════════╡
+│ 2026-12-17 09:00:00 UTC ┆ 0.603553               │
+│ 2026-12-17 09:00:08 UTC ┆ 0.603553               │
+└─────────────────────────┴────────────────────────┘
+```
 
-## Chain transforms
+(`high-mean` outputs rows only when the four-second mean exceeds `0.5`; if a
+late correction lowers the mean below `0.5`, Acquirium retracts that alarm row.)
+
+## Chain transforms and canonical streams
 
 `mean.output("mean")` reads the `wave-mean` instance for the same scope, and
-the reload installs `wave-mean` first. A transform's outputs are also measurements
-like any other, so a query can find them by transform and port. Scoped by
-measurement, the mean attaches to the wave's point, so a query starts there:
+reload installs `wave-mean` first. Because a transform's outputs are
+measurements, queries can also find them by transform and port:
 
 ```python
 means = (client.query().measurement(alias="wave", uri="urn:example:sine-wave")
          .measurement(frm="wave", alias="mean", transform="wave-mean", port="mean"))
 ```
 
-A transform scoped by an entity attaches its outputs to that entity instead, so
-`.entity(...).measurement(transform=..., port=...)` finds them; see
-[where outputs attach](../reference/transforms/outputs.md#where-outputs-attach). A
-query follows the output's canonical stage, while `output()` reads the transform's
-own stage.
-
-The alarm stores the mean only where it exceeds the limit. When a correction
-takes the mean below it, Acquirium retracts that alarm row.
-
-For a cleaning stage that becomes the default value for an existing
-measurement, use [`aq.CanonicalTransform`](../reference/transforms/outputs.md#canonical-measurements).
-Read with `view("raw")` to see the originals.
+See [where outputs attach](../reference/transforms/outputs.md#where-outputs-attach).
+To replace a measurement's default reading with a cleaned version while keeping
+`view("raw")` for the originals, subclass
+[`aq.CanonicalTransform`](../reference/transforms/outputs.md#canonical-measurements).
 
 ## Publish multiple outputs
 
-When several results share the same inputs and window, declare a port for
-each one, and return every key from `calculate`:
+When several outputs share the same inputs and window, declare multiple ports
+in `outputs` and return every key from `calculate`:
 
 ```python
 class Summary(aq.Transform):
@@ -172,21 +170,19 @@ class Summary(aq.Transform):
         return {"mean": values.mean(), "peak": values.max()}
 ```
 
-Read one port in another transform with `summary.output("peak")`, or with a query
-naming `transform=` and `port=`.
+Read a specific port downstream with `summary.output("peak")`, or query with
+`transform=` and `port=`.
 
 ## Set parameters by scope
 
-`parameters=` sets constants for every instance, and `scope_parameters=` maps
-a scope's URI to values that override them. `calculate` reads the merged
-values from `context["parameters"]`. For example, in a turbidity alarm the
-combined outlet uses a limit of 0.3 NTU for five minutes, while the filters use
-0.5 NTU for fifteen minutes. Both use the same class.
+`parameters` sets defaults for every instance, and `scope_parameters` maps
+individual scope URIs to overrides; both arrive merged in
+`context["parameters"]`.
 
-Preview raising the alarm limit from 0.5 to 0.6 before editing the file.
+Preview raising the alarm limit from `0.5` to `0.6` before editing the file:
 
 ```python
-from wave_calculations import HighMean, mean, wave
+from examples.transformation.wave_calculations import HighMean, mean, wave
 
 higher = HighMean(name="high-mean", for_each=wave, inputs={"mean": mean.output("mean")},
                   parameters={"limit": 0.6})
@@ -199,23 +195,20 @@ wave-mean [('urn:example:sine-wave', 'unchanged')]
 high-mean [('urn:example:sine-wave', 'redefined')]
 ```
 
-The limit belongs to the alarm. Both transforms share a file, but changing
-the limit leaves the mean alone.
+Both transforms share `wave_calculations.py`, yet changing only `high-mean`'s
+parameter leaves `wave-mean` untouched:
 
 ```text
 Sine wave ──► wave-mean ──► high-mean
               UNCHANGED     REBUILD
 ```
 
-To see the reverse case, [change the averaging window](check-deploy-transforms.md#preview-a-change).
-
 ## Carry results forward
 
-For a smoother or running total, give `calculate` a fourth parameter,
-`previous`. Its windows then run in time order, and
-`previous.value(port, default)` reads the prior window's output. See
+For a smoother or running total, add `previous` as a fourth parameter to
+`calculate`; windows then run in timestamp order and
+`previous.value(port, default)` returns the prior window's output. See
 [sequential calculations](../reference/transforms/transform-class.md#sequential-calculations).
 
-To preview a change, inspect installed transforms, or recover a failed transform, see
-[Install and inspect transforms](check-deploy-transforms.md). For diagrams of scopes
-and timestamps, see [Soft sensor inputs](../explanation/soft-sensor-inputs.md).
+Continue with [Install, inspect, and repair transforms](check-deploy-transforms.md)
+to preview edits, monitor progress, and recover from failures.

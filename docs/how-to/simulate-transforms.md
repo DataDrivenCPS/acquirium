@@ -38,7 +38,19 @@ day = [("2025-10-01", "2025-10-02")]
 local = PCAScore.simulate(
     inputs={"sensors": df}, parameters={"components": 2}, ranges=day,
 )
-print(local["score"])
+print(local["score"].head(3))
+```
+```text
+shape: (3, 3)
+┌─────────────────────────┬──────────┬──────┐
+│ time                    ┆ value    ┆ text │
+│ ---                     ┆ ---      ┆ ---  │
+│ datetime[ns, UTC]       ┆ f64      ┆ str  │
+╞═════════════════════════╪══════════╪══════╡
+│ 2025-10-01 00:00:00 UTC ┆ 0.009962 ┆ null │
+│ 2025-10-01 01:00:00 UTC ┆ 0.012236 ┆ null │
+│ 2025-10-01 02:00:00 UTC ┆ 0.041765 ┆ null │
+└─────────────────────────┴──────────┴──────┘
 ```
 
 The wide frame has one column per sensor. Use the units the calculation
@@ -150,6 +162,9 @@ try:
 except TypeError as error:
     print(error.__notes__[-1])
 ```
+```text
+Transform 'building-pca-score', scope 'urn:building-pca:hq', window 2025-10-01T00:00:00.000000000+00:00 UTC. Rerun with ranges=[(1759276800000000000, 1759276800000000001)].
+```
 
 No later windows run and no partial frames are returned. Correct the
 parameter and rerun just the anchor from the note.
@@ -180,20 +195,19 @@ aq.shutdown()
 scratch.cleanup()
 ```
 
-For the real installation, include the chosen instance in the server's
-configuration alongside the other transforms you want to keep. The example
-already lists `declarations.py:transforms`, which contains `score`.
-A reload removes transforms omitted from the configuration.
+For a real installation, list the chosen instance in your server's
+`acquirium.toml` alongside the other transforms you want to keep
+(a reload removes transforms omitted from the configuration):
 
 ```toml
 [[transforms]]
 spec = "declarations.py:transforms"
 ```
 
-Run `acquirium reload --dry-run` against that server. Review the bindings,
-retractions and potential downstream work. Once satisfied, run
-`acquirium reload` to install the configured plan. Agreement over a day
-does not change how deployment checks code identity.
+Run `acquirium reload --dry-run` against that server to review bindings,
+retractions, and potential downstream work, then run `acquirium reload` to
+install the configured plan. Agreement over a day does not change how
+deployment checks code identity.
 
 | Operation | Which calculation runs? | Published effect |
 | --- | --- | --- |
