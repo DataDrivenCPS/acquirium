@@ -299,7 +299,7 @@ def test_event_queue_counts_in_flight_rows_and_sends_full_batches_before_tail(tm
 
 def test_event_sender_retries_without_another_callback_or_tick(tmp_path):
     driver = make_driver(SmallBatches, tmp_path, batch_interval=60)
-    driver.flush_retry = 0.01
+    driver._flush_retry = 0.01
     accepted = Event()
     submit = driver.aq.insert_timeseries_arrow
     submit.side_effect = [ConnectionError("offline"), {"ok": True, "rows_inserted": 2, "receipts": [1]}]

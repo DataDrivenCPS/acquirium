@@ -387,15 +387,16 @@ def test_deferred_inputs_keep_requested_order_repeated_labels_and_exact_bounds()
     snapshot = InputSnapshot(client, 23, {
         "two": _BoundInput(("b", "a", "b"), pl.DataFrame(), view="stored"),
         "one": _BoundInput(("a",)),
+        "shared": _BoundInput(("a", "b"), pl.DataFrame(), view="stored"),
         "empty": _BoundInput((), pl.DataFrame()),
     })
-    query = snapshot.query("two", "empty", "one", "two")
+    query = snapshot.query("two", "empty", "one", "two", "shared")
     client.timeseries_df_many.assert_not_called()
     data = query.dataframe(start=1, end=4)
-    assert data["input"].to_list() == ["two"] * 4 + ["one"] * 2
-    assert data["stream_uri"].to_list() == ["b", "a", "a", "b", "a", "a"]
-    assert data["time"].dt.epoch("ns").to_list() == [2, 1, 3, 2, 1, 3]
-    assert data["text"].drop_nulls().to_list() == ["fault", "fault"]
+    assert data["input"].to_list() == ["two"] * 4 + ["one"] * 2 + ["shared"] * 3
+    assert data["stream_uri"].to_list() == ["b", "a", "a", "b", "a", "a", "a", "a", "b"]
+    assert data["time"].dt.epoch("ns").to_list() == [2, 1, 3, 2, 1, 3, 1, 3, 2]
+    assert data["text"].drop_nulls().to_list() == ["fault"] * 3
     assert client.timeseries_df_many.call_args_list == [
         call(uris, view=view, epoch=23, start_ns=1, end_ns=4, value_mode="typed")
         for uris, view in [(["b", "a"], "stored"), (["a"], "canonical")]

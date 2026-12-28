@@ -995,7 +995,7 @@ class EventIngestDriver(IngestDriver):
     batch_interval: float = 0.1
     _idle_seconds = 0.02
     _batch_rows = MAX_REQUEST_ROWS
-    flush_retry: float = 1.0
+    _flush_retry: float = 1.0
 
     def __init__(self, aq: "Acquirium", config: dict) -> None:
         super().__init__(aq, config)
@@ -1065,7 +1065,7 @@ class EventIngestDriver(IngestDriver):
                 self._drain(include_pending=False)
             except Exception:
                 logger.warning("%s: flush failed; retrying", type(self).__name__, exc_info=True)
-                self._stopping.wait(self.flush_retry)
+                self._stopping.wait(self._flush_retry)
 
     def _shutdown(self) -> None:
         """Join the background flusher before running the driver's final flush."""
