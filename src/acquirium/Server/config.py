@@ -126,12 +126,11 @@ def _run_file(name, path):
 _SERVER_ENV_MAP: dict[str, str] = {
     "data_dir": "ACQUIRIUM_DATA_DIR",
     "engine_path": "ACQUIRIUM_ENGINE_PATH",
-    "engine_schema": "ACQUIRIUM_ENGINE_SCHEMA",
     "experiments_path": "ACQUIRIUM_EXPERIMENTS_PATH",
-    "engine_workers": "ACQUIRIUM_ENGINE_WORKERS",
-    "epoch_requests": "ACQUIRIUM_EPOCH_REQUESTS",
+    "live_workers": "ACQUIRIUM_LIVE_WORKERS",
+    "build_workers": "ACQUIRIUM_BUILD_WORKERS",
     "max_pending_requests": "ACQUIRIUM_MAX_PENDING_REQUESTS",
-    "history_epochs": "ACQUIRIUM_HISTORY_EPOCHS",
+    "duckdb_memory_limit": "ACQUIRIUM_DUCKDB_MEMORY_LIMIT",
     "drain_timeout": "ACQUIRIUM_DRAIN_TIMEOUT",
     "graph_path": "ACQUIRIUM_GRAPH_PATH",
     "embedding_model": "ACQUIRIUM_EMBEDDING_MODEL",
@@ -139,6 +138,78 @@ _SERVER_ENV_MAP: dict[str, str] = {
     "recreate": "ACQUIRIUM_RECREATE",
     "workers": "ACQUIRIUM_WORKERS",
 }
+
+
+# Server keys and environment variables removed without an alias, each with
+# the name that replaced it. A configuration that still sets one is refused
+# rather than ignored, so a resource limit never silently stops applying.
+_REMOVED_SERVER_SETTINGS: dict[str, tuple[str, str]] = {
+    "engine_workers": ("ACQUIRIUM_ENGINE_WORKERS", "live_workers"),
+    "memory_limit": ("ACQUIRIUM_MEMORY_LIMIT", "duckdb_memory_limit"),
+}
+
+
+def check_removed_settings(server: dict[str, Any], environ: MutableMapping[str, str] | None = None) -> None:
+    """Refuse ``[server]`` keys and environment variables that were renamed.
+
+    ``engine_workers`` became ``live_workers`` and ``memory_limit`` became
+    ``duckdb_memory_limit``, with their environment variables, and the old
+    names have no alias. Raises ``ValueError`` naming the replacement.
+    """
+    env = os.environ if environ is None else environ
+    for key in ("partition_interval", "stream_groups", "seal_after", "change_log_rows",
+                "settlement_rows", "evaluation_row_budget", "epoch_requests"):
+        variable = f"ACQUIRIUM_{key.upper()}"
+        if key in server or variable in env:
+            hint = ""
+            if key == "partition_interval":
+                hint = " For a nondefault width, copy readings from the previous server into a fresh store."
+            raise ValueError(f"Remove {key} and {variable}. Escapement manages this automatically.{hint}")
+    for key in ("retention", "history_epochs"):
+        variable = f"ACQUIRIUM_{key.upper()}"
+        if key in server or variable in env:
+            raise ValueError(f"Remove {key} and {variable}. Escapement manages old versions automatically.")
+    if "engine_schema" in server or "ACQUIRIUM_ENGINE_SCHEMA" in env:
+        raise ValueError("Remove engine_schema and ACQUIRIUM_ENGINE_SCHEMA. Only the experiment ledger supports PostgreSQL.")
+    for key, (variable, replacement) in _REMOVED_SERVER_SETTINGS.items():
+        if key in server:
+            raise ValueError(f"[server] {key} was renamed: use {replacement}")
+        if variable in env:
+            raise ValueError(
+                f"{variable} was renamed: use ACQUIRIUM_{replacement.upper()}"
+            )
+
+
+def positive_setting(name: str, raw: str | None) -> int | None:
+    """Parse an optional positive integer setting from its environment text.
+
+    ``None`` means the setting was not given. Anything that is not a whole
+    number of at least one, including booleans, raises ``ValueError``
+    naming the setting.
+    """
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text.isdigit() or int(text) < 1:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}")
+    return int(text)
+
+
+def check_storage_paths(base: Path, engine_path: str | Path | None) -> None:
+    """Refuse a legacy store before creating runtime files or clearing any state."""
+    for name in ("timeseries.duckdb", "escapement-epoch.duckdb"):
+        for legacy in (base / name, base / f"{name}.wal"):
+            if legacy.exists() or legacy.is_symlink():
+                raise ValueError(
+                    f"Legacy Acquirium storage at {legacy}. Preserve the original and "
+                    "choose a fresh data directory."
+                )
+    if engine_path is not None:
+        if is_postgres(engine_path):
+            raise ValueError("This Escapement build requires a directory, not a PostgreSQL URL")
+        path = Path(engine_path)
+        if path.is_file() or path.name == "escapement-epoch.duckdb":
+            raise ValueError(f"engine_path must be a directory. Choose a fresh directory instead of {path}.")
 
 
 # The managed runtime is deliberately private, persistent, and dependency-free.
@@ -210,7 +281,7 @@ def load_config(path: Path | None = None, *, discover: bool = True) -> LoadedCon
         if "read_batch_size" in data.get("server", {}):
             raise ValueError("Remove [server] read_batch_size. Acquirium batches Arrow responses automatically.")
         directory = selected.parent
-        # Existing driver payloads consume this compatibility field.
+        # Resolve driver paths relative to the selected configuration file.
         data["__config_dir"] = str(directory)
         fingerprint = sha256(
             json.dumps(data, sort_keys=True, default=str).encode()

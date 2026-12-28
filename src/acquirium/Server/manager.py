@@ -22,19 +22,18 @@ from acquirium.core import Core, IngestResult
 from acquirium.transforms import Transforms, output_point
 from acquirium.Storage.graph_store import select_values
 from acquirium.Storage.graph_registry import DERIVED_SOURCE_PREFIX, EXPERIMENT_SOURCE_PREFIX, METADATA_SOURCE_ID
-from acquirium.Storage.ledger import is_postgres, open_ledger
+from acquirium.Storage.ledger import open_ledger
 from acquirium.Storage.logbook import Logbook
 from acquirium.Storage.values import normalize_value_kind, normalize_value_mode, typed_value_series
 from acquirium.Experiments import ExperimentStore
 from acquirium.ExperimentSamples import EscapementSamples
 from acquirium.internals.atomic_file import canonical_json
 from acquirium.internals.qudt_units import QUDTUnitConverter
-from acquirium.Server.config import OntologySource
+from acquirium.Server.config import OntologySource, check_storage_paths
 from acquirium.internals.models import LogEntry, TimeIntervalModel, compute_stream_uri
 from acquirium.internals.internals_namespaces import *
 
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
 import shutil
 from acquirium.TextMatch.embedding_matcher import DEFAULT_MODEL, EmbeddingMatcher
 from acquirium.TextMatch.graph_concepts import GraphConcepts
@@ -80,12 +79,14 @@ def _wipe_dir_contents(base: Path) -> None:
 
 
 
-def semantic_operation(method):
+def semantic_update(method):
+    """Serialize graph edits, then compile the committed graph outside the edit lock."""
     @wraps(method)
-    def locked(self, *args, **kwargs):
+    def update(self, *args, **kwargs):
         with self.transforms.lock:
-            return method(self, *args, **kwargs)
-    return locked
+            result = method(self, *args, **kwargs)
+        return {**result, **self.transforms.reconcile()}
+    return update
 
 
 class Manager:
@@ -96,12 +97,11 @@ class Manager:
         data_dir: str | Path | None = None,
         *,
         engine_path: str | Path | None = None,
-        engine_schema: str | None = None,
         experiments_path: str | Path | None = None,
-        engine_workers: int = 2,
-        epoch_requests: int = 128,
+        live_workers: int = 2,
+        build_workers: int | None = None,
         max_pending_requests: int = 100_000,
-        history_epochs: int | None = None,
+        duckdb_memory_limit: str | int | None = None,
         drain_timeout: float | None = 10,
         graph_path: str | Path | None = None,
         ontoenv_root: str | Path | None = None,
@@ -118,14 +118,30 @@ class Manager:
         phase = startup.phase if startup is not None else partial(timed_debug, logger)
 
         base = Path(data_dir) if data_dir is not None else DEFAULT_DATA_DIR
-        if not recreate:
-            for name in ("timeseries.duckdb", "timeseries.duckdb.wal"):
-                if (legacy := base / name).exists():
-                    raise ValueError(
-                        f"Legacy Acquirium storage at {legacy} cannot be opened by Escapement. "
-                        "Choose a fresh data directory and keep the original store for export."
-                    )
+        target = engine_path or base / "escapement"
+        check_storage_paths(base, target)
+        if type(live_workers) is not int or live_workers <= 0:
+            raise ValueError("live_workers must be a positive integer")
+        # Omit unset options so the engine inherits the live pool size for builds.
+        engine_overrides: dict[str, int | str] = {}
+        if duckdb_memory_limit is not None:
+            engine_overrides["memory_limit"] = duckdb_memory_limit
+        if build_workers is not None:
+            if type(build_workers) is not int or build_workers <= 0:
+                raise ValueError("build_workers must be a positive integer")
+            engine_overrides["build_workers"] = build_workers
         if recreate:
+            # Recreate erases the default directory before Engine.open can
+            # reject an older layout. Check the catalog without starting a
+            # writer, including when configuration now points elsewhere.
+            import duckdb
+
+            for directory in {base / "escapement", Path(target)}:
+                catalog = directory / "catalog.duckdb"
+                if catalog.exists():
+                    with duckdb.connect(str(catalog), read_only=True) as db:
+                        if db.execute("SELECT layout FROM store_state").fetchall() != [(11,)]:
+                            raise ValueError(f"Legacy Acquirium storage at {directory}. Choose a fresh directory.")
             logger.warning(RECREATE_WARNING)
             if base.exists():
                 _wipe_dir_contents(base)
@@ -161,18 +177,11 @@ class Manager:
         self._catalog_cache: dict[str, dict] = {}
         try:
             with phase("Opening the readings store and starting Escapement"):
-                target = engine_path or base / "escapement-epoch.duckdb"
-                if is_postgres(target) and engine_schema is None:
-                    options = parse_qs(urlsplit(str(target)).query).get("options", ())
-                    if not any("search_path" in option for option in options):
-                        engine_schema = "acquirium_epoch"
                 self.core = Core(
                     target,
-                    schema=engine_schema,
-                    workers=engine_workers,
-                    epoch_requests=epoch_requests,
+                    workers=live_workers,
                     max_pending=max_pending_requests,
-                    history_epochs=history_epochs,
+                    **engine_overrides,
                 )
             # Transform installation and experiment metadata delivery share one
             # lock: delivery may reconcile transforms, while installation may edit metadata.
@@ -182,11 +191,8 @@ class Manager:
                 converter=self._ensure_qudt_converter, lock=semantic_lock,
             )
             with phase("Opening the experiment and logbook ledger"):
-                # Experiment records stay in SQL, beside Escapement: the same
-                # PostgreSQL database when Escapement uses one, else DuckDB.
                 if experiments_path is None:
-                    experiments_path = engine_path if engine_path is not None and is_postgres(engine_path) \
-                        else base / "experiments.duckdb"
+                    experiments_path = base / "experiments.duckdb"
                 self.ledger = open_ledger(experiments_path, samples=EscapementSamples(self.core), recreate=recreate)
                 self.logbook = Logbook(self.ledger)
                 self._logbook_lock = Lock()
@@ -271,7 +277,9 @@ class Manager:
         # Ontology sources are read directly from acquirium.toml —
         # ACQUIRIUM_CONFIG points at it. Keeps the environment-variable
         # surface small.
-        from acquirium.Server.config import load_active_config, load_ontology_config
+        from acquirium.Server.config import (
+            check_removed_settings, load_active_config, load_ontology_config, positive_setting,
+        )
 
         loaded = load_active_config()
         server = loaded.data.get("server", {})
@@ -286,17 +294,16 @@ class Manager:
                 "Legacy DuckDB or TimescaleDB storage settings are still configured. "
                 "Remove those settings and choose a fresh data directory and storage locations."
             )
+        check_removed_settings(server)
         ont_cfg = load_ontology_config(loaded)
         return cls(
             data_dir=_data_dir,
             engine_path=os.getenv("ACQUIRIUM_ENGINE_PATH"),
-            engine_schema=os.getenv("ACQUIRIUM_ENGINE_SCHEMA"),
             experiments_path=os.getenv("ACQUIRIUM_EXPERIMENTS_PATH"),
-            engine_workers=int(os.getenv("ACQUIRIUM_ENGINE_WORKERS", "2")),
-            epoch_requests=int(os.getenv("ACQUIRIUM_EPOCH_REQUESTS", "128")),
+            live_workers=positive_setting("live_workers", os.getenv("ACQUIRIUM_LIVE_WORKERS")) or 2,
+            build_workers=positive_setting("build_workers", os.getenv("ACQUIRIUM_BUILD_WORKERS")),
             max_pending_requests=int(os.getenv("ACQUIRIUM_MAX_PENDING_REQUESTS", "100000")),
-            history_epochs=(int(os.environ["ACQUIRIUM_HISTORY_EPOCHS"])
-                            if "ACQUIRIUM_HISTORY_EPOCHS" in os.environ else None),
+            duckdb_memory_limit=os.getenv("ACQUIRIUM_DUCKDB_MEMORY_LIMIT"),
             drain_timeout=float(os.getenv("ACQUIRIUM_DRAIN_TIMEOUT", "10")),
             graph_path=os.getenv("ACQUIRIUM_GRAPH_PATH"),
             ontoenv_root=os.getenv("ACQUIRIUM_ONTOENV_ROOT"),
@@ -590,7 +597,7 @@ class Manager:
         self.experiments.publish_queued_metadata()
         return self.graph_store.graph_status()
 
-    @semantic_operation
+    @semantic_update
     def insert_graph(
         self,
         rdf_graph: str,
@@ -647,7 +654,7 @@ class Manager:
         except Exception as e:
             logging.error("acquirium: failed to insert graph: %s", e)
             raise
-        return self.transforms.reconcile()
+        return {}
 
     def _editing_source(self, source_id: str):
         """Hold the experiment metadata edit while writing a source graph it
@@ -668,8 +675,9 @@ class Manager:
         with self.transforms.lock:
             # Delivery without installed transforms must not submit an empty plan:
             # it would consume capacity reserved for experiment samples.
-            if self.transforms.state["transforms"]:
-                self.transforms.refresh()
+            if not self.transforms.state["transforms"]:
+                return
+        self.transforms.refresh()
 
     def apply_transforms(self, transforms, *, dry_run=False):
         """Install exactly ``transforms``, the configured set; see ``Transforms.apply``."""
@@ -723,7 +731,7 @@ class Manager:
     def timeseries_batch(self, uri, start=None, end=None, limit=None, order="asc",
                          batch_size=10_000, value_mode="default", epoch=None, after=None,
                          view="canonical"):
-        """Read one view at one epoch; ``after`` waits for a published request."""
+        """Read one view at one epoch; ``after`` waits for live evaluation."""
         return self._pinned_read([uri], view, value_mode, epoch, after, single=True,
                                  start=start, end=end, limit=limit, order=order, batch_size=batch_size)
 
@@ -746,7 +754,7 @@ class Manager:
     def _pinned_read(self, uris, view, value_mode, epoch, after, *, single, **bounds):
         """Resolve all requested labels and value kinds at the snapshot we read.
 
-        ``after`` first waits for that request to publish. Resolution and
+        ``after`` first waits for live evaluation. Resolution and
         validation run before this returns, so their errors reach HTTP
         before it sends headers; the snapshot lease then belongs to the
         generator until it is exhausted or closed.
@@ -754,7 +762,7 @@ class Manager:
         mode = normalize_value_mode(value_mode)
 
         if after is not None:
-            # The wait returns the receipt's publication epoch. It is only a
+            # The receipt defines a
             # lower bound: later corrections must be visible on a latest read.
             self.core.wait_for(after)
             if epoch is not None and epoch < self.core.epochs_of([after])[0]:
@@ -803,13 +811,12 @@ class Manager:
             raw_units[raw] = catalog["raw_units"].get(raw, [])
         return {"epoch": snapshot.epoch, "streams": streams, "raw_units": raw_units}
 
-    @semantic_operation
     def sparql_snapshot(self, query, include_dependencies, stream_columns):
         """Resolve a semantic query and capture its stream views at one epoch."""
         self.experiments.publish_queued_metadata()
         if not self.transforms.catch_up():
             return {"plan_current": False}
-        with self.graph_store.current_query_view() as revision:
+        with self.transforms.lock, self.graph_store.current_query_view() as revision:
             snapshot = self.core.engine.snapshot()
             if not self.transforms.reflects_revision(revision):
                 return {"plan_current": False}
@@ -948,7 +955,7 @@ class Manager:
             )
         return True
 
-    @semantic_operation
+    @semantic_update
     def sparql_update(self, update: str, source_id: str) -> dict[str, Any]:
         """Execute a SPARQL UPDATE against one explicitly owned data graph.
 
@@ -959,9 +966,9 @@ class Manager:
             graph_uri = self.graph_store.source_graph_uri(source_id)
             result = self.graph_store.sparql_update(update, graph_uri=graph_uri)
         self._sync_stream_refs_from_graph()
-        return {**result, **self.transforms.reconcile()}
+        return result
 
-    @semantic_operation
+    @semantic_update
     def register_streams(self, streams) -> dict[str, Any]:
         """Register streams: the one place a stream reference enters the graph.
 
@@ -986,7 +993,7 @@ class Manager:
         if not writes:
             return {"warnings": warnings}
         self._sync_stream_refs_from_graph()
-        return {"warnings": warnings, **self.transforms.reconcile()}
+        return {"warnings": warnings}
 
     def validate_graph(self) -> dict[str, str | bool]:
         """Validate all registered deployment data against ontology shapes."""

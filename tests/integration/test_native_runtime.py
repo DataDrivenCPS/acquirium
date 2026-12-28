@@ -55,6 +55,10 @@ def test_config_installs_the_sine_driver_and_python_threshold(tmp_path):
         finished = re.findall(r"^INFO: +\((\d+)/6\) (.+) \(done in \d+\.\d+s\)$", startup, re.MULTILINE)
         assert [number for number, _ in started] == ["1", "2", "3", "4", "5", "6"]
         assert finished == started
+        assert "Reading the published plan" in startup
+        assert "Verifying output metadata" in startup
+        assert "Resolving bindings" in startup
+        assert startup.index("Verifying output metadata") < startup.index("Checking the query graph")
 
         deadline = time.monotonic() + 30
         # Wait for a full cycle so the comparison exercises both sides of the threshold.
@@ -71,10 +75,12 @@ def test_config_installs_the_sine_driver_and_python_threshold(tmp_path):
         instance, = client.inspect_transform("high-wave")["transform"]["instances"]
         output = client.stream(instance["outputs"]["high"])
 
-        # Compare the driver and transform output at the same published epoch.
-        epoch = client.engine_snapshot()["epoch"]
-        readings = client.stream("sine-wave", "signal").dataframe(epoch=epoch)
-        raised = output.dataframe(epoch=epoch)
+        # The driver keeps publishing while the evaluator runs behind it, so
+        # read the sources at the epoch the derived values reflect.
+        snapshot = client.engine_snapshot()
+        assert snapshot["evaluated"] <= snapshot["epoch"]
+        readings = client.stream("sine-wave", "signal").dataframe(epoch=snapshot["evaluated"])
+        raised = output.dataframe(epoch=snapshot["epoch"])
         assert dict(raised.iter_rows()) == {
             timestamp: value for timestamp, value in readings.iter_rows() if value > 0.5
         }

@@ -290,7 +290,7 @@ def test_deleted_records_leave_the_metadata_graph(ac):
     assert ac.study.all() == []
 
 
-def test_compatibility_metadata_filters_match_complete_saved_fields(ac):
+def test_metadata_filters_match_complete_saved_fields(ac):
     study = ac.study.define("exact metadata")
     first = study.start({"tags": ["A", "B"], "settings": {"flow": 10}})
     first.finish()
@@ -325,7 +325,7 @@ def test_ledger_reads_hydrate_each_unique_subject_once(duckdb_experiments, sourc
     second = ledger.start(study, {"scenario": "trial"})["run_id"]
     pressure_id, cost_id = pressure["variable_id"], cost["variable_id"]
     for identifier, value in ((pressure_id, 1), (cost_id, 7), (pressure_id, 2)):
-        ledger.observe(first, identifier, value=value)
+        ledger.record_batch(first, [dict(form="value", variable_id=identifier, value=value)])
     ledger.sync_metadata_graph()
 
     # Read at the ledger entry points the server uses. A list read hydrates
@@ -389,7 +389,7 @@ def test_missing_document_prevents_observation_hydration(duckdb_experiments, sou
     study = ledger.define("corrupted graph")["template_id"]
     variable = ledger.declare(study, "result", "output", "scalar", {})["variable_id"]
     run = ledger.start(study, {"scenario": "baseline"})["run_id"]
-    ledger.observe(run, variable, value=1.0)
+    ledger.record_batch(run, [dict(form="value", variable_id=variable, value=1.0)])
     ledger.sync_metadata_graph()
 
     # Simulate a missing authoritative document while the SQL rows remain.
@@ -414,7 +414,7 @@ def test_writes_between_reads_publish_in_one_graph_update(duckdb_experiments, so
     monkeypatch.setattr(source_graph, "metadata_update", update)
     for flow in range(20):
         run = ledger.start(study, {"settings": {"flow": flow}})["run_id"]
-        ledger.observe(run, pressure, value=flow)
+        ledger.record_batch(run, [dict(form="value", variable_id=pressure, value=flow)])
         ledger.finish(run, "succeeded")
     update.assert_not_called()
 

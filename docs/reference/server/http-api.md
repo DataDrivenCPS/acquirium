@@ -165,9 +165,10 @@ Term types: `uri`, `literal`, `bnode`. Literals may include `"xml:lang"` or `"da
 {"head": {}, "boolean": true}
 ```
 
-### `GET /sparql_json`
+### `POST /sparql_json`
 
-Legacy endpoint. Executes a SPARQL SELECT query and returns results in an internal `{columns, rows, datatypes}` format. Prefer `/sparql` for new code.
+The Python client sends a JSON body because resolved traversal queries can
+exceed URL length limits. A SELECT returns `columns`, `rows` and `datatypes`.
 
 `rows` holds every cell as text. `datatypes` is a matrix of the same shape naming what each cell is: `"iri"` for a node, the XSD datatype IRI of a typed literal (`http://www.w3.org/2001/XMLSchema#integer`, `...#date`, ...), `null` for a plain string or an unbound cell. The Python client's `metadata()` parses typed values from it.
 
@@ -176,8 +177,6 @@ Legacy endpoint. Executes a SPARQL SELECT query and returns results in an intern
 | `query` | required | SPARQL query string |
 | `include_dependencies` | `true` | Include ontology/shape triples in the query graph |
 | `wait_for_fresh` | `false` | If true, wait for pending inference after graph writes. Otherwise return the last complete published graph while rebuilding. |
-
-Also accepts POST with the same fields as a JSON body. The Python client always POSTs, because a resolved traversal query exceeds URL length limits.
 
 ### `POST /sparql_update`
 
@@ -243,7 +242,7 @@ Insert observations for one or more streams. Request body is a JSON array; a sin
   {
     "source_id": "plant-historian",
     "stream_name": "TI-101",
-    "property_uri": null,
+    "request_id": "ti-101-20260101-0000",
     "replace": false,
     "values": [
       ["2026-01-01T00:00:00Z", 21.5],
@@ -257,12 +256,11 @@ Insert observations for one or more streams. Request body is a JSON array; a sin
 | --- | --- | --- |
 | `source_id` | yes | Registered datasource identifier |
 | `stream_name` | yes | Source-local stream name |
-| `property_uri` | no | Compatibility field; register the stream-to-point relationship with `register_streams` before inserting data |
-| `replace` | no (default `false`) | Replace this stream with exactly the supplied rows; an empty `values` list clears it. Atomic per stream; downstream apps fully rebuild after replacement |
-| `publication_id` | no | Identifier echoed into the internal publication receipt; the current revision backend does not deduplicate retries by this value |
+| `replace` | no (default `false`) | Replace this stream with exactly the supplied rows; an empty `values` list clears it. The replacement and clear share one request |
+| `request_id` | yes | Stable identifier within a source. Reuse with the same payload after a lost reply |
 | `values` | yes | List of `[timestamp, value]` pairs |
 
-**Response** `{"ok": true, "rows_inserted": 42}`
+**Response** includes `ok`, `rows_inserted` and `receipts`. Each group sharing a source and request ID receives a receipt with its sequence, acceptance, publication and any error. The query parameter `wait` defaults to 30 seconds for source publication. Use zero to return after durable admission.
 
 ### `POST /insert_timeseries_arrow`
 
@@ -270,7 +268,15 @@ High-throughput insert via Apache Arrow IPC stream. The request body is a binary
 
 **Content-Type** `application/vnd.apache.arrow.stream`
 
-**Response** `{"ok": true, "rows_inserted": 42}`
+Supply the `X-Acquirium-Request-Id` header. The response and `wait` parameter follow the JSON insert contract.
+
+### `GET /engine/snapshot`
+
+Pass a receipt sequence as `after` to wait for live evaluation. Set
+`built=true` to include eligible builds. The default timeout is 30 seconds.
+Inspect `failures` for outstanding work. The latest snapshot supplies both
+`epoch` and `evaluated`. Compare derived readings at the former with sources
+at the latter. A timeout returns 408 and leaves the accepted work in progress.
 
 ---
 
@@ -292,7 +298,7 @@ parameter `uri`. The other fields are shared.
 | `uri` (GET) or `uris` (POST) | required | Stream reference or property URI, or a list of them |
 | `view` | `canonical` | Ready canonical stage, original input (`raw`), or the selected physical stage (`stored`) |
 | `epoch` | latest published | Snapshot for resolving the view, value kinds and all readings |
-| `after` | omitted | Wait for this request sequence to publish before reading |
+| `after` | omitted | Wait for live evaluation through this request sequence |
 | `start`, `end` | unbounded | ISO 8601 timestamps, inclusive start and exclusive end |
 | `start_ns`, `end_ns` | omitted | Integer UTC nanoseconds since the Unix epoch, each overriding its corresponding ISO bound |
 | `limit` | unlimited | Maximum rows per URI after value filtering, including zero |
@@ -589,13 +595,8 @@ record values or stream references. The HTTP API calls a Study a `template`.
 See the [experiment endpoint table](../experiments/_index.md) for the full list
 and the [recording guide](../../how-to/record-experiments.md) for Python examples.
 
-`GET /experiments/templates/{template_id}/runs` and
-`GET /experiments/templates/{template_id}/observations` accept `status`,
-`started_after`, `started_before`, and a legacy `metadata` filter encoded as a
-JSON object string. Observation reads also accept `run_id` and `variable_id`.
-
-The shared query builder selects graph nodes first. The Python client passes
-the selected run IDs to these endpoints:
+Use these endpoints for all runs and observations, including selections
+by run ID from the graph query builder.
 
 - `POST /experiments/templates/{template_id}/runs/query`
 - `POST /experiments/templates/{template_id}/observations/query`
@@ -609,7 +610,9 @@ Example request body:
 }
 ```
 
-Both accept the same lifecycle and legacy metadata filters as their GET forms.
+Send `{}` to list all records in a study. Both endpoints accept `status`,
+`started_after`, `started_before` and a `metadata` object. Each metadata
+field must match its complete saved value.
 Observation selection bodies can also include `run_id` and `variable_id`.
 Responses are the corresponding lists of run or observation objects. An empty
 ID list returns an empty list. IDs are scoped to the specified Study.
@@ -626,9 +629,8 @@ graph intent commit together. Invalid entries reject the whole SQL batch.
 See [batch recording forms](../experiments/_index.md).
 
 `POST /experiments/metadata/sync` takes `{}` and returns
-`{"ok": true, "unpublished": []}` after delivering the durable outbox and
-completing scheduled declaration upgrades. `unpublished` is an always-empty
-compatibility field. Delivery and document-read failures propagate; the server
+`{"ok": true}` after delivering the durable outbox.
+Delivery and document-read failures propagate; the server
 does not rebuild acknowledged metadata from SQL. Restore missing authoritative
 graphs with their matching backup. The Python interface synchronizes
 automatically. See [storage migration and recovery](storage-migrations.md).

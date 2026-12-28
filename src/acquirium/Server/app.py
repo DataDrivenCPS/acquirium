@@ -4,7 +4,6 @@ import asyncio
 import functools
 import inspect
 import io
-import json
 import logging
 import os
 import sys
@@ -25,6 +24,7 @@ import uuid
 from acquirium.Server import deployment
 from acquirium.Server.config import load_active_config
 from acquirium.Server.manager import Manager
+from acquirium.transforms import RevisionConflict
 from acquirium.Storage.graph_store import sparql_results_to_rows as _sparql_results_to_rows
 from escapement import Capacity, Closed, Fault, NotFound, Refused, Timeout
 
@@ -50,12 +50,19 @@ log = logging.getLogger("acquirium.api")
 # "stored" reads one physical stage, the one an exact query selects.
 View = Literal["canonical", "raw", "stored"]
 
+# Migration copies one stream at a time, so no time prefix is complete
+# until every stream is verified. The endpoints own this full source range.
+_MIGRATION_RANGE = (-(1 << 63), (1 << 63) - 1)
+_migration_import_lock = threading.Lock()
+
 
 def _engine_http_error(error: Exception) -> HTTPException:
     """Bad input is the client's to fix (400); validation raises ``ValueError``,
     ``TypeError`` or ``LookupError``. A full inbox, or an engine or database
     failure, may clear, so clients retry it (503). Anything else is a server
     bug (500)."""
+    if isinstance(error, RevisionConflict):
+        return HTTPException(status_code=409, detail=str(error))
     if isinstance(error, (Capacity, Closed, Fault, Timeout, OSError)):
         return HTTPException(status_code=503, detail=str(error), headers={"Retry-After": "1"})
     if isinstance(error, (ValueError, TypeError, LookupError, NotFound, Refused)):
@@ -98,21 +105,10 @@ class ExperimentVariableRequest(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 class ExperimentStartRequest(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
-class ExperimentObservationRequest(BaseModel):
-    value: Any = None
-    occurred_at: datetime | None = None
-    stream_uri: str | None = None
-    start: datetime | None = None
-    end: datetime | None = None
-    key: list[Any] | None = None
 class ExperimentArtifactRequest(BaseModel):
     filename: str
     media_type: str | None = None
     data: str  # base64 bytes; lets table snapshots use the observation batch
-class ExperimentBatchObservationRequest(ExperimentObservationRequest):
-    variable_id: str
-    artifact: ExperimentArtifactRequest | None = None
-    artifact_digest: str | None = None
 class ExperimentRecordingEntry(BaseModel):
     model_config = {"extra": "forbid"}
     variable_id: str
@@ -155,11 +151,12 @@ class ExperimentStreamAnnotationRequest(BaseModel):
 class ExperimentStreamAnnotationCloseRequest(BaseModel):
     end: datetime
 class ExperimentSelectionRequest(BaseModel):
-    run_ids: list[str]
+    model_config = {"extra": "forbid"}
+    run_ids: list[str] | None = None
     status: str | None = None
     started_after: datetime | None = None
     started_before: datetime | None = None
-    metadata: str | None = None
+    metadata: dict[str, Any] | None = None
 class ExperimentObservationSelectionRequest(ExperimentSelectionRequest):
     run_id: str | None = None
     variable_id: str | None = None
@@ -197,34 +194,8 @@ def list_experiment_variables(template_id: str):
         return ledger.variables(template_id)
     except KeyError: raise HTTPException(status_code=404, detail="unknown study")
 
-def _experiment_metadata_filter(value: str | None) -> dict[str, Any] | None:
-    if value is None:
-        return None
-    try:
-        parsed = json.loads(value)
-    except json.JSONDecodeError as error:
-        raise HTTPException(status_code=400, detail="metadata must be a JSON object") from error
-    if not isinstance(parsed, dict):
-        raise HTTPException(status_code=400, detail="metadata must be a JSON object")
-    return parsed
-
 def start_experiment(template_id: str, request: ExperimentStartRequest):
     return app.state.manager.experiments.start(template_id, request.metadata)
-
-def list_experiments(
-    template_id: str,
-    status: str | None = None,
-    started_after: datetime | None = None,
-    started_before: datetime | None = None,
-    metadata: str | None = None,
-):
-    return app.state.manager.experiments.runs(
-        template_id,
-        status=status,
-        started_after=started_after,
-        started_before=started_before,
-        metadata=_experiment_metadata_filter(metadata),
-    )
 
 def get_experiment(run_id: str):
     try:
@@ -233,54 +204,10 @@ def get_experiment(run_id: str):
     except KeyError: raise HTTPException(status_code=404, detail="unknown experiment")
 
 def query_experiments(template_id: str, request: ExperimentSelectionRequest):
-    filters = request.model_dump(exclude_none=True)
-    if "metadata" in filters:
-        filters["metadata"] = _experiment_metadata_filter(filters["metadata"])
-    return app.state.manager.experiments.runs(template_id, **filters)
+    return app.state.manager.experiments.runs(template_id, **request.model_dump(exclude_none=True))
 
 def query_experiment_observations(template_id: str, request: ExperimentObservationSelectionRequest):
-    filters = request.model_dump(exclude_none=True)
-    if "metadata" in filters:
-        filters["metadata"] = _experiment_metadata_filter(filters["metadata"])
-    return app.state.manager.experiments.observations(template_id, **filters)
-
-def list_experiment_observations(
-    template_id: str,
-    run_id: str | None = None,
-    variable_id: str | None = None,
-    status: str | None = None,
-    started_after: datetime | None = None,
-    started_before: datetime | None = None,
-    metadata: str | None = None,
-    kind: str | None = None,
-):
-    return app.state.manager.experiments.observations(
-        template_id,
-        run_id=run_id,
-        variable_id=variable_id,
-        kind=kind,
-        status=status,
-        started_after=started_after,
-        started_before=started_before,
-        metadata=_experiment_metadata_filter(metadata),
-    )
-
-def observe_experiment_variable(run_id: str, variable_id: str, request: ExperimentObservationRequest):
-    observation = ExperimentBatchObservationRequest(variable_id=variable_id, **request.model_dump())
-    return observe_experiment_batch(run_id, [observation])[0]
-
-def observe_experiment_batch(run_id: str, request: list[ExperimentBatchObservationRequest]):
-    try:
-        items = []
-        for observation in request:
-            item = observation.model_dump()
-            start, end = item.pop("start"), item.pop("end")
-            if (start is None) != (end is None):
-                raise ValueError("stream ranges require both start and end")
-            item["interval"] = (start, end) if start is not None else None
-            items.append(item)
-        return app.state.manager.experiments.observe_batch(run_id, items)
-    except KeyError: raise HTTPException(status_code=404, detail="unknown experiment run or variable")
+    return app.state.manager.experiments.observations(template_id, **request.model_dump(exclude_none=True))
 
 # A full inbox fails before the observations commit, so a retry is safe.
 def record_experiment_batch(
@@ -539,10 +466,12 @@ async def lifespan(app: FastAPI):
     app.state.read_batch_size = 50_000
 
     try:
-        with startup.phase("Preparing the query graph and indexing stream references"):
-            m._sync_stream_refs_from_graph()
+        # Interrupted projection can leave malformed generated references.
+        # Repair first. Pending admission can defer compilation and indexing.
         with startup.phase("Recovering installed transforms"):
             m.recover_transforms()
+        with startup.phase("Checking the query graph and stream references"):
+            m._current_refs()
     except Exception as e:
         log.exception("Startup failed: %s", e)
         try:
@@ -623,13 +552,9 @@ app.post("/experiments/templates/{template_id}/variables")(_engine_errors(declar
 app.post("/experiments/templates/{template_id}/variables/batch")(_engine_errors(declare_experiment_variables))
 app.get("/experiments/templates/{template_id}/variables")(_engine_errors(list_experiment_variables))
 app.post("/experiments/templates/{template_id}/runs")(_engine_errors(start_experiment))
-app.get("/experiments/templates/{template_id}/runs")(_engine_errors(list_experiments))
 app.post("/experiments/templates/{template_id}/runs/query")(_engine_errors(query_experiments))
-app.get("/experiments/templates/{template_id}/observations")(_engine_errors(list_experiment_observations))
 app.post("/experiments/templates/{template_id}/observations/query")(_engine_errors(query_experiment_observations))
 app.get("/experiments/runs/{run_id}")(_engine_errors(get_experiment))
-app.post("/experiments/runs/{run_id}/variables/{variable_id}/observations")(_engine_errors(observe_experiment_variable))
-app.post("/experiments/runs/{run_id}/observations/batch")(_engine_errors(observe_experiment_batch))
 app.post("/experiments/runs/{run_id}/record")(_engine_errors(record_experiment_batch))
 app.post("/experiments/runs/{run_id}/stream-annotations")(_engine_errors(annotate_experiment_stream))
 app.get("/experiments/stream-annotations")(_engine_errors(list_experiment_stream_annotations))
@@ -801,14 +726,19 @@ def preview_transforms(request: TransformPreview) -> dict[str, Any]:
 
 @app.post("/reload")
 @_engine_errors
-def reload_config(request: Reload) -> dict[str, Any]:
+def reload_config(request: Reload, response: Response) -> dict[str, Any]:
     """Install the configuration's transforms as the file now lists them.
 
     Invalid declarations fail before submitting the plan. A publication
     timeout leaves accepted engine work pending.
     """
     cfg = load_active_config().data
-    return {"ok": True, **_reload_config(cfg, dry_run=request.dry_run)}
+    result = _reload_config(cfg, dry_run=request.dry_run)
+    receipt = result["transforms"].get("receipt")
+    if receipt is not None:
+        response.status_code = 202
+        return {"ok": True, "receipt": receipt, **result}
+    return {"ok": True, **result}
 
 
 @app.get("/engine/status")
@@ -825,13 +755,26 @@ def engine_status():
 
 
 @app.get("/engine/snapshot")
-def engine_snapshot():
-    # plan_current: the plan reflects the metadata graph as of this request.
-    snapshot, current = app.state.manager.engine_snapshot()
+@_engine_errors
+def engine_snapshot(after: int | None = Query(None, ge=0), timeout: float = Query(30, ge=0),
+                    built: bool = False):
+    """Optionally wait for evaluation of a receipt before capturing the latest epoch.
+
+    ``epoch`` is the latest published epoch and ``evaluated`` the source epoch
+    its derived values reflect. Sources published after ``evaluated`` are
+    readable at ``epoch`` but have no derived values there yet, so compare
+    sources read at ``evaluated`` with derived streams read at ``epoch``.
+    """
+    if after:
+        try:
+            app.state.manager.core.wait_for(after, timeout=timeout, built=built)
+        except Timeout as error:
+            raise HTTPException(status_code=408, detail=str(error)) from error
+    snapshot, current = app.state.manager.engine_snapshot(timeout=timeout)
     core = app.state.manager.core
     failures = {item["stream"]: item["behind"] for item in core.failures(snapshot)}
     return {
-        "epoch": snapshot.epoch, "applied": snapshot.applied,
+        "epoch": snapshot.epoch, "evaluated": snapshot.evaluated, "applied": snapshot.applied,
         "plan": snapshot.plan(), "failures": failures, "plan_current": current,
     }
 
@@ -843,14 +786,43 @@ def engine_retry():
     return engine_status()
 
 
-@app.get("/engine/changes")
+@app.put("/engine/migration")
 @_engine_errors
-def engine_changes(
-    after: int = Query(0, ge=0, lt=2**64),
-    skip: int = Query(0, ge=0, lt=2**64),
-    limit: int = Query(1000, ge=1, le=10_000),
-):
-    return app.state.manager.core.changes(after=after, skip=skip, limit=limit)
+def begin_migration_import():
+    """Defer first seals for a source migration, including after restart.
+
+    Repeating the request resumes the same deferral. A source import
+    registered for a different range must finish before migration starts.
+    """
+    engine = app.state.manager.core.engine
+    # Serialize the check and mutation so replaying an HTTP request is safe.
+    with _migration_import_lock:
+        pending = engine.pending_import("source")
+        if pending is None:
+            engine.begin_import("source", *_MIGRATION_RANGE)
+        elif pending != _MIGRATION_RANGE:
+            raise HTTPException(status_code=409, detail="A different source import is already active")
+    return {"ok": True}
+
+
+@app.delete("/engine/migration")
+@_engine_errors
+def finish_migration_import():
+    """Release the source range once the loader has verified every stream.
+
+    Wait for evaluation through the last published request. A failed wait
+    leaves the deferral in place. Eligible spans can seal in the background.
+    """
+    core = app.state.manager.core
+    engine = core.engine
+    with _migration_import_lock:
+        pending = engine.pending_import("source")
+        if pending == _MIGRATION_RANGE:
+            core.wait_for(engine.status()["applied"])
+            engine.advance_import("source", _MIGRATION_RANGE[1])
+        elif pending is not None:
+            raise HTTPException(status_code=409, detail="A different source import is already active")
+    return {"ok": True}
 
 
 #### DRIVERS API ENDPOINTS ####
@@ -983,7 +955,7 @@ def _receipt(receipt, source_id, request_id, wait):
     error = None
     try:
         if wait > 0:
-            core.wait(receipt, timeout=wait)
+            core.wait(receipt, timeout=wait, derived=False)
     except (Fault, Timeout) as exception:
         error = str(exception)
     status = core.engine.status()
@@ -1194,22 +1166,6 @@ def timeseries_exists(req: TimeseriesInfoRequest) -> dict[str, Any]:
     return {"uris": app.state.manager.timeseries_exists_batch(req.uris, view=req.view, epoch=req.epoch)}
 
 
-@app.get("/sparql_json")
-def sparql_json(query: str, include_dependencies: bool = True, wait_for_fresh: bool = False):
-    try:
-        serialized = app.state.manager.sparql_json(
-            query, include_dependencies=include_dependencies, wait_for_fresh=wait_for_fresh,
-        )
-        if serialized is not None:
-            return _sparql_results_to_rows(serialized)
-        result = app.state.manager.sparql_dict(
-            query, include_dependencies=include_dependencies, wait_for_fresh=wait_for_fresh,
-        )
-        return result
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-
 @app.get("/sparql")
 def sparql(
     request: Request,
@@ -1251,8 +1207,7 @@ class SparqlQueryRequest(BaseModel):
 
 @app.post("/sparql_json")
 def sparql_json_post(req: SparqlQueryRequest):
-    """POST form of /sparql_json: VALUES-heavy queries (e.g. resolved
-    traversal edges) exceed URL length limits, so the client posts."""
+    """Accept a query body so resolved traversal edges can exceed URL limits."""
     try:
         serialized = app.state.manager.sparql_json(
             req.query,

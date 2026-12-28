@@ -10,6 +10,14 @@ change in any release.
 
 ## [Unreleased]
 
+- Replace `engine_workers` with `live_workers` and `memory_limit` with
+  `duckdb_memory_limit`. Remove `engine_schema`. Unset `build_workers` inherits
+  the live count. See [resource settings](docs/reference/server/configuration.md#resource-settings).
+
+- **Breaking:** Acquirium now uses Escapement 0.5. If you used an earlier
+  storage format, preserve your existing data and start with a fresh data
+  directory. This release cannot upgrade or copy older stores. See
+  [Storage migrations](docs/reference/server/storage-migrations.md).
 - Use `acquirium.to_timestamp()` for scalar timestamps and timestamp columns.
   It replaces `acquirium.timestamp()`.
 
@@ -26,7 +34,7 @@ change in any release.
   directory and database locations. Startup rejects legacy storage settings
   and legacy DuckDB stores in the data directory.
 - **Breaking:** the `python_pool_size` server setting and
-  `ACQUIRIUM_PYTHON_POOL_SIZE`. `engine_workers` sets the Python worker count.
+  `ACQUIRIUM_PYTHON_POOL_SIZE`. Use `live_workers` and `build_workers` to configure Python workers.
 - The `examples/profiling` and `examples/model_workload` benchmarks, which
   measured the previous engine's Python worker pool. Their recorded results
   link to revision `8ae4694`, which still has them.
@@ -71,7 +79,7 @@ change in any release.
 - **Breaking:** class-based transforms (`aq.Transform` and
   `aq.CanonicalTransform`). A subclass of `aq.Transform` declares `inputs`
   (labels that read one stream), `collection_inputs` (labels that read every
-  match), `outputs`, `window` and `freshness`, and defines
+  match), `outputs` and `window`, and defines
   `calculate(self, inputs, context)` or
   `calculate(self, inputs, context, previous)`, returning a dict with every
   declared port. `inputs` maps each label to a Polars frame with `time`,
@@ -98,19 +106,16 @@ change in any release.
 - `list_transforms()` / `inspect_transform(name)` (`GET /transforms`,
   `GET /transforms/{name}`, `acquirium transform list/inspect`). Queries
   select transform outputs with `.measurement(transform=..., port=...)`.
-- `GET /engine/changes` (`client.changes(after=0, skip=0, limit=1000)`) streams
-  signed changes using Escapement's `(after, skip)` cursor.
-  `examples/streaming/alarm_webhook.py` demonstrates a resumable webhook
-  consumer.
-- `[server] engine_path` accepts a `postgres://` URL to keep the engine store
-  in PostgreSQL; `[server] drain_timeout` (default 10s) bounds shutdown drain.
+- `[server] drain_timeout` (default 10s) bounds shutdown drain.
 - Text values on Escapement: each reading is a number or text stored by the
   stream's `value_kind`, keeping non-numeric values (such as fault codes) on
   numeric streams as text.
 
 ### Changed
-- Acquirium requires `escapement-db~=0.4.3` (layout 8 storage). Stream catalogs
-  and compiled transform modules are stored durably inside Escapement (no
+- Writes wait for source publication by default. Use `wait=0` for admission,
+  `acq.wait(receipt)` for live evaluation or `built=True` on that wait to include
+  historical builds. Remove `freshness` from transform declarations.
+- Stream catalogs and compiled transform modules are stored durably inside Escapement (no
   sidecar `stream-catalogs/` or `app-functions/` directories), and every
   Escapement `Snapshot` pins its epoch until dropped.
 - A stream registered without a `value_kind` is numeric from the start (still
@@ -124,7 +129,7 @@ change in any release.
   URI's local name (`Pump`), with or without a client. In `aq.Query()`, a
   `where(id=...)` CURIE expands when the server binds the query.
 - Stream registration runs on the server in one request (`POST /streams/register`),
-  validating before writing and recompiling transforms once under one lock. The
+  validating before writing and checking the revision after recompilation. The
   request is plain JSON, with JSON-LD value objects for RDF terms and dates.
 - Configuration reloads resolve query text in process via `ManagerReads`
   instead of calling the server over HTTP.

@@ -161,19 +161,22 @@ def test_experiment_http_wrappers_reuse_session_and_report_server_detail(monkeyp
 
     client = AcquiriumClient()
     monkeypatch.setattr(client._http, "post", Mock(side_effect=[
-        _response(200, b'{"sequence": 1}'),
+        _response(200, b'[{"sequence": 1}]'),
+        _response(200, b'[{"value": 12.5}]'),
         _response(400, b'{"detail": "variable belongs to a different study"}'),
     ]))
-    monkeypatch.setattr(client._http, "get", Mock(return_value=_response(200, b'[{"value": 12.5}]')))
     with patch("requests.post", side_effect=AssertionError("use the client session")), \
             patch("requests.get", side_effect=AssertionError("use the client session")):
-        assert client.observe_experiment("run", "urn:var", value=12.5) == {"sequence": 1}
+        entries = [dict(form="value", variable_id="urn:var", value=12.5)]
+        assert client.record_experiment_batch("run", entries) == [{"sequence": 1}]
         assert client.list_experiment_observations("study") == [{"value": 12.5}]
         with pytest.raises(HTTPError, match="variable belongs to a different study"):
             client.attach_experiment_bytes("run", "urn:foreign", b"file", filename="file.txt")
 
-    assert client._http.post.call_count == 2
-    client._http.get.assert_called_once()
+    assert client._http.post.call_count == 3
+    selection = client._http.post.call_args_list[1]
+    assert selection.args[0].endswith("/observations/query")
+    assert selection.kwargs["json"] == {}
 
 
 # ── Graph ──────────────────────────────────────────────────
@@ -453,3 +456,70 @@ def test_exact_bounds_and_typed_pages_share_one_half_open_selection(client):
     assert client.timeseries_df(empty, **options).equals(frame.head(0))
     with pytest.raises(HTTPError, match="start must not exceed end"):
         client.timeseries_df_many([uri], start_ns=2, end_ns=1)
+
+
+def test_wait_uses_one_snapshot_for_results_receipts_and_saved_replies(offline):
+    import json
+    from acquirium import Receipt, WriteResult
+
+    acq = Acquirium(health_timeout=None, insert_batch_rows=1)
+    acq.client = offline
+    replies = [
+        _response(200, b'{"rows_inserted":1,"receipts":[{"sequence":4,"published":false,"error":null}]}'),
+        _response(200, b'{"rows_inserted":1,"receipts":[{"sequence":9,"published":true,"error":null}]}'),
+        _response(200, b'{"sequence":12,"published":false,"error":null}'),
+    ]
+    with patch.object(offline._http, "post", side_effect=replies):
+        result = acq.insert_timeseries_batch("meter", {"flow": [(1, 2.), (2, 3.)]})
+        deletion = acq.delete_timeseries("meter", "flow", [1], wait=0)
+    assert isinstance(result, WriteResult) and isinstance(deletion, Receipt)
+    assert result.rows_inserted == result["batches"] == 2
+    first, last = result.receipts
+    assert first.sequence == 4 and first.error is None
+    assert not first.published and last.published and result.published
+    saved = json.loads(json.dumps(result))
+    assert saved == result and set(saved["receipts"][0]) == {"sequence", "published", "error"}
+
+    empty = acq.insert_timeseries_batch("meter", {})
+    assert empty.published and empty.receipts == []
+    for writes, sequence in [
+        (first, 4), (result, 9), (result.receipts, 9), (saved, 9), (saved["receipts"][0], 4),
+        ([deletion, result, first], 12), (iter([last, first]), 9), (empty, 0), ([], 0),
+    ]:
+        with patch.object(offline._http, "get", return_value=_response(200, b'{"epoch":17}')) as get:
+            assert acq.wait(writes, timeout=7, built=True) == {"epoch": 17}
+            get.assert_called_once_with(f"{offline.base_url}/engine/snapshot",
+                                        params={"after": sequence, "timeout": 7, "built": True}, timeout=12)
+    assert not first.published
+
+    from dataclasses import replace
+    import polars as pl
+    pending = replace(acq.stream("meter", "flow"), _after=7)
+    with patch.object(offline, "timeseries_df", return_value=pl.DataFrame()) as fetch:
+        pending.dataframe(after=first)
+        assert fetch.call_args.kwargs["after"] == 7
+        pending.dataframe(after=result)
+        assert fetch.call_args.kwargs["after"] == 9
+
+    with patch.object(offline, "timeseries_df_many", return_value=pl.DataFrame(
+        schema={"ts": pl.Datetime("ns", "UTC"), "uri": pl.String}
+    )) as fetch:
+        acq.read([pending], after=[first, result])
+        assert fetch.call_args.kwargs["after"] == 9
+
+    # Both HTTP transports take the same evaluation barrier as wait().
+    with patch.object(offline._http, "get") as get, patch.object(offline._http, "post") as post:
+        for after, expected in [(first, 4), (result, 9), ([deletion, result], 12), (9, 9), ([], 0)]:
+            offline._timeseries(30, uri="flow", after=after, value_mode="typed")
+            assert get.call_args.kwargs["params"]["after"] == expected
+            offline._timeseries(30, uris=["flow"], after=after, value_mode="typed")
+            assert post.call_args.kwargs["json"]["after"] == expected
+
+    with patch.object(offline._http, "get") as get:
+        with pytest.raises(ValueError, match="another server"):
+            acq.stream("meter", "flow").dataframe(after=Receipt({"sequence": 1}, server="other"))
+        with pytest.raises(ValueError, match="another server"):
+            acq.wait([result, Receipt({"sequence": 1}, server="https://other.example")])
+        with pytest.raises(ValueError, match="sequence"):
+            acq.wait([result, {"sequence": -1}])
+        get.assert_not_called()

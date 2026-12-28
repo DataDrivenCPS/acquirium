@@ -9,13 +9,9 @@ host = "0.0.0.0"
 port = 8000
 exact_only = true
 
-# Data directory: the Escapement engine's DuckDB file, the experiment ledger,
-# the Oxigraph graph store and the embedding cache live under this path.
+# The data directory contains Escapement, the experiment ledger, the Oxigraph
+# graph store and the embedding cache.
 data_dir = ".acquirium"
-
-# Escapement's DuckDB file. Use a fresh data directory when switching from the
-# former storage schema.
-# engine_path = ".acquirium/escapement-epoch.duckdb"
 
 # RDF graph store path (Oxigraph).  Defaults to {data_dir}/.oxigraph.
 # graph_path = ".acquirium/.oxigraph"
@@ -26,9 +22,9 @@ data_dir = ".acquirium"
 # Set to true to wipe all data on server startup (useful for development).
 recreate = false
 
-# Parallel native operator execution.
-engine_workers = 2
-
+# If a backfill delays live results, reduce build concurrency.
+# live_workers = 2
+# build_workers = 1
 
 # ---------------------------------------------------------------------------
 # Additional or overriding ontology sources.
