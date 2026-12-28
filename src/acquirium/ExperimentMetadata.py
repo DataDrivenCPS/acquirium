@@ -322,7 +322,7 @@ class ExperimentMetadata:
             if self._publish_pending():
                 self._reconcile_due = True
             if not reconcile or self._on_publish is None:
-                return {"ok": True, "unpublished": []}
+                return {"ok": True}
             # A later delivery may set this again while the callback compiles.
             self._reconcile_due = False
         try:
@@ -331,7 +331,7 @@ class ExperimentMetadata:
             with self.lock:
                 self._reconcile_due = True
             raise
-        return {"ok": True, "unpublished": []}
+        return {"ok": True}
 
     @contextmanager
     def edit(self):

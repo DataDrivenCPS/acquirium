@@ -158,17 +158,17 @@ def test_batch_declarations_and_observations_are_ordered_and_atomic(ac):
     assert _post(ac, declarations_url, conflict).status_code == 400
     assert len(client.list_experiment_variables(template_id)) == 3
     run = client.start_experiment(template_id, {})
-    url = f"/experiments/runs/{run['run_id']}/observations/batch"
-    observations = [dict(variable_id=variables[0]["variable_id"], value=4),
-                    dict(variable_id=variables[1]["variable_id"], stream_uri="urn:test:flow", key=["p1"]),
-                    dict(variable_id=variables[2]["variable_id"], value={"case": 1})]
+    url = f"/experiments/runs/{run['run_id']}/record"
+    observations = [dict(form="value", variable_id=variables[0]["variable_id"], value=4),
+                    dict(form="reference", variable_id=variables[1]["variable_id"], stream_uri="urn:test:flow", key=["p1"]),
+                    dict(form="value", variable_id=variables[2]["variable_id"], value={"case": 1})]
     # The last value is invalid: no prefix of the batch may be committed.
     assert _post(ac, url, [*observations, {**observations[0], "value": "bad"}]).status_code == 400
     assert client.list_experiment_observations(template_id) == []
     assert _post(ac, url, [{**observations[1], "key": None}]).status_code == 400
     assert _post(ac, url, [{**observations[0], "key": ["p1"]}]).status_code == 400
     assert _post(ac, url, [{**observations[1], "key": ["p1", "p2"]}]).status_code == 400
-    assert _post(ac, url, [{**observations[1], "start": "2026-01-01T00:00:00Z"}]).status_code == 400
+    assert _post(ac, url, [{**observations[1], "interval": ["2026-01-01T00:00:00Z"]}]).status_code == 422
     assert _post(ac, url, [{**observations[0], "variable_id": "missing"}]).status_code == 404
     other = client.define_experiment("other batches")
     foreign = _declare(client, other["template_id"], "foreign", "output", "scalar")
@@ -190,22 +190,22 @@ def test_table_artifact_batch_validation_and_atomicity(ac):
     run = client.start_experiment(study["template_id"], {})
     buffer = io.BytesIO()
     pl.DataFrame({"x": [1, 2]}).write_parquet(buffer)
-    attachment = dict(variable_id=table["variable_id"], artifact=dict(filename="table.parquet",
+    attachment = dict(form="artifact", variable_id=table["variable_id"], artifact=dict(filename="table.parquet",
         media_type="application/vnd.apache.parquet", data=base64.b64encode(buffer.getvalue()).decode()))
     with pytest.raises(HTTPError):
-        client.observe_experiment_batch(run["run_id"], [attachment, dict(variable_id=scalar["variable_id"], value="bad")])
+        client.record_experiment_batch(run["run_id"], [attachment, dict(form="value", variable_id=scalar["variable_id"], value="bad")])
     assert client.list_experiment_observations(study["template_id"]) == []
     assert client.experiment_usage()["files"] == 0
     malformed = {**attachment, "artifact": {**attachment["artifact"], "data": base64.b64encode(b"not parquet").decode()}}
     with pytest.raises(HTTPError, match="Parquet"):
-        client.observe_experiment_batch(run["run_id"], [malformed])
-    client.observe_experiment_batch(run["run_id"], [attachment, dict(variable_id=scalar["variable_id"], value=3)])
+        client.record_experiment_batch(run["run_id"], [malformed])
+    client.record_experiment_batch(run["run_id"], [attachment, dict(form="value", variable_id=scalar["variable_id"], value=3)])
     rows = client.list_experiment_observations(study["template_id"])
     assert [row["sequence"] for row in rows] == [1, 2]
     saved = client.experiment_artifact(rows[0]["artifact_digest"])
     assert pl.read_parquet(io.BytesIO(saved))["x"].to_list() == [1, 2]
     with pytest.raises(HTTPError, match="unknown artifact"):
-        client.observe_experiment_batch(run["run_id"], [dict(variable_id=table["variable_id"], artifact_digest="missing")])
+        client.record_experiment_batch(run["run_id"], [dict(form="artifact_reference", variable_id=table["variable_id"], artifact_digest="missing")])
 
 
 @pytest.mark.parametrize("sweep", [False, True])

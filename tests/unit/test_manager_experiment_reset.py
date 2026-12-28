@@ -66,7 +66,7 @@ def test_external_experiment_ledger_persists_until_manager_recreates_it(tmp_path
         fresh = ledger.define("fresh study")
         result = ledger.declare(fresh["template_id"], "cost", "output", "scalar", {})
         new_run = ledger.start(fresh["template_id"], {})
-        assert ledger.observe(new_run["run_id"], result["variable_id"], value=12.5)["sequence"] == 1
+        assert ledger.record_batch(new_run["run_id"], [dict(form="value", variable_id=result["variable_id"], value=12.5)])[0]["sequence"] == 1
 
 
 def test_managed_runtime_refuses_legacy_store_before_making_runtime_dir(tmp_path, separate_server):

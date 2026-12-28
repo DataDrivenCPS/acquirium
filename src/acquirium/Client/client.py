@@ -245,9 +245,6 @@ class AcquiriumClient(GraphReads):
             headers={"X-Acquirium-Recording-Id": recording_id},
         ).json()
 
-    def observe_experiment(self, run_id: str, variable_id: str, **body: Any) -> dict: return self._experiment_post(f"/experiments/runs/{run_id}/variables/{quote(variable_id, safe='')}/observations", body)
-    def observe_experiment_batch(self, run_id: str, observations: list[dict]) -> list[dict]:
-        return self._experiment_post(f"/experiments/runs/{run_id}/observations/batch", observations)
     def annotate_experiment_stream(self, run_id: str, stream_uri: str, *, start: str, end: str | None = None, metadata: dict | None = None) -> dict:
         return self._experiment_post(f"/experiments/runs/{run_id}/stream-annotations", {"stream_uri": stream_uri, "start": start, "end": end, "metadata": {} if metadata is None else metadata})
     def close_experiment_stream_annotation(self, annotation_id: str, *, end: str) -> dict:

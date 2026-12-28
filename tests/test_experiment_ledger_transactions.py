@@ -180,7 +180,7 @@ def test_values_that_json_cannot_carry_are_rejected(ledger):
     run = ledger.start(study["template_id"], {})["run_id"]
     for variable, value in ((scalar, float("nan")), (scalar, float("inf")), (data, {"x": float("inf")})):
         with pytest.raises(ValueError):
-            ledger.observe(run, variable, value=value)
+            ledger.record_batch(run, [dict(form="value", variable_id=variable, value=value)])
     assert ledger.observations(study["template_id"]) == []
 
 

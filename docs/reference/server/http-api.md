@@ -167,7 +167,7 @@ Term types: `uri`, `literal`, `bnode`. Literals may include `"xml:lang"` or `"da
 
 ### `GET /sparql_json`
 
-Legacy endpoint. Executes a SPARQL SELECT query and returns results in an internal `{columns, rows, datatypes}` format. Prefer `/sparql` for new code.
+The Python client uses this endpoint. It executes a SPARQL SELECT query and returns results in an internal `{columns, rows, datatypes}` format. Prefer `/sparql` for new code.
 
 `rows` holds every cell as text. `datatypes` is a matrix of the same shape naming what each cell is: `"iri"` for a node, the XSD datatype IRI of a typed literal (`http://www.w3.org/2001/XMLSchema#integer`, `...#date`, ...), `null` for a plain string or an unbound cell. The Python client's `metadata()` parses typed values from it.
 
@@ -598,7 +598,7 @@ and the [recording guide](../../how-to/record-experiments.md) for Python example
 
 `GET /experiments/templates/{template_id}/runs` and
 `GET /experiments/templates/{template_id}/observations` accept `status`,
-`started_after`, `started_before`, and a legacy `metadata` filter encoded as a
+`started_after`, `started_before`, and a `metadata` filter encoded as a
 JSON object string. Observation reads also accept `run_id` and `variable_id`.
 
 The shared query builder selects graph nodes first. The Python client passes
@@ -616,7 +616,7 @@ Example request body:
 }
 ```
 
-Both accept the same lifecycle and legacy metadata filters as their GET forms.
+Both accept the same lifecycle and metadata filters as their GET forms.
 Observation selection bodies can also include `run_id` and `variable_id`.
 Responses are the corresponding lists of run or observation objects. An empty
 ID list returns an empty list. IDs are scoped to the specified Study.
@@ -633,9 +633,8 @@ graph intent commit together. Invalid entries reject the whole SQL batch.
 See [batch recording forms](../experiments/_index.md).
 
 `POST /experiments/metadata/sync` takes `{}` and returns
-`{"ok": true, "unpublished": []}` after delivering the durable outbox and
-completing scheduled declaration upgrades. `unpublished` is an always-empty
-compatibility field. Delivery and document-read failures propagate; the server
+`{"ok": true}` after delivering the durable outbox.
+Delivery and document-read failures propagate; the server
 does not rebuild acknowledged metadata from SQL. Restore missing authoritative
 graphs with their matching backup. The Python interface synchronizes
 automatically. See [storage migration and recovery](storage-migrations.md).

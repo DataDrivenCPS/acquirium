@@ -2,11 +2,12 @@
 title: Copy stored readings
 ---
 
-`acquirium migrate` copies registered raw streams between two running
-Acquirium servers that use the Escapement 0.5 storage format. Run the
-command from the destination release. Start with `--dry-run` to check
-compatibility without changing either server. The command cannot upgrade
-[older stores](storage-migrations.md).
+Use the destination release’s `acquirium migrate` to move registered raw
+streams and their stored readings to a fresh server. Both running servers
+must use the Escapement 0.5 storage format. Start the destination with the
+updated configuration and application code before copying. The command
+does not install software, convert an [earlier storage format](storage-migrations.md)
+or change the source server.
 
 ## The command
 

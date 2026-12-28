@@ -281,7 +281,7 @@ def load_config(path: Path | None = None, *, discover: bool = True) -> LoadedCon
         if "read_batch_size" in data.get("server", {}):
             raise ValueError("Remove [server] read_batch_size. Acquirium batches Arrow responses automatically.")
         directory = selected.parent
-        # Existing driver payloads consume this compatibility field.
+        # Resolve driver paths relative to the selected configuration file.
         data["__config_dir"] = str(directory)
         fingerprint = sha256(
             json.dumps(data, sort_keys=True, default=str).encode()

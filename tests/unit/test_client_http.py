@@ -161,13 +161,14 @@ def test_experiment_http_wrappers_reuse_session_and_report_server_detail(monkeyp
 
     client = AcquiriumClient()
     monkeypatch.setattr(client._http, "post", Mock(side_effect=[
-        _response(200, b'{"sequence": 1}'),
+        _response(200, b'[{"sequence": 1}]'),
         _response(400, b'{"detail": "variable belongs to a different study"}'),
     ]))
     monkeypatch.setattr(client._http, "get", Mock(return_value=_response(200, b'[{"value": 12.5}]')))
     with patch("requests.post", side_effect=AssertionError("use the client session")), \
             patch("requests.get", side_effect=AssertionError("use the client session")):
-        assert client.observe_experiment("run", "urn:var", value=12.5) == {"sequence": 1}
+        entries = [dict(form="value", variable_id="urn:var", value=12.5)]
+        assert client.record_experiment_batch("run", entries) == [{"sequence": 1}]
         assert client.list_experiment_observations("study") == [{"value": 12.5}]
         with pytest.raises(HTTPError, match="variable belongs to a different study"):
             client.attach_experiment_bytes("run", "urn:foreign", b"file", filename="file.txt")
