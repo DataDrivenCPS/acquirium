@@ -23,7 +23,7 @@ from acquirium.Storage.values import normalize_value_mode
 from rdflib import Graph
 from rdflib.namespace import NamespaceManager
 import logging
-from acquirium.Client.writes import Receipt, Write, WriteResult, wait_sequence
+from acquirium.Client.writes import Receipt, Write, WriteResult, read_sequence, wait_sequence
 logger = logging.getLogger(__name__)
 
 DEFAULT_HEALTH_REQUEST_TIMEOUT = 30.0
@@ -351,6 +351,7 @@ class AcquiriumClient(GraphReads):
 
     def _timeseries(self, timeout, *, value_mode, **selection):
         """Send the same selection as GET parameters or a grouped POST body."""
+        selection["after"] = read_sequence(selection.get("after"), self.base_url)
         selection["value_mode"] = normalize_value_mode(value_mode)
         url = f"{self.base_url}/timeseries"
         options = dict(headers={"Accept": "application/vnd.apache.arrow.stream"},
@@ -372,7 +373,7 @@ class AcquiriumClient(GraphReads):
         epoch: int | None = None,
         start_ns: int | None = None,
         end_ns: int | None = None,
-        after: int | None = None,
+        after: int | Write | Iterable[Write] | None = None,
         view: str = "canonical",
     ) -> pl.DataFrame:
         """
@@ -381,7 +382,7 @@ class AcquiriumClient(GraphReads):
         Integer UTC ``start_ns`` and ``end_ns`` override their respective string
         bounds. Typed reads return ``ts, uri, number, text`` with the requested
         URI. Other modes return ``ts, value, uri`` with the resolved URI.
-        ``after`` waits for live evaluation through that sequence.
+        ``after`` waits for live evaluation through a sequence, receipt, write result or collection of writes.
         ``view`` selects the final replacement ("canonical") or original
         input ("raw") at the read's epoch. The internal "stored" view reads one
         physical stream exactly, the stage a ``view("exact")`` query selects.
@@ -405,7 +406,7 @@ class AcquiriumClient(GraphReads):
         epoch: int | None = None,
         start_ns: int | None = None,
         end_ns: int | None = None,
-        after: int | None = None,
+        after: int | Write | Iterable[Write] | None = None,
         view: str = "canonical",
     ) -> pl.DataFrame:
         """Read several streams at one epoch in one request.
@@ -438,7 +439,7 @@ class AcquiriumClient(GraphReads):
         start_ns: int | None = None,
         end_ns: int | None = None,
         timeout: float = 60.0,
-        after: int | None = None,
+        after: int | Write | Iterable[Write] | None = None,
         view: str = "canonical",
     ) -> Iterator[pl.DataFrame]:
         """

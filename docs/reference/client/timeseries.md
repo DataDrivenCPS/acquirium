@@ -38,7 +38,7 @@ describe the original replies and do not refresh when you wait.
 A wait covers live evaluation. Use `built=True` to include eligible historical
 builds. Check `snapshot["failures"]` for outstanding work. Compare source
 readings at `evaluated` with derived readings at `epoch` from the same snapshot.
-A read with `after=receipt.sequence` also waits for live evaluation, then
+A read with `after=result`, `after=receipt` or `after=[first, second]` also waits for live evaluation, then
 selects the latest snapshot unless you specify a valid epoch.
 
 A timeout leaves accepted requests in progress. To retry after a lost
