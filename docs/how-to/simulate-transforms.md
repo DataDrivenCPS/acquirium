@@ -2,48 +2,40 @@
 title: Try a transform before deployment
 ---
 
-Suppose you want to change how many principal components a building's
-anomaly detector keeps. You need to see the scores, especially around a
-known fault. Run the proposed Python calculation locally with `simulate`.
-You can use your own frames or read from Acquirium. Neither trial installs
-a transform, writes readings or runs downstream calculations.
+Before deploying a change to a calculation, you can test it in Python without
+installing anything or writing results to the server:
 
-The snippets below run in order from `examples/building_pca` in a checkout.
-Activate the [checkout environment](../getting-started.md#install)
-first. Save the Python blocks in order as one script in that directory.
+- **`MyTransform.simulate(...)`** runs a `Transform` class on a local pandas or
+  Polars DataFrame—no server, graph, or instance declaration required.
+- **`client.simulate(...)`** runs a transform instance against readings stored
+  on an Acquirium server, and with `compare=True` diffs its output against the
+  currently installed transform.
 
-## Develop on local frames
+The snippets below run from `examples/building_pca` in a checkout (with the
+[checkout environment](../getting-started.md#install) active).
+
+## Try a class on a local DataFrame
 
 Start with the example's [PCA class](https://github.com/DataDrivenCPS/acquirium/blob/main/examples/building_pca/declarations.py)
-or define an independent transform in a notebook cell. A class can run
-without a client, graph, database or deployment.
+(`PCAScore` fits PCA on the preceding 30 days and scores each hour). Load the
+synthetic sensor arrays into a wide Polars DataFrame with a `time` column and
+one column per sensor, then score October 1:
 
 ```python
-from datetime import datetime, timezone
 import polars as pl
-import acquirium as aq
-
-from declarations import PCAScore, SOURCE, score
+from declarations import PCAScore
 from readings import readings
 
+# `times` is UTC nanoseconds; `signals` maps each sensor name to its values.
 times, signals = readings()
+df = pl.DataFrame(signals).with_columns(pl.Series("time", times))
 
-# Build a wide table with a UTC time column and one column per sensor,
-# named by stream URI (as required by collection inputs in simulate()).
-df = pl.DataFrame({"time": pl.Series(times).cast(pl.Datetime("ns", "UTC"))})
-for name, values in signals.items():
-    stream_uri = str(aq.Stream.from_source(SOURCE, name))
-    df = df.with_columns(pl.Series(stream_uri, values))
-
-# Keep September through October 1: 30 days of training data plus the day to score.
-df = df.filter(
-    (pl.col("time") >= datetime(2025, 9, 1, tzinfo=timezone.utc))
-    & (pl.col("time") < datetime(2025, 10, 2, tzinfo=timezone.utc))
-)
-
+# Only score October 1; each window still reads the prior 30 days from `df`.
 day = [("2025-10-01", "2025-10-02")]
 local = PCAScore.simulate(
-    inputs={"sensors": df}, parameters={"components": 2}, ranges=day,
+    inputs={"sensors": df},
+    parameters={"components": 2},
+    ranges=day,
 )
 print(local["score"].head(3))
 ```
@@ -60,86 +52,72 @@ shape: (3, 3)
 └─────────────────────────┴──────────┴──────┘
 ```
 
-The wide frame has one column per sensor. Use the units the calculation
-expects. The first score needs September's training data, even though
-`ranges` asks for only October 1. Its hourly grid produces 24 rows.
-With less history the calculation receives what is available and can
-return `None` for an unreliable score. See
-[local inputs](../reference/transforms/transform-class.md#offline-simulation)
-for pandas indexes, long frames and independent sensor clocks.
+Use the units the calculation expects. See
+[offline simulation](../reference/transforms/transform-class.md#offline-simulation)
+for pandas `DatetimeIndex`, long frames, and `{stream: frame}` mappings.
 
-## Discover scopes and try stored readings
+## Try an instance on stored readings
 
-Start a disposable server. Give it the same training period and the
-same four sensors as the local calculation. A temporary configuration
-points to the example's declarations without changing the checkout.
+When your readings and plant model live on a server, pass a bound transform
+instance (here `score` from `declarations.py`) to `client.scopes` and
+`client.simulate`. Only your local Python process runs `calculate`:
 
 ```python
-import json
+# Find the scope URIs whose inputs are ready on the server.
+building = client.scopes(score, ready_only=True)[0]
+
+# Run the proposed instance against stored readings for October 1.
+trial = client.simulate(score, scope=building, ranges=day)
+
+# Try different parameter values without changing the server.
+for k in (1, 2, 3):
+    result = client.simulate(
+        score, scope=building, ranges=day, parameters={"components": k},
+    )
+    print(building, k, result["score"]["value"].mean())
+```
+
+Parameter overrides apply only to that `simulate` call.
+
+::::{dropdown} Setup: load `examples/building_pca` into a disposable local server
+Run this block between the two snippets above if you do not already have a
+server loaded with `examples/building_pca`:
+
+```python
 from pathlib import Path
 import tempfile
+import acquirium as aq
+from declarations import SOURCE, score
 
 scratch = tempfile.TemporaryDirectory()
 config = Path(scratch.name) / "acquirium.toml"
-spec = str(Path("declarations.py").resolve()) + ":transforms"
-config.write_text(f"[[transforms]]\nspec = {json.dumps(spec)}\n")
+config.write_text(f'[[transforms]]\nspec = "{Path("declarations.py").resolve()}:transforms"\n')
+
 client = aq.init(config, data_dir=scratch.name, exact_only=True)
-# Register the four sensor streams and insert the same September–October 1 readings.
-streams = []
-batch = {}
-timestamps = df["time"].to_list()
-for name in signals:
-    streams.append({
+streams = [
+    {
         "source_id": SOURCE,
         "stream_name": name,
         "property_uri": f"urn:building-pca:{name}",
-        "value_kind": "numeric",
         "data_source": SOURCE,
-    })
-    stream_uri = str(aq.Stream.from_source(SOURCE, name))
-    batch[name] = list(zip(timestamps, df[stream_uri].to_list()))
-
+    }
+    for name in signals
+]
 client.register_streams(streams)
 client.insert_graph_file("metadata.ttl", source_id="building-pca-layout")
-result = client.insert_timeseries_batch(SOURCE, batch)
-client.wait(result, built=True, timeout=120)
+
+batch = {name: list(zip(times.tolist(), values.tolist())) for name, values in signals.items()}
+client.wait(client.insert_timeseries_batch(SOURCE, batch), built=True, timeout=120)
 ```
 
-The declaration `score` binds the sensors by building. Use the proposed
-instance to check what would match, or an installed name to inspect its
-bindings. A ready scope has all required inputs. Its stored results might
-still be catching up.
+Call `aq.shutdown()` and `scratch.cleanup()` when finished.
+::::
 
-```python
-print(client.scopes(score))
-print(client.scopes("building-pca-score", ready_only=True))
-building = client.scopes(score, ready_only=True)[0]
-trial = client.simulate(score, scope=building, ranges=day)
-assert trial["score"].equals(local["score"])
-```
+## Compare with an installed calculation
 
-If several scopes match, iterate explicitly. Each call takes a fresh
-snapshot. You can also loop over parameter values.
-
-```python
-for site in client.scopes(score, ready_only=True):
-    for k in (1, 2, 3):
-        result = client.simulate(score, scope=site, ranges=day,
-                                 parameters={"components": k})
-        print(site, k, result["score"]["value"].mean())
-```
-
-An override lasts for one call. It leaves other declaration and scope
-parameters in effect. Only local code runs. The client reads successive
-batches and reuses overlapping history. Allow memory for a window's data,
-the calculation's temporary arrays, the input batches and all returned rows.
-When comparing, allow for the selected stored results and alignment too.
-
-## Compare with the installed calculation
-
-With `compare=True`, Acquirium uses the installed transform with the same
-name and scope. To compare a differently named candidate, pass the installed
-name, here `compare="building-pca-score"`.
+Pass `compare=True` to compare your trial against the installed transform with
+the same name and scope (or pass `compare="installed-name"` for a differently
+named transform):
 
 ```python
 changes = client.simulate(
@@ -153,28 +131,20 @@ print(changes.filter(pl.col("status") != "unchanged"))
 | 00:00, before the fault | 0.01 | 1.19 |
 | 13:00, after the fault | 1.57 | 1.99 |
 
-With an alarm threshold of 1, the trial would trigger a false alarm at midnight.
-
-The trial leaves the two-component model installed. [Recomputing history](check-deploy-transforms.md#recompute-history)
-would still use two components. To deploy a new setting, edit the declaration
-and preview the reload.
-
-The stored scores come from the same snapshot as the sensor readings.
-If a warning says some scores may be incomplete, inspect
-`client.inspect_transform(score.name)` before interpreting additions or
-removals. Comparison uses what is stored immediately. See
-[comparison frames](../reference/client/transforms.md#comparison-frames).
+With an alarm threshold of `1.0`, switching to 1 component would trigger a
+false alarm at midnight. A trial changes nothing on the server; see
+[comparison frames](../reference/client/transforms.md#comparison-frames) for
+all columns and status values.
 
 ## Isolate a failing window
 
-Try passing the text `"two"` where NumPy expects an integer. Python
-reports the original error inside `calculate`, with a note naming the
-transform, scope, first failing anchor in UTC and an exact range to copy.
+If `calculate` raises an error during simulation, execution stops immediately
+and attaches a note naming the transform, scope, UTC timestamp, and a
+single-window `ranges` argument you can copy to replay just that window:
 
 ```python
 try:
-    client.simulate(score, scope=building, ranges=day,
-                    parameters={"components": "two"})
+    client.simulate(score, scope=building, ranges=day, parameters={"components": "two"})
 except TypeError as error:
     print(error.__notes__[-1])
 ```
@@ -182,55 +152,41 @@ except TypeError as error:
 Transform 'building-pca-score', scope 'urn:building-pca:hq', window 2025-10-01T00:00:00.000000000+00:00 UTC. Rerun with ranges=[(1759276800000000000, 1759276800000000001)].
 ```
 
-No later windows run and no partial frames are returned. Correct the
-parameter and rerun just the anchor from the note.
+Fix the parameter and replay just that window (it still receives its full
+30-day lookback):
 
 ```python
-one = [(1759276800000000000, 1759276800000000001)]
-fixed = client.simulate(score, scope=building, ranges=one,
-                        parameters={"components": 2})
-assert fixed["score"].equals(local["score"].head(1))
+one_window = [(1759276800000000000, 1759276800000000001)]
+fixed = client.simulate(score, scope=building, ranges=one_window, parameters={"components": 2})
 ```
 
-The one-nanosecond interval still reads the full 30 days. On a live
-server, another call can see new corrections. For an exact replay after
-inputs change, keep the original input frames and rerun offline.
+## Preview and deploy
 
-## Preview and deploy the chosen model
-
-Move a notebook class to a top-level definition in a Python file. Put
-the chosen parameters on the instance. Simulation overrides are never
-saved. The example keeps two components on `score` in `declarations.py`.
+Once you are happy with the calculation, put the class and chosen instance at
+the top level of a `.py` file, list it in `acquirium.toml`, and preview or
+reload:
 
 ```python
 report = client.preview(score)[0]
 print(report["warnings"])
 for instance in report["instances"]:
     print(instance["scope"], instance.get("work"))
-aq.shutdown()
-scratch.cleanup()
 ```
-
-For a real installation, list the chosen instance in your server's
-`acquirium.toml` alongside the other transforms you want to keep
-(a reload removes transforms omitted from the configuration):
 
 ```toml
 [[transforms]]
 spec = "declarations.py:transforms"
 ```
 
-Run `acquirium reload --dry-run` against that server to review bindings,
-retractions, and potential downstream work, then run `acquirium reload` to
-install the configured plan. Agreement over a day does not change how
-deployment checks code identity.
+Run `acquirium reload --dry-run` to inspect bindings, retractions, and
+potential downstream work, then `acquirium reload` to install it.
 
 | Operation | Which calculation runs? | Published effect |
 | --- | --- | --- |
 | `PCAScore.simulate` or `client.simulate` | Proposed class in your process | None |
-| `client.preview` or `acquirium reload --dry-run` | No calculation | None |
-| `acquirium reload` | Configured calculations affected by the change | Installs the plan and updates affected results |
-| `client.recompute` | Installed calculation for the selected history | Replaces results and can update downstream transforms |
+| `client.preview` or `acquirium reload --dry-run` | None | None |
+| `acquirium reload` | Configured transforms affected by edits | Installs plan and updates affected outputs |
+| `client.recompute` | Installed transform on selected history | Replaces outputs and updates downstream readers |
 
-See [installing and repairing transforms](check-deploy-transforms.md) for
-progress and recovery after deployment.
+See [Install, inspect, and repair transforms](check-deploy-transforms.md) for
+monitoring progress and recovering from failures.
