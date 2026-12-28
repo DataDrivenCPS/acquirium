@@ -319,8 +319,9 @@ sys.exit(17)
         assert {(row["name"], row["code"]) for row in sample["errors"]} == {
             ("meter", "exit"), ("pump", "setup")}
         assert "17" in sample["actors"]["failures"]["meter"]
-        assert report["engine"]["pending"] == sample["engine"]["pending"] == 2
-        assert report["memory"] == sample["memory"]
+        assert sample["engine"] == engine.return_value
+        assert sample["memory"]["server"] == memory.return_value
+        assert "engine" not in report and "memory" not in report
         engine.assert_called_once_with()
         memory.assert_called_once_with()
         manager.transforms.list.assert_called_once_with()

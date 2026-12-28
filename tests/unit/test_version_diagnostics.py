@@ -14,6 +14,7 @@ import pytest
 from typer.testing import CliRunner
 
 from acquirium import diagnostics
+from acquirium.operations import observe
 from acquirium.Client.client import AcquiriumClient, VersionMismatchWarning
 from acquirium.cli import app
 from acquirium.internals.versions import VERSION_HEADER, acquirium_version
@@ -152,13 +153,10 @@ def test_doctor_reports_an_unreachable_server_and_exits_nonzero(offline_port):
 
 
 def test_doctor_shows_unknown_for_a_server_without_diagnostics(fake):
-    server = fake("0.0.1-other", {
-        "/startup": {"installed": True, "error": None},
-        "/transforms": {"ok": True, "transforms": []},
-        "/drivers/list": {"ok": True, "drivers": []},
-    })
+    server = fake("0.0.1-other")
     with warnings.catch_warnings(record=True):
         document = diagnostics.collect(server.client())
+    assert server.requests == ["/diagnostics"]
     found = document["server"]
     assert found["reachable"] and found["unavailable"] == "not reported by this server version"
     # The version still comes from the response header; nothing is inferred.
@@ -171,12 +169,11 @@ def test_doctor_shows_unknown_for_a_server_without_diagnostics(fake):
 
 
 def test_doctor_names_a_missing_target(fake):
-    server = fake(acquirium_version(), {
-        "/diagnostics": DIAGNOSTICS, "/startup": {"installed": True},
-        "/transforms": {"ok": True, "transforms": []}, "/drivers/list": {"ok": True, "drivers": []},
-    })
+    server = fake(acquirium_version(), {"/diagnostics": DIAGNOSTICS})
     client = server.client()
     transform = diagnostics.collect(client, transform="absent")
+    assert server.requests == ["/diagnostics", "/transforms/absent?definition=False"]
+    assert diagnostics.report_document(transform)["health"] == "incomplete"
     assert transform["target"] == {"kind": "transform", "name": "absent",
                                    "error": "no transform of this name is installed"}
     driver = diagnostics.collect(client, driver="absent")
@@ -193,23 +190,24 @@ DIAGNOSTICS = {
     "resources": {"live_workers": {"value": 2, "default": True},
                   "build_workers": {"value": 2, "default": True},
                   "duckdb_memory_limit": {"value": "4GB", "default": False}},
-    "engine": {"fault": None, "pending": 0},
 }
 
 SECRET = "postgresql://ops:hunter2@db.internal:5432/plant"
 
 
 def test_a_report_keeps_credentials_connection_strings_and_readings_out(fake):
+    sample = observe(dict(
+        startup=lambda: dict(installed=True),
+        actors=lambda: dict(running=[], stopped=["trainer"], failed=[]),
+        transforms=lambda: [dict(name="clean", status="failed", instances=1, instance_statuses={"failed": 1},
+            error=f"could not open {SECRET}: password=hunter2 rejected; reading 73.25 above 70.5\n"
+                  "Traceback (most recent call last):\n  frame holding 99.125")],
+        drivers=lambda: [dict(name="boiler", spec=f"drivers.py:Boiler?url={SECRET}",
+                              status="failed (exit 17)", unit_warnings=1)],
+        engine=lambda: dict(fault="disk offline", pending=0, evaluated=1, eligible=1),
+    ))
     server = fake(acquirium_version(), {
-        "/diagnostics": DIAGNOSTICS,
-        "/startup": {"installed": True, "error": None,
-                     "deployment": {"transforms": ["clean"], "pending": False,
-                                    "actors": {"running": [], "stopped": ["trainer"]}}},
-        "/transforms": {"ok": True, "transforms": [{
-            "name": "clean", "status": "failed", "paused": None, "warnings": [],
-            "error": f"could not open {SECRET}: password=hunter2 rejected; reading 73.25 above 70.5\n"
-                     "Traceback (most recent call last):\n  frame holding 99.125",
-            "instances": [{"scope": "urn:tank:3", "status": "failed"}]}]},
+        "/diagnostics": dict(DIAGNOSTICS, observation=sample),
         "/transforms/clean": {"ok": True, "transform": {
             "name": "clean", "status": "failed", "paused": None, "paused_upstream": [],
             "error": "token=abc123 value -4.5e3 at 2026-12-01T00:00:00Z", "warnings": [],
@@ -217,21 +215,22 @@ def test_a_report_keeps_credentials_connection_strings_and_readings_out(fake):
                            "inputs": {"reading": {"status": "bound", "matches": [{"stream": "urn:s:1"}]}},
                            "failure": {"reason": "failed", "frontier": None,
                                        "message": "Bearer eyJhbGciOi 12.5 degC"}}]}},
-        "/drivers/list": {"ok": True, "drivers": [{
-            "name": "boiler", "spec": f"drivers.py:Boiler?url={SECRET}", "status": "degraded",
-            "streams": {"active": 4, "total": 4}, "unit_warnings": 1}]},
     })
     document = diagnostics.collect(server.client(), transform="clean")
     text, as_json = reports(document)
+    assert json.loads(as_json)["markdown"] == text
+    for output in ("\n".join(diagnostics.doctor(document)), text):
+        for reason in ("disk offline", "failed (exit", "could not open", "keep a corrected unit"):
+            assert output.count(reason) == 1
     for leaked in ("hunter2", "db.internal", "abc123", "eyJhbGciOi", "73.25", "70.5", "99.125", "-4.5e3",
                    "12.5", "Traceback", "drivers.py:Boiler"):
         assert leaked not in text, leaked
         assert leaked not in as_json, leaked
     # What a reader needs stays.
-    for kept in ("| Storage layout | | 11 |", "`duckdb_memory_limit`: 4GB", "failed   clean",
+    for kept in ("| Storage layout | | 11 |", "`duckdb_memory_limit`: 4GB", "ERROR  transform clean",
                  "<connection string>", "password=<redacted>", "urn:tank:3", "2026-12-01T00:00:00Z",
                  "input reading: bound, 1 stream(s) matched", "stopped  trainer",
-                 "boiler: 1 stream(s) keep a corrected unit; collection continues", "### Expected behavior"):
+                 "stream(s) keep a corrected unit; collection continues", "### Expected behavior"):
         assert kept in text, kept
     # The CLI prints the same document; JSON parses on its own.
     result = CliRunner().invoke(app, ["doctor", "--report", "--json", "--transform", "clean",
@@ -294,8 +293,6 @@ def test_memory_scopes_stay_separate(monkeypatch):
 
 
 def test_doctor_reads_one_sample_and_only_the_requested_target(fake):
-    from acquirium.operations import observe
-
     sample = observe(dict(
         engine=lambda: dict(pending=3, evaluated=4, eligible=5),
         startup=lambda: dict(installed=True, resolved=True, error="old failure"),
@@ -338,10 +335,10 @@ def test_report_scrubs_quoted_credentials_and_unavailable_components_in_both_for
     document = {
         "generated_at": "now",
         "client": dict.fromkeys(("acquirium", "escapement", "python", "implementation", "os", "machine"), "test"),
-        "server": {"reachable": True, "startup": {"unavailable": reason},
+        "server": {"reachable": True, "startup": None,
                    "issues": [{"severity": "error", "component": "actor", "name": "meter",
                                "message": "failed to start client_secret=private_value reading 123.45"}],
-                   "drivers": {"unavailable": reason}, "transforms": {"unavailable": reason}},
+                   "drivers": None, "transforms": None, "unavailable": {"drivers": reason, "transforms": reason, "startup": reason}},
         "target": {"kind": "driver", "name": "demo", "error": (
             r"""{"client_secret": "private value", "token": "private token", "api_key": "escaped \"private value"} """
             """{'password': 'private password'} access_token=private_token"""

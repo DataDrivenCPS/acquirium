@@ -19,11 +19,11 @@ def _check_section(key, value):
 
     if key in ("engine", "actors", "startup", "memory"):
         require(value, dict)
-    if key in ("drivers", "transforms", "issues", "errors"):
+    if key in ("drivers", "transforms", "issues"):
         require(value, list)
         for row in value:
             require(row, dict)
-            if key in ("issues", "errors"):
+            if key == "issues":
                 for field in ("severity", "component", "message"):
                     require(row[field], str)
                 continue
@@ -32,6 +32,7 @@ def _check_section(key, value):
                 require(row["status"], str)
                 require(row.get("activity", {}), dict)
             else:
+                require(row.get("status", "unknown"), str)
                 require(row["instances"], int)
                 require(row["instance_statuses"], dict)
                 for count in row["instance_statuses"].values():
@@ -87,6 +88,11 @@ def observe(readers):
             data[key] = None
             data["unavailable"][key] = f"{type(exc).__name__}: {exc}"
     data["issues"] = issues(data)
+    return _with_errors(data)
+
+
+def _with_errors(data):
+    """Derive the JSON shortcut from the same issues used for health checks."""
     data["errors"] = [item for item in data["issues"] if item["severity"] == "error"]
     return data
 
@@ -112,7 +118,8 @@ def issues(data):
         counts = row["instance_statuses"]
         name = row["name"]
         if failed := counts.get("failed"):
-            add("error", "transform", "failed", f"{failed} failed instances", name)
+            detail = f": {row['error']}" if row.get("error") else ""
+            add("error", "transform", "failed", f"{failed} failed instances{detail}", name)
         elif row.get("error"):
             add("error", "transform", "planning", row["error"], name)
         if row.get("paused"):
@@ -123,8 +130,9 @@ def issues(data):
         name = row["name"]
         if row["status"].startswith("failed"):
             add("error", "driver", "exit", row["status"], name)
-        if row.get("unit_warnings"):
-            add("warning", "driver", "unit_conflict", "Conflicting unit declarations", name)
+        if warnings := row.get("unit_warnings"):
+            add("warning", "driver", "unit_conflict",
+                f"{warnings} stream(s) keep a corrected unit; collection continues", name)
         if row.get("activity", {}).get("failing"):
             add("error", "driver", "collection", "Latest collection failed", name)
         if row.get("activity", {}).get("write_failing"):
@@ -151,7 +159,7 @@ class Status(dict):
         """Missing observations take precedence over operational failures."""
         if self.unavailable or not self.reachable:
             return 3
-        return int(check and bool(self.errors))
+        return int(check and health(self) == "errors")
 
 
 def status(client):
@@ -175,7 +183,7 @@ def validated(payload):
     result = Status(payload)
     if not isinstance(result.get("unavailable"), dict):
         result["unavailable"] = {"status": "missing availability information"}
-    for key in ("engine", "drivers", "actors", "transforms", "memory", "startup", "uptime", "observed_at", "reachable", "issues", "errors"):
+    for key in ("engine", "drivers", "actors", "transforms", "memory", "startup", "uptime", "observed_at", "reachable", "issues"):
         if result.get(key) is None:
             result["unavailable"].setdefault(key, "missing observation")
             result[key] = None
@@ -188,17 +196,12 @@ def validated(payload):
     # A partial response from another server version may still contain
     # useful counters. Preserve them for scripts, and skip incomplete text
     # sections rather than reporting absent counters as zero.
-    for key, required in (("engine", ("pending", "evaluated", "eligible")),
-                          ("actors", ("running", "stopped", "failed")),
-                          ("memory", ("server", "descendants"))):
-        section = result[key]
-        if section is not None:
-            missing = [field for field in required if field not in section]
-            if missing:
-                result.unavailable[key] = f"missing {', '.join(missing)}"
+    if result.engine is not None:
+        missing = [key for key in ("pending", "evaluated", "eligible") if key not in result.engine]
+        if missing:
+            result.unavailable["engine"] = f"missing {', '.join(missing)}"
     result["issues"] = result["issues"] or []
-    result["errors"] = result["errors"] or []
-    return result
+    return _with_errors(result)
 
 
 def health(data):

@@ -25,8 +25,8 @@ temperature stream.
 
 ```python
 temperature = acq.stream("building", "temperature")
-print(temperature.latest_timestamp())
-print(temperature.age())
+reading = acq.freshness([temperature])[str(temperature)]
+print(reading.latest, reading.age)
 ```
 
 ## Pause one calculation
@@ -108,8 +108,8 @@ acquirium doctor --driver thermometer --report --json
 Doctor collects version, storage and resource information with one
 operational observation. The server records `observed_at` and the client
 records `generated_at` on its own clock. Naming a driver or transform
-adds one separate inspection that may reflect later changes. Older
-servers without a combined observation require separate requests.
+adds one separate inspection that may reflect later changes. If the
+server lacks a combined observation, doctor reports incomplete information.
 
 Without a reachable server, doctor still prints local facts and exits 1.
 Report mode also works offline. It prints Markdown to standard output.

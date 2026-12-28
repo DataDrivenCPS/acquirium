@@ -50,10 +50,13 @@ def test_check_reports_faults_without_treating_progress_as_failure(client, faile
                           transforms=lambda: [dict(name="mean", instances=42 + failed, instance_statuses=counts,
                                                                  paused={"state": "paused", "since": 1})]))
     assert health(report) == ("errors" if failed else "warnings")
-    client._http.get.return_value.json.return_value = report
+    # A stale shortcut must never override the authoritative issue list.
+    client._http.get.return_value.json.return_value = dict(report, errors=[] if failed else [{"stale": True}])
     result = CliRunner().invoke(cli.app, ["status", "--json"] + (["--check"] if check else []))
     assert result.exit_code == code
-    assert {i["severity"] for i in json.loads(result.stdout)["issues"]} == (
+    output = json.loads(result.stdout)
+    assert output["errors"] == report["errors"]
+    assert {i["severity"] for i in output["issues"]} == (
         {"info", "warning"} | ({"error"} if failed else set()))
     client._http.get.assert_called_once()
     client._http.close.assert_called_once()

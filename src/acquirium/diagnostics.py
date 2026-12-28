@@ -1,7 +1,6 @@
 """Collect and present diagnostics for `acquirium doctor`.
 
-``collect`` reads one operational sample with environment facts. Only a
-server without that observation needs separate component requests. A
+``collect`` reads one operational sample with environment facts. A
 named target adds one explicit read. Missing facts remain unknown.
 
 ``doctor`` renders that document as text and ``report`` as Markdown for a
@@ -21,10 +20,6 @@ from typing import Any
 from acquirium.Client.client import get_json
 from acquirium.operations import health, issue_lines, validated
 from acquirium.internals.versions import environment, package_version
-
-#: Transform statuses that need attention, in the order a report lists them.
-ATTENTION = ("failed", "pausing", "paused", "stale", "held", "behind", "pending", "waiting", "ambiguous")
-
 
 def _call(read, missing="not reported by this server version"):
     """``(result, None)`` or ``(None, reason)`` for one server read; a 404
@@ -66,34 +61,17 @@ def collect(client, *, transform: str | None = None, driver: str | None = None) 
     server["reachable"] = True
     if not isinstance(info, dict):
         server.update(versions={"acquirium": client.server_version, "escapement": None},
-                      environment=None, storage={"layout": None}, resources=None, engine=None,
-                      unavailable=error or "invalid diagnostics")
-        info = {}
+                      storage={"layout": None}, unavailable=error or "invalid diagnostics")
     else:
-        server.update({k: v for k, v in info.items() if k != "observation"})
-    if "observation" in info:
-        sample = validated(info["observation"] if isinstance(info["observation"], dict) else {})
-        server.update(observed_at=sample.observed_at, issues=sample.issues,
-                      unavailable=sample.unavailable, engine=sample.engine, memory=sample.memory)
-        startup = sample.startup
-        server["actors"] = sample.actors
-        transforms, drivers = sample.transforms, sample.drivers
-        missing = sample.unavailable
-    else:
-        # Only older servers lack a combined sample. Do not retry a failed
-        # component against a newer observation and mix observation times.
-        missing = {}
-        startup, missing["startup"] = _call(client.startup_status)
-        listing, missing["transforms"] = _call(client.list_transforms)
-        transforms = listing.get("transforms") if isinstance(listing, dict) else None
-        listing, missing["drivers"] = _call(lambda: get_json(client, "/drivers/list"))
-        drivers = listing.get("drivers") if isinstance(listing, dict) else None
-    for key, value, project in (("startup", startup, dict), ("transforms", transforms, _transform_summaries),
-                                ("drivers", drivers, lambda rows: [_driver_summary(row) for row in rows])):
-        try:
-            server[key] = project(value) if value is not None else {"unavailable": missing.get(key, "unknown")}
-        except (KeyError, TypeError, AttributeError, ValueError):
-            server[key] = {"unavailable": "invalid observation"}
+        server.update({key: info.get(key) for key in ("versions", "environment", "storage", "resources")})
+        observation = info.get("observation")
+        if isinstance(observation, dict):
+            sample = validated(observation)
+            for key in ("observed_at", "issues", "unavailable", "engine", "memory", "actors",
+                        "startup", "transforms", "drivers"):
+                server[key] = sample[key]
+        else:
+            server["unavailable"] = "server did not provide an operational observation"
     if transform is not None:
         found, error = _call(lambda: client.inspect_transform(transform, definition=False)["transform"],
                              "no transform of this name is installed")
@@ -111,29 +89,6 @@ def _quote(text):
     from urllib.parse import quote
 
     return quote(text, safe="")
-
-
-def _transform_summaries(transforms):
-    """Name, status, pause and error of each transform, from ``/transforms``."""
-    rows = []
-    for item in transforms:
-        if "instance_statuses" in item:
-            rows.append({"status": "unknown", **item, "warnings": []})
-            continue
-        instances = [entry for entry in item.get("instances", ())]
-        rows.append({
-            "name": item["name"], "status": item.get("status"),
-            "paused": item.get("paused"), "error": item.get("error"),
-            "instances": len(instances),
-            "instance_statuses": dict(Counter(entry.get("status") for entry in instances)),
-            "warnings": list(item.get("warnings", ())),
-        })
-    return rows
-
-
-def _driver_summary(item):
-    # The spec is left out: it can carry a driver's address.
-    return {key: item.get(key) for key in ("name", "status", "streams", "unit_warnings")}
 
 
 # --------------------------------------------------------------------------
@@ -163,32 +118,28 @@ def _resource(name, entry):
 
 
 def _startup_line(startup):
-    if not startup or "unavailable" in startup:
-        return f"unknown ({(startup or {}).get('unavailable', 'not reported')})"
+    if not startup:
+        return "unknown"
     if not startup.get("installed"):
         return "still installing the configuration"
     if startup.get("resolved"):
         return "configuration installed by a later reload"
     if startup.get("error"):
-        if not startup.get("failure"):
-            return "startup reported an error"
-        failure = startup.get("failure") or {}
-        kind = (failure.get("error") or "error").replace("_", " ")
-        return f"configuration not installed ({kind})"
+        return "startup reported an error"
     return "configuration installed"
 
 
 def _engine_line(engine):
     if not engine:
         return "unknown"
-    faults = [f"{key.replace('_', ' ')}: {engine[key]}" for key in
-              ("fault", "evaluator_fault", "upkeep_fault", "prune_fault") if engine.get(key)]
-    parts = faults or ["no faults"]
-    if engine.get("pending"):
+    parts = []
+    if "pending" not in engine:
+        parts.append("pending requests unknown")
+    elif engine["pending"]:
         parts.append(f"{engine['pending']} request(s) pending")
     if engine.get("backfilling"):
         parts.append(f"backfilling {engine['backfilling'].get('instances_remaining', '?')} instance(s)")
-    return "; ".join(parts)
+    return "; ".join(parts) or "no pending requests"
 
 
 def _memory_lines(memory):
@@ -266,17 +217,15 @@ def _component_lines(server, *, scrubbed=False):
     clean = scrub if scrubbed else (lambda text: text)
     lines = [_row("Issue", clean(line)) for line in issue_lines(server)]
     transforms = server.get("transforms")
-    if isinstance(transforms, dict):
-        lines.append(_row("Transforms", f"unknown ({clean(transforms['unavailable'])})"))
+    if transforms is None:
+        lines.append(_row("Transforms", "unknown"))
     else:
-        summary = _counts(item["status"] for item in transforms) or "none installed"
-        lines.append(_row("Transforms", f"{len(transforms)}: {summary}" if transforms else summary))
+        summary = _counts(item.get("status", "unknown") for item in transforms)
+        lines.append(_row("Transforms", f"{len(transforms)}: {summary}" if transforms else "none installed"))
         for item in transforms:
-            if item["status"] in ATTENTION:
-                detail = f": {clean(_first_line(item['error']))}" if item.get("error") else ""
-                lines.append(_row("", f"{item['status']:<8} {item['name']}{detail}"))
-    deployment = (server.get("startup") or {}).get("deployment")
-    actors = server.get("actors") or (deployment or {}).get("actors")
+            if item.get("status") in ("pausing", "stale", "held", "behind", "pending", "waiting"):
+                lines.append(_row("", f"{item['status']:<8} {item['name']}"))
+    actors = server.get("actors")
     if actors:
         running, stopped = actors.get("running", []), actors.get("stopped", [])
         total = len(running) + len(stopped)
@@ -286,30 +235,13 @@ def _component_lines(server, *, scrubbed=False):
     else:
         lines.append(_row("Actors", "unknown"))
     drivers = server.get("drivers")
-    if isinstance(drivers, dict):
-        lines.append(_row("Drivers", f"unknown ({clean(drivers['unavailable'])})"))
+    if drivers is None:
+        lines.append(_row("Drivers", "unknown"))
     else:
-        summary = _counts(_driver_state(item) for item in drivers)
+        summary = _counts("failed" if item["status"].startswith("failed") else item["status"]
+                          for item in drivers)
         lines.append(_row("Drivers", f"{len(drivers)}: {summary}" if drivers else "none running"))
-        for item in drivers:
-            note = _driver_note(item)
-            if note:
-                lines.append(_row("", f"{_driver_state(item):<8} {item['name']}: {note}"))
     return lines
-
-
-def _driver_state(item):
-    status = item.get("status") or "unknown"
-    return "failed" if status.startswith("failed") else status
-
-
-def _driver_note(item):
-    notes = []
-    if str(item.get("status", "")).startswith("failed"):
-        notes.append(item["status"])
-    if item.get("unit_warnings"):
-        notes.append(f"{item['unit_warnings']} stream(s) keep a corrected unit; collection continues")
-    return "; ".join(notes)
 
 
 def _first_line(text):
@@ -365,7 +297,7 @@ def _progress(failure, clean):
                      else "nothing built yet")
     if failure.get("message"):
         parts.append(clean(_first_line(failure["message"])))
-    return "; ".join(parts) or "behind"
+    return "; ".join(parts) or "no pending requests" or "behind"
 
 
 # --------------------------------------------------------------------------
@@ -427,7 +359,7 @@ def _md(value) -> str:
     return str(value).replace("|", "\\|") if value not in (None, "") else "unknown"
 
 
-def _markdown(document: dict) -> str:
+def _markdown(document, components, details) -> str:
     """A Markdown bug report from a diagnostics document.
 
     Selects versions, operating systems, resource settings, server and
@@ -469,13 +401,7 @@ def _markdown(document: dict) -> str:
         lines += ["### Server and deployment status", "",
                   f"- Health: {health(server)}", f"- Startup: {scrub(_startup_line(startup))}",
                   f"- Engine: {scrub(_engine_line(server.get('engine'))) if server.get('engine') else 'unknown'}"]
-        failure = startup.get("failure")
-        if failure and not startup.get("resolved"):
-            lines.append(f"- Startup failure: {(failure.get('error') or '').replace('_', ' ')}, "
-                         f"stage {failure.get('stage')}")
-            if failure.get("conflicts"):
-                lines.append(f"  - {len(failure['conflicts'])} declaration conflicts")
-        lines += _bullets(_component_lines(server, scrubbed=True))
+        lines += _bullets(components)
         lines.append("")
     target = document.get("target")
     if target:
@@ -483,7 +409,7 @@ def _markdown(document: dict) -> str:
         if "error" in target:
             lines.append(f"- Not available: {scrub(target['error'])}")
         else:
-            lines += _bullets(_target_lines(target, scrubbed=True))
+            lines += _bullets(details)
         lines.append("")
     lines += ["### Reproduction steps", "", "1. ", "", "### Expected behavior", "", "", "### Actual behavior", "", ""]
     return "\n".join(lines)
@@ -511,17 +437,18 @@ def _bullets(rows):
 def report_document(document: dict) -> dict:
     """Export only the same safe fields used by the Markdown renderer."""
     document = _export(document)
-    return {"markdown": _markdown(document), "client": document["client"],
+    server, target = document["server"], document.get("target")
+    components = _component_lines(server, scrubbed=True) if server.get("reachable") else []
+    details = _target_lines(target, scrubbed=True) if target and "inspection" in target else []
+    return {"markdown": _markdown(document, components, details), "client": document["client"],
             "server": {key: document["server"].get(key) for key in (
                 "reachable", "versions", "environment", "storage", "resources")},
             "health": health(document["server"]),
-            "status": [line.strip() for line in _component_lines(document["server"], scrubbed=True)
-                       if line.strip()] if document["server"].get("reachable") else [],
-            "target": None if not document.get("target") else {
-                "kind": document["target"]["kind"], "name": document["target"]["name"],
-                "error": scrub(document["target"]["error"]) if "error" in document["target"] else None,
-                "lines": [] if "error" in document["target"] else
-                [line.strip() for line in _target_lines(document["target"], scrubbed=True) if line.strip()]}}
+            "status": [line.strip() for line in components],
+            "target": None if not target else {
+                "kind": target["kind"], "name": target["name"],
+                "error": scrub(target["error"]) if "error" in target else None,
+                "lines": [line.strip() for line in details]}}
 
 
 _PRIVATE = re.compile(
@@ -565,4 +492,4 @@ def _export(document):
 
 def report(document: dict) -> str:
     """Render an allowlisted Markdown report locally."""
-    return _markdown(_export(document))
+    return report_document(document)["markdown"]

@@ -1879,10 +1879,7 @@ def operational_status():
 
 @app.get("/diagnostics")
 def diagnostics():
-    """Collect environment facts and one operational sample for doctor.
-
-    Retain the engine and memory projections for existing diagnostic clients.
-    """
+    """Collect environment facts and one operational sample for doctor."""
     sample = operational_status()
     engine = sample["engine"] or {}
     return {
@@ -1890,8 +1887,5 @@ def diagnostics():
         "environment": environment(),
         "storage": {"layout": engine.get("layout")},
         "resources": app.state.manager.resources,
-        "memory": sample["memory"],
-        "engine": {key: engine.get(key) for key in (
-            "fault", "evaluator_fault", "upkeep_fault", "prune_fault", "pending", "backfilling")},
         "observation": sample,
     }
