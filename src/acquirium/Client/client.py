@@ -351,8 +351,9 @@ class AcquiriumClient(GraphReads):
 
     def _timeseries(self, timeout, *, value_mode, **selection):
         """Send the same selection as GET parameters or a grouped POST body."""
-        selection["after"] = read_sequence(selection.get("after"), self.base_url)
         selection["value_mode"] = normalize_value_mode(value_mode)
+        if selection.get("after") is not None:
+            selection["after"] = read_sequence(selection["after"], self.base_url)
         url = f"{self.base_url}/timeseries"
         options = dict(headers={"Accept": "application/vnd.apache.arrow.stream"},
                        stream=True, timeout=timeout)

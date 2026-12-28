@@ -14,7 +14,7 @@ from rdflib import URIRef
 from acquirium.Client.explore.core import Query
 from acquirium.Client.explore.expr import AttrProxy
 from acquirium.declarations import CanonicalTransform, Transform, bind_queries
-from acquirium.Client.writes import Receipt, Write, WriteResult
+from acquirium.Client.writes import Receipt, Write, WriteResult, read_sequence
 from acquirium.Client.client import AcquiriumClient, CAPACITY_RETRY_S, DEFAULT_HEALTH_REQUEST_TIMEOUT
 from acquirium.Client.streams import Stream
 from acquirium.Experiments import Point, StudyService
@@ -364,6 +364,7 @@ class Acquirium:
         """
         if shape not in ("long", "wide"):
             raise ValueError("shape must be 'long' or 'wide'")
+        after = read_sequence(after, self.client.base_url)
         names = {}
         for stream in streams:
             if not isinstance(stream, Stream):
