@@ -58,6 +58,7 @@ dependencies = [
     "requests>=2.32.5",
     "uvicorn>=0.38.0",
     "networkx>=3.6.1",
+    "beniget>=0.5.1,<0.6",
 ]
 
 [project.optional-dependencies]

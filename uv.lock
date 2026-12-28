@@ -39,6 +39,7 @@ name = "acquirium"
 version = "0.4.1"
 source = { editable = "." }
 dependencies = [
+    { name = "beniget" },
     { name = "duckdb" },
     { name = "escapement-db" },
     { name = "fastapi" },
@@ -96,6 +97,7 @@ docs = [
 
 [package.metadata]
 requires-dist = [
+    { name = "beniget", specifier = ">=0.5.1,<0.6" },
     { name = "duckdb", specifier = ">=2.0.0" },
     { name = "escapement-db", specifier = "==0.5.0b2" },
     { name = "fastapi", specifier = ">=0.125.0" },
@@ -245,6 +247,18 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/43/65/318323f98dbee45d42dff61d8f047181bc6f2268a9068cfad035a46be5af/beautifulsoup4-4.15.0.tar.gz", hash = "sha256:288e3ca7d54b06f2ac191970bc275c1939cb46d450b255bf6718b04aa37ab4f7", size = 632571, upload-time = "2026-06-07T16:44:20.453Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/88/c6/92fcd42f1ba33e1184263f25bfabf3d27c383410470f169e4b8163bf9c17/beautifulsoup4-4.15.0-py3-none-any.whl", hash = "sha256:d6f88de62e1d4e38ecb1077eb9724cd0eff29d2a08ca16a401e9b9e93f117cf9", size = 109924, upload-time = "2026-06-07T16:44:21.566Z" },
+]
+
+[[package]]
+name = "beniget"
+version = "0.5.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "gast" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ec/d3/14f987e83301a794f8fd3217942cafe3a9ec1440c8dd2882f9255fec642d/beniget-0.5.1.tar.gz", hash = "sha256:976d40c6f22650d133b00291e6fe3ab8e9850a83ba121d834ea5c74db7f66c0d", size = 44712, upload-time = "2026-11-11T08:10:53.824Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/33/40/6840c2e7d29b791702202c6e9da224cc189fdb3f28a72de43fa328c29753/beniget-0.5.1-py3-none-any.whl", hash = "sha256:c57375e04fa8c812d2f3650900bbb393615810e49673e9a62de329e1b3696938", size = 21663, upload-time = "2026-11-11T08:10:52.355Z" },
 ]
 
 [[package]]
@@ -1016,6 +1030,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/00/78/f34251dadb8f3921264a1d9b8946f5e542014ee2614b285261b4e40e6775/fsspec-2026.7.0.tar.gz", hash = "sha256:c803c40f4cf860b49dea58ee3e1c33cb9c790520e233537e1340049f89b82a88", size = 317040, upload-time = "2026-07-28T16:34:51.052Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/fd/3c/6a2bf344106328fd04963664a60b9bb6496fc25df8e962fcdc1367285fb9/fsspec-2026.7.0-py3-none-any.whl", hash = "sha256:b57ddbafedfaef7018c1ecab32aa200a9d7ca26b77965f64e48b70061249d279", size = 206583, upload-time = "2026-07-28T16:34:49.538Z" },
+]
+
+[[package]]
+name = "gast"
+version = "0.7.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/91/f6/e73969782a2ecec280f8a176f2476149dd9dba69d5f8779ec6108a7721e6/gast-0.7.0.tar.gz", hash = "sha256:0bb14cd1b806722e91ddbab6fb86bba148c22b40e7ff11e248974e04c8adfdae", size = 33630, upload-time = "2025-11-29T15:30:05.266Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1d/33/f1c6a276de27b7d7339a34749cc33fa87f077f921969c47185d34a887ae2/gast-0.7.0-py3-none-any.whl", hash = "sha256:99cbf1365633a74099f69c59bd650476b96baa5ef196fec88032b00b31ba36f7", size = 22966, upload-time = "2025-11-29T15:30:03.983Z" },
 ]
 
 [[package]]

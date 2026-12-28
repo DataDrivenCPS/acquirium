@@ -16,7 +16,7 @@ Subcommands:
   acquirium driver start CONFIG    Submit the config's [[drivers]] to a server.
   acquirium driver list            List drivers running on a server.
   acquirium driver stop --name X   Stop a running driver.
-  acquirium reload [--dry-run]     Install the server config's [[transforms]].
+  acquirium reload [--dry-run]     Install the server config's [[transforms]], or preview them.
   acquirium transform list         List installed transforms and instance status.
   acquirium transform inspect NAME Inspect instances, bindings, settings, and progress.
   acquirium config init [PATH]     Write a starter acquirium.toml.
@@ -453,7 +453,15 @@ def actor_logs(
 
 @app.command("reload")
 def reload_command(
+    wait: Annotated[bool, typer.Option("--wait", help="Wait for affected calculations.")] = False,
+    timeout: Annotated[Optional[float], typer.Option("--timeout", help="Seconds to wait for calculations.")] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Report what installing would change.")] = False,
+    allow_replacement: Annotated[bool, typer.Option(
+        "--allow-replacement",
+        help="Replace transforms and actors installed from another configuration entry, for this reload only.",
+    )] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", help="List every instance, its ranges and what it depends on.")] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Print the raw result document")] = False,
     config: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to acquirium.toml (for server address)")] = None,
     server_url: _ServerUrlOpt = None,
     server_port: _ServerPortOpt = None,
@@ -461,13 +469,36 @@ def reload_command(
     """Install the transforms and actors in the server configuration.
 
     Entries removed from the configuration are uninstalled. Use --dry-run
-    to see the transform, actor, instance, and binding changes before installing.
+    to see, before installing, which instances would be recalculated or
+    retracted and why, over which time ranges and at most how much work,
+    and apart from that, what the instances downstream may recalculate as
+    a result (--verbose lists every instance and range). Nothing is
+    calculated for a dry run.
+
+    A transform or actor already installed from another file or target is
+    a declaration conflict: the reload is refused and nothing changes.
+    --allow-replacement accepts this reload's replacements.
     """
     import requests
 
+    import math
+    from acquirium.Client.client import ReloadError
+    from acquirium.views import declaration_conflicts, deployment_error
+
+    if wait and dry_run:
+        raise typer.BadParameter("--wait cannot be used with --dry-run")
+    if timeout is not None and (not wait or not math.isfinite(timeout) or timeout < 0):
+        raise typer.BadParameter("--timeout requires --wait and a nonnegative finite delay")
     client = _server_client(config, server_url, server_port)
     try:
-        result = client.reload(dry_run=dry_run)
+        result = client.reload(dry_run=dry_run, allow_replacement=allow_replacement)
+    except ReloadError as error:
+        # The JSON document goes to stdout for --json; the text to stderr.
+        if as_json:
+            typer.echo(json.dumps({"ok": False, **error.report}, indent=2))
+        else:
+            typer.echo("\n".join(deployment_error(error.report)), err=True)
+        raise typer.Exit(1)
     except requests.HTTPError as error:
         typer.echo(f"Reload failed\n{error.detail}", err=True)
         raise typer.Exit(1)
@@ -475,13 +506,42 @@ def reload_command(
         typer.echo(f"Could not reach {client.base_url}: {error}", err=True)
         raise typer.Exit(1)
     transforms, actors = result["transforms"], result.get("actors", {})
-    lines = [f"{label}: transform {name}" for label in ("added", "removed") for name in transforms[label]]
+    if wait:
+        from acquirium.Client.observations import Deployment
+
+        try:
+            progress = Deployment(client, result).wait(timeout)
+        except (TimeoutError, requests.RequestException) as error:
+            progress = dict(state="timeout" if isinstance(error, TimeoutError) else "unavailable",
+                            error=str(error))
+        result["catch_up"] = progress
+        if progress["state"] != "caught_up":
+            typer.echo(json.dumps(result if as_json else progress, indent=2))
+            if not as_json:
+                for name, error in actors.get("failed", {}).items():
+                    typer.echo(f"Actor {name} failed: {error}. Fix setup and retry acquirium reload.", err=True)
+            raise typer.Exit(1)
+    if as_json:
+        typer.echo(json.dumps(result, indent=2))
+        if actors.get("failed"):
+            raise typer.Exit(1)
+        return
+    if dry_run:
+        from acquirium.views import deployment_preview
+
+        lines = [line for line in deployment_preview(transforms["transforms"], verbose)
+                 if line != "Nothing would change."]
+    else:
+        lines = [f"{label}: transform {name}" for label in ("added", "removed") for name in transforms[label]]
+        for item in transforms["transforms"]:
+            lines += [f"{item['name']}: {change['message']}" for change in item.get("changes", [])]
     lines += [f"{label}: actor {name}" for label in ("added", "removed", "changed", "restarted")
               for name in actors.get(label, [])]
     lines += [f"failed: actor {name}: {error}" for name, error in actors.get("failed", {}).items()]
     for item in transforms["transforms"]:
-        lines += [f"{item['name']}: {change['message']}" for change in item.get("changes", [])]
         lines += [f"{item['name']}: {warning}" for warning in item.get("warnings", [])]
+    if result.get("conflicts"):
+        lines += declaration_conflicts(result["conflicts"], accepted=not dry_run)
     for line in lines:
         typer.echo(line)
     if not dry_run and actors.get("failed"):
@@ -491,7 +551,8 @@ def reload_command(
         typer.echo(f"Accepted receipt {result['receipt']['sequence']}. "
                    "Retry reload after publication to apply the actor configuration.")
     elif not dry_run:
-        typer.echo("Installed.")
+        milestone = "caught up" if wait else "builds continue in the background"
+        typer.echo(f"Installed at epoch {transforms['epoch']}, {milestone}.")
     elif not lines:
         typer.echo("Nothing would change.")
 
