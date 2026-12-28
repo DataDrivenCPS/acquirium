@@ -106,21 +106,10 @@ class ExperimentVariableRequest(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 class ExperimentStartRequest(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
-class ExperimentObservationRequest(BaseModel):
-    value: Any = None
-    occurred_at: datetime | None = None
-    stream_uri: str | None = None
-    start: datetime | None = None
-    end: datetime | None = None
-    key: list[Any] | None = None
 class ExperimentArtifactRequest(BaseModel):
     filename: str
     media_type: str | None = None
     data: str  # base64 bytes; lets table snapshots use the observation batch
-class ExperimentBatchObservationRequest(ExperimentObservationRequest):
-    variable_id: str
-    artifact: ExperimentArtifactRequest | None = None
-    artifact_digest: str | None = None
 class ExperimentRecordingEntry(BaseModel):
     model_config = {"extra": "forbid"}
     variable_id: str
@@ -272,23 +261,6 @@ def list_experiment_observations(
         started_before=started_before,
         metadata=_experiment_metadata_filter(metadata),
     )
-
-def observe_experiment_variable(run_id: str, variable_id: str, request: ExperimentObservationRequest):
-    observation = ExperimentBatchObservationRequest(variable_id=variable_id, **request.model_dump())
-    return observe_experiment_batch(run_id, [observation])[0]
-
-def observe_experiment_batch(run_id: str, request: list[ExperimentBatchObservationRequest]):
-    try:
-        items = []
-        for observation in request:
-            item = observation.model_dump()
-            start, end = item.pop("start"), item.pop("end")
-            if (start is None) != (end is None):
-                raise ValueError("stream ranges require both start and end")
-            item["interval"] = (start, end) if start is not None else None
-            items.append(item)
-        return app.state.manager.experiments.observe_batch(run_id, items)
-    except KeyError: raise HTTPException(status_code=404, detail="unknown experiment run or variable")
 
 # A full inbox fails before the observations commit, so a retry is safe.
 def record_experiment_batch(
@@ -638,8 +610,6 @@ app.post("/experiments/templates/{template_id}/runs/query")(_engine_errors(query
 app.get("/experiments/templates/{template_id}/observations")(_engine_errors(list_experiment_observations))
 app.post("/experiments/templates/{template_id}/observations/query")(_engine_errors(query_experiment_observations))
 app.get("/experiments/runs/{run_id}")(_engine_errors(get_experiment))
-app.post("/experiments/runs/{run_id}/variables/{variable_id}/observations")(_engine_errors(observe_experiment_variable))
-app.post("/experiments/runs/{run_id}/observations/batch")(_engine_errors(observe_experiment_batch))
 app.post("/experiments/runs/{run_id}/record")(_engine_errors(record_experiment_batch))
 app.post("/experiments/runs/{run_id}/stream-annotations")(_engine_errors(annotate_experiment_stream))
 app.get("/experiments/stream-annotations")(_engine_errors(list_experiment_stream_annotations))

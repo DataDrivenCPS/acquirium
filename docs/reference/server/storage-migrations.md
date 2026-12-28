@@ -45,30 +45,7 @@ updates, but cannot reconstruct metadata whose updates were already acknowledged
 The experiment ledger runs only inside the server, against the server's graph;
 clients reach it through `aq.init()`.
 
-The outbox records each update's declaration format and a scheduled delivery
-frontier. Before normalized reads, the metadata
-component checks the graph generation and drains older operations. It reads
-complete variable documents outside the SQL writer transaction, while holding
-the shared metadata delivery lock. Known semantic, index, and source fields
-stay explicit. Namespaced JSON is preserved; other descriptive fields move
-under `metadata`. Identical duplicates merge. Conflicting duplicates abort
-before scheduling any normalized mutation and identify fields requiring repair.
-
-Explicit metadata-source overrides are normalized in their own graph; semantic
-assertions remain in their original sources. Existing semantic RDF terms are reused without a resolver, and original or
-unresolved spellings remain in documents. Resolved projection changes and a
-scheduled frontier commit atomically in SQL. The format is marked delivered
-only after graph flush and acknowledgment reach that frontier. A restart
-replays pending changes before returning normalized declarations. Pending
-older outbox formats remain readable. Missing acknowledged graphs require
-restoring the matching graph backup; pending new updates cannot replace it.
-
-Experiment recordings use connection-scoped stream and revision primitives to
-commit samples, stream identities, artifacts, observations, and graph intent
-in one SQL transaction. Outbox events may target a run-owned source graph;
-older events retain the experiment graph as their default target. Source
-clears are ordering barriers. Delivery does not perform another SQL reference
-registration. Artifact bytes are stored in the SQL store, content-addressed
-and split into chunks, so they commit and delete with the rows that reference
-them. Deletion and clearing retain recovery for samples orphaned by older
-versions.
+Pending edits are applied in ledger order. A graph clear waits for earlier
+edits to finish. After a restart, the server checks the graph generation
+before delivering pending changes. Restore the matching graph backup if
+acknowledged data is missing.

@@ -138,7 +138,7 @@ def test_delete_keeps_streams_that_other_runs_reference(ac):
     source = client.start_experiment(simulation["template_id"], {})
     ref = _recorded_stream(ac, source, level, [(T0, 1.0)])
     reader = client.start_experiment(analysis["template_id"], {})
-    client.observe_experiment(reader["run_id"], used["variable_id"], stream_uri=ref)
+    client.record_experiment_batch(reader["run_id"], [dict(form="reference", variable_id=used["variable_id"], stream_uri=ref)])
     for run in (source, reader):
         client.finish_experiment(run["run_id"])
     for delete in (lambda: client.delete_experiments([source["run_id"]]),
@@ -183,9 +183,9 @@ def test_ledger_enforces_what_each_kind_stores(ac):
     ]
     for variable, body in rejected:
         with pytest.raises(HTTPError):
-            client.observe_experiment(run, variable, **body)
+            client.record_experiment_batch(run, [dict(form="value", variable_id=variable, **body)])
     for variable, value in ((scalar, 2), (scalar, 2.5), (scalar, True), (text, "ok"), (data, None), (data, [1, {"a": "b"}])):
-        client.observe_experiment(run, variable, value=value)
+        client.record_experiment_batch(run, [dict(form="value", variable_id=variable, value=value)])
     with pytest.raises(HTTPError, match="only file, table, and object"):
         client.attach_experiment_bytes(run, scalar, b"x", filename="x.txt")
     with pytest.raises(HTTPError, match="Parquet"):
@@ -225,7 +225,8 @@ def test_http_artifacts_download_with_their_saved_names(study_api, ac, tmp_path)
         assert _get(ac, f"/experiments/artifacts/{digest}").status_code == 404
     scalar_path = f"/experiments/runs/{run.run_id}/variables/{quote(cost.variable_id, safe='')}"
     assert _post(ac, f"{scalar_path}/file", data=b"x").status_code == 400
-    assert _post(ac, f"{scalar_path}/observations", json={"value": "abc"}).status_code == 400
+    entry = dict(form="value", variable_id=cost.variable_id, value="abc")
+    assert _post(ac, f"/experiments/runs/{run.run_id}/record", json=[entry]).status_code == 400
     run.finish()
     with pytest.raises(RuntimeError, match="start an experiment"):
         report.record(source)
@@ -574,7 +575,8 @@ def test_http_observation_routes_distinguish_missing_and_foreign_variables(ac):
     # Legacy item routes and the current recording route translate ownership errors.
     for invalid_id, expected_status in (("missing", 404), (foreign, 400)):
         item = f"/experiments/runs/{run}/variables/{quote(invalid_id, safe='')}"
-        assert _post(ac, f"{item}/observations", json={"value": 99}).status_code == expected_status
+        entry = dict(form="value", variable_id=invalid_id, value=99)
+        assert _post(ac, f"/experiments/runs/{run}/record", json=[entry]).status_code == expected_status
         assert _post(ac, f"{item}/file", data=b"invalid").status_code == expected_status
         recorded = _post(ac, f"/experiments/runs/{run}/record", json=[{
             "form": "artifact", "variable_id": invalid_id,
@@ -584,10 +586,10 @@ def test_http_observation_routes_distinguish_missing_and_foreign_variables(ac):
     assert client.list_experiment_observations(study) == []
     assert client.experiment_usage()["files"] == 0
 
-    # A percent-escaped valid ID is accepted and gets the first sequence.
-    item = f"/experiments/runs/{run}/variables/{quote(variable, safe='')}/observations"
-    observed = _post(ac, item, json={"value": 42.0})
-    assert observed.status_code == 200 and observed.json()["sequence"] == 1
+    # Rejected entries leave the first sequence available.
+    entry = dict(form="value", variable_id=variable, value=42.0)
+    observed = _post(ac, f"/experiments/runs/{run}/record", json=[entry])
+    assert observed.status_code == 200 and observed.json()[0]["sequence"] == 1
     runs = f"/experiments/templates/{study}/runs/query"
     observations = f"/experiments/templates/{study}/observations/query"
     assert [row["run_id"] for row in _post(ac, runs, json={"run_ids": [run]}).json()] == [run]
@@ -621,28 +623,22 @@ def test_handles_delete_their_records_and_clear_needs_confirmation(study_api):
     assert service.clear(confirm=True)["studies"] == 0
 
 
-def test_legacy_batch_observation_ranges_require_both_bounds(ac):
+def test_reference_recordings_require_a_complete_interval(ac):
     client = ac.client
     study = client.define_experiment("flow intervals")["template_id"]
     flow = _declare(client, study, "flow", "input", "timeseries")["variable_id"]
     run = client.start_experiment(study, {})["run_id"]
-    path = f"/experiments/runs/{run}/observations/batch"
+    path = f"/experiments/runs/{run}/record"
     start, end = T0.isoformat(), T0.replace(hour=1).isoformat()
-    reference = {"stream_uri": "urn:site:flow"}
-
-    # A single bound is invalid whether the other bound was omitted or sent as null.
-    for bounds in ({"start": start}, {"end": end}, {"start": start, "end": None}, {"start": None, "end": end}):
-        response = _post(ac, path, json=[{"variable_id": flow, **reference, **bounds}])
-        assert response.status_code == 400
-        assert response.json()["detail"] == "stream ranges require both start and end"
-    single = f"/experiments/runs/{run}/variables/{quote(flow, safe='')}/observations"
-    assert _post(ac, single, json={**reference, "start": start}).status_code == 400
+    reference = dict(form="reference", variable_id=flow, stream_uri="urn:site:flow")
+    for interval in ([start], [None, end], [start, None], []):
+        response = _post(ac, path, json=[dict(reference, interval=interval)])
+        assert response.status_code == 422
+        assert response.json()["detail"][0]["loc"][:4] == ["body", 0, "reference", "interval"]
     assert client.list_experiment_observations(study) == []
 
-    # Omitted bounds and explicit nulls save an unbounded reference. A pair saves a range.
-    for bounds in ({}, {"start": None, "end": None}, {"start": start, "end": end}):
-        response = _post(ac, path, json=[{"variable_id": flow, **reference, **bounds}])
-        assert response.status_code == 200
+    entries = [reference, dict(reference, interval=None), dict(reference, interval=[start, end])]
+    assert _post(ac, path, json=entries).status_code == 200
     rows = client.list_experiment_observations(study)
     assert [item["sequence"] for item in rows] == [1, 2, 3]
     ranges = [(item["range_start"], item["range_end"]) for item in rows]

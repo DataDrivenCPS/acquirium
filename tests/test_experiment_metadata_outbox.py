@@ -44,7 +44,7 @@ def test_restart_replays_resolved_documents_without_a_resolver(experiment_ledger
     assert restarted.variables(study["template_id"])[0]["metadata"] == variable["metadata"]
     assert restarted.run(run["run_id"])["metadata"] == {"tags": ["A", None, "B"]}
     assert pending(store) == 0
-    restarted.observe(run["run_id"], variable["variable_id"], value=12)
+    restarted.record_batch(run["run_id"], [dict(form="value", variable_id=variable["variable_id"], value=12)])
     assert restarted.observations(study["template_id"])[0]["value"] == 12
     restarted.finish(run["run_id"], "succeeded")
     assert restarted.run(run["run_id"])["metadata"] == {"tags": ["A", None, "B"]}

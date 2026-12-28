@@ -1,4 +1,4 @@
-"""Copy registered raw readings between layout 11 Acquirium servers.
+"""Copy registered raw readings into the destination release using the current storage format.
 
 By default, migration checks all registrations and populated streams before submitting
 writes. The copy verifies retained chunks and uses the preflight's gap

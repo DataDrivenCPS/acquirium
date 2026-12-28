@@ -301,23 +301,6 @@ class ExperimentStore:
             self._execute(conn, "INSERT INTO experiment_runs (run_id,template_id,status,started_at) VALUES (?,?,?,?)", [run["run_id"], template_id, "running", sql_timestamp(run["started_at"])])
             self._queue_metadata(conn, update)
         return run
-    def observe(self, run_id: str, variable_id: str, *, value: Any = None, occurred_at: datetime | None = None, artifact_digest: str | None = None, stream_uri: str | None = None, interval: tuple[datetime,datetime] | None = None, key: tuple | list | None = None) -> dict[str, Any]:
-        return self.observe_batch(run_id, [dict(variable_id=variable_id, value=value, occurred_at=occurred_at, artifact_digest=artifact_digest, stream_uri=stream_uri, interval=interval, key=key)])[0]
-
-    def observe_batch(self, run_id: str, observations: list[dict]) -> list[dict]:
-        """Compatibility adapter for the original observation transport."""
-        forms = {"artifact": "artifact", "artifact_digest": "artifact_reference", "stream_uri": "reference", "value": "value"}
-        entries = []
-        for observation in observations:
-            payloads = [(field, observation[field]) for field in forms if observation.get(field) is not None]
-            if len(payloads) > 1:
-                raise ValueError("each recording entry must have one recording form")
-            field, value = payloads[0] if payloads else ("value", None)
-            item = {k: v for k, v in observation.items() if k not in forms}
-            if item.get("interval") is None:
-                item.pop("interval", None)
-            entries.append({**item, "form": forms[field], field: value})
-        return self.record_batch(run_id, entries)
 
     @contextmanager
     def _holding_run(self, run_id):
