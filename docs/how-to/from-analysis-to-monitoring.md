@@ -30,7 +30,7 @@ changing the deployed definition, preview how many windows it will affect.
 In the same directory on Linux, run the workshop with assertions enabled.
 
 ```sh
-POLARS_MAX_THREADS=4 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 uv run --locked python workshop.py
+uv run --locked python workshop.py
 ```
 
 The workshop corrects an input and checks the downstream result. It also

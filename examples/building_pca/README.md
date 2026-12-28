@@ -38,13 +38,13 @@ Run from this directory on Linux. Keep Python assertions enabled. Record
 recreated even if several revisions share a package version.
 
 ```sh
-POLARS_MAX_THREADS=4 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 uv run --locked python workshop.py
+uv run --locked python workshop.py
 ```
 
-The script starts its own loopback server with one live worker and one
-build worker. It copies the configuration inputs to a temporary directory,
-loads the synthetic archive before installing any transform, and destroys
-the directory after shutdown. It needs no credentials or existing server.
+The script starts a local server with the default worker settings. It copies
+the configuration to a temporary directory, loads the synthetic archive
+before installing any transforms, and removes the directory after shutdown.
+You don’t need credentials or an existing server.
 
 1. Inspect the scores near noon. The local frame and one day of stored
    inputs must agree exactly. The script counts incoming Arrow rows and
