@@ -162,9 +162,9 @@ def test_experiment_http_wrappers_reuse_session_and_report_server_detail(monkeyp
     client = AcquiriumClient()
     monkeypatch.setattr(client._http, "post", Mock(side_effect=[
         _response(200, b'[{"sequence": 1}]'),
+        _response(200, b'[{"value": 12.5}]'),
         _response(400, b'{"detail": "variable belongs to a different study"}'),
     ]))
-    monkeypatch.setattr(client._http, "get", Mock(return_value=_response(200, b'[{"value": 12.5}]')))
     with patch("requests.post", side_effect=AssertionError("use the client session")), \
             patch("requests.get", side_effect=AssertionError("use the client session")):
         entries = [dict(form="value", variable_id="urn:var", value=12.5)]
@@ -173,8 +173,10 @@ def test_experiment_http_wrappers_reuse_session_and_report_server_detail(monkeyp
         with pytest.raises(HTTPError, match="variable belongs to a different study"):
             client.attach_experiment_bytes("run", "urn:foreign", b"file", filename="file.txt")
 
-    assert client._http.post.call_count == 2
-    client._http.get.assert_called_once()
+    assert client._http.post.call_count == 3
+    selection = client._http.post.call_args_list[1]
+    assert selection.args[0].endswith("/observations/query")
+    assert selection.kwargs["json"] == {}
 
 
 # ── Graph ──────────────────────────────────────────────────

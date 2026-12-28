@@ -165,9 +165,10 @@ Term types: `uri`, `literal`, `bnode`. Literals may include `"xml:lang"` or `"da
 {"head": {}, "boolean": true}
 ```
 
-### `GET /sparql_json`
+### `POST /sparql_json`
 
-The Python client uses this endpoint. It executes a SPARQL SELECT query and returns results in an internal `{columns, rows, datatypes}` format. Prefer `/sparql` for new code.
+The Python client sends a JSON body because resolved traversal queries can
+exceed URL length limits. A SELECT returns `columns`, `rows` and `datatypes`.
 
 `rows` holds every cell as text. `datatypes` is a matrix of the same shape naming what each cell is: `"iri"` for a node, the XSD datatype IRI of a typed literal (`http://www.w3.org/2001/XMLSchema#integer`, `...#date`, ...), `null` for a plain string or an unbound cell. The Python client's `metadata()` parses typed values from it.
 
@@ -176,8 +177,6 @@ The Python client uses this endpoint. It executes a SPARQL SELECT query and retu
 | `query` | required | SPARQL query string |
 | `include_dependencies` | `true` | Include ontology/shape triples in the query graph |
 | `wait_for_fresh` | `false` | If true, wait for pending inference after graph writes. Otherwise return the last complete published graph while rebuilding. |
-
-Also accepts POST with the same fields as a JSON body. The Python client always POSTs, because a resolved traversal query exceeds URL length limits.
 
 ### `POST /sparql_update`
 
@@ -596,13 +595,8 @@ record values or stream references. The HTTP API calls a Study a `template`.
 See the [experiment endpoint table](../experiments/_index.md) for the full list
 and the [recording guide](../../how-to/record-experiments.md) for Python examples.
 
-`GET /experiments/templates/{template_id}/runs` and
-`GET /experiments/templates/{template_id}/observations` accept `status`,
-`started_after`, `started_before`, and a `metadata` filter encoded as a
-JSON object string. Observation reads also accept `run_id` and `variable_id`.
-
-The shared query builder selects graph nodes first. The Python client passes
-the selected run IDs to these endpoints:
+Use these endpoints for all runs and observations, including selections
+by run ID from the graph query builder.
 
 - `POST /experiments/templates/{template_id}/runs/query`
 - `POST /experiments/templates/{template_id}/observations/query`
@@ -616,7 +610,9 @@ Example request body:
 }
 ```
 
-Both accept the same lifecycle and metadata filters as their GET forms.
+Send `{}` to list all records in a study. Both endpoints accept `status`,
+`started_after`, `started_before` and a `metadata` object. Each metadata
+field must match its complete saved value.
 Observation selection bodies can also include `run_id` and `variable_id`.
 Responses are the corresponding lists of run or observation objects. An empty
 ID list returns an empty list. IDs are scoped to the specified Study.
