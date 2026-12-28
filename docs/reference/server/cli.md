@@ -348,8 +348,8 @@ Checks the client, the server and what the server runs. It shows the following:
 The current server supplies one operational observation with its environment
 and resource settings. The server records `observed_at` and the client
 records `generated_at` on its own clock. Selecting a transform or driver
-adds one inspection that may reflect later changes. If the server lacks a
-combined observation, doctor reports incomplete information.
+adds one inspection that may reflect later changes. Doctor requires the
+current diagnostics endpoint. A missing observation fails the command.
 
 In `--json`, see `server.memory.server` and `server.memory.descendants`.
 Each sample includes a PID and `rss_bytes`. The server also reports

@@ -51,7 +51,6 @@ The query builder returned by `acq.query()` is described in the [query reference
 | [`Acquirium.insert_timeseries_arrow`](timeseries.md#acquiriuminsert_timeseries_arrow) | method | Insert an Arrow table of values |
 | [`Acquirium.delete_timeseries`](timeseries.md#acquiriumdelete_timeseries) | method | Delete individual timestamps |
 | [`Acquirium.correct_unit`](metadata.md#acquiriumcorrect_unit) | method | Correct the interpretation of stored numbers |
-| [`Acquirium.resolve_point_metadata`](metadata.md#acquiriumresolve_property_metadata) | method | Alias of `resolve_property_metadata` |
 | [`Acquirium.insert_graph`](graph.md#acquiriuminsert_graph) | method | Insert RDF text |
 | [`Acquirium.insert_graph_file`](graph.md#acquiriuminsert_graph_file) | method | Insert an RDF file |
 | [`Acquirium.sparql_update`](graph.md#acquiriumsparql_update) | method | Run a SPARQL update |
