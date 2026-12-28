@@ -261,7 +261,7 @@ Reads the values of the stream.
 **Parameters**
 
 - `start` (`datetime` or `str`, optional): only values at or after this time. A value without a time zone is taken as UTC.
-- `end` (`datetime` or `str`, optional): include the entire final microsecond.
+- `end` (`datetime` or `str`, optional): include the entire final microsecond. For finer bounds, use seven to nine fractional digits. For example, setting both bounds to `"2026-01-01T00:00:00.000000123Z"` selects only that nanosecond.
 - `limit` (`int`, optional): largest number of rows to return.
 - `order` (`str`, default `"asc"`): `"asc"` for oldest first, `"desc"` for newest first.
 - `timeout` (`float`, default `60.0`): seconds to wait for the server.

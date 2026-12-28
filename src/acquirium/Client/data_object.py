@@ -15,7 +15,6 @@ import warnings
 
 from acquirium.Client.streams import Stream, inclusive_bounds
 from acquirium.Storage.values import normalize_value_mode
-from acquirium.internals.timestamps import to_timestamp as _utc
 from acquirium.replacements import QUERY_VIEWS, input_view
 
 if TYPE_CHECKING:
@@ -256,12 +255,13 @@ def _apply_window(
     Mirrors the server-side fetch bounds: ``limit`` keeps the first
     ``limit`` rows *per stream* in ``order`` direction.
     """
-    start = _utc(start) if start is not None else None
-    end = _utc(end) if end is not None else None
-    if start is not None:
-        tall = tall.filter(pl.col("time") >= start)
-    if end is not None:
-        tall = tall.filter(pl.col("time") <= end)
+    bounds = inclusive_bounds(start, end)
+    lower = bounds["start_ns"]
+    timestamps = pl.col("time").dt.epoch("ns")
+    if lower is not None:
+        tall = tall.filter(timestamps >= lower)
+    if bounds["end_ns"] is not None:
+        tall = tall.filter(timestamps < bounds["end_ns"])
     if limit is not None:
         tall = (
             tall.sort("time", descending=order == "desc")

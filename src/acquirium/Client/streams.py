@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+import re
 from typing import Any
 
 import polars as pl
@@ -12,18 +13,30 @@ from acquirium.internals.timestamps import to_timestamp as _utc
 from acquirium.internals.models import compute_stream_uri
 
 
+def _bound(value: datetime | str) -> datetime:
+    """Keep explicitly nanosecond bounds precise, including aligned endpoints."""
+    if isinstance(value, str) and re.search(r"\.\d{7}", value):
+        # Python datetime and dateutil both discard the last three digits.
+        from pandas import Timestamp
+        return Timestamp(time_ns(value), unit="ns", tz="UTC")
+    if hasattr(value, "nanosecond"):
+        return value.tz_convert("UTC") if value.tzinfo else value.tz_localize("UTC")
+    return _utc(value)
+
+
 def _after_ns(value: datetime | str) -> int:
-    """UTC nanoseconds just after the microsecond ``value`` names: a half-open
-    read up to it includes every sample within that microsecond."""
-    return time_ns(_utc(value)) + 1000
+    """Include the named microsecond, or only the named nanosecond for finer bounds."""
+    bound = _bound(value)
+    return time_ns(bound) + (1 if hasattr(bound, "nanosecond") else 1000)
 
 
 def inclusive_bounds(start: datetime | str | None, end: datetime | str | None) -> dict[str, Any]:
-    """``timeseries_df`` arguments that read from ``start`` to ``end``,
-    inclusive. A string without an offset is UTC; reads are half-open, so
-    the read goes up to just after ``end``."""
-    return {"start": _utc(start).isoformat() if start is not None else None,
-            "end_ns": _after_ns(end) if end is not None else None}
+    """Translate inclusive stream bounds into the server's half-open interval."""
+    lower = _bound(start) if start is not None else None
+    upper = _after_ns(end) if end is not None else None
+    if upper == 2**63:
+        upper = None  # No signed timestamp can reach this exclusive bound.
+    return {"start_ns": time_ns(lower), "end_ns": upper}
 
 
 def samples_frame(frame: pl.DataFrame) -> pl.DataFrame:
@@ -55,7 +68,7 @@ class Stream:
 
     def between(self, start: datetime | str, end: datetime | str) -> "StreamInterval":
         """Select the samples from ``start`` to ``end``, inclusive."""
-        return StreamInterval(self, _utc(start), _utc(end))
+        return StreamInterval(self, _bound(start), _bound(end))
 
     def dataframe(self, *, start: datetime | str | None = None, end: datetime | str | None = None,
                   **options: Any) -> pl.DataFrame:

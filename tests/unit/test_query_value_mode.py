@@ -50,7 +50,7 @@ def test_data_object_selects_transport_for_value_mode(mode, column, value):
         _query_graph=QueryGraph(),
         _client=client,
         _query_params={
-            "start": None,
+            "start_ns": None,
             "end": None,
             "limit": None,
             "order": "asc",
@@ -146,6 +146,13 @@ def test_typed_stream_keeps_nanoseconds_and_types_across_pages(tmp_path):
         assert result.with_columns(pl.col("time").cast(pl.Int64)).rows() == [
             (1, 1., None), (2, None, "1.0"), (1000, None, "fault")]
         assert stream.dataframe(value_mode="typed", end="1970-01-01T00:00:00Z").equals(result.head(2))
+        exact = "1970-01-01T00:00:00.000000002Z"
+        assert stream.dataframe(start=exact, end=exact, value_mode="typed").equals(result.slice(1, 1))
+        assert stream.between(exact, exact).dataframe(value_mode="typed").equals(result.slice(1, 1))
+        aligned = "1970-01-01T00:00:00.000000000Z"
+        assert stream.dataframe(end=aligned, value_mode="typed").is_empty()
+        from acquirium.Client.data_object import _apply_window
+        assert _apply_window(result, exact, exact, None, "asc").equals(result.slice(1, 1))
         assert stream.dataframe(value_mode="typed", limit=1).schema == schema
         assert stream.dataframe()["value"].to_list() == [1.]
 
