@@ -23,9 +23,9 @@ import acquirium as aq
 from acquirium import simulation
 from acquirium.internals.timestamps import time_ns
 from acquirium.transforms import output_reference
-from declarations import ACTIVE_FROM, PCAScore, SCORE, SOURCE, score
+from declarations import ACTIVE_FROM, ACTIVE_UNTIL, PCAScore, SCORE, SOURCE, score
 from readings import FAULT, SENSORS, readings
-from run import DAY, HQ, PERIOD, load, training_frame
+from run import DAY, HQ, load, training_frame
 
 HOUR = DAY // 24
 START = time_ns(ACTIVE_FROM)
@@ -81,7 +81,7 @@ def run(root):
     frame = training_frame(times, series)
     develop = monotonic()
     local = PCAScore.simulate(inputs={"sensors": frame}, parameters={"components": 2},
-                              ranges=PERIOD, scope=HQ)["score"]
+                              start=ACTIVE_FROM, end=ACTIVE_UNTIL, scope=HQ)["score"]
     stats["offline_s"] = monotonic() - develop
     assert client.scopes(score, ready_only=True) == [HQ]
     read = simulation._section
@@ -95,7 +95,7 @@ def run(root):
 
     trial_start = monotonic()
     with patch.object(simulation, "_section", count):
-        trial = client.simulate(score, scope=HQ, ranges=PERIOD)["score"]
+        trial = client.simulate(score, scope=HQ, start=ACTIVE_FROM, end=ACTIVE_UNTIL)["score"]
     stats.update(trial_s=monotonic() - trial_start, input_rows=sum(pages), windows=trial.height)
     assert sum(pages) == 4 * ((30 * 24 + 23) * 4 + 1), pages  # 30 days plus 23 hours, both endpoints
     assert trial.height == 24
@@ -176,12 +176,12 @@ def run(root):
     assert client.reload().wait(timeout=90)["state"] == "caught_up"
     assert state()["instances"][0]["version"] != version
     assert_frame_equal(output(), changed.with_columns(pl.col("value") * 2), check_exact=True)
-    compared = client.simulate(score, scope=HQ, ranges=PERIOD, compare=True)["score"]
+    compared = client.simulate(score, scope=HQ, start=ACTIVE_FROM, end=ACTIVE_UNTIL, compare=True)["score"]
     assert compared["stored"].equals(compared["simulated"] * 2)
 
     ranges = [(START, START + 2 * HOUR), (FAULT, FAULT + 3 * HOUR)]
-    expect = client.preview_recompute(SCORE, ranges=ranges)["expect"]
-    request = client.recompute(SCORE, ranges=ranges, expect=expect)
+    reviewed = client.preview_recompute(SCORE, ranges=ranges)
+    request = reviewed.run()
     done = request.wait(timeout=60)["instances"]
     assert done[0]["windows"]["evaluated"] == 5
     client.pause(SCORE, wait=True)

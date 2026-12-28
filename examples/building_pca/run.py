@@ -18,7 +18,6 @@ from declarations import ACTIVE_FROM, ACTIVE_UNTIL, PCAScore, SCORE, SOURCE, bui
 from readings import SENSORS, readings
 
 DAY = 86_400_000_000_000
-PERIOD = [(ACTIVE_FROM, ACTIVE_UNTIL)]
 HQ = "urn:building-pca:hq"
 
 
@@ -51,21 +50,21 @@ def run(directory):
     times, series = readings()
     frame = training_frame(times, series)
     local = PCAScore.simulate(inputs={"sensors": frame}, parameters={"components": 2},
-                              ranges=PERIOD, scope=HQ)["score"]
+                              start=ACTIVE_FROM, end=ACTIVE_UNTIL, scope=HQ)["score"]
     print(f"Calculated {local.height} hourly scores offline.")
 
     client = aq.init("acquirium.toml", data_dir=directory, timeout=180)
     load(client, times, series)
     (building,) = client.scopes(score, ready_only=True)
     assert client.scopes(SCORE) == [building] == [HQ]
-    trial = client.simulate(score, scope=building, ranges=PERIOD)["score"]
+    trial = client.simulate(score, scope=building, start=ACTIVE_FROM, end=ACTIVE_UNTIL)["score"]
     deployed = client.stream(uri=output_reference(SCORE, building, "score")).dataframe()
     assert_frame_equal(local, trial, check_exact=True)
     assert_frame_equal(trial.select("time", "value"), deployed, check_exact=True)
     print("The offline trial, stored-input trial and deployed scores agree.")
 
     # Change the model for this call only. At noon the meter stops following flow.
-    compared = client.simulate(score, scope=building, ranges=PERIOD,
+    compared = client.simulate(score, scope=building, start=ACTIVE_FROM, end=ACTIVE_UNTIL,
                                parameters={"components": 1}, compare=True)["score"]
     print("\nUTC   installed  one component  difference")
     for row in compared.iter_rows(named=True):
