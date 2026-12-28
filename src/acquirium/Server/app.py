@@ -4,7 +4,6 @@ import asyncio
 import functools
 import inspect
 import io
-import json
 import logging
 import os
 import sys
@@ -152,11 +151,12 @@ class ExperimentStreamAnnotationRequest(BaseModel):
 class ExperimentStreamAnnotationCloseRequest(BaseModel):
     end: datetime
 class ExperimentSelectionRequest(BaseModel):
-    run_ids: list[str]
+    model_config = {"extra": "forbid"}
+    run_ids: list[str] | None = None
     status: str | None = None
     started_after: datetime | None = None
     started_before: datetime | None = None
-    metadata: str | None = None
+    metadata: dict[str, Any] | None = None
 class ExperimentObservationSelectionRequest(ExperimentSelectionRequest):
     run_id: str | None = None
     variable_id: str | None = None
@@ -194,34 +194,8 @@ def list_experiment_variables(template_id: str):
         return ledger.variables(template_id)
     except KeyError: raise HTTPException(status_code=404, detail="unknown study")
 
-def _experiment_metadata_filter(value: str | None) -> dict[str, Any] | None:
-    if value is None:
-        return None
-    try:
-        parsed = json.loads(value)
-    except json.JSONDecodeError as error:
-        raise HTTPException(status_code=400, detail="metadata must be a JSON object") from error
-    if not isinstance(parsed, dict):
-        raise HTTPException(status_code=400, detail="metadata must be a JSON object")
-    return parsed
-
 def start_experiment(template_id: str, request: ExperimentStartRequest):
     return app.state.manager.experiments.start(template_id, request.metadata)
-
-def list_experiments(
-    template_id: str,
-    status: str | None = None,
-    started_after: datetime | None = None,
-    started_before: datetime | None = None,
-    metadata: str | None = None,
-):
-    return app.state.manager.experiments.runs(
-        template_id,
-        status=status,
-        started_after=started_after,
-        started_before=started_before,
-        metadata=_experiment_metadata_filter(metadata),
-    )
 
 def get_experiment(run_id: str):
     try:
@@ -230,37 +204,10 @@ def get_experiment(run_id: str):
     except KeyError: raise HTTPException(status_code=404, detail="unknown experiment")
 
 def query_experiments(template_id: str, request: ExperimentSelectionRequest):
-    filters = request.model_dump(exclude_none=True)
-    if "metadata" in filters:
-        filters["metadata"] = _experiment_metadata_filter(filters["metadata"])
-    return app.state.manager.experiments.runs(template_id, **filters)
+    return app.state.manager.experiments.runs(template_id, **request.model_dump(exclude_none=True))
 
 def query_experiment_observations(template_id: str, request: ExperimentObservationSelectionRequest):
-    filters = request.model_dump(exclude_none=True)
-    if "metadata" in filters:
-        filters["metadata"] = _experiment_metadata_filter(filters["metadata"])
-    return app.state.manager.experiments.observations(template_id, **filters)
-
-def list_experiment_observations(
-    template_id: str,
-    run_id: str | None = None,
-    variable_id: str | None = None,
-    status: str | None = None,
-    started_after: datetime | None = None,
-    started_before: datetime | None = None,
-    metadata: str | None = None,
-    kind: str | None = None,
-):
-    return app.state.manager.experiments.observations(
-        template_id,
-        run_id=run_id,
-        variable_id=variable_id,
-        kind=kind,
-        status=status,
-        started_after=started_after,
-        started_before=started_before,
-        metadata=_experiment_metadata_filter(metadata),
-    )
+    return app.state.manager.experiments.observations(template_id, **request.model_dump(exclude_none=True))
 
 # A full inbox fails before the observations commit, so a retry is safe.
 def record_experiment_batch(
@@ -605,9 +552,7 @@ app.post("/experiments/templates/{template_id}/variables")(_engine_errors(declar
 app.post("/experiments/templates/{template_id}/variables/batch")(_engine_errors(declare_experiment_variables))
 app.get("/experiments/templates/{template_id}/variables")(_engine_errors(list_experiment_variables))
 app.post("/experiments/templates/{template_id}/runs")(_engine_errors(start_experiment))
-app.get("/experiments/templates/{template_id}/runs")(_engine_errors(list_experiments))
 app.post("/experiments/templates/{template_id}/runs/query")(_engine_errors(query_experiments))
-app.get("/experiments/templates/{template_id}/observations")(_engine_errors(list_experiment_observations))
 app.post("/experiments/templates/{template_id}/observations/query")(_engine_errors(query_experiment_observations))
 app.get("/experiments/runs/{run_id}")(_engine_errors(get_experiment))
 app.post("/experiments/runs/{run_id}/record")(_engine_errors(record_experiment_batch))
@@ -1221,22 +1166,6 @@ def timeseries_exists(req: TimeseriesInfoRequest) -> dict[str, Any]:
     return {"uris": app.state.manager.timeseries_exists_batch(req.uris, view=req.view, epoch=req.epoch)}
 
 
-@app.get("/sparql_json")
-def sparql_json(query: str, include_dependencies: bool = True, wait_for_fresh: bool = False):
-    try:
-        serialized = app.state.manager.sparql_json(
-            query, include_dependencies=include_dependencies, wait_for_fresh=wait_for_fresh,
-        )
-        if serialized is not None:
-            return _sparql_results_to_rows(serialized)
-        result = app.state.manager.sparql_dict(
-            query, include_dependencies=include_dependencies, wait_for_fresh=wait_for_fresh,
-        )
-        return result
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-
 @app.get("/sparql")
 def sparql(
     request: Request,
@@ -1278,8 +1207,7 @@ class SparqlQueryRequest(BaseModel):
 
 @app.post("/sparql_json")
 def sparql_json_post(req: SparqlQueryRequest):
-    """POST form of /sparql_json: VALUES-heavy queries (e.g. resolved
-    traversal edges) exceed URL length limits, so the client posts."""
+    """Accept a query body so resolved traversal edges can exceed URL limits."""
     try:
         serialized = app.state.manager.sparql_json(
             req.query,

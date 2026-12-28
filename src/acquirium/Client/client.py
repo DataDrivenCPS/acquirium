@@ -1,6 +1,5 @@
 from typing import Optional, Iterator, Iterable, Any, Mapping, TYPE_CHECKING
 from datetime import datetime
-import json
 import time
 import uuid
 import warnings
@@ -230,9 +229,7 @@ class AcquiriumClient(GraphReads):
         return self._experiment_get(f"/experiments/templates/{template_id}/variables")
     def start_experiment(self, template_id: str, metadata: dict | None = None) -> dict: return self._experiment_post(f"/experiments/templates/{template_id}/runs", {"metadata": metadata or {}})
     def list_experiments(self, template_id: str, **filters: Any) -> list[dict]:
-        if "run_ids" in filters:
-            return self._experiment_post(f"/experiments/templates/{template_id}/runs/query", self._experiment_params(filters))
-        return self._experiment_get(f"/experiments/templates/{template_id}/runs", self._experiment_params(filters))
+        return self._experiment_post(f"/experiments/templates/{template_id}/runs/query", self._experiment_params(filters))
     def get_experiment(self, run_id: str) -> dict:
         return self._experiment_get(f"/experiments/runs/{run_id}")
     def record_experiment_batch(self, run_id: str, entries: list[dict], *,
@@ -252,9 +249,7 @@ class AcquiriumClient(GraphReads):
     def list_experiment_stream_annotations(self, **filters: Any) -> list[dict]:
         return self._experiment_get("/experiments/stream-annotations", self._experiment_params(filters))
     def list_experiment_observations(self, template_id: str, **filters: Any) -> list[dict]:
-        if "run_ids" in filters:
-            return self._experiment_post(f"/experiments/templates/{template_id}/observations/query", self._experiment_params(filters))
-        return self._experiment_get(f"/experiments/templates/{template_id}/observations", self._experiment_params(filters))
+        return self._experiment_post(f"/experiments/templates/{template_id}/observations/query", self._experiment_params(filters))
     def finish_experiment(self, run_id: str, failed: bool = False, error: Any = None) -> dict: return self._experiment_post(f"/experiments/runs/{run_id}/{'fail' if failed else 'finish'}", {"error": error})
     def delete_experiments(self, run_ids: list[str]) -> dict: return self._experiment_post("/experiments/runs/delete", {"run_ids": list(run_ids)})
     def delete_experiment_study(self, template_id: str) -> dict: return self._experiment_post(f"/experiments/templates/{template_id}/delete", {})
@@ -285,8 +280,6 @@ class AcquiriumClient(GraphReads):
     @staticmethod
     def _experiment_params(filters: dict[str, Any]) -> dict[str, Any]:
         params = dict(filters)
-        if params.get("metadata") is not None:
-            params["metadata"] = json.dumps(params["metadata"], sort_keys=True)
         for key in ("started_after", "started_before"):
             value = params.get(key)
             if isinstance(value, datetime):

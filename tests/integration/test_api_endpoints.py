@@ -58,7 +58,7 @@ class TestGraphEndpoints:
         })
         assert resp.status_code == 200
 
-        resp = requests.get(f"{url}/sparql_json", params={
+        resp = requests.post(f"{url}/sparql_json", json={
             "query": "SELECT ?s WHERE { ?s a <http://example.org/api_test/Pump> }",
         })
         assert resp.status_code == 200
@@ -169,23 +169,25 @@ class TestSparqlEndpoints:
 
     def test_select(self, url):
         self._insert_graph(url)
-        resp = requests.get(f"{url}/sparql_json", params={
+        resp = requests.post(f"{url}/sparql_json", json={
             "query": "SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 10",
         })
         assert resp.status_code == 200
         data = resp.json()
         assert "columns" in data
         assert "rows" in data
+        assert len(data["datatypes"]) == len(data["rows"])
+        assert all(row[0] == "iri" for row in data["datatypes"])
 
     def test_with_union(self, url):
-        resp = requests.get(f"{url}/sparql_json", params={
+        resp = requests.post(f"{url}/sparql_json", json={
             "query": "SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }",
             "include_dependencies": True,
         })
         assert resp.status_code == 200
 
     def test_malformed(self, url):
-        resp = requests.get(f"{url}/sparql_json", params={
+        resp = requests.post(f"{url}/sparql_json", json={
             "query": "SELEKT * WERE { broken }",
         })
         assert resp.status_code >= 400

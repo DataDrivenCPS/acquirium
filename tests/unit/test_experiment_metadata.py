@@ -290,7 +290,7 @@ def test_deleted_records_leave_the_metadata_graph(ac):
     assert ac.study.all() == []
 
 
-def test_compatibility_metadata_filters_match_complete_saved_fields(ac):
+def test_metadata_filters_match_complete_saved_fields(ac):
     study = ac.study.define("exact metadata")
     first = study.start({"tags": ["A", "B"], "settings": {"flow": 10}})
     first.finish()
