@@ -448,9 +448,8 @@ class Acquirium:
         parameter and activity-bound values; the report's ``fields`` and
         ``code`` hold the transform-wide ones and the changed definitions.
         See ``docs/reference/transforms/deploying.md``, "Previewing a
-        change". Installed transforms the change removes or reaches
-        downstream are reported by the server but not returned here;
-        ``acquirium reload --dry-run`` shows them.
+        change". Print the preview for the full impact, including downstream
+        work. Access all the underlying reports via ``preview.reports``.
         """
         for declaration in declarations:
             if not isinstance(declaration, (Transform, CanonicalTransform)):
@@ -461,8 +460,8 @@ class Acquirium:
         # The server orders them by what each reads.
         result = self.client.preview_transforms([bind_queries(declaration, self.client).to_dict()
                                                  for declaration in declarations])
-        by_name = {report["name"]: report for report in result["transforms"]}
-        return [by_name[declaration.name] for declaration in declarations]
+        from .observations import TransformPreview
+        return TransformPreview(declarations, result["transforms"])
 
     def reload(self, *, dry_run: bool = False, allow_replacement: bool = False) -> dict[str, Any]:
         """Reload configured transforms and actors, or preview with ``dry_run``.

@@ -358,6 +358,11 @@ def test_queries_naming_an_app_follow_its_canonical_unless_exact(system):
     reader = module.Mean(name="reader", for_each=tanks(client), inputs={"turbidity": means})
     exact = module.Mean(name="exact", for_each=tanks(client), inputs={"turbidity": means.view("exact")})
     install(manager, mean, cleaned, followed, pinned, reader, exact)
+    proposed = module.Mean(name="tank-mean", for_each=tanks(client), inputs={"turbidity": client.stream(uri=REF2)})
+    preview = client.preview(proposed)
+    assert [report["name"] for report in preview] == ["tank-mean"]
+    assert "pinned" in {report["name"] for report in preview.reports}
+    assert "potentially affected downstream" in str(preview)
     # A canonical on top of tank-mean reaches a reader that names the transform;
     # output() and view("exact") keep reading tank-mean's own stage.
     assert values(client, output_reference("reader", f"{T}tank1", "mean")) == [4.0]
@@ -404,7 +409,10 @@ def test_preview_reports_bindings_and_repair_work_without_installing(system):
     def tank1(report):
         return next(item for item in report["instances"] if item["scope"] == f"{T}tank1")
 
-    (report,) = client.preview(transform)
+    preview = client.preview(transform)
+    (report,) = preview
+    assert "Deployment preview" in str(preview)
+    assert report["warnings"][0] in str(preview)
     assert report["dry_run"] and report["within_limits"]
     assert report["warnings"] == [f"{T}tank3: input 'turbidity' matches no streams"]
     assert instances(report) == {f"{T}tank1": "ready", f"{T}tank2": "ready", f"{T}tank3": "waiting"}
