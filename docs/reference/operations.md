@@ -58,13 +58,55 @@ Resume starts catch-up. Watch until the calculation is current.
 Ctrl+C closes the viewer. A pause survives a restart or reload unless
 you remove the calculation from the configuration.
 
-## Check server health
+## Read status output
 
-```sh
-acquirium status
-acquirium status --check --json
-acquirium status --watch --interval 2
+Suppose the hourly temperature chart stopped at noon. A driver named
+`thermometer` collects the readings. Here are excerpts from four status
+commands as you investigate.
+
+**What failed?** The driver is still running, but its latest attempt to
+collect readings failed. Check the sensor connection first.
+
+```console
+$ acquirium status
+  thermometer   degraded
+ERROR  driver thermometer  Latest collection failed
 ```
+
+**Would a monitoring script catch it?** Add `--check` to make this failure
+set the exit code. The shell prints it with `echo $?`.
+
+```console
+$ acquirium status --check
+ERROR  driver thermometer  Latest collection failed
+$ echo $?
+1
+```
+
+**Is the server catching up?** Once collection resumes, watch the pending
+count. Here it falls from 18 to 3 across two refreshes. Each refresh
+replaces the previous screen.
+
+```console
+$ acquirium status --watch
+Refreshing every 2s
+Pending writes and requests   18
+…
+Pending writes and requests   3
+```
+
+**What resources is the server using?** If the backlog persists, check the
+worker settings and current memory use. Here the server uses 384 MiB,
+down from a peak of 512 MiB.
+
+```console
+$ acquirium status --verbose
+  live_workers   2 (default)
+  build_workers   2 (default: same as live_workers)
+  Server PID 4821        RSS 384.0 MiB current, 512.0 MiB peak
+```
+
+## Check server health
 
 Each command takes a new sample. An incomplete sample still shows known failures and identifies
 missing observations. Intentional pauses are informational.
