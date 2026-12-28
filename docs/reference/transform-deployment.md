@@ -188,6 +188,8 @@ Direct
 ```
 
 Replace `--dry-run` with `--wait` to review the estimate, confirm and wait.
+Omit both flags to get the request ID immediately after confirmation.
+Use `acquirium transform recompute-status ID` to check progress later.
 Each hourly score still reads its full 30-day window. Downstream transforms
 run separately where published scores change.
 

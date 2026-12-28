@@ -389,6 +389,25 @@ def test_wait_raises_with_the_request_and_its_progress():
     assert done.wait(timeout=5)["state"] == "complete"
 
 
+@pytest.mark.parametrize("options", [[], ["--json"]])
+def test_cli_reports_admission_without_polling(monkeypatch, options):
+    import json
+    from unittest.mock import Mock
+    from typer.testing import CliRunner
+    from acquirium import cli
+
+    client = Mock()
+    client._submit_recompute.side_effect = lambda *args, request_id: dict(request_id=request_id, state="admitted")
+    monkeypatch.setattr(cli, "_server_client", lambda *args: client)
+    result = CliRunner().invoke(cli.app, ["transform", "recompute", "mean", "--yes", *options])
+    assert result.exit_code == 0, result.output
+    request_id = client._submit_recompute.call_args.kwargs["request_id"]
+    assert request_id in result.stdout
+    if options:
+        assert json.loads(result.stdout)["state"] == "admitted"
+    client._recompute_status.assert_not_called()
+
+
 def test_cli_previews_confirms_waits_and_reports(system, monkeypatch):
     import json
 
