@@ -338,7 +338,8 @@ def test_report_scrubs_quoted_credentials_and_unavailable_components_in_both_for
         "server": {"reachable": True, "startup": None,
                    "issues": [{"severity": "error", "component": "actor", "name": "meter",
                                "message": "failed to start client_secret=private_value reading 123.45"}],
-                   "drivers": None, "transforms": None, "unavailable": {"drivers": reason, "transforms": reason, "startup": reason}},
+                   "drivers": None, "transforms": None,
+                   "unavailable": {"drivers": reason, "transforms": reason, "startup": reason}},
         "target": {"kind": "driver", "name": "demo", "error": (
             r"""{"client_secret": "private value", "token": "private token", "api_key": "escaped \"private value"} """
             """{'password': 'private password'} access_token=private_token"""
@@ -347,6 +348,6 @@ def test_report_scrubs_quoted_credentials_and_unavailable_components_in_both_for
     for report in reports(document):
         assert "private" not in report
         assert "123.45" not in report and "second line" not in report
-        assert "reading <n> failed" in report
+        assert "drivers: reading <n> failed" in report
         assert "token=<redacted>" in report and "password=<redacted>" in report
         assert "actor meter" in report and "client_secret=<redacted>" in report

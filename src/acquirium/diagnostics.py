@@ -216,6 +216,10 @@ def _component_lines(server, *, scrubbed=False):
     """Counts and the components needing attention, for transforms, actors and drivers."""
     clean = scrub if scrubbed else (lambda text: text)
     lines = [_row("Issue", clean(line)) for line in issue_lines(server)]
+    if scrubbed and isinstance(server.get("unavailable"), dict):
+        for key in ("startup", "actors", "drivers", "transforms"):
+            if reason := server["unavailable"].get(key):
+                lines.append(_row("Unavailable", f"{key}: {scrub(reason)}"))
     transforms = server.get("transforms")
     if transforms is None:
         lines.append(_row("Transforms", "unknown"))
@@ -476,9 +480,8 @@ def _export(document):
     versions = ("acquirium", "escapement")
     server = document["server"]
     safe = select(server, ("reachable", "error", "engine", "startup", "actors", "transforms", "drivers", "issues"))
-    # Keep the incomplete health state without exporting raw lookup errors.
-    if server.get("unavailable"):
-        safe["unavailable"] = True
+    # Only the filtered component lines reach the shared report.
+    safe["unavailable"] = server.get("unavailable")
     for key, names in (("environment", env), ("versions", versions), ("storage", ("layout",))):
         safe[key] = select(server.get(key) or {}, names)
     resources = server.get("resources") or {}
