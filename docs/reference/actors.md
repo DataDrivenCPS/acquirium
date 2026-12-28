@@ -63,13 +63,14 @@ for preview, replacement and retry instructions.
 
 Within a callback, `tick.snapshot.epoch` identifies the published view.
 Use a bounded read when the archive is large. For example, inside a
-callback with a bound `flow` input:
+callback with `flow` and `pressure` inputs:
 
 ```python
 from datetime import timedelta
 
 end = tick.scheduled_at
-rows = tick.snapshot.read("flow", start=end - timedelta(minutes=10), end=end)
+start = end - timedelta(minutes=10)
+rows = tick.snapshot.read("flow", start=start, end=end)
 ```
 
 The read includes the start and excludes the end. A query input retains

@@ -2,18 +2,50 @@
 title: 2 - Querying Data
 ---
 
-Use `acq.query()` to find and read streams. For equipment or measurement types
-in an unfamiliar plant, follow the [plant model guide](../how-to/explore-a-model.md).
-If you have the source ID and stream name, or the stream URI, you can
-[read that stream directly](#reading-one-stream).
-
-The examples use `acq` and the two streams from [1 - Inserting Data](inserting-data.md).
+Use the dissolved solids (TDS) and pH streams from
+[1 - Inserting Data](inserting-data.md). When you know the stream names,
+read them together with `acq.read()`. Use [a query](#building-a-query)
+to find streams by their metadata.
 
 This page is also available as a [Python script](https://github.com/DataDrivenCPS/acquirium/blob/main/examples/documentation/2_querying_data.py) and a [Jupyter notebook](https://github.com/DataDrivenCPS/acquirium/blob/main/examples/documentation/2_querying_data.ipynb).
 
+## Read two streams at one snapshot
+
+The lab recorded TDS three times and pH once. The default long table
+keeps one row per reading, with separate columns for numbers and text.
+
+```python
+tds = acq.stream("lab-import", "effluent-tds")
+ph = acq.stream("lab-import", "effluent-ph")
+readings = acq.read([tds, ph])
+print(readings.columns)
+print(readings.height)
+```
+
+```text
+['time', 'stream_uri', 'number', 'text']
+4
+```
+
+Switch to a wide table to see which measurements were taken together.
+
+```python
+print(acq.read([tds, ph], shape="wide"))
+```
+
+| Time on August 8, 2026 (UTC) | effluent-tds | effluent-ph |
+| --- | ---: | ---: |
+| 10:00 | 412.0 | null |
+| 10:05 | 415.3 | null |
+| 10:10 | 418.1 | 7.2 |
+
+Only the 10:10 readings share an exact timestamp. The two earlier pH
+cells stay null. See [grouped reads](../reference/client/streams.md#acquiriumread)
+for mixed values and duplicate stream names.
+
 ## Building a query
 
-A query describes which streams you are looking for.
+In an unfamiliar plant, [explore the model](../how-to/explore-a-model.md) to find equipment and measurement types.
 It starts with `acq.query()`, and `measurement()` selects streams.
 Printing a query shows a summary of it and the first five streams it selects:
 
@@ -37,7 +69,7 @@ Query
 
 ## Reading the data
 
-`dataframe()` returns the data of the selected streams as one table in **wide** format by default.
+Query results from `q.dataframe()` default to **wide** format.
 In this format, there's one column per stream, and the rows are aligned on `time`.
 A stream with no reading at a timestamp has `null` there.
 Column names are `data__<label>`.
@@ -51,7 +83,7 @@ shape: (3, 3)
 ┌─────────────────────────┬───────────────────┬────────────────────┐
 │ time                    ┆ data__effluent-ph ┆ data__effluent-tds │
 │ ---                     ┆ ---               ┆ ---                │
-│ datetime[μs, UTC]       ┆ f64               ┆ f64                │
+│ datetime[ns, UTC]       ┆ f64               ┆ f64                │
 ╞═════════════════════════╪═══════════════════╪════════════════════╡
 │ 2026-08-08 10:00:00 UTC ┆ null              ┆ 412.0              │
 │ 2026-08-08 10:05:00 UTC ┆ null              ┆ 415.3              │
@@ -74,7 +106,7 @@ shape: (4, 5)
 ┌────────────────────┬────────────────────────┬───────────────────────┬───────────────┬────────────┐
 │ data_alias         ┆ property_id            ┆ time                  ┆ value_numeric ┆ value_text │
 │ ---                ┆ ---                    ┆ ---                   ┆ ---           ┆ ---        │
-│ str                ┆ str                    ┆ datetime[μs, UTC]     ┆ f64           ┆ str        │
+│ str                ┆ str                    ┆ datetime[ns, UTC]     ┆ f64           ┆ str        │
 ╞════════════════════╪════════════════════════╪═══════════════════════╪═══════════════╪════════════╡
 │ data__effluent-tds ┆ acq:b67d0b22-3ac0-5060 ┆ 2026-08-08 10:00:00   ┆ 412.0         ┆ null       │
 │                    ┆ -9618-d9…              ┆ UTC                   ┆               ┆            │
@@ -102,7 +134,7 @@ shape: (3, 2)
 ┌─────────────────────────┬────────────────────┐
 │ time                    ┆ data__effluent-tds │
 │ ---                     ┆ ---                │
-│ datetime[μs, UTC]       ┆ f64                │
+│ datetime[ns, UTC]       ┆ f64                │
 ╞═════════════════════════╪════════════════════╡
 │ 2026-08-08 10:00:00 UTC ┆ 412.0              │
 │ 2026-08-08 10:05:00 UTC ┆ 415.3              │
@@ -135,7 +167,7 @@ shape: (2, 3)
 ┌─────────────────────────┬───────────────────┬────────────────────┐
 │ time                    ┆ data__effluent-ph ┆ data__effluent-tds │
 │ ---                     ┆ ---               ┆ ---                │
-│ datetime[μs, UTC]       ┆ f64               ┆ f64                │
+│ datetime[ns, UTC]       ┆ f64               ┆ f64                │
 ╞═════════════════════════╪═══════════════════╪════════════════════╡
 │ 2026-08-08 10:05:00 UTC ┆ null              ┆ 415.3              │
 │ 2026-08-08 10:10:00 UTC ┆ 7.2               ┆ 418.1              │
@@ -153,7 +185,7 @@ shape: (1, 3)
 ┌─────────────────────────┬───────────────────┬────────────────────┐
 │ time                    ┆ data__effluent-ph ┆ data__effluent-tds │
 │ ---                     ┆ ---               ┆ ---                │
-│ datetime[μs, UTC]       ┆ f64               ┆ f64                │
+│ datetime[ns, UTC]       ┆ f64               ┆ f64                │
 ╞═════════════════════════╪═══════════════════╪════════════════════╡
 │ 2026-08-08 10:10:00 UTC ┆ 7.2               ┆ 418.1              │
 └─────────────────────────┴───────────────────┴────────────────────┘
@@ -196,7 +228,7 @@ shape: (3, 2)
 ┌─────────────────────────┬───────┐
 │ time                    ┆ value │
 │ ---                     ┆ ---   │
-│ datetime[μs, UTC]       ┆ f64   │
+│ datetime[ns, UTC]       ┆ f64   │
 ╞═════════════════════════╪═══════╡
 │ 2026-08-08 10:00:00 UTC ┆ 412.0 │
 │ 2026-08-08 10:05:00 UTC ┆ 415.3 │

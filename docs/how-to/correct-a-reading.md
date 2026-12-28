@@ -34,15 +34,14 @@ with TemporaryDirectory() as directory:
         print(status["failures"])
 
         receipt = acq.delete_timeseries("lab", "temperature", [noon])
-        acq.wait(receipt)
-        print(stream.dataframe()["value"].to_list())
+        print(stream.dataframe(after=receipt)["value"].to_list())
     finally:
         aq.shutdown()
 ```
 
 The first two reads print `[210.0, 22.0]` and `[21.0, 22.0]`. The correction
 replaces just the noon reading. This store has no transforms, so the status
-prints `{}`. The final read prints `[22.0]`. Deleting noon leaves the
+prints `{}`. The final read waits for the deletion with `after=receipt` and prints `[22.0]`. Deleting noon leaves the
 registration and the later observation intact.
 
 ## What if an alarm depends on that reading?

@@ -192,14 +192,19 @@ higher = HighMean(
     inputs={"mean": mean.output("mean")},
     parameters={"limit": 0.6},
 )
-for report in client.preview(mean, higher):
-    for instance in report["instances"]:
-        print(report["name"], instance["scope"], instance["work"]["change"])
+print(client.preview(mean, higher))
 ```
 
+Example output, abbreviated. The window count depends on how long the
+driver has been running.
+
 ```text
-wave-mean urn:example:sine-wave unchanged
-high-mean urn:example:sine-wave redefined
+Deployment preview
+  1 redefined · 1 unchanged
+
+Direct
+  high-mean            redefined · ≤ 2 windows · ≤ 2 input rows
+                       limit: 0.5 → 0.6
 ```
 
 Both transforms share `wave_calculations.py`, yet changing only `high-mean`'s

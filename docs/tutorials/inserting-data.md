@@ -24,7 +24,7 @@ aq.shutdown()
 ```
 
 - The pages follow each other: page 2 reads the data inserted in page 1, and so on. Run them in the same folder, in number order.
-- The script in [Getting started](../getting-started.md) left a `temperature` stream behind. Run `acquirium clear` in the command line before you start, so your results match the ones shown here. It erases the data Acquirium keeps in the current folder.
+- Start in an empty folder and use it for pages 1 to 4. That keeps your lab data separate from earlier examples.
 - In a notebook, the result of the last line of a cell is displayed. In a script, wrap that line in `print()`.
 
 ## Stream registration
@@ -50,7 +50,7 @@ acq.register_streams([
 ])
 ```
 
-- `value_kind` can be "text" or "numeric". It is inferred automatically if not given.
+- `value_kind` can be "text" or "numeric". The default is `"numeric"`.
 
 **Note:** Registration is required before the first insert. Inserting into an unregistered stream raises an error:
 
@@ -67,7 +67,8 @@ Then insert rows as `(timestamp, value)` pairs:
 rows = [("2026-08-08 10:00", 412.0),
         ("2026-08-08 10:05", 415.3)]
 
-acq.insert_timeseries("lab-import", "effluent-tds", rows)["rows_inserted"]
+result = acq.insert_timeseries("lab-import", "effluent-tds", rows)
+print(result.rows_inserted)
 ```
 ```text
 2
@@ -79,13 +80,26 @@ Timestamps without a timezone are taken as UTC.
 To insert into several streams at once, use `insert_timeseries_batch()` with a dictionary of `stream_name` to rows:
 
 ```python
-acq.insert_timeseries_batch("lab-import", {
+result = acq.insert_timeseries_batch("lab-import", {
     "effluent-tds": [("2026-08-08 10:10", 418.1)],
     "effluent-ph":  [("2026-08-08 10:10", 7.2)],
-})["rows_inserted"]
+})
+print(result.rows_inserted)
 ```
 ```text
 2
+```
+
+A normal insert waits for the source readings to become visible. To wait
+for live calculations too, pass the write result to the read. Here the
+batch contains one pH reading.
+
+```python
+ph = acq.stream("lab-import", "effluent-ph")
+print(ph.dataframe(after=result)["value"].to_list())
+```
+```text
+[7.2]
 ```
 
 Large inputs are split into several requests automatically, so you can pass the whole dataset in one call.

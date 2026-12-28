@@ -40,7 +40,9 @@ decides how a written value is stored; see [Values](values.md).
 
 Times are UTC nanoseconds and ranges are half-open. A read uses one snapshot or
 an explicit epoch throughout its pages, and a `DataObject` reads all its streams
-at one epoch. `after=<sequence>` waits for live evaluation through that receipt.
+at one epoch. In Python, `stream.dataframe(after=result)` waits for live
+evaluation through every request in a write. Pass one receipt or a saved
+sequence number to wait through just that request.
 See [Wait for a write](../reference/client/transforms.md#wait-for-a-write). Stream counts and time bounds come from the
 engine's statistics without reading rows.
 

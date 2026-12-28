@@ -65,8 +65,8 @@ A `WriteResult` with keys `ok`, `rows_inserted`, and `receipts`.
 
 ```python
 flow = acq.stream("lab", "flow")
-print(acq.insert_timeseries("lab", "flow", [(t0, 1.5), (t1, 2.5)])["rows_inserted"])
-print(acq.insert_timeseries("lab", "flow", [(t0, 9.0)], replace=True)["rows_inserted"])
+print(acq.insert_timeseries("lab", "flow", [(t0, 1.5), (t1, 2.5)]).rows_inserted)
+print(acq.insert_timeseries("lab", "flow", [(t0, 9.0)], replace=True).rows_inserted)
 print(flow.dataframe())
 ```
 
@@ -123,7 +123,7 @@ print(acq.insert_timeseries_batch("lab", {
     "flow": [(t0, 1.0), (t1, 2.0)],
     "temp": [(t0, 20.5)],
     "state": [(t0, "on"), (t1, "off")],
-})["rows_inserted"])
+}).rows_inserted)
 print(acq.stream("lab", "state").dataframe())
 ```
 
@@ -176,7 +176,7 @@ table = pa.table({
     "stream_name": ["flow", "temp"],
     "value": [3.0, 21.0],
 })
-print(acq.insert_timeseries_arrow("lab", table)["rows_inserted"])
+print(acq.insert_timeseries_arrow("lab", table).rows_inserted)
 print(flow.dataframe())
 ```
 

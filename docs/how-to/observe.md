@@ -190,8 +190,8 @@ else:
 If `deployment.installed` is `False`, `deployment.receipt` holds the pending
 plan sequence; once `deployment.status()["published"]` is true, run `reload()`
 again to reconcile actors. Use `deployment.transforms["hourly-mean"].wait(timeout=60)`
-to wait for all runnable scopes of one transform, or `acq.wait(receipt)` /
-`acq.wait(receipt, built=True)` to wait for a specific write.
+to wait for all runnable scopes of one transform, or `acq.wait(result)` to wait for live evaluation of an entire write.
+Use `acq.wait(result, built=True)` to include eligible historical builds.
 
 A `TimeoutError` from `wait()` leaves server work running; you can call `wait()`
 again on the same handle. See
