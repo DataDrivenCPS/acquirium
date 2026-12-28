@@ -28,17 +28,15 @@ existing data, follow [Storage upgrades and backups](reference/server/storage-mi
 Here's a short script to check that the installation works.
 We'll explain what each line does in the following pages of tutorial.
 
-Save it as `check.py`:
+Save this as `check.py`. The `Z` at the end of the timestamp means UTC.
 
 ```python
-from datetime import datetime, timezone
-
 import acquirium as aq
 
 acq = aq.init(exact_only=True)    # start Acquirium
 
 # write one temperature reading
-t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+t0 = "2026-01-01T00:00:00Z"
 acq.register_streams([
     {"source_id": "check", "stream_name": "temperature", "value_kind": "numeric"}
 ])

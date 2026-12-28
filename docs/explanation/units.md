@@ -68,18 +68,17 @@ The examples use the small model of [4 - Inserting a Plant Model](../tutorials/i
 The stream is registered in psi:
 
 ```python
-from datetime import datetime, timezone
-
-def at(minute):
-    return datetime(2026, 8, 8, 10, minute, tzinfo=timezone.utc)
-
 acq.register_streams([{
     "source_id": "scada",
     "stream_name": "PT-101",
     "property_uri": "wbs:P1-out-pressure-pa",
     "unit": "psi",
 }])
-acq.insert_timeseries("scada", "PT-101", [(at(0), 14.5), (at(5), 15.0), (at(10), 100.0)])
+acq.insert_timeseries("scada", "PT-101", [
+    ("2026-08-08T10:00:00Z", 14.5),
+    ("2026-08-08T10:05:00Z", 15.0),
+    ("2026-08-08T10:10:00Z", 100.0),
+])
 
 d = acq.query().measurement(quantity_kind="pressure").data()
 d.units()

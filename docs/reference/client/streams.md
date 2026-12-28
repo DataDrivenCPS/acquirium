@@ -383,12 +383,10 @@ In other modes, a Polars `DataFrame` with the columns `time` (UTC) and `value`. 
 **Example**
 
 ```python
-from datetime import datetime, timezone
-
 acq.insert_timeseries("lab", "flow", [
-    (datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc), 1.5),
-    (datetime(2026, 1, 1, 1, 0, tzinfo=timezone.utc), 2.5),
-    (datetime(2026, 1, 1, 2, 0, tzinfo=timezone.utc), 3.5),
+    ("2026-01-01T00:00:00Z", 1.5),
+    ("2026-01-01T01:00:00Z", 2.5),
+    ("2026-01-01T02:00:00Z", 3.5),
 ])
 print(flow.dataframe())
 print(flow.dataframe(limit=1, order="desc"))

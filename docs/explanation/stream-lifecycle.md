@@ -92,9 +92,7 @@ An insert is checked against this table.
 This is why a stream has to be registered before its first row:
 
 ```python
-from datetime import datetime, timezone
-
-acq.insert_timeseries("lab", "nope", [(datetime(2026, 1, 1, tzinfo=timezone.utc), 1.0)])
+acq.insert_timeseries("lab", "nope", [("2026-01-01T00:00:00Z", 1.0)])
 ```
 ```text
 HTTPError: 400 Client Error: Bad Request for url: http://127.0.0.1:63792/insert_timeseries;
@@ -119,8 +117,8 @@ A numeric stream keeps a value that is not a number, such as a fault code, as te
 
 ```python
 acq.insert_timeseries("lab", "feed-temp", [
-    (datetime(2026, 1, 1, 0, tzinfo=timezone.utc), "n/a"),
-    (datetime(2026, 1, 1, 1, tzinfo=timezone.utc), 21.5),
+    ("2026-01-01T00:00:00Z", "n/a"),
+    ("2026-01-01T01:00:00Z", 21.5),
 ])
 
 acq.stream("lab", "feed-temp").dataframe()

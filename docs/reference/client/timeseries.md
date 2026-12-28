@@ -26,10 +26,8 @@ See [Wait for a write](transforms.md#wait-for-a-write) before comparing derived 
 The examples on this page use the streams registered on the [Streams](streams.md) page and these two timestamps:
 
 ```python
-from datetime import datetime, timezone
-
-t0 = datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc)
-t1 = datetime(2026, 1, 1, 1, 0, tzinfo=timezone.utc)
+t0 = "2026-01-01T00:00:00Z"
+t1 = "2026-01-01T01:00:00Z"
 ```
 
 ## `Acquirium.insert_timeseries`
@@ -45,7 +43,7 @@ Inserts values into one stream.
 
 - `source_id` (`str`): name of the source the stream belongs to.
 - `stream_name` (`str`): name of the stream within the source.
-- `rows` (`list` of `(datetime, value)` tuples): the values to insert. The timestamp can also be an ISO 8601 string.
+- `rows` (`list` of `(timestamp, value)` tuples): the values to insert. Use an ISO 8601 string, a `datetime`, or UTC nanoseconds.
 - `replace` (`bool`, default `False`): when `True`, the stream holds exactly `rows` afterwards. Values at other timestamps are removed, and an empty `rows` clears the stream.
 
 **Returns**
@@ -101,7 +99,7 @@ Inserts values into several streams of one source. Acquirium splits large inputs
 **Parameters**
 
 - `source_id` (`str`): name of the source the streams belong to.
-- `streams` (`dict`): maps each `stream_name` to a list of `(datetime, value)` tuples.
+- `streams` (`dict`): maps each `stream_name` to a list of `(timestamp, value)` tuples.
 
 **Returns**
 
@@ -168,8 +166,7 @@ A `WriteResult` with keys `ok`, `rows_inserted`, and `receipts`.
 import pyarrow as pa
 
 table = pa.table({
-    "ts": pa.array([datetime(2026, 1, 1, 2, 0, tzinfo=timezone.utc)] * 2,
-                   type=pa.timestamp("us", tz="UTC")),
+    "ts": pa.array(["2026-01-01T02:00:00Z"] * 2).cast(pa.timestamp("us", tz="UTC")),
     "stream_name": ["flow", "temp"],
     "value": [3.0, 21.0],
 })

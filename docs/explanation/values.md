@@ -36,17 +36,12 @@ The stream below is registered without a value kind, so it is numeric:
 "13.0" is stored as a number and "Bad" is stored as text.
 
 ```python
-from datetime import datetime, timezone
-
-def at(minute):
-    return datetime(2026, 8, 8, 10, minute, tzinfo=timezone.utc)
-
 acq.register_streams([{"source_id": "scada", "stream_name": "feed-flow"}])
 acq.insert_timeseries("scada", "feed-flow", [
-    (at(0), 12.5),
-    (at(5), "13.0"),
-    (at(10), "Bad"),
-    (at(15), 14.0),
+    ("2026-08-08T10:00:00Z", 12.5),
+    ("2026-08-08T10:05:00Z", "13.0"),
+    ("2026-08-08T10:10:00Z", "Bad"),
+    ("2026-08-08T10:15:00Z", 14.0),
 ])
 
 flow = acq.stream("scada", "feed-flow")
@@ -121,10 +116,10 @@ The status stream below is a text stream, so the numbers in it are stored as tex
 ```python
 acq.register_streams([{"source_id": "scada", "stream_name": "pump-status", "value_kind": "text"}])
 acq.insert_timeseries("scada", "pump-status", [
-    (at(0), "ON"),
-    (at(5), 1),
-    (at(10), 0),
-    (at(15), "OFF"),
+    ("2026-08-08T10:00:00Z", "ON"),
+    ("2026-08-08T10:05:00Z", 1),
+    ("2026-08-08T10:10:00Z", 0),
+    ("2026-08-08T10:15:00Z", "OFF"),
 ])
 
 status = acq.query().measurement(stream=acq.stream("scada", "pump-status"))
