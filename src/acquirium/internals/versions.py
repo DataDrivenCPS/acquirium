@@ -11,20 +11,12 @@ from __future__ import annotations
 from importlib import metadata
 import platform
 
-#: The response header carrying the server's Acquirium version.
-VERSION_HEADER = "X-Acquirium-Version"
-
-
 def package_version(name: str) -> str | None:
     """The installed version of distribution ``name``, or None if it is not installed."""
     try:
         return metadata.version(name)
     except metadata.PackageNotFoundError:
         return None
-
-
-def acquirium_version() -> str | None:
-    return package_version("acquirium")
 
 
 def environment() -> dict:

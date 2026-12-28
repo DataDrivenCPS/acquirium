@@ -20,7 +20,7 @@ from fastapi.responses import StreamingResponse, Response
 from pydantic import BaseModel, Field, StrictBool
 from datetime import datetime
 import time
-from acquirium.internals.versions import VERSION_HEADER, acquirium_version, environment, package_version
+from acquirium.internals.versions import environment, package_version
 import uuid
 
 from acquirium import views
@@ -637,28 +637,22 @@ app.post("/experiments/clear")(_engine_errors(clear_experiments))
 app.post("/experiments/usage")(_engine_errors(experiment_usage))
 
 
-_ACQUIRIUM_VERSION = acquirium_version()
-
-
 @app.middleware("http")
-async def _response_metadata(request: Request, call_next):
-    """Use the ordinary response for version discovery and optional request timing."""
-    debug = log.isEnabledFor(logging.DEBUG)
-    if debug:
-        start = time.perf_counter()
-        log.debug("→ %s %s", request.method, request.url.path)
+async def _debug_log_requests(request: Request, call_next):
+    """One DEBUG line per HTTP request with status + elapsed ms (off at INFO)."""
+    if not log.isEnabledFor(logging.DEBUG):
+        return await call_next(request)
+    import time as _time
+    start = _time.perf_counter()
+    log.debug("→ %s %s", request.method, request.url.path)
     try:
         response = await call_next(request)
     except Exception:
-        if debug:
-            log.debug("← %s %s -> ERROR (%.1f ms)", request.method, request.url.path,
-                      (time.perf_counter() - start) * 1000)
+        log.debug("← %s %s -> ERROR (%.1f ms)", request.method, request.url.path,
+                  (_time.perf_counter() - start) * 1000.0)
         raise
-    if debug:
-        log.debug("← %s %s -> %d (%.1f ms)", request.method, request.url.path,
-                  response.status_code, (time.perf_counter() - start) * 1000)
-    if _ACQUIRIUM_VERSION is not None:
-        response.headers[VERSION_HEADER] = _ACQUIRIUM_VERSION
+    log.debug("← %s %s -> %d (%.1f ms)", request.method, request.url.path,
+              response.status_code, (_time.perf_counter() - start) * 1000.0)
     return response
 
 
@@ -1883,7 +1877,7 @@ def diagnostics():
     sample = operational_status()
     engine = sample["engine"] or {}
     return {
-        "versions": {"acquirium": _ACQUIRIUM_VERSION, "escapement": package_version("escapement-db")},
+        "versions": {"acquirium": package_version("acquirium"), "escapement": package_version("escapement-db")},
         "environment": environment(),
         "storage": {"layout": engine.get("layout")},
         "resources": app.state.manager.resources,

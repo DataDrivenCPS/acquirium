@@ -185,8 +185,5 @@ http://127.0.0.1:50737
 
 ## Version checks
 
-Run `acquirium --version` to check the local installation offline. The client
-reads the server version from the first response carrying the version header.
-A mismatch produces one warning per session and leaves requests enabled.
-Skipping the initial health check defers this comparison. A missing header
-leaves the server version unknown.
+Run `acquirium --version` for the local installation. Run `acquirium doctor`
+to compare the client and server. Use the same release for both.

@@ -29,7 +29,7 @@ def test_bad_component_preserves_engine_fault(client, component, malformed):
     assert component in sample["unavailable"]
     assert [error["code"] for error in sample["errors"]] == ["fault"]
 
-    # The client also tolerates malformed sections from another server version.
+    # The client also tolerates malformed sections in a partial sample.
     client._http.get.return_value.json.return_value = dict(
         sample, drivers=[{}], transforms=[{}], memory={"server": {}, "descendants": []},
         actors={"failed": [], "running": 1, "stopped": []})

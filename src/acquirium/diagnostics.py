@@ -17,15 +17,14 @@ from datetime import datetime, timezone
 import re
 from typing import Any
 
+import requests
+
 from acquirium.Client.client import get_json
 from acquirium.operations import health, issue_lines, validated
 from acquirium.internals.versions import environment, package_version
 
-def _call(read, missing="not reported by this server version"):
-    """``(result, None)`` or ``(None, reason)`` for one server read; a 404
-    gives ``missing``, the reason that fits what was read."""
-    import requests
-
+def _call(read, missing):
+    """Read the requested target without discarding the server sample on failure."""
     try:
         return read(), None
     except requests.HTTPError as error:
@@ -54,24 +53,28 @@ def collect(client, *, transform: str | None = None, driver: str | None = None) 
         "server": {"address": client.base_url},
     }
     server = document["server"]
-    info, error = _call(lambda: get_json(client, "/diagnostics"))
-    if info is None and error != "not reported by this server version":
-        server.update(reachable=False, error=error)
+    try:
+        info = get_json(client, "/diagnostics")
+    except requests.HTTPError as exc:
+        status = exc.response.status_code
+        server.update(reachable=True, error=f"GET /diagnostics returned HTTP {status}")
+        return document
+    except requests.JSONDecodeError:
+        server.update(reachable=True, error="Invalid diagnostics response")
+        return document
+    except requests.RequestException as exc:
+        server.update(reachable=False, error=f"could not connect: {type(exc).__name__}")
         return document
     server["reachable"] = True
-    if not isinstance(info, dict):
-        server.update(versions={"acquirium": client.server_version, "escapement": None},
-                      storage={"layout": None}, unavailable=error or "invalid diagnostics")
-    else:
-        server.update({key: info.get(key) for key in ("versions", "environment", "storage", "resources")})
-        observation = info.get("observation")
-        if isinstance(observation, dict):
-            sample = validated(observation)
-            for key in ("observed_at", "issues", "unavailable", "engine", "memory", "actors",
-                        "startup", "transforms", "drivers"):
-                server[key] = sample[key]
-        else:
-            server["unavailable"] = "server did not provide an operational observation"
+    if not isinstance(info, dict) or not isinstance(info.get("observation"), dict):
+        server["error"] = "Missing operational observation"
+        return document
+
+    server.update({key: info.get(key) for key in ("versions", "environment", "storage", "resources")})
+    sample = validated(info["observation"])
+    for key in ("observed_at", "issues", "unavailable", "engine", "memory", "actors",
+                "startup", "transforms", "drivers"):
+        server[key] = sample[key]
     if transform is not None:
         found, error = _call(lambda: client.inspect_transform(transform, definition=False)["transform"],
                              "no transform of this name is installed")
@@ -169,6 +172,9 @@ def doctor(document: dict) -> list[str]:
              f"Server  {server['address']}"]
     if not server.get("reachable"):
         lines.append(_row("Health", f"unreachable: {server.get('error')}"))
+        return lines
+    if server.get("error"):
+        lines.append(_row("Diagnostics failed", server["error"]))
         return lines
     versions = server.get("versions") or {}
     lines.append(_row("Health", health(server)))
@@ -396,6 +402,8 @@ def _markdown(document, components, details) -> str:
     if not reachable:
         lines += ["### Server status", "", f"The server could not be reached: "
                   f"{scrub(server.get('error'))}.", ""]
+    elif server.get("error"):
+        lines += ["### Server status", "", f"Diagnostics failed: {scrub(server['error'])}", ""]
     else:
         if server.get("resources"):
             lines += ["### Resource settings", ""]
@@ -442,7 +450,7 @@ def report_document(document: dict) -> dict:
     """Export only the same safe fields used by the Markdown renderer."""
     document = _export(document)
     server, target = document["server"], document.get("target")
-    components = _component_lines(server, scrubbed=True) if server.get("reachable") else []
+    components = [] if server.get("error") else _component_lines(server, scrubbed=True)
     details = _target_lines(target, scrubbed=True) if target and "inspection" in target else []
     return {"markdown": _markdown(document, components, details), "client": document["client"],
             "server": {key: document["server"].get(key) for key in (

@@ -7,10 +7,7 @@ from datetime import datetime, timezone
 
 
 def _check_section(key, value):
-    """Check the fields used by issue classification and text output.
-
-    Ignore extensions so that a newer server can still be inspected.
-    """
+    """Check the fields used by issue classification and text output."""
     import math
 
     def require(item, kind):
@@ -193,9 +190,7 @@ def validated(payload):
             except (KeyError, TypeError, ValueError, OverflowError) as exc:
                 result.unavailable[key] = f"invalid observation ({exc})"
                 result[key] = None
-    # A partial response from another server version may still contain
-    # useful counters. Preserve them for scripts, and skip incomplete text
-    # sections rather than reporting absent counters as zero.
+    # Keep partial counters available without reporting missing values as zero.
     if result.engine is not None:
         missing = [key for key in ("pending", "evaluated", "eligible") if key not in result.engine]
         if missing:

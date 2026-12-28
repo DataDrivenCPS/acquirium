@@ -1,31 +1,25 @@
-"""Version reporting, the version mismatch warning, and `acquirium doctor`
-against servers that differ, lack diagnostics or are not there.
-
-A small HTTP server stands in for Acquirium so a test controls the version
-header and counts the requests the client makes.
-"""
+"""Exercise doctor against live, incomplete and unreachable servers."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import socket
 import threading
-import warnings
 
 import pytest
 from typer.testing import CliRunner
 
 from acquirium import diagnostics
 from acquirium.operations import observe
-from acquirium.Client.client import AcquiriumClient, VersionMismatchWarning
+from acquirium.Client.client import AcquiriumClient
 from acquirium.cli import app
-from acquirium.internals.versions import VERSION_HEADER, acquirium_version
+from acquirium.internals.versions import package_version
 
 
 class Fake:
     """An HTTP server answering a few Acquirium routes with fixed documents."""
 
-    def __init__(self, version, routes=None):
-        self.version, self.requests = version, []
-        self.routes = {"/health": {"status": "ok"}, **(routes or {})}
+    def __init__(self, routes):
+        self.requests = []
+        self.routes = routes
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -35,8 +29,6 @@ class Fake:
                 body = fake.routes.get(path)
                 self.send_response(200 if body is not None else 404)
                 self.send_header("Content-Type", "application/json")
-                if fake.version is not None:
-                    self.send_header(VERSION_HEADER, fake.version)
                 self.end_headers()
                 self.wfile.write(json.dumps(body if body is not None else {"detail": "Not Found"}).encode())
 
@@ -53,8 +45,8 @@ class Fake:
 
 @pytest.fixture
 def fake(request):
-    def start(version, routes=None):
-        server = Fake(version, routes)
+    def start(routes):
+        server = Fake(routes)
         request.addfinalizer(server.http.server_close)
         request.addfinalizer(server.http.shutdown)
         return server
@@ -65,58 +57,6 @@ def fake(request):
 def reports(document):
     """Exercise both exports, including fields outside the embedded Markdown."""
     return diagnostics.report(document), json.dumps(diagnostics.report_document(document))
-
-
-def mismatches(caught):
-    return [w for w in caught if issubclass(w.category, VersionMismatchWarning)]
-
-
-def test_a_different_server_version_warns_once_per_client_session(fake):
-    server = fake("0.0.1-other")
-    client = server.client()
-    with warnings.catch_warnings(record=True) as caught:
-        for _ in range(3):
-            client.health()
-        # Connections a session opens share its check.
-        client._new_connection().health()
-    found = mismatches(caught)
-    assert len(found) == 1
-    message = str(found[0].message)
-    assert acquirium_version() in message and "0.0.1-other" in message
-    # The check reads the responses already made: no extra request.
-    assert server.requests == ["/health"] * 4
-    assert client.server_version == "0.0.1-other"
-
-    # A fresh session warns again, once.
-    with warnings.catch_warnings(record=True) as caught:
-        fresh = server.client()
-        fresh.health()
-        fresh.health()
-    assert len(mismatches(caught)) == 1
-
-
-def test_matching_and_unreported_versions_do_not_warn(fake):
-    same, absent = fake(acquirium_version()), fake(None)
-    with warnings.catch_warnings(record=True) as caught:
-        same.client().health()
-        quiet = absent.client()
-        quiet.health()
-    assert mismatches(caught) == []
-    # A server that does not say its version is unknown, not a match.
-    assert quiet.server_version is None
-
-
-def test_skipping_the_health_check_moves_the_check_to_the_first_request(fake):
-    from acquirium import Acquirium
-
-    server = fake("0.0.1-other", {"/startup": {"installed": True}})
-    with warnings.catch_warnings(record=True) as caught:
-        plant = Acquirium(server_url="127.0.0.1", server_port=server.port, health_timeout=None)
-        assert server.requests == []
-        assert mismatches(caught) == []
-        plant.client.startup_status()
-    assert len(mismatches(caught)) == 1
-    assert server.requests == ["/startup"]
 
 
 @pytest.fixture
@@ -130,7 +70,7 @@ def offline_port():
 def test_version_option_reads_local_metadata_without_a_server(offline_port):
     result = CliRunner().invoke(app, ["--version", "--help"], env={"ACQUIRIUM_SERVER_PORT": offline_port})
     assert result.exit_code == 0
-    assert result.output.startswith(f"acquirium {acquirium_version()} (escapement-db ")
+    assert result.output.startswith(f"acquirium {package_version('acquirium')} (escapement-db ")
     assert "Python" in result.output
 
 
@@ -141,35 +81,31 @@ def test_doctor_reports_an_unreachable_server_and_exits_nonzero(offline_port):
     text = doctor()
     assert text.exit_code == 1
     assert "unreachable: could not connect" in text.output
-    assert f"Acquirium              {acquirium_version()}" in text.output
+    assert f"Acquirium              {package_version('acquirium')}" in text.output
     document = doctor("--json")
     assert document.exit_code == 1
     parsed = json.loads(document.output)
     assert parsed["server"]["reachable"] is False
-    assert parsed["client"]["acquirium"] == acquirium_version()
+    assert parsed["client"]["acquirium"] == package_version('acquirium')
     report = doctor("--report")
     assert report.exit_code == 0
     assert "could not be reached" in report.output and "### Reproduction steps" in report.output
 
 
-def test_doctor_shows_unknown_for_a_server_without_diagnostics(fake):
-    server = fake("0.0.1-other")
-    with warnings.catch_warnings(record=True):
-        document = diagnostics.collect(server.client())
+@pytest.mark.parametrize("routes, reason", [
+    ({}, "GET /diagnostics returned HTTP 404"),
+    ({"/diagnostics": {"versions": {}}}, "Missing operational observation"),
+])
+def test_doctor_requires_the_current_response_before_inspecting_a_target(fake, routes, reason):
+    server = fake(routes)
+    result = CliRunner().invoke(app, ["doctor", "--transform", "clean",
+                                      "--server-url", server.client().base_url])
+    assert result.exit_code == 1 and reason in result.output
     assert server.requests == ["/diagnostics"]
-    found = document["server"]
-    assert found["reachable"] and found["unavailable"] == "not reported by this server version"
-    # The version still comes from the response header; nothing is inferred.
-    assert found["versions"] == {"acquirium": "0.0.1-other", "escapement": None}
-    assert found["storage"] == {"layout": None}
-    lines = "\n".join(diagnostics.doctor(document))
-    assert "Storage layout         not reported by this server" in lines
-    assert "Escapement             unknown" in lines
-    assert "differs from server Acquirium 0.0.1-other" in lines
 
 
 def test_doctor_names_a_missing_target(fake):
-    server = fake(acquirium_version(), {"/diagnostics": DIAGNOSTICS})
+    server = fake({"/diagnostics": dict(DIAGNOSTICS, observation={})})
     client = server.client()
     transform = diagnostics.collect(client, transform="absent")
     assert server.requests == ["/diagnostics", "/transforms/absent?definition=False"]
@@ -184,7 +120,7 @@ def test_doctor_names_a_missing_target(fake):
 
 
 DIAGNOSTICS = {
-    "versions": {"acquirium": acquirium_version(), "escapement": "9.9.9"},
+    "versions": {"acquirium": package_version('acquirium'), "escapement": "9.9.9"},
     "environment": {"python": "3.12.0", "implementation": "CPython", "os": "Linux 6", "machine": "x86_64"},
     "storage": {"layout": 11},
     "resources": {"live_workers": {"value": 2, "default": True},
@@ -206,7 +142,7 @@ def test_a_report_keeps_credentials_connection_strings_and_readings_out(fake):
                               status="failed (exit 17)", unit_warnings=1)],
         engine=lambda: dict(fault="disk offline", pending=0, evaluated=1, eligible=1),
     ))
-    server = fake(acquirium_version(), {
+    server = fake({
         "/diagnostics": dict(DIAGNOSTICS, observation=sample),
         "/transforms/clean": {"ok": True, "transform": {
             "name": "clean", "status": "failed", "paused": None, "paused_upstream": [],
@@ -255,14 +191,10 @@ def test_scrub(text, expected):
 
 
 def test_a_running_server_reports_its_versions_layout_and_resources(ac):
-    from acquirium.internals.versions import package_version
-
     client = ac.client
-    response = client._http.get(f"{client.base_url}/health", timeout=10)
-    assert response.headers[VERSION_HEADER] == acquirium_version()
     document = diagnostics.collect(client)
     server = document["server"]
-    assert server["versions"] == {"acquirium": acquirium_version(),
+    assert server["versions"] == {"acquirium": package_version('acquirium'),
                                   "escapement": package_version("escapement-db")}
     # The engine's own record of the store it opened.
     assert server["storage"]["layout"] == client._http.get(
@@ -302,7 +234,7 @@ def test_doctor_reads_one_sample_and_only_the_requested_target(fake):
         transforms=list, drivers=list, uptime=lambda: 3,
     ))
     sample["observed_at"] = "2026-12-01T00:00:00Z"
-    server = fake(acquirium_version(), {
+    server = fake({
         "/diagnostics": dict(DIAGNOSTICS, observation=sample),
         "/transforms/clean": {"transform": dict(status="failed", instances=[],
             error="open /private/config.py on http://example.org:8765 token=private_key")},
@@ -312,6 +244,8 @@ def test_doctor_reads_one_sample_and_only_the_requested_target(fake):
     assert server.requests == ["/diagnostics"]
     facts = general["server"]
     assert facts["engine"]["pending"] == 3
+    facts["versions"]["acquirium"] = "other"
+    assert "differs from server Acquirium other" in "\n".join(diagnostics.doctor(general))
     assert facts["observed_at"] == sample["observed_at"] != general["generated_at"]
     assert [(issue["code"], issue["name"]) for issue in facts["issues"]] == [("setup", "pump")]
     for output in ("\n".join(diagnostics.doctor(general)), *reports(general)):

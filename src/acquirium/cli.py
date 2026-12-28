@@ -1065,7 +1065,7 @@ def doctor_command(
         typer.echo(json.dumps(document, indent=2))
     else:
         typer.echo("\n".join(diagnostics.doctor(document)))
-    if not document["server"].get("reachable"):
+    if document["server"].get("error"):
         raise typer.Exit(1)
 
 

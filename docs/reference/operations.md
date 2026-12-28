@@ -108,8 +108,8 @@ acquirium doctor --driver thermometer --report --json
 Doctor collects version, storage and resource information with one
 operational observation. The server records `observed_at` and the client
 records `generated_at` on its own clock. Naming a driver or transform
-adds one separate inspection that may reflect later changes. If the
-server lacks a combined observation, doctor reports incomplete information.
+adds one separate inspection that may reflect later changes. Doctor
+requires the current diagnostics endpoint. A missing observation fails the command.
 
 Without a reachable server, doctor still prints local facts and exits 1.
 Report mode also works offline. It prints Markdown to standard output.
