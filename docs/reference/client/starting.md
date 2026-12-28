@@ -32,7 +32,7 @@ Calling `init` again in the same process with the same options returns the same 
 **Parameters**
 
 - `config` (`str` or `Path`, optional): path of a configuration file. Paths inside the file are relative to the file's directory. See the [server configuration](../server/configuration.md).
-- `data_dir` (`str` or `Path`, optional): directory that holds the data. It is created when missing. When given, `acquirium.toml` in the current directory is not read and the defaults are used. It cannot be combined with `config`. Set `data_dir` in the configuration file instead.
+- `data_dir` (`str` or `Path`, optional): directory that holds the data. It is created when missing. When given alone, it skips automatic discovery of `acquirium.toml` and uses default settings. With an explicit `config`, it overrides the configured data directory. A relative override resolves from your working directory. Other paths inside the file still resolve from the configuration directory.
 - `address` (`str`, optional): URL of a server that is managed separately, such as `"http://10.0.0.5:8000"`. `init` connects to it and does not start anything. It cannot be combined with `config`, `data_dir` or `exact_only`. Note that `init` takes no access token and no path in the address. For a server that requires a token, use [`Acquirium`](#acquirium).
 - `exact_only` (`bool`, optional): when `True`, text such as `"gal/min"` is matched to a URI only by exact lookup, and no language model is loaded. When `False`, the server also matches by similarity. Defaults to the value in the configuration, which is `True` unless the file sets it.
 - `timeout` (`float`, default `600.0`): seconds to wait for the server to be ready. Note that a server started with `exact_only=False` builds its text matching indexes on first start. This can take several minutes, so the wait is raised to at least one hour in that case.
@@ -44,7 +44,7 @@ An [`Acquirium`](#acquirium) client.
 **Raises**
 
 - `ValueError`: when `timeout` is not a positive number.
-- `ValueError`: when `address` is combined with `config`, `data_dir` or `exact_only`, or `config` is combined with `data_dir`.
+- `ValueError`: when `address` is combined with `config`, `data_dir` or `exact_only`.
 - `ValueError`: when `address` is not an `http` or `https` URL, or it contains a user name, a path or a query.
 - `ValueError`: when the process already called `init` with different options. Call `shutdown()` first.
 - `ValueError`: when the configuration sets `recreate = true`, `enabled = false` or more than one worker in `[server]`.
@@ -120,6 +120,10 @@ Connects to a server that is already running. It does not start a server and `sh
 
 The constructor asks the server whether it is up and retries until `health_timeout` passes.
 
+Pass `health_timeout` and `token` by keyword. The client splits large inserts
+automatically. Finish pending retries with the original client and settings
+before upgrading if you previously customized request sizes.
+
 Acquirium does not check tokens itself. `token` is for a server behind a reverse proxy that does. A token the proxy refuses fails the check above, so the constructor raises `ConnectionError` after `health_timeout`, with `401` in the message.
 
 **Parameters**
@@ -178,12 +182,16 @@ print(acq.address)
 http://127.0.0.1:50737
 ```
 
+## Version checks
+
+Run `acquirium --version` to check the local installation. Run
+`acquirium status --verbose` to compare client and server versions. Use the same
+release for both.
+
+Versions come from installed package metadata. Two builds with the same
+version will look identical.
+
 ## Other attributes
 
 - `Acquirium.client`: the lower-level HTTP client that the methods on these pages call. It has a few methods with no counterpart on `Acquirium`, such as `sparql_query` (see [Graph](graph.md#reading-the-graph)).
 - `Acquirium.study`: the entry point for experiments, with `define`, `get` and `all`. See the [experiment reference](../experiments/_index.md).
-
-## Version checks
-
-Run `acquirium --version` for the local installation. Run `acquirium status --verbose`
-to compare the client and server. Use the same release for both.

@@ -12,7 +12,7 @@ The full code of this page is available as a [Python script](https://github.com/
 
 ## Getting the example files
 
-Run this command in the command line (or PowerShell).
+Start in a new folder so the plant has its own store, separate from the lab streams on pages 1 to 4.
 If you're using conda or venv, make sure the environment is active:
 
 ```bash
@@ -33,15 +33,6 @@ It creates a folder named `example` with two files:
 
 - `model.ttl` is the plant model.
 - `data.csv` is the data of the plant for the year 2025, one row per hour. It has a `time` column and one column per stream.
-
-This example needs to start without the streams of the earlier pages.
-Run `acquirium clear` before the script, every time you run it:
-
-```bash
-acquirium clear
-```
-
-It erases the data Acquirium keeps in the current folder, after asking you to confirm.
 
 The rest of this page is one Python script, built step by step.
 In a script, wrap the lines that show a result in `print()`.
@@ -95,12 +86,13 @@ The file is a table with one column per stream, so each column is paired with th
 ```python
 times = data["time"].to_list()
 
-acq.insert_timeseries_batch("csv-data", {
+result = acq.insert_timeseries_batch("csv-data", {
     name: list(zip(times, data[name].to_list())) for name in stream_names
 })
+print(result.rows_inserted)
 ```
 ```text
-{'ok': True, 'rows_inserted': 280320, 'batches': 6}
+280320
 ```
 
 [`read_csv()`](https://docs.pola.rs/api/python/stable/reference/api/polars.read_csv.html) and [`to_list()`](https://docs.pola.rs/api/python/stable/reference/series/api/polars.Series.to_list.html) are described in the Polars documentation.
@@ -330,7 +322,7 @@ shape: (4, 3)
 ┌─────────────────────────┬────────────────────────────────┬────────────────────────────────┐
 │ time                    ┆ pump_data__P1 mechanical power ┆ pump_data__P2 mechanical power │
 │ ---                     ┆ ---                            ┆ ---                            │
-│ datetime[μs, UTC]       ┆ f64                            ┆ f64                            │
+│ datetime[ns, UTC]       ┆ f64                            ┆ f64                            │
 ╞═════════════════════════╪════════════════════════════════╪════════════════════════════════╡
 │ 2025-07-01 00:00:00 UTC ┆ 1.0658e6                       ┆ 108456.097041                  │
 │ 2025-07-01 01:00:00 UTC ┆ 1.0913e6                       ┆ 116735.330076                  │
@@ -349,7 +341,7 @@ shape: (3, 3)
 ┌─────────────────────────┬────────────────────────────────┬────────────────────────────────┐
 │ time                    ┆ pump_data__P1 mechanical power ┆ pump_data__P2 mechanical power │
 │ ---                     ┆ ---                            ┆ ---                            │
-│ datetime[μs, UTC]       ┆ f64                            ┆ f64                            │
+│ datetime[ns, UTC]       ┆ f64                            ┆ f64                            │
 ╞═════════════════════════╪════════════════════════════════╪════════════════════════════════╡
 │ 2025-01-01 00:00:00 UTC ┆ 1187.411568                    ┆ 106.089859                     │
 │ 2025-01-01 01:00:00 UTC ┆ 1181.608011                    ┆ 101.473944                     │
@@ -370,7 +362,7 @@ This is the end of the tutorial that shows the core of Acquirium.
 From here, there are three advanced features of Acquirium:
 
 - [Writing a driver](advanced/writing-a-driver.md): set up a driver to continuously insert data.
-- [Your first app](advanced/first-app.md): create soft sensors or compute derived streams from the existing ones.
+- [Build your first soft sensor](advanced/first-soft-sensor.md) with a live threshold detector, or [derive a power stream for each pump in this plant](https://github.com/DataDrivenCPS/acquirium/blob/main/examples/documentation/advanced_transforms.py).
 - [Running experiments](advanced/experiments.md): record the inputs and results of simulations and tests in Acquirium.
 
 Every method used in this tutorial is described in the [reference](../reference/_index.md).

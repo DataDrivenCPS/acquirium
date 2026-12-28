@@ -4,12 +4,18 @@ title: Streams
 
 A stream is one series of timestamped values. It is identified by a `source_id` and a `stream_name`, and Acquirium derives its `stream_uri` from the two. A stream must be registered before values are inserted into it. Registration also links the stream to a property in the graph and records metadata such as the unit.
 
+See the [Querying Data tutorial](../../tutorials/querying-data.md#reading-one-stream)
+for an example of reading a known stream.
+
 | Item | Purpose |
 |---|---|
 | [`Acquirium.register_streams`](#acquiriumregister_streams) | Register streams and their metadata |
 | [`Acquirium.read`](#acquiriumread) | Read several streams at one snapshot |
 | [`Acquirium.stream`](#acquiriumstream) | Return a handle for one stream |
 | [`Acquirium.reference_uri`](#acquiriumreference_uri) | The `stream_uri` of a `source_id` and `stream_name` pair |
+| [`Acquirium.preview_stream_deletion`](#acquiriumpreview_stream_deletion) | What deleting a stream would do |
+| [`Acquirium.delete_stream`](#acquiriumdelete_stream) | Delete a source stream |
+| [`Acquirium.deleted_streams`](#acquiriumdeleted_streams) | Deletion history and progress |
 | [`Stream`](#stream) | Handle for one stream |
 | [`Stream.between`](#streambetween) | Select a time range of a stream |
 | [`Stream.dataframe`](#streamdataframe) | Read the values of a stream |
@@ -47,6 +53,8 @@ Acquirium.register_streams(streams)
 
 Registers one or more streams. Each stream is a dictionary. Registering a stream that already exists adds to what is known about it, so the call can be repeated.
 
+The call is one request. The server checks every stream in it before writing any, so when one raises `ValueError`, nothing from the call is written. A stream can be read and written as soon as the call returns.
+
 **Parameters**
 
 - `streams` (iterable of `dict`): one dictionary per stream, with the keys below.
@@ -56,7 +64,7 @@ Keys of a stream dictionary:
 - `source_id` (`str`, required): name of the source the stream belongs to, such as a driver or a file.
 - `stream_name` (`str`): name of the stream within its `source_id`. The pair identifies the stream.
 - `property_uri` (`str`, optional): URI of the property in the graph that this stream measures. When omitted, Acquirium generates a property for the stream and marks it `is_disconnected`. See [Streams without a property](#streams-without-a-property).
-- `value_kind` (`str`, optional): `"numeric"` or `"text"`. When omitted, the kind is inferred from the values: the stream becomes numeric once it receives a numeric value, and is read as text until then.
+- `value_kind` (`str`, optional): `"numeric"` or `"text"`. When omitted, the stream is numeric; a value that is not a number is still kept as text.
 - `label` (`str`, optional): readable name, written on the property. A generated property without a label gets the `stream_name`. Registering again with a `label` replaces the one this source wrote. Registering again without one keeps it.
 - `unit`, `quantity_kind`, `medium`, `substance` (`str` or `URIRef`, optional): a URI is used as given. Plain text such as `"L/min"` is matched to a URI, as [`resolve_property_metadata`](metadata.md#acquiriumresolve_property_metadata) does. Text that matches nothing is skipped with a `UserWarning`.
 - `data_source` (`str`, optional): a tag written on the property. Queries can filter on it.
@@ -154,18 +162,55 @@ The generated property is removed and its metadata moves to `property_uri`:
 
 In the example, `urn:ex:tank-1-temp` now has the unit `DEG_C` and the label `"Tank temperature"`. Once a stream is connected, registering it again without `property_uri` describes the connected property.
 
+## `Acquirium.read`
+
+Read several streams together when a write could arrive between separate
+requests. Suppose a pump reports flow every minute and its operating mode
+only when it changes.
+
+```python
+flow = acq.stream("pump", "flow")
+mode = acq.stream("pump", "mode")
+readings = acq.read([flow, mode])
+print(readings.columns)
+```
+
+```text
+['time', 'stream_uri', 'number', 'text']
+```
+
+Use `acq.read([flow, mode], shape="wide")` for one row per timestamp.
+For example, if only flow reported at 10:01, the result looks like this.
+
+| time (UTC) | flow | mode |
+|---|---:|---|
+| 10:00 | 1.5 | AUTO |
+| 10:01 | 2.5 | null |
+
+Wide reads align exact times without filling gaps. A stream with both
+numbers and text gets a separate `_text` column for text. Ambiguous or
+reserved names use stream URIs. Repeated handles read the stream once.
+
+Both shapes accept the same inclusive `start` and `end` as `Stream.dataframe`.
+`order` and `limit` apply to each stream before alignment. Use `epoch` to
+revisit a snapshot, `after` to wait through a write, or `view="raw"` to
+read original samples.
+
 ## `Acquirium.stream`
 
 ```python
-Acquirium.stream(source_id_or_uri, name=None)
+Acquirium.stream(source, name)
+Acquirium.stream(uri=stream_uri)
 ```
 
 Returns a [`Stream`](#stream) handle. The call does not contact the server and does not check that the stream exists.
 
 **Parameters**
 
-- `source_id_or_uri` (`str` or `URIRef`): the `source_id` when `name` is given. Otherwise the `stream_uri`.
-- `name` (`str`, optional): the `stream_name`.
+- `source` (`str`): the `source_id` used to register or write to the stream.
+- `name` (`str`): the `stream_name` within that source.
+- `uri` (`str` or `URIRef`): use this form when you already have the `stream_uri`.
+  A single positional argument also accepts a stream URI.
 
 **Returns**
 
@@ -174,9 +219,9 @@ A [`Stream`](#stream).
 **Example**
 
 ```python
-flow = acq.stream("lab", "flow")
+flow = acq.stream(source="lab", name="flow")
 print(flow)
-print(acq.stream(flow.stream_uri) == flow)
+print(acq.stream(uri=flow.stream_uri) == flow)
 ```
 
 ```text
@@ -211,7 +256,77 @@ acq.reference_uri("lab", "flow")
 rdflib.term.URIRef('urn:acquirium#9c44aa6f-badd-52bd-9edc-558a98c22c26')
 ```
 
+## `Acquirium.preview_stream_deletion`
+
+```python
+Acquirium.preview_stream_deletion(stream=None, *, source_id=None, stream_name=None)
+```
+
+Returns what deleting a stream would do, and changes nothing.
+Name the stream with `source_id` and `stream_name`, or with `stream`: its `stream_uri`, a point URI linked to it alone, or a `stream_name` only one source has.
+A name several sources have raises `HTTPError` listing them.
+
+**Returns**
+
+A `dict` with `stream`, `readings`, `graph`, `canonical`, `transforms`, `drivers`, `notice` and `expect`; the fields are described under [`POST /streams/delete/preview`](../server/http-api.md#post-streamsdeletepreview).
+`acquirium.views.deletion_preview(preview)` formats it as `acquirium stream delete` prints it.
+
+## `Acquirium.delete_stream`
+
+```python
+Acquirium.delete_stream(stream=None, *, source_id=None, stream_name=None, request_id=None, expect=None)
+```
+
+Deletes a source stream: its registration, its links, its generated property when nothing else uses it, and its current readings.
+Stop collecting this channel first. A running producer can register it again after deletion.
+See [Deleting a stream](../../explanation/stream-lifecycle.md#deleting-a-stream).
+
+**Parameters**
+
+- `stream`, `source_id`, `stream_name`: the stream, as for the preview.
+- `request_id` (`str`): makes a resend return the same record. Generated when omitted.
+- `expect` (`dict`): the preview's `expect`. When the graph or the transform plan changed since the preview, the call raises `DeletionPreviewStale`, whose `preview` is the new one; when the name belongs to another stream, `StreamIdentityChanged`.
+
+**Returns**
+
+The deletion record, with `status` `"deleted"`.
+A step that fails raises `StreamDeletionFailed`, whose `record` has the `error`; calling `delete_stream` again resumes it.
+
+**Example**
+
+The `state` stream registered above was never written, and its generated property goes with it:
+
+```python
+preview = acq.preview_stream_deletion(source_id="lab", stream_name="state")
+print(preview["readings"]["row_count"], [p["removed"] for p in preview["graph"]["points"]])
+record = acq.delete_stream(source_id="lab", stream_name="state", expect=preview["expect"])
+record["status"]
+```
+
+```text
+0 [True]
+'deleted'
+```
+
+A transform output is refused with `ValueError`, naming the transform.
+For a configured actor output, remove the port and successfully reload
+first. Stopping the process leaves its ownership in force. See
+[interrupted deletions](../../explanation/stream-lifecycle.md#interrupted-deletions).
+
+## `Acquirium.deleted_streams`
+
+```python
+Acquirium.deleted_streams(source_id=None)
+```
+
+Returns the deletion records of streams being deleted (`deleting`), whose deletion failed (`failed`), or deleted (`deleted`), newest first. A completed request can refer to a name now in use again.
+
 ## `Stream`
+
+`aq.Stream.from_source(source, name)` builds an unbound handle for use in
+a declaration file, for example `aq.Stream.from_source("plant", "flow")`.
+Use `acq.stream("plant", "flow")` for a handle connected to the server
+when you want to read data or edit metadata.
 
 ```python
 acquirium.Stream(stream_uri)
@@ -221,43 +336,19 @@ A handle for one stream. It holds no data: each read asks the server for the cur
 
 Two handles are equal when their `stream_uri` is equal. `str(stream)` returns the `stream_uri`.
 
+For a declaration that names its streams before the server starts, use
+`Stream.from_source(source, name)` to make an unbound handle from the
+registered source and stream names.
+
+```python
+import acquirium as aq
+
+flow = aq.Stream.from_source("lab", "flow")
+```
+
 **Attributes**
 
 - `stream_uri` (`str`): the URI of the stream.
-
-## `Acquirium.read`
-
-Read several streams together when a write could arrive between separate
-requests. Suppose a pump reports flow every minute and its operating mode
-only when it changes.
-
-```python
-flow = acq.stream("pump", "flow")
-mode = acq.stream("pump", "mode")
-readings = acq.read([flow, mode])
-print(readings.columns)
-```
-
-```text
-['time', 'stream_uri', 'number', 'text']
-```
-
-Use `acq.read([flow, mode], shape="wide")` for one row per timestamp.
-For example, if only flow reported at 10:01, the result looks like this.
-
-| time (UTC) | flow | mode |
-|---|---:|---|
-| 10:00 | 1.5 | AUTO |
-| 10:01 | 2.5 | null |
-
-Wide reads align exact times without filling gaps. A stream with both
-numbers and text gets a separate `_text` column for text. Ambiguous or
-reserved names use stream URIs. Repeated handles read the stream once.
-
-Both shapes accept the same inclusive `start` and `end` as `Stream.dataframe`.
-`order` and `limit` apply to each stream before alignment. Use `epoch` to
-revisit a snapshot, `after` to wait through a write, or `view="raw"` to
-read original samples.
 
 ## `Stream.between`
 
@@ -297,25 +388,31 @@ print(repr(interval))
 Stream.dataframe(*, start=None, end=None, **options)
 ```
 
-Reads the values of the stream.
+Reads the values of the stream. Here and in `acq.read`, an inclusive end
+includes the entire named microsecond. Supply seven to nine fractional
+digits to select through an exact nanosecond, even when the last digits
+are zero.
 
 **Parameters**
 
 - `start` (`datetime` or `str`, optional): only values at or after this time. A value without a time zone is taken as UTC.
-- `end` (`datetime` or `str`, optional): include the entire final microsecond. For finer bounds, use seven to nine fractional digits. For example, setting both bounds to `"2026-01-01T00:00:00.000000123Z"` selects only that nanosecond.
+- `end` (`datetime` or `str`, optional): only values at or before this time.
 - `limit` (`int`, optional): largest number of rows to return.
 - `order` (`str`, default `"asc"`): `"asc"` for oldest first, `"desc"` for newest first.
 - `timeout` (`float`, default `60.0`): seconds to wait for the server.
+- `after`: wait for live evaluation through a write result, receipt, collection of writes or saved sequence number.
+- `epoch` (`int`, optional): read at a published epoch. See [historical stream metadata](../../explanation/escapement-core.md#historical-stream-metadata) for epochs from before catalog history.
+- `view` (`str`, default `"canonical"`): `"canonical"` reads the last replacement and `"raw"` the original input.
 - `value_mode` (`str`, default `"default"`): which values are returned.
-  - `"default"`: only the values of the stream's kind.
+  - `"default"`: only values of the stream's effective kind at the selected epoch.
   - `"numeric"`: only the numeric values.
   - `"text"`: only the text values.
   - `"coalesce"`: every value, as text.
-  - `"typed"` returns `time` (UTC nanoseconds), `number` (nullable Float64) and `text` (nullable String). Each sample sets one value column.
+  - `"typed"`: readings at one epoch with UTC nanosecond `time`, nullable Float64 `number` and nullable String `text`. Each row sets one value column.
 
 **Returns**
 
-A Polars `DataFrame`. Modes other than `"typed"` return `time` (UTC nanoseconds) and `value` (`f64` for numbers or `str` for text). A stream with no values, or one that does not exist, gives an empty frame.
+In other modes, a Polars `DataFrame` with the columns `time` (UTC) and `value`. `value` is `f64` for a numeric stream and `str` for a text stream. A stream with no values, or one that does not exist, gives an empty frame.
 
 **Raises**
 
@@ -325,12 +422,10 @@ A Polars `DataFrame`. Modes other than `"typed"` return `time` (UTC nanoseconds)
 **Example**
 
 ```python
-from datetime import datetime, timezone
-
 acq.insert_timeseries("lab", "flow", [
-    (datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc), 1.5),
-    (datetime(2026, 1, 1, 1, 0, tzinfo=timezone.utc), 2.5),
-    (datetime(2026, 1, 1, 2, 0, tzinfo=timezone.utc), 3.5),
+    ("2026-01-01T00:00:00Z", 1.5),
+    ("2026-01-01T01:00:00Z", 2.5),
+    ("2026-01-01T02:00:00Z", 3.5),
 ])
 print(flow.dataframe())
 print(flow.dataframe(limit=1, order="desc"))
@@ -341,7 +436,7 @@ shape: (3, 2)
 ┌─────────────────────────┬───────┐
 │ time                    ┆ value │
 │ ---                     ┆ ---   │
-│ datetime[μs, UTC]       ┆ f64   │
+│ datetime[ns, UTC]       ┆ f64   │
 ╞═════════════════════════╪═══════╡
 │ 2026-01-01 00:00:00 UTC ┆ 1.5   │
 │ 2026-01-01 01:00:00 UTC ┆ 2.5   │
@@ -351,7 +446,7 @@ shape: (1, 2)
 ┌─────────────────────────┬───────┐
 │ time                    ┆ value │
 │ ---                     ┆ ---   │
-│ datetime[μs, UTC]       ┆ f64   │
+│ datetime[ns, UTC]       ┆ f64   │
 ╞═════════════════════════╪═══════╡
 │ 2026-01-01 02:00:00 UTC ┆ 3.5   │
 └─────────────────────────┴───────┘
@@ -437,56 +532,27 @@ shape: (2, 2)
 ┌─────────────────────────┬───────┐
 │ time                    ┆ value │
 │ ---                     ┆ ---   │
-│ datetime[μs, UTC]       ┆ f64   │
+│ datetime[ns, UTC]       ┆ f64   │
 ╞═════════════════════════╪═══════╡
 │ 2026-01-01 01:00:00 UTC ┆ 2.5   │
 │ 2026-01-01 02:00:00 UTC ┆ 3.5   │
 └─────────────────────────┴───────┘
 ```
 
-## Retire a source stream
+## Freshness and history
 
-Suppose the plant driver reports both supply and return temperatures.
-You want to remove supply and keep collecting return.
+`stream.latest_timestamp(view="canonical")` returns the latest stored event as
+a UTC datetime. `stream.age(view="canonical")` returns a signed timedelta.
+Both give None for an empty stream. Select `view="raw"` for sources.
+`acq.freshness(streams, view="canonical")` accepts handles or URI strings and
+returns a URI-keyed mapping with `latest`, `age` and common `observed_at`.
+Datetimes have microsecond precision.
 
-1. Remove supply from the driver's configuration or code and restart it.
-   For graph-driven collection, update the mapping that publishes supply.
-   Check that no other producer or buffered delivery will send it.
-2. Preview the readings, graph links and calculations that would change.
-3. Confirm the deletion.
-
-```sh
-acquirium stream delete supply --source plant --dry-run
-acquirium stream delete supply --source plant
-```
-
-If the driver still reports supply, it can register the name again on its
-next delivery. The new stream starts empty. Buffered readings can arrive
-with earlier timestamps. A direct client must register before writing.
-
-In Python, keep the preview and a unique ID for this operation.
-
-```python
-target = dict(source_id="plant", stream_name="supply")
-preview = client.preview_stream_deletion(**target)
-print(preview)
-# After reviewing the impact
-record = client.delete_stream(**target, expect=preview["expect"],
-                              request_id="plant-supply-retirement-1")
-```
-
-A changed graph or plan requires a fresh review. Deletion blocks writes
-and registration, drains accepted writes, removes the registration, updates
-dependent transforms and retires the readings. Retained snapshots can still
-read the previous history.
-
-An interrupted deletion keeps the stream blocked until it finishes.
-Check `client.deleted_streams()` or `acquirium stream list --deleted` for
-progress and past requests. If you lose the reply, retry with the same
-source, name and request ID. The CLI prints the ID before submitting.
-Use `--yes --request-id ID` to retry a confirmed request. A new ID can
-delete a replacement.
-
-For an actor output, remove the port from the declaration and successfully
-reload first. Stopping the child leaves its ownership in force. Transform
-outputs and experiment streams also have to be retired through their owners.
+`stream.history(*, start=None, end=None, after=None, limit=1000, epoch=None)`
+reads physical versions at one epoch. Event-time bounds are half-open and
+accept UTC nanoseconds, datetimes or ISO text. `after` selects versions
+beginning or ending after that epoch. Check `retention` and `truncated`.
+The first 1–10,000 rows are ordered by `time_ns` then `since`. An open
+`until` means current at that snapshot. A retired stream requires an earlier
+readable epoch. Limit the event-time range for large archives because the
+engine may materialize the selected stream before the response limit.

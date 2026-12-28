@@ -2,16 +2,10 @@
 title: Server configuration
 ---
 
-This is the reference for `acquirium.toml`: every key of the `[server]`
-section, the environment variables that override them, the `[ontologies]`
-section, and the endpoint map.
-The driver sections are in the [driver reference](../drivers/configuration.md).
-For starting the server, see [run the server](cli.md#acquirium-server).
-
-Relative paths in a config file always resolve against that file's own
-directory, never the working directory.
-
 ## The [server] section
+
+Start with the defaults. For a standalone server that only accepts local
+connections, put this in `acquirium.toml` and [start the server](cli.md#acquirium-server).
 
 ```toml
 [server]
@@ -19,35 +13,57 @@ host = "127.0.0.1"
 data_dir = ".acquirium"
 ```
 
-| key | default | meaning |
+Relative paths resolve against the configuration file. Keep server settings
+above the first driver, transform or actor declaration. Each `[[transforms]]`
+and `[[actors]]` entry accepts only a nonempty `spec` string.
+
+The tables below show standalone defaults. Python's `aq.init()` uses loopback,
+an automatic port, persistent storage and exact matching by default.
+
+### Resource settings
+
+Run `acquirium status --verbose` to check the effective settings and process memory.
+Use `acquirium status --watch` during the workload. Look for a fault,
+paused calculation or missing input first. Compare several samples to
+distinguish a temporary burst from a growing backlog.
+
+| What you observe | First experiment | What to measure |
 |---|---|---|
-| `host` | `"0.0.0.0"` | bind host |
-| `port` | `8000` | bind port |
+| Pending writes keep growing | Check storage latency and group small writes together. | Does the queue drain after a burst? Larger batches can delay individual readings. |
+| Writes publish promptly but calculations fall behind during backfills | Try `build_workers = 1` if currently higher. | Check whether live results arrive sooner and how much longer the build takes. |
+| Evaluation falls further behind the eligible epoch even without backfills | Inspect the slow transform. If independent scopes are ready and CPU and memory are available, try one more live worker. | Compare time to a fresh result and worker memory. Extra workers cannot parallelize a single sequence of dependent windows. |
+| Only historical work is slow | If resources are available, try one more build worker. | Time the same range and check live freshness. |
+| Memory rises during a backfill | Check which processes grew. If workers account for the increase, reduce build concurrency. | Watch available system memory and build time. |
+
+Epoch differences count progress steps. Measure elapsed time separately
+for a freshness target. Restart after changing one setting and repeat the
+same workload. For a costly calculation, [simulate a short range](../../how-to/simulate-transforms.md)
+where supported.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `live_workers` | `2` | workers for live calculations |
+| `build_workers` | `live_workers` | Python workers for backfills, recomputation and deferred work |
+
+Both pools share CPU and memory. Build workers start on demand and
+inherit the live count. To change only live concurrency, set the build
+count explicitly. For example, to reserve more capacity for live work
+during a rebuild, try this in your existing server section.
+
+```toml
+[server]
+live_workers = 2
+build_workers = 1
+```
+
+### Storage and history
+
+| Key | Default | Meaning |
+|---|---|---|
 | `data_dir` | `".acquirium"` | root directory for local graph, embedding, and default DuckDB files |
 | `engine_path` | `data_dir/escapement` | Escapement directory, including the DuckDB catalog and sealed Parquet files |
-| `experiments_path` | `data_dir/experiments.duckdb` | experiment ledger |
-| `live_workers` | `2` | Python workers for live evaluation; see [resource settings](#resource-settings) |
-| `build_workers` | `live_workers` | Python workers for backfills, recomputation and deferred work |
-| `max_pending_requests` | `100000` | bound on accepted requests awaiting publication |
-| `duckdb_memory_limit` | engine default | DuckDB buffer manager limit only, for example `"4GB"` |
-| `drain_timeout` | `10` | seconds to wait for pending work at shutdown |
 | `graph_path` | `data_dir/.oxigraph` | graph store location |
-| `embedding_model` | `"BAAI/bge-small-en-v1.5-fp32"` | model for the text matcher index |
-| `exact_only` | `false` | index concepts without embedding them; see below |
-| `recreate` | `false` | wipe the data directory and start fresh; see below |
-| `enabled` | `true` | `false` skips the HTTP server and pushes `[[drivers]]` to a remote server |
-
-Relative paths resolve against the config file's directory.
-
-These are the standalone `acquirium server` defaults. The managed local
-runtime started by `aq.init()` uses `host="127.0.0.1"`, `port=0`, one worker,
-and `exact_only=true`. A supplied config can override supported settings such
-as the port, storage paths and matching mode. The managed runtime
-still enforces loopback, persistence, and a single worker.
-
-`recreate = true` clears the local data directory at startup. Back up the
-whole store before using it. Earlier store layouts are unsupported. This build
-supports the DuckDB directory store and refuses PostgreSQL URLs.
+| `experiments_path` | `data_dir/experiments.duckdb` | experiment ledger |
 
 Readings never expire because of their age. If you correct a measurement
 from 2020, queries return the corrected value at its original timestamp.
@@ -55,32 +71,35 @@ Escapement automatically cleans up superseded versions after 30 days,
 once readers and calculations release them. Remove `retention` and
 `history_epochs` from existing configurations.
 
-### Resource settings
+Only the experiment ledger supports PostgreSQL. See [Storage upgrades and backups](storage-migrations.md)
+before opening an existing directory.
 
-Remove `engine_schema` and `ACQUIRIUM_ENGINE_SCHEMA` before startup. Only the experiment ledger (`experiments_path`) accepts PostgreSQL.
+### Network and startup
 
-Escapement evaluates transforms in two pools of Python worker processes.
-**Live workers** (`live_workers`, two by default) bring derived values up to
-each write. **Build workers** (`build_workers`) run backfills, recomputation
-and work deferred to the background. Their pool starts when there is such
-work, and its size inherits `live_workers` when omitted. Both pools share the
-machine's cores, so on a laptop two live workers and one build worker keep
-writes responsive during a long rebuild.
+| Key | Default | Meaning |
+|---|---|---|
+| `host` | `"0.0.0.0"` | bind host |
+| `port` | `8000` | bind port |
+| `enabled` | `true` | `false` skips the HTTP server and pushes `[[drivers]]` to a remote server |
+| `exact_only` | `false` | index concepts without embedding them; see below |
+| `embedding_model` | `"BAAI/bge-small-en-v1.5-fp32"` | model for the text matcher index |
+| `recreate` | `false` | wipe the data directory and start fresh; see below |
 
-```toml
-[server]
-live_workers  = 2
-build_workers = 1
-```
+**`recreate = true` clears local data at startup.** Back up the entire
+store before using it. The server runs in one process. Its transform
+workers run separately.
 
-`duckdb_memory_limit` limits DuckDB's buffer manager, for example `"4GB"`. It
-does not cover Python workers, transform calculations or other allocations,
-and there is no server-wide memory cap.
+### Advanced limits
 
-Worker counts must be positive integers. The settings
-`engine_workers` and `memory_limit`, and their variables
-`ACQUIRIUM_ENGINE_WORKERS` and `ACQUIRIUM_MEMORY_LIMIT`, were renamed; a
-server that still sets one refuses to start and names the replacement.
+| Key | Default | Meaning |
+|---|---|---|
+| `duckdb_memory_limit` | engine default | DuckDB buffer manager limit only, for example `"4GB"` |
+| `max_pending_requests` | `100000` | bound on accepted requests awaiting publication |
+| `drain_timeout` | `10` | seconds to wait for pending work at shutdown |
+
+A DuckDB buffer limit leaves other allocations, including Python workers and
+Polars frames, outside the limit. Increasing the pending request limit lets
+more work queue up without increasing publication throughput.
 
 ### Exact-only matching
 
@@ -121,29 +140,47 @@ standalone server start without it builds the embeddings normally; zero-config
 | `ACQUIRIUM_EXACT_ONLY` | `[server] exact_only` |
 | `ACQUIRIUM_RECREATE` | `[server] recreate` |
 
-An environment variable has higher precedence compared to the toml variables.
-Check the environment when a config edit appears to have no effect.
+Environment variables override TOML values. Check them if an edit appears
+to have no effect. Remove `engine_schema` and `ACQUIRIUM_ENGINE_SCHEMA`.
+Use `live_workers` in place of `engine_workers` and `duckdb_memory_limit` in
+place of `memory_limit`. The server flags obsolete settings at startup.
 
-## The [[actors]] section
+### Updating an existing configuration
 
-Each `[[actors]]` entry names a declaration with `spec = "file.py:instance"`.
-The server registers the output streams and publishes the transform plan
-before it starts the children. See [Actors and timers](../actors.md).
+Acquirium manages read batches, storage layout, maintenance and evaluation
+scheduling automatically. If startup flags an obsolete option, remove it
+from the file and environment. **If you created a store with a custom
+partition width**, keep the original server and configuration available.
+[Copy readings](copy-readings.md) into a new store before switching over.
+Do not use `recreate` to resolve a storage mismatch.
 
 ## The [driver] and [[drivers]] sections
 
 These declare the drivers the server starts; they are documented in the
 [driver reference](../drivers/configuration.md).
 One key concerns the server itself: `[driver] server_url` and `server_port`
-are the address driver actors use to reach the server. The server also uses
-that address for the client which deploys configured `[[apps]]` after startup.
+are the address driver processes use to reach the server. The server also uses
+that address for the client which builds the configured `[[transforms]]` at startup and on reload.
 The default (`127.0.0.1` and the `[server]` port) is right for a single-host
 setup; set them when the bind address is not reachable under that name.
 Note that `127.0.0.1` is preferred over `localhost`: the server listens on IPv4
 only, `localhost` resolves to `::1` first, and on Windows every new connection
 waits about 2 s for the IPv6 attempt to fail. The server closes idle
-connections after 5 s, so an actor ticking every 10 s reconnects on each tick
+connections after 5 s, so a driver ticking every 10 s reconnects on each tick
 and, with `localhost`, pays that delay every time.
+
+## The [[transforms]] section
+
+Each `[[transforms]]` entry names a module-level transform instance (or list of
+instances) for the server to install, for example
+`spec = "calculations.py:transforms"`. The server installs them at startup and
+on `acquirium reload`. See [installing transforms](../transforms/deploying.md).
+
+## The [[actors]] section
+
+Each entry names an actor with `spec = "training.py:trainer"`. Keep the
+configured name stable to resume its checkpoint. See [actor recovery](../actors.md#child-processes-and-recovery)
+and [installation outcomes](../transforms/deploying.md#installation-outcomes).
 
 ## The [ontologies] section
 
@@ -178,36 +215,3 @@ at an already-populated IRI is skipped.
 
 Note that `[ontologies]` is read from the config file only, with no
 environment variable.
-
-## The HTTP API
-
-The Python client covers all of these; the raw endpoints are listed for
-scripting against the server directly.
-This table is the map; each endpoint's parameters and response shape are in
-the [HTTP API reference](http-api.md).
-A running server also serves the generated OpenAPI schema at `/docs` and
-`/openapi.json`.
-
-| area | endpoints |
-|---|---|
-| liveness | `GET /health`, `GET /graph_version`, `GET /embedding_status` |
-| graph | `POST /insert_graph`, `GET /export_graph`, `POST /sparql_update`, `POST /validate_graph`, `GET /namespace/list` |
-| sparql | `GET /sparql` (standards-compatible), `POST /sparql_json` (typed `{columns, rows, datatypes}`) |
-| timeseries | `POST /insert_timeseries`, `POST /insert_timeseries_arrow`, `GET /timeseries`, `POST /timeseries`, `POST /timeseries_info` |
-| resolution | `GET /resolve_text`, `POST /resolve_record`, `POST /resolve_unit`, `POST /resolve_conversion`, `POST /conversion_factors` |
-| drivers | `POST /drivers/start`, `POST /drivers/stop`, `GET /drivers/list` |
-| apps | `GET /apps`, `GET /apps/{name}`, `PUT /apps/{name}`, `POST /apps/check`, `DELETE /apps/{name}`, `POST /apps/{name}/reprocess`, `GET /materialization/dag` |
-| logbook | `POST /insert_log`, `GET /query_logs`, `DELETE /delete_logs` |
-
-The conventions across all of them:
-
-- Almost every failure is an HTTP 400 with the reason in `detail`.
-  404 is reserved for an unknown driver or app.
-- GET and POST on `/timeseries` stream Arrow record batches.
-- `/sparql_json` accepts POST with a JSON body because resolved traversal
-  queries exceed URL length limits; the client always POSTs.
-- `GET /sparql` is the SPARQL 1.1 endpoint for outside tools, with content
-  negotiation on `Accept`. `/sparql_json` stays for the Python client's
-  `{columns, rows, datatypes}` contract.
-- Graph reads take `include_dependencies` (default true) and `wait_for_fresh`
-  (default false).

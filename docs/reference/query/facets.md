@@ -123,7 +123,7 @@ FacetSummary('Pump')
   unit [model]: unit:V (39), unit:PERCENT (10), unit:KiloGM-PER-SEC (10), unit:PA (6), unit:NUM (3), … +9
   enumeration_kind: (no values)
   data_source: (no values)
-  app: (no values)
+  transform: (no values)
   is_disconnected: (no values)
   product_info
     .manufacturer <String> [matched]: Grundfos (1), Siemens (1)
