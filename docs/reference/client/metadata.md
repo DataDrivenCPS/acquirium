@@ -7,6 +7,7 @@ Metadata is a set of keys and values attached to a node of the graph, such as a 
 | Item | Purpose |
 |---|---|
 | [`Acquirium.insert_metadata`](#acquiriuminsert_metadata) | Attach metadata to one node |
+| [`Acquirium.correct_unit`](#acquiriumcorrect_unit) | Correct the unit of a stream or property |
 | [`Acquirium.attr`](#acquiriumattr) | Attribute names for `Query.where` |
 | [`Acquirium.resolve_property_metadata`](#acquiriumresolve_property_metadata) | Match the metadata text of one property to URIs |
 | [`Acquirium.resolve`](#acquiriumresolve) | Match one text to a URI |
@@ -19,7 +20,7 @@ Note that text is matched exactly by default: `"gal/min"` and `"degC"` match bec
 ## `Acquirium.insert_metadata`
 
 ```python
-Acquirium.insert_metadata(uri, values)
+Acquirium.insert_metadata(uri, values, *, relabel=False)
 ```
 
 Attaches metadata to one node. Writing a key replaces its previous value, including every nested value under it. Keys that are not mentioned stay as they are. The metadata is removed when the node is removed from the graph.
@@ -35,7 +36,9 @@ Attaches metadata to one node. Writing a key replaces its previous value, includ
   - On a property, `unit`, `quantity_kind`, `medium` and `substance` follow the same rule as [`register_streams`](streams.md#acquiriumregister_streams):
     - A property that Acquirium generated for a stream holds one value. The new value replaces the old one, also when `register_streams` wrote it. `None` removes it. The same holds for `label`.
     - On a property of the plant model, a value that the model or a stream registration wrote stays. A different value raises `ValueError`, and nothing is written. A key the property does not have yet is added.
+  - On a property that streams read, and on a `Stream`, `unit` is a unit correction, with the rules of [`correct_unit`](#acquiriumcorrect_unit).
   - A string that is a URI is stored as a link when it starts with a namespace the graph knows. Otherwise it is stored as text. Pass a `URIRef` to store a link in every case.
+- `relabel` (`bool`, default `False`): allow a `unit` correction of streams with stored readings. It applies to this call only.
 
 **Returns**
 
@@ -53,6 +56,7 @@ A `dict`. `nodes` is the number of nodes written.
 - `ValueError`: when a key names a relation of the plant model, such as `entity`, `measurement`, `upstream` or `downstream`. Relations are written with [`insert_graph`](graph.md#acquiriuminsert_graph).
 - `ValueError`: when a built-in key does not apply to this kind of node, or its text matches no URI. For example, `unit` and `quantity_kind` apply to a property and not to a piece of equipment.
 - `TypeError`: when a value has an unsupported type.
+- `UnitRelabelRequired`: when `unit` changes the unit of streams with stored readings and `relabel` is not `True`. Nothing is written.
 
 **Example**
 
@@ -76,6 +80,64 @@ acq.insert_metadata("urn:ex:pump-9", {"tags": ["lab"]})
 
 ```text
 ValueError: unknown node(s), not in any data graph: ['urn:ex:pump-9']
+```
+
+### Mixed metadata edits
+
+The client validates other keys before requesting a correction. Each
+correction commits separately, followed by the remaining metadata. If a
+later request fails, earlier corrections remain in place. Read back the
+unit before retrying. Repeating an equivalent correction keeps the unit
+and retries transform reconciliation.
+
+## `Acquirium.correct_unit`
+
+```python
+Acquirium.correct_unit(target, unit, *, relabel=False)
+```
+
+Corrects the unit that a stream's readings are read in. The stored values never change: the correction gives every reading, past and future, the new unit. See [Units](../../explanation/units.md#correcting-a-unit) for when to correct and when to convert instead.
+
+**Parameters**
+
+- `target` ([`Stream`](streams.md#stream) or `str`): a stream, or its reference URI, corrects that stream alone. A property URI corrects the unit of the property and so of every stream that reads it. A stream with its own unit keeps it.
+- `unit` (`str`, `URIRef` or `None`): the new unit, as a URI or as text such as `"degC"`. `None` clears the unit, which leaves the values with no unit.
+- `relabel` (`bool`, default `False`): allow the correction when the streams have stored readings. It applies to this call only and is never saved.
+
+What is written depends on the target:
+
+- A stream registered without a property gets the unit on the property generated for it.
+- A stream on a shared or plant property gets its own unit, which must convert to the property's unit. It cannot be cleared while the property has a unit.
+- A unit that the plant model wrote is not corrected here. Change it in the plant model.
+
+The previous unit is removed everywhere it was written, including by the stream's registration. Each stream whose unit changes records the correction on its reference: `acq:unitCorrection` (the unit, or `acq:NoUnit`), `acq:unitCorrectedFrom` and `acq:unitCorrectedAt`. A later registration with another unit keeps the correction (see [`register_streams`](streams.md#acquiriumregister_streams)). Transforms are compiled again, and those whose input converts differently recalculate.
+
+**Returns**
+
+A `dict`:
+
+- `changed` (`bool`): `False` when the unit was already that unit, written another way.
+- `target` (`str`): the node the unit was written on.
+- `streams` (`list[str]`): the streams whose unit changed.
+- `before`, `after` (`str` or `None`): the unit URIs before and after.
+- `recorded` (`int`): how many of those streams had stored readings.
+
+**Raises**
+
+- `UnitRelabelRequired` (409, a `requests.HTTPError` from `acquirium.Client.client`): when the streams have stored readings and `relabel` is not `True`. Nothing is written.
+- `requests.HTTPError` (404): when the target is neither a stream nor a property with streams. `insert_metadata` writes the unit of such a node as ordinary metadata.
+- `requests.HTTPError` (400): when the unit text matches no unit, the unit does not convert to the property's unit, the stream would be cleared on a property with a unit, or the plant model gives the unit.
+- `TypeError`: when `relabel` is not a `bool`.
+
+**Example**
+
+```python
+probe = acq.stream("boiler", "temperature")
+acq.correct_unit(probe, "degC", relabel=True)
+```
+
+```text
+{'ok': True, 'changed': True, 'target': 'urn:acquirium#ec8b5c2b-fd8a-5569-ba4a-836757d27b08__point', 'streams': ['urn:acquirium#ec8b5c2b-fd8a-5569-ba4a-836757d27b08'], 'before': 'http://qudt.org/vocab/unit/DEG_F', 'after': 'http://qudt.org/vocab/unit/DEG_C', 'recorded': 1}
 ```
 
 ## `Acquirium.attr`

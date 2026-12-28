@@ -24,9 +24,11 @@ from acquirium.StreamMetadata import POINT_FIELD_KINDS
 _CURIE = re.compile(r"[A-Za-z_][\w.-]*:[^\s:]+")
 
 
-def builtin_removal(nodes: Mapping[str, Iterable[str]]) -> str:
+def builtin_removal(nodes: Mapping[str, Iterable[str]], *, graph: str | None = None) -> str:
     """A SPARQL update removing built-in keys from nodes, ``{node: [key]}``:
-    every predicate the key is read from, and the text it was resolved from."""
+    every predicate the key is read from, and the text it was resolved from.
+    With ``graph``, only from that named graph, so that the update can be one
+    operation of several over different graphs."""
     ops = []
     for node, keys in nodes.items():
         predicates = [
@@ -35,7 +37,10 @@ def builtin_removal(nodes: Mapping[str, Iterable[str]]) -> str:
         ]
         if predicates:
             terms = " || ".join(f"?p = <{pred}>" for pred in predicates)
-            ops.append(f"DELETE {{ <{node}> ?p ?o }}\nWHERE {{\n  <{node}> ?p ?o .\n  FILTER({terms})\n}}")
+            pattern = f"<{node}> ?p ?o"
+            if graph is not None:
+                pattern = f"GRAPH <{graph}> {{ {pattern} }}"
+            ops.append(f"DELETE {{ {pattern} }}\nWHERE {{\n  {pattern} .\n  FILTER({terms})\n}}")
     return " ;\n".join(ops)
 
 

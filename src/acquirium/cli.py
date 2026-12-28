@@ -251,9 +251,16 @@ def driver_list(
         )
 
 
+    warned = [d["name"] for d in drivers if d.get("unit_warnings")]
+    if warned:
+        typer.echo(f"{', '.join(warned)} keep corrected units. See acquirium driver inspect NAME.")
+
+
 @driver_app.command("inspect")
 def driver_inspect(
-    name: str, config: Annotated[Optional[Path], typer.Option("--config", "-c")] = None,
+    name: str,
+    as_json: Annotated[bool, typer.Option("--json", help="Show the complete driver report")] = False,
+    config: Annotated[Optional[Path], typer.Option("--config", "-c")] = None,
     server_url: _ServerUrlOpt = None, server_port: _ServerPortOpt = None,
 ) -> None:
     """Show one driver's process, sources and latest collection and delivery activity."""
@@ -266,7 +273,9 @@ def driver_inspect(
     except requests.RequestException as error:
         typer.echo(f"Could not inspect driver {name}: {error}", err=True)
         raise typer.Exit(1)
-    typer.echo(json.dumps(response.json()["driver"], indent=2))
+    from acquirium.views import driver_inspection
+    driver = response.json()["driver"]
+    typer.echo(json.dumps(driver, indent=2) if as_json else "\n".join(driver_inspection(driver)))
 
 
 @driver_app.command("stop")
@@ -607,6 +616,160 @@ def actor_logs(
 ) -> None:
     """Show an actor process's log, including after it crashed."""
     _print_log(_server_client(config, server_url, server_port), "actor", name, lines, follow)
+
+
+# ---------------------------------------------------------------------------
+# stream subcommand
+# ---------------------------------------------------------------------------
+
+stream_app = typer.Typer(help="Delete, undelete and list source streams.", add_completion=False)
+app.add_typer(stream_app, name="stream")
+
+_StreamArg = Annotated[str, typer.Argument(
+    help="Stream name, stream URI, or a point URI with one stream")]
+_SourceOpt = Annotated[Optional[str], typer.Option(
+    "--source", help="Source ID; needed when several sources have a stream of that name")]
+
+
+def _stream_name(name: str, source: Optional[str]) -> dict:
+    """How the server names one stream for ``Deletions.resolve``."""
+    return {"source_id": source, "stream_name": name} if source is not None else {"stream": name}
+
+
+def _stream_call(client, call, *args, **kwargs):
+    """Run a stream lifecycle request, exiting with the server's message on failure."""
+    import requests
+
+    try:
+        return call(*args, **kwargs)
+    except requests.HTTPError as error:
+        typer.echo(f"Error: {getattr(error, 'detail', error)}", err=True)
+        raise typer.Exit(1)
+    except requests.RequestException as error:
+        typer.echo(f"Could not reach the server at {client.base_url}: {error}", err=True)
+        raise typer.Exit(1)
+
+
+@stream_app.command("delete")
+def stream_delete(
+    name: _StreamArg,
+    source: _SourceOpt = None,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Show the preview only.")] = False,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Delete without asking, with the impact at the time.")] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", help="List every instance, its ranges and what it depends on.")] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Print raw result documents")] = False,
+    config: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to acquirium.toml (for server address)")] = None,
+    server_url: _ServerUrlOpt = None,
+    server_port: _ServerPortOpt = None,
+) -> None:
+    """Delete a source stream: its registration and readings.
+
+    Shows what the deletion would remove and which transforms it affects,
+    then asks before deleting. If the graph or the transforms change while
+    you read the preview, the new preview is shown and asked again. Current
+    queries lose the stream at once; drivers stop reporting it until
+    `acquirium stream undelete`. Running this again resumes a deletion that
+    failed.
+    """
+    import uuid
+
+    from acquirium.Client.client import DeletionPreviewStale, StreamIdentityChanged
+    from acquirium.views import deletion_preview
+
+    if dry_run and yes:
+        typer.echo("Pass --dry-run or --yes, not both.", err=True)
+        raise typer.Exit(2)
+    client = _server_client(config, server_url, server_port)
+    stream = _stream_name(name, source)
+    # One ID for every confirmation of this run: a resend after a lost
+    # reply returns the same deletion instead of starting another.
+    request_id = uuid.uuid4().hex
+    if not yes:
+        preview = _stream_call(client, client.preview_stream_deletion, **stream)
+        while True:
+            typer.echo(json.dumps(preview, indent=2) if as_json else "\n".join(deletion_preview(preview, verbose)))
+            if dry_run:
+                return
+            if not typer.confirm("\nDelete this stream?", default=False):
+                typer.echo("Nothing was deleted.")
+                return
+            try:
+                record = client.delete_stream(**stream, request_id=request_id, expect=preview["expect"])
+                break
+            except DeletionPreviewStale as stale:
+                typer.echo("\nThe graph or the transforms changed since this preview. Review it again:\n")
+                preview = stale.preview
+            except StreamIdentityChanged as error:
+                typer.echo(f"Error: {error.detail}", err=True)
+                raise typer.Exit(1)
+            except Exception as error:
+                typer.echo(f"Error: {getattr(error, 'detail', error)}", err=True)
+                raise typer.Exit(1)
+    else:
+        record = _stream_call(client, client.delete_stream, **stream, request_id=request_id)
+    if as_json:
+        typer.echo(json.dumps(record, indent=2))
+    label = f"{record['source_id']}/{record['stream_name']}"
+    if record["status"] == "failed":
+        typer.echo(f"Deleting {label} stopped after {record['step']}: {record['error']}\n"
+                   "The stream stays blocked. Run the same command to resume.", err=True)
+        raise typer.Exit(1)
+    if not as_json:
+        typer.echo(f"Deleted {label}. Drivers skip it until "
+                   f"`acquirium stream undelete {record['stream_name']} --source {record['source_id']}`.")
+
+
+@stream_app.command("undelete")
+def stream_undelete(
+    name: _StreamArg,
+    source: _SourceOpt = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Print the raw result document")] = False,
+    config: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to acquirium.toml (for server address)")] = None,
+    server_url: _ServerUrlOpt = None,
+    server_port: _ServerPortOpt = None,
+) -> None:
+    """Let drivers report a deleted stream again.
+
+    Restores nothing: the stream starts empty when a driver registers and
+    writes it again, and observations skipped meanwhile are not replayed.
+    Running drivers resume on their next check, without a restart.
+    """
+    client = _server_client(config, server_url, server_port)
+    stream = _stream_name(name, source)
+    listed = _stream_call(client, client.deleted_streams, source)["streams"]
+    if source is None:
+        matching = [r for r in listed if name in (r["stream_name"], r["stream_uri"])]
+    else:
+        matching = [r for r in listed if r["stream_name"] == name]
+    # Name the deletion being lifted, so a later deletion is never lifted by this call.
+    deletion = matching[0]["request_id"] if len(matching) == 1 else None
+    record = _stream_call(client, client.undelete_stream, **stream, deletion=deletion)
+    if as_json:
+        typer.echo(json.dumps(record, indent=2))
+    else:
+        typer.echo(f"Undeleted {record['source_id']}/{record['stream_name']}; "
+                   "drivers may register and report it again, starting empty.")
+
+
+@stream_app.command("list")
+def stream_list(
+    deleted: Annotated[bool, typer.Option("--deleted", help="List deleting, failed and deleted streams")] = False,
+    source: _SourceOpt = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Print the raw result document")] = False,
+    config: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to acquirium.toml (for server address)")] = None,
+    server_url: _ServerUrlOpt = None,
+    server_port: _ServerPortOpt = None,
+) -> None:
+    """List deleted streams: Deleting, Failed (with the reason) and Deleted."""
+    from acquirium.views import deleted_streams
+
+    if not deleted:
+        typer.echo("Only `acquirium stream list --deleted` is available; query registered "
+                   "streams through the Python client.", err=True)
+        raise typer.Exit(2)
+    client = _server_client(config, server_url, server_port)
+    result = _stream_call(client, client.deleted_streams, source)
+    typer.echo(json.dumps(result, indent=2) if as_json else "\n".join(deleted_streams(result["streams"])))
 
 
 @app.command("reload")

@@ -186,7 +186,7 @@ def test_a_study_variable_unit_and_medium_are_fixed(ac):
     study = ac.study.define("fixed unit")
     flow = study.output("flow").timeseries(unit="L-PER-SEC")
     for change in ({"unit": "GAL-PER-MIN"}, {"medium": "Water"}):
-        with pytest.raises(ValueError, match="declare a new variable"):
+        with pytest.raises(ValueError, match="declaring the variable again"):
             ac.insert_metadata(flow.uri, change)
     assert ac.study.get("fixed unit").output["flow"].unit == "L-PER-SEC"
 
