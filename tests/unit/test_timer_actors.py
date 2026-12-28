@@ -401,6 +401,9 @@ def test_deferred_inputs_keep_requested_order_repeated_labels_and_exact_bounds()
         call(uris, view=view, epoch=23, start_ns=1, end_ns=4, value_mode="typed")
         for uris, view in [(["b", "a"], "stored"), (["a"], "canonical")]
     ]
+    assert snapshot.read(["two", "empty", "one", "shared"], start=1, end=4).equals(data)
+    with pytest.raises(ValueError, match="at least one input"):
+        snapshot.read([])
     assert snapshot.query("empty").dataframe().schema == data.schema
 
 

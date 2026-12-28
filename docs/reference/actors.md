@@ -70,8 +70,12 @@ rows = tick.snapshot.read("flow", start=end - timedelta(minutes=10), end=end)
 
 The read includes the start and excludes the end. A query input retains
 `stream_uri` to distinguish members. Use `snapshot.metadata("flow")` to
-inspect its matches, or `snapshot.query("flow", "pressure").dataframe(start=start, end=end)`
-to combine two bound inputs with input labels and stream URIs.
+inspect its matches. Read several inputs at the same snapshot with
+`tick.snapshot.read(["flow", "pressure"], start=start, end=end)`.
+Each row retains its input label and stream URI. Inputs in the same view
+share one request, even when two labels refer to the same stream.
+Use `tick.snapshot.query("flow", "pressure")` to defer the read until
+you call `.dataframe()`.
 
 ## Restart and removal
 
@@ -116,6 +120,3 @@ intact. The reload command exits with code 1. Fix the cause and rerun
 result includes `actors.failed` by name. At startup, `GET /startup` reports
 the initial deployment result and error. `installed` means the attempt finished.
 Development mode with `--reload` disables managed child processes.
-
-Inputs in the same view share one request per grouped read. Two labels for
-the same stream still produce separate labeled rows at the same snapshot.

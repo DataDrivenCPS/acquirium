@@ -76,9 +76,13 @@ class InputSnapshot:
     _inputs: Mapping[str, _BoundInput]
     graph_revision: int | None = None
 
-    def read(self, name: str, *, start: Timestamp | None = None,
+    def read(self, name: str | Sequence[str], *, start: Timestamp | None = None,
              end: Timestamp | None = None) -> pl.DataFrame:
-        """Read a named input over [start, end), with stream URIs for query inputs."""
+        """Read [start, end). A list retains the input label and URI on each row."""
+        if not isinstance(name, str):
+            if not name:
+                raise ValueError("read requires at least one input")
+            return self.query(*name).dataframe(start=start, end=end)
         binding = self._inputs[name]
         frame = self.query(name).dataframe(start=start, end=end).drop("input")
         return frame.drop("stream_uri") if binding.metadata is None else frame
