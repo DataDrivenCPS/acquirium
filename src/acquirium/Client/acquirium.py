@@ -18,7 +18,7 @@ from acquirium.Client.writes import Receipt, Write, WriteResult, read_sequence
 from acquirium.Client.client import AcquiriumClient, CAPACITY_RETRY_S, DEFAULT_HEALTH_REQUEST_TIMEOUT
 from acquirium.Client.streams import Stream
 from acquirium.Experiments import Point, StudyService
-from acquirium.internals.models import MAX_REQUEST_ROWS, compute_stream_uri
+from acquirium.internals.models import compute_stream_uri
 
 
 def _dt_to_iso(v: "str | datetime | None") -> "str | None":
@@ -44,7 +44,7 @@ class Acquirium:
             server_url: str = "127.0.0.1",
             server_port: int = 8000,
             use_ssl: bool = False,
-            insert_batch_rows: int = MAX_REQUEST_ROWS,
+            *,
             health_timeout: float | None = 60.0,
             token: str | None = None,
         ):
@@ -61,13 +61,8 @@ class Acquirium:
         raises ``ConnectionError`` if it never does. Pass
         ``health_timeout=None`` (or 0) to skip the check.
 
-        ``insert_batch_rows`` can lower the rows ``insert_timeseries_batch``
-        sends per request below the server's limit, ``MAX_REQUEST_ROWS``;
-        a larger value is capped at that limit.
+        Large inserts are split into requests automatically.
         """
-        self.insert_batch_rows = int(insert_batch_rows)
-        if self.insert_batch_rows <= 0:
-            raise ValueError("insert_batch_rows must be greater than zero")
         self.client = AcquiriumClient(
             server_url=server_url,
             server_port=server_port,
@@ -263,7 +258,6 @@ class Acquirium:
         result = self.client.insert_timeseries_batch(
             source_id, streams, request_id=request_id, replace=replace, wait=wait,
             timeout=timeout, retry_for=retry_for,
-            batch_rows=min(self.insert_batch_rows, MAX_REQUEST_ROWS),
         )
         result["batches"] = len(result["receipts"])
         return result
@@ -459,11 +453,12 @@ class Acquirium:
         return [by_name[declaration.name] for declaration in declarations]
 
     def reload(self, *, dry_run: bool = False) -> dict[str, Any]:
-        """Install the server configuration's ``[[transforms]]``.
+        """Reload configured transforms and actors, or preview with ``dry_run``.
 
-        The server reads its configuration file again and installs exactly
-        what it lists, all or nothing; ``dry_run`` reports the differences
-        instead. ``acquirium reload`` calls this.
+        A receipt means the plan is pending and actor setup has been deferred.
+        After publication, inspect ``result["actors"]["failed"]`` for individual
+        setup failures. Retry to start those actors while keeping healthy ones.
+        Output registrations can survive a failed plan installation.
         """
         return self.client.reload(dry_run=dry_run)
 

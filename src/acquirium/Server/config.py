@@ -165,6 +165,9 @@ def check_removed_settings(server: dict[str, Any], environ: MutableMapping[str, 
             if key == "partition_interval":
                 hint = " For a nondefault width, copy readings from the previous server into a fresh store."
             raise ValueError(f"Remove {key} and {variable}. Escapement manages this automatically.{hint}")
+    if "actor_state_max_bytes" in server or "ACQUIRIUM_ACTOR_STATE_MAX_BYTES" in env:
+        raise ValueError("Remove actor_state_max_bytes and ACQUIRIUM_ACTOR_STATE_MAX_BYTES. "
+                         "Encoded actor checkpoints have a fixed 64 MiB limit.")
     for key in ("retention", "history_epochs"):
         variable = f"ACQUIRIUM_{key.upper()}"
         if key in server or variable in env:

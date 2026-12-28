@@ -345,16 +345,17 @@ def test_large_inserts_are_split_in_order_and_only_the_last_waits(offline):
     assert len(result["receipts"]) == 2
 
 
-def test_replace_fits_one_request_or_is_refused_before_writing(offline):
+def test_replace_fits_one_request_or_is_refused_before_writing(offline, monkeypatch):
+    monkeypatch.setattr("acquirium.Client.client.MAX_REQUEST_ROWS", 3)
     rows = [(1, 1.0), (2, 2.0), (3, 3.0)]
     reply = b'{"ok": true, "rows_inserted": 0, "receipts": []}'
     with patch.object(offline._http, "post", return_value=_response(200, reply)) as post:
         with pytest.raises(ValueError, match="replacement.*at most 2 rows"):
             offline.insert_timeseries_batch("src", {"a": rows[:1], "b": rows},
-                                            replace=["b"], batch_rows=3)
+                                            replace=["b"])
         post.assert_not_called()
         offline.insert_timeseries_batch("src", {"a": rows[:1], "b": rows[:2]},
-                                        replace=["b"], batch_rows=3)
+                                        replace=["b"])
     first, second = [call.kwargs["json"] for call in post.call_args_list]
     assert [(item["stream_name"], item["replace"]) for item in first + second] == [("a", False), ("b", True)]
     assert second[0]["values"] == [[1, 1.0], [2, 2.0]]
@@ -458,11 +459,12 @@ def test_exact_bounds_and_typed_pages_share_one_half_open_selection(client):
         client.timeseries_df_many([uri], start_ns=2, end_ns=1)
 
 
-def test_wait_uses_one_snapshot_for_results_receipts_and_saved_replies(offline):
+def test_wait_uses_one_snapshot_for_results_receipts_and_saved_replies(offline, monkeypatch):
     import json
     from acquirium import Receipt, WriteResult
 
-    acq = Acquirium(health_timeout=None, insert_batch_rows=1)
+    monkeypatch.setattr("acquirium.Client.client.MAX_REQUEST_ROWS", 1)
+    acq = Acquirium(health_timeout=None)
     acq.client = offline
     replies = [
         _response(200, b'{"rows_inserted":1,"receipts":[{"sequence":4,"published":false,"error":null}]}'),

@@ -122,7 +122,7 @@ Sends the declarations that the server has not received yet. The base classes ca
 IngestDriver.add(stream_name, value, ts=None, *, source_id=None)
 ```
 
-Reports one value. The value is placed in a buffer and inserted at the end of the tick.
+Buffers one value. The next tick sends buffered values. Event drivers can also [send between ticks](configuration.md#event-buffering).
 
 **Parameters**
 
@@ -157,7 +157,7 @@ IngestDriver.flush()
 
 Inserts every value reported with `add` and empties the buffer. The base classes call it on every tick and once more after `stop()`, so a driver rarely calls it itself.
 
-When the insert fails, the rows are put back in the buffer and the exception is raised. They are sent again on the next tick.
+If an insert fails, the exception propagates. The next flush retries that batch with the same request ID before sending newer rows. Previously accepted batches stay acknowledged. Event drivers retry in the background.
 
 **Returns**
 

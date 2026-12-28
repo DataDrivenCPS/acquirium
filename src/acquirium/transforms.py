@@ -40,6 +40,7 @@ import logging
 from uuid import uuid4
 from pathlib import Path
 from threading import RLock
+from time import monotonic
 from typing import Any, Mapping
 
 from acquirium.transform_spec import (
@@ -615,6 +616,9 @@ class Transforms:
     def __init__(self, core, graph, catalog, *, converter=None, lock=None):
         self.core, self.graph, self.converter = core, graph, converter
         self.lock = lock if lock is not None else RLock()
+        # A snapshot that notices new actor outputs must let their install
+        # finish before it tries recompiling the previous declarations.
+        self.configuration = RLock()
         self.catalog = catalog
         self._catalog_revision = None
         self._revision = -1
@@ -1144,7 +1148,7 @@ class Transforms:
             return
         receipt, revision = self._pending
         if snapshot is None:
-            snapshot = self.core.wait(receipt, built=True)
+            snapshot = self.core.wait(receipt, derived=False)
         (epoch,) = self.core.engine.epochs_of([receipt])
         if epoch is None or epoch > snapshot.epoch:
             return
@@ -1180,7 +1184,7 @@ class Transforms:
                 or self.graph.graph_status()["source_version"] != revision):
             raise RevisionConflict("metadata or transform plan changed during compilation, retry the request")
 
-    def _install(self, declarations, state, *, redeploy=(), strict=False, verified=None):
+    def _install(self, declarations, state, *, redeploy=(), strict=False, verified=None, built=True):
         """Activate a changed plan and adopt it after the engine publishes it.
 
         ``strict`` refuses a plan that would leave an instance ambiguous,
@@ -1202,7 +1206,9 @@ class Transforms:
                 )
                 self._pending = receipt, revision
                 try:
-                    self._settle()
+                    # Actors need the published plan and its registrations.
+                    # Direct installs also promise completed historical outputs.
+                    self._settle(snapshot=self.core.wait(receipt, built=True) if built else None)
                 except Timeout:
                     # The engine owns the accepted plan. A reload can return its
                     # receipt while graph reconciliation must still report lag.
@@ -1260,18 +1266,24 @@ class Transforms:
         revision = self.graph.graph_status()["source_version"]
         if self._pending is None and self._revision >= revision:
             return True
-        if not self.lock.acquire(timeout=timeout):
+        deadline = monotonic() + timeout
+        if not self.configuration.acquire(timeout=timeout):
             return False
         try:
-            if self._pending is None and self._revision >= revision:
-                return True
+            if not self.lock.acquire(timeout=max(0, deadline - monotonic())):
+                return False
+            try:
+                if self._pending is None and self._revision >= revision:
+                    return True
+            finally:
+                self.lock.release()
+            try:
+                self.refresh()
+            except Exception:
+                return False
+            return self._revision >= revision
         finally:
-            self.lock.release()
-        try:
-            self.refresh()
-        except Exception:
-            return False
-        return self._revision >= revision
+            self.configuration.release()
 
     def reflects_revision(self, revision):
         """Whether the adopted plan was compiled for the requested graph view."""
@@ -1285,7 +1297,7 @@ class Transforms:
             raise ValueError(f"two declarations are named {', '.join(map(repr, duplicates))}")
         return dict(zip(names, definitions))
 
-    def apply(self, transforms, *, dry_run=False):
+    def apply(self, transforms, *, dry_run=False, built=True):
         """Install exactly ``transforms``, as the configuration lists them.
 
         Transforms not listed are removed; listed transforms whose declaration
@@ -1310,7 +1322,7 @@ class Transforms:
         }
         if dry_run:
             return summary | {"transforms": self._preview(declarations, state, declarations)}
-        pending = self._install(declarations, state, redeploy=set(declarations), strict=True)
+        pending = self._install(declarations, state, redeploy=set(declarations), strict=True, built=built)
         if pending is not None:
             return summary | {"transforms": [], "receipt": {"sequence": pending.sequence}}
         return summary | {"transforms": self._inspect(sorted(declarations))}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import threading
 import time
 from unittest.mock import MagicMock
@@ -46,14 +47,10 @@ def test_graph_poll_interval_follows_slower_tick_intervals():
     assert runner.graph_poll_interval == 30.0
 
 
-def test_graph_poll_interval_can_be_configured():
-    runner = make_runner(interval=1.0, config={"driver": {"graph_poll_interval": 60.0}})
-    assert runner.graph_poll_interval == 60.0
-
-
-def test_configured_graph_poll_interval_may_be_shorter_than_the_floor():
-    runner = make_runner(interval=1.0, config={"driver": {"graph_poll_interval": 2.0}})
-    assert runner.graph_poll_interval == 2.0
+@pytest.mark.parametrize("key", ["graph_poll_interval", "insert_batch_rows"])
+def test_driver_rejects_removed_options(key):
+    with pytest.raises(ValueError, match=key):
+        make_runner(interval=1.0, config={"driver": {key: 1}})
 
 
 # ------------------------------------------------------------------ polling
@@ -121,10 +118,8 @@ def test_on_graph_change_failure_does_not_propagate():
 
 
 def test_graph_poll_can_run_before_a_slower_tick():
-    runner = make_runner(
-        interval=0.2,
-        config={"driver": {"graph_poll_interval": 0.02}},
-    )
+    runner = make_runner(interval=0.2)
+    runner.graph_poll_interval = 0.02
     runner.setup()
     runner.acquirium_cli.graph_status.reset_mock()
 

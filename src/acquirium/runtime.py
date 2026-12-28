@@ -58,7 +58,7 @@ def _wait_for_configuration(client: Acquirium, deadline: float) -> None:
         status = client.client.startup_status()
         if status["installed"]:
             if status["error"]:
-                _progress(f"the configured transforms were not installed: {status['error']}")
+                _progress(f"configuration startup reported an error: {status['error']}")
             return
         if time.monotonic() >= deadline:
             raise TimeoutError("the local server did not finish installing its configuration")
