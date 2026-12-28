@@ -20,7 +20,7 @@ from fastapi.responses import StreamingResponse, Response
 from pydantic import BaseModel, Field, StrictBool
 from datetime import datetime
 import time
-from acquirium.internals.versions import environment, package_version
+from acquirium.internals.versions import environment
 import uuid
 
 from acquirium import views
@@ -1855,31 +1855,23 @@ def _startup_summary():
 
 
 @app.get("/status")
-def operational_status():
+def operational_status(verbose: bool = False):
     """One round trip, with independent samples of each component."""
     from acquirium.operations import observe
 
-    return observe(dict(
+    readers = dict(
         uptime=lambda: time.monotonic() - app.state.started,
         engine=lambda: app.state.manager.core.engine.status(),
-        memory=lambda: dict(server=_server_memory(), descendants=_descendant_memory()),
         transforms=lambda: app.state.manager.transforms.list(),
         drivers=lambda: [{key: value for key, value in row.items() if key != "spec"}
                          for row in app.state.drivers.list_drivers()],
         actors=_actor_status,
         startup=_startup_summary,
-    ))
-
-
-@app.get("/diagnostics")
-def diagnostics():
-    """Collect environment facts and one operational sample for doctor."""
-    sample = operational_status()
-    engine = sample["engine"] or {}
-    return {
-        "versions": {"acquirium": package_version("acquirium"), "escapement": package_version("escapement-db")},
-        "environment": environment(),
-        "storage": {"layout": engine.get("layout")},
-        "resources": app.state.manager.resources,
-        "observation": sample,
-    }
+    )
+    if verbose:
+        readers.update(
+            server=environment,
+            resources=lambda: app.state.manager.resources,
+            memory=lambda: dict(server=_server_memory(), descendants=_descendant_memory()),
+        )
+    return observe(readers)

@@ -651,10 +651,10 @@ class Acquirium:
         return self.client.delete_timeseries(source_id, stream_name, timestamps, request_id=request_id,
                                              wait=wait, timeout=timeout, retry_for=retry_for)
 
-    def status(self):
-        """Sample server progress, memory, operational issues and unavailable sections."""
+    def status(self, *, verbose: bool = False):
+        """Sample progress and issues. Include versions, settings and memory with verbose=True."""
         from acquirium.operations import status
-        return status(self.client)
+        return status(self.client, verbose=verbose)
 
     @property
     def drivers(self):

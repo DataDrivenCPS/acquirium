@@ -14,7 +14,7 @@ def _check_section(key, value):
         if not isinstance(item, kind):
             raise ValueError(f"unexpected {type(item).__name__} in {key}")
 
-    if key in ("engine", "actors", "startup", "memory"):
+    if key in ("engine", "actors", "startup", "memory", "server", "resources"):
         require(value, dict)
     if key in ("drivers", "transforms", "issues"):
         require(value, list)
@@ -56,6 +56,14 @@ def _check_section(key, value):
     elif key == "engine":
         if value.get("backfilling") is not None:
             require(value["backfilling"]["instances_remaining"], int)
+    elif key == "server":
+        for field in ("acquirium", "escapement", "python", "implementation", "os", "machine"):
+            require(value[field], (str, type(None)))
+    elif key == "resources":
+        for entry in value.values():
+            require(entry, dict)
+            require(entry["default"], bool)
+            require(entry["value"], (int, str, type(None)))
     elif key == "memory":
         server = value["server"]
         if server["peak_rss_bytes"] is not None:
@@ -159,28 +167,27 @@ class Status(dict):
         return int(check and health(self) == "errors")
 
 
-def status(client):
+def status(client, *, verbose=False):
     """Read a single report. A failed request cannot establish calculation failure."""
     import requests
     from acquirium.Client.client import get_json
 
     try:
-        payload = get_json(client, "/status")
+        payload = get_json(client, "/status", params={"verbose": verbose})
         if not isinstance(payload, dict):
             raise ValueError("expected a status document")
-        result = payload
+        result = Status(payload)
     except (requests.RequestException, ValueError) as exc:
         result = Status(reachable=getattr(exc, "response", None) is not None,
                         unavailable={"status": str(exc)})
-    return validated(result)
-
-
-def validated(payload):
-    """Validate one response without dropping extensions or refetching a partial sample."""
-    result = Status(payload)
+    sections = ("engine", "drivers", "actors", "transforms", "startup", "uptime", "observed_at", "reachable", "issues")
+    if verbose:
+        from acquirium.internals.versions import environment
+        result["client"] = environment()
+        sections += ("server", "resources", "memory")
     if not isinstance(result.get("unavailable"), dict):
         result["unavailable"] = {"status": "missing availability information"}
-    for key in ("engine", "drivers", "actors", "transforms", "memory", "startup", "uptime", "observed_at", "reachable", "issues"):
+    for key in sections:
         if result.get(key) is None:
             result["unavailable"].setdefault(key, "missing observation")
             result[key] = None
@@ -200,7 +207,7 @@ def validated(payload):
 
 
 def health(data):
-    """Use the same sample for status, doctor and shareable reports."""
+    """An incomplete sample cannot establish overall health."""
     if not data.get("reachable"):
         return "unreachable"
     if data.get("unavailable") or "issues" not in data:
@@ -218,15 +225,53 @@ def issue_lines(data):
         yield f"{item['severity'].upper()}  {subject}  {item['message']}"
 
 
-def render(data):
-    """Reuse doctor's process labels without collecting diagnostics."""
-    from acquirium.diagnostics import _memory_lines
+def _resource(name, entry):
+    """Show inherited worker counts and the scope of the DuckDB limit."""
+    value, default = entry.get("value"), entry.get("default")
+    if name == "duckdb_memory_limit" and value is None:
+        return "DuckDB default (buffer manager only)"
+    shown = f"{value:,}" if isinstance(value, int) else str(value)
+    if name == "build_workers" and default:
+        return f"{shown} (default: same as live_workers)"
+    return f"{shown}{' (default)' if default else ''}"
 
+
+def _memory_lines(memory):
+    """Keep process scopes separate. Shared pages can appear in several RSS values."""
+    def _row(label, value):
+        return f"  {label:<22} {value}"
+
+    def mib(value):
+        return "unavailable" if value is None else f"{value / 2**20:,.1f} MiB"
+
+    process = memory["server"]
+    yield _row(f"Server PID {process['pid']}", f"RSS {mib(process['rss_bytes'])} current, "
+               f"{mib(process['peak_rss_bytes'])} peak")
+    children = memory["descendants"]
+    if children is None:
+        yield _row("Child processes", "unavailable")
+    elif children:
+        yield "  Workers and other descendants (shared pages may appear more than once)"
+        for child in children:
+            yield _row(f"PID {child['pid']}", f"RSS {mib(child['rss_bytes'])} current")
+
+
+def render(data):
+    """Format a single observation without further requests."""
     lines = [f"Acquirium   {health(data).capitalize()}   {data.observed_at or ''}"]
     if data.uptime is not None:
         lines.append(f"Uptime      {int(data.uptime) // 3600}h {int(data.uptime) // 60 % 60}m")
-    if data.memory and "memory" not in data.unavailable:
-        lines.extend(_memory_lines(data.memory))
+    if "client" in data:
+        for label in ("client", "server"):
+            if env := data[label]:
+                lines.append(f"{label.title()}   Acquirium {env['acquirium']}   Escapement {env['escapement']}   "
+                             f"{env['implementation']} {env['python']}   {env['os']} {env['machine']}")
+        if data.engine and (layout := data.engine.get("layout")) is not None:
+            lines.append(f"Storage layout   {layout}")
+        for name, setting in (data.resources or {}).items():
+            lines.append(f"  {name}   {_resource(name, setting)}")
+        if data.memory:
+            lines.extend(_memory_lines(data.memory))
     if data.engine and "engine" not in data.unavailable:
         engine = data.engine
         builds = (engine.get("backfilling") or {}).get("instances_remaining", 0)

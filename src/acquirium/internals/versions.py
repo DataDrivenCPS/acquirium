@@ -20,8 +20,10 @@ def package_version(name: str) -> str | None:
 
 
 def environment() -> dict:
-    """This process's Python and operating system, as diagnostics report them."""
+    """Identify the local runtime without contacting a server."""
     return {
+        "acquirium": package_version("acquirium"),
+        "escapement": package_version("escapement-db"),
         "python": platform.python_version(),
         "implementation": platform.python_implementation(),
         "os": f"{platform.system()} {platform.release()}".strip(),

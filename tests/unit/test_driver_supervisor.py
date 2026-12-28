@@ -281,9 +281,9 @@ sys.exit(serve(Hung))
         supervisor.stop_all(timeout=0.2)
 
 
-def test_diagnostics_samples_once_and_distinguishes_exit_from_setup_failure(tmp_path, monkeypatch):
+def test_verbose_status_samples_once_and_distinguishes_exit_from_setup_failure(tmp_path, monkeypatch):
     from acquirium.Server.actors import ActorSupervisor
-    from acquirium.Server.app import app, diagnostics
+    from acquirium.Server.app import app, operational_status
     from importlib import import_module
 
     spawn = subprocess.Popen
@@ -314,14 +314,12 @@ sys.exit(17)
     try:
         children.start_child("actor:meter", "meter", {}, setup_timeout=5, details={"kind": "actor"})
         assert processes[0].wait(timeout=5) == 17
-        report = diagnostics()
-        sample = report["observation"]
+        sample = operational_status(verbose=True)
         assert {(row["name"], row["code"]) for row in sample["errors"]} == {
             ("meter", "exit"), ("pump", "setup")}
         assert "17" in sample["actors"]["failures"]["meter"]
         assert sample["engine"] == engine.return_value
         assert sample["memory"]["server"] == memory.return_value
-        assert "engine" not in report and "memory" not in report
         engine.assert_called_once_with()
         memory.assert_called_once_with()
         manager.transforms.list.assert_called_once_with()

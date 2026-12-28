@@ -8,6 +8,7 @@ import requests
 from typer.testing import CliRunner
 
 from acquirium import cli
+from acquirium.internals.versions import package_version
 from acquirium.operations import health, observe, status
 from tests.epoch_helpers import epoch_server
 
@@ -31,10 +32,10 @@ def test_bad_component_preserves_engine_fault(client, component, malformed):
 
     # The client also tolerates malformed sections in a partial sample.
     client._http.get.return_value.json.return_value = dict(
-        sample, drivers=[{}], transforms=[{}], memory={"server": {}, "descendants": []},
+        sample, drivers=[{}], transforms=[{}], resources={"live_workers": None}, memory={"server": {}, "descendants": []},
         actors={"failed": [], "running": 1, "stopped": []})
-    partial = status(client)
-    assert {"drivers", "actors", "memory", "transforms"} <= partial.unavailable.keys()
+    partial = status(client, verbose=True)
+    assert {"drivers", "actors", "memory", "resources", "transforms"} <= partial.unavailable.keys()
     assert partial.exit_code(True) == 3
     assert "disk error" in repr(partial)
 
@@ -42,9 +43,8 @@ def test_bad_component_preserves_engine_fault(client, component, malformed):
 @pytest.mark.parametrize("failed,check,code", [(0, True, 0), (2, False, 0), (2, True, 1)])
 def test_check_reports_faults_without_treating_progress_as_failure(client, failed, check, code):
     counts = dict(failed=failed, backfilling=40, paused=2)
-    memory = dict(server=dict(pid=1, rss_bytes=42, peak_rss_bytes=99), descendants=[])
     report = observe(dict(engine=lambda: dict(pending=1, evaluated=4, eligible=5), uptime=lambda: 1,
-                          memory=lambda: memory, startup=dict,
+                          startup=dict,
                           drivers=lambda: [dict(name="meter", status="running", unit_warnings=1)],
                           actors=lambda: dict(running=[], failed=[], stopped=[]),
                           transforms=lambda: [dict(name="mean", instances=42 + failed, instance_statuses=counts,
@@ -77,9 +77,10 @@ def test_status_watch_stops_before_the_next_read(client, monkeypatch):
     client._http.get.side_effect = requests.ConnectionError("offline")
     delay = Mock(side_effect=KeyboardInterrupt)
     monkeypatch.setattr("time.sleep", delay)
-    result = CliRunner().invoke(cli.app, ["status", "--watch", "-n", ".25"])
+    result = CliRunner().invoke(cli.app, ["status", "--verbose", "--watch", "-n", ".25"])
     assert result.exit_code == 0
     assert "Refreshing every 0.25s" in result.stdout
+    assert "Client   Acquirium" in result.stdout
     delay.assert_called_once_with(.25)
     client._http.get.assert_called_once()
     client._http.close.assert_called_once()
@@ -149,3 +150,43 @@ def test_reload_empty_message_depends_on_all_preview_sections(client):
     preview["conflicts"] = [dict(kind="transform", name="mean", installed="old", proposed="new")]
     conflict = render()
     assert "Declaration conflicts" in conflict and "Nothing would change." not in conflict
+
+
+def test_version_without_server(client):
+    result = CliRunner().invoke(cli.app, ["--version", "--help"])
+    assert result.exit_code == 0
+    assert result.output.startswith(f"acquirium {package_version('acquirium')} (escapement-db ")
+    assert "Python" in result.output
+    client._http.get.assert_not_called()
+
+
+def test_verbose_status(ac):
+    assert {"memory", "client", "server", "resources"}.isdisjoint(ac.status())
+    sample = ac.status(verbose=True)
+    assert sample.server == sample.client
+    assert sample.server["acquirium"] == package_version("acquirium")
+    assert sample.server["escapement"] == package_version("escapement-db")
+    assert isinstance(sample.engine["layout"], int)
+    assert sample.resources["live_workers"]["value"] > 0
+    assert {"evaluation_row_budget", "epoch_requests"}.isdisjoint(sample.resources)
+    assert sample.startup["installed"] is True
+    assert isinstance(sample.transforms, list) and isinstance(sample.drivers, list)
+    assert "Server PID" in repr(sample) and "live_workers" in repr(sample)
+    result = CliRunner().invoke(cli.app, ["status", "-v", "--json", "--server-url", ac.client.base_url])
+    assert result.exit_code == 0
+    assert json.loads(result.stdout)["server"] == sample.server
+
+
+def test_memory_scopes_stay_separate(monkeypatch):
+    import psutil
+    from acquirium.Server.app import _descendant_memory, _server_memory
+    from acquirium.operations import _memory_lines
+
+    server = _server_memory()
+    assert server["rss_bytes"] > 0
+    monkeypatch.setattr(psutil.Process, "children", lambda self, recursive: [self])
+    memory = {"server": server, "descendants": _descendant_memory()}
+    assert json.loads(json.dumps(memory))["descendants"][0]["rss_bytes"] > 0
+    lines = list(_memory_lines(memory))
+    assert "peak" in lines[0] and "current" in lines[0]
+    assert "shared" in lines[1] and "peak" not in lines[2]

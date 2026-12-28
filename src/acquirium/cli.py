@@ -243,7 +243,7 @@ def driver_start(
 
 
 def _driver_read(config, server_url, server_port, path, **params):
-    """Read one driver document with the same client as status and doctor."""
+    """Read one driver document with the same client as status."""
     from acquirium.Client.client import get_json
     client = _server_client(config, server_url, server_port)
     try:
@@ -998,6 +998,7 @@ def reload_command(
 
 @app.command("status")
 def status_command(
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Include versions, resource settings and memory.")] = False,
     watch: _WatchOpt = False,
     interval: _IntervalOpt = None,
     as_json: Annotated[bool, typer.Option("--json")] = False,
@@ -1015,58 +1016,14 @@ def status_command(
     client = _server_client(config, server_url, server_port)
     try:
         if watch:
-            _watch(lambda: status(client), interval=interval,
+            _watch(lambda: status(client, verbose=verbose), interval=interval,
                    render=lambda report: [f"Refreshing every {interval:g}s", *render(report), "Ctrl+C to exit"])
             return
-        report = status(client)
+        report = status(client, verbose=verbose)
         typer.echo(json.dumps(report) if as_json else "\n".join(render(report)))
         raise typer.Exit(report.exit_code(check))
     finally:
         client._http.close()
-
-
-@app.command("doctor")
-def doctor_command(
-    as_json: Annotated[bool, typer.Option("--json", help="Print the diagnostics document as JSON")] = False,
-    report: Annotated[bool, typer.Option(
-        "--report", help="Print a Markdown bug report: selected fields, credentials and readings removed.")] = False,
-    transform: Annotated[Optional[str], typer.Option("--transform", help="Include one transform's status, bindings and progress.")] = None,
-    driver: Annotated[Optional[str], typer.Option("--driver", help="Include one running driver's status.")] = None,
-    config: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to acquirium.toml (for server address)")] = None,
-    server_url: _ServerUrlOpt = None,
-    server_port: _ServerPortOpt = None,
-) -> None:
-    """Check the client, the server and what it runs, for troubleshooting.
-
-    Shows the Acquirium, Escapement and Python versions on both ends, the
-    server's storage layout, health, startup install, resource settings and
-    the transforms, actors and drivers that need attention. Information the
-    server does not report is shown as unknown.
-
-    --report prints Markdown to paste into a bug report, with fields to
-    complete. It is generated locally and never sent anywhere. Name one
-    --transform or --driver to include its details.
-    """
-    from acquirium import diagnostics
-
-    if transform is not None and driver is not None:
-        typer.echo("Name one target: --transform or --driver, not both.", err=True)
-        raise typer.Exit(2)
-    client = _server_client(config, server_url, server_port)
-    try:
-        document = diagnostics.collect(client, transform=transform, driver=driver)
-    finally:
-        client._http.close()
-    if report:
-        typer.echo(json.dumps(diagnostics.report_document(document), indent=2) if as_json
-                   else diagnostics.report(document))
-        return
-    if as_json:
-        typer.echo(json.dumps(document, indent=2))
-    else:
-        typer.echo("\n".join(diagnostics.doctor(document)))
-    if document["server"].get("error"):
-        raise typer.Exit(1)
 
 
 class ConflictPolicy(str, Enum):

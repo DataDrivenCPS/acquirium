@@ -185,5 +185,5 @@ http://127.0.0.1:50737
 
 ## Version checks
 
-Run `acquirium --version` for the local installation. Run `acquirium doctor`
+Run `acquirium --version` for the local installation. Run `acquirium status --verbose`
 to compare the client and server. Use the same release for both.

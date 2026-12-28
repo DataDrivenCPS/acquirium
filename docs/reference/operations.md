@@ -2,7 +2,7 @@
 
 Run `acquirium status` to check the server configured in `acquirium.toml`.
 Use `acquirium transform inspect NAME` for one calculation and
-`acquirium doctor` for versions, resource settings and reported problems.
+`acquirium status --verbose` for versions, resource settings and memory.
 
 ## Start with the symptom
 
@@ -17,7 +17,7 @@ temperatures. Replace these example names with the ones on your server.
 | Results are arriving late | Run `acquirium status --watch`. Check whether pending writes and background builds are decreasing. |
 | One calculation stopped | Run `acquirium transform inspect anomaly-score`. Look for a failure, missing input or paused upstream calculation. |
 | A calculation needs to wait until a quieter period | Pause it as shown below. Other calculations can keep running. |
-| You need help diagnosing a failure | Run `acquirium doctor --report > report.md` and review the file before sharing it. |
+| Memory use is rising | Run `acquirium status --verbose` to identify which processes are using memory. |
 
 A driver can successfully deliver old readings. With `acq` connected to
 the server, check the timestamp of the latest event in the building’s
@@ -66,8 +66,7 @@ acquirium status --check --json
 acquirium status --watch --interval 2
 ```
 
-Status and doctor use the same health rules. Each command takes a new
-sample. An incomplete sample still shows known failures and identifies
+Each command takes a new sample. An incomplete sample still shows known failures and identifies
 missing observations. Intentional pauses are informational.
 
 The server samples each component independently. Pending writes and
@@ -87,8 +86,7 @@ leaves server work running. Use a single request for JSON or check mode.
 
 In Python, `sample = client.status()` captures the observation. Reading
 `sample.issues`, inspecting `sample.unavailable` or printing the sample
-makes no further requests. The server and its descendants report RSS
-separately because they can share memory pages.
+makes no further requests.
 
 Use [transform inspection](transform-deployment.md) to narrow down a
 calculation. Listing transforms returns counts. Fetch individual scopes,
@@ -97,23 +95,14 @@ history or recorded activity explicitly. For input data, use
 stored event and can be negative for future events. Empty streams have
 no age. A successful driver poll alone says nothing about event time.
 
-## Collect diagnostics
+## Check versions and memory
 
-```sh
-acquirium doctor
-acquirium doctor --transform anomaly-score --report > report.md
-acquirium doctor --driver thermometer --report --json
-```
+Run `acquirium status --verbose` or call `client.status(verbose=True)`.
+Compare the client and server versions, then check the effective worker
+counts and memory settings. The server reports current and peak resident
+memory. Each child shows current usage only. Adding these numbers can
+count shared pages twice.
 
-Doctor collects version, storage and resource information with one
-operational observation. The server records `observed_at` and the client
-records `generated_at` on its own clock. Naming a driver or transform
-adds one separate inspection that may reflect later changes. Doctor
-requires the current diagnostics endpoint. A missing observation fails the command.
-
-Without a reachable server, doctor still prints local facts and exits 1.
-Report mode also works offline. It prints Markdown to standard output.
-The shell redirection above saves it to `report.md`. Acquirium filters
-common credentials, paths and readings. Review names and free text for
-sensitive details before sharing. Ordinary JSON diagnostics may contain
-sensitive configuration details. Nothing is sent to an issue tracker.
+If the server is unreachable, you still see the client version. The command
+exits 3. Review text and JSON before sharing them. Error messages can
+contain sensitive data.
