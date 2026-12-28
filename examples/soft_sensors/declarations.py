@@ -1,17 +1,18 @@
-"""Calculations for the configured tank and plant regression tests."""
+"""Tank means, the hottest tank in the plant, and a high-temperature alarm.
 
-from pathlib import Path
+The classes define the calculations, and the instances at the end bind them
+to the plant model. Each tank mean collects that tank's probes, and its
+output attaches to the tank. The plant's hottest-tank transform collects those
+means through the tank-to-plant relationship, and the alarm reads the
+hottest value of the same plant. ``acquirium.toml`` installs ``transforms``.
+"""
 
 import acquirium as aq
 
-DIRECTORY = Path(__file__).resolve().parent
 SOURCE = "soft-sensor-probes"
 MEAN = "tank-temperature-mean"
 HOTTEST = "hottest-tank"
 ALARM = "high-tank-temperature"
-PLANT = "urn:soft-sensors:plant"
-TANK_A = "urn:soft-sensors:tank-a"
-TANK_B = "urn:soft-sensors:tank-b"
 TANK = "urn:soft-sensors:Tank"
 PLANT_CLASS = "urn:soft-sensors:Plant"
 PART_OF = "urn:soft-sensors:partOf"
@@ -53,24 +54,6 @@ class HighTemperature(aq.Transform):
     def calculate(self, inputs, context):
         value = inputs["hottest"]["value"].drop_nulls().first()
         return {"alarm": value if value is not None and value > context["parameters"]["threshold"] else None}
-
-
-def register(client):
-    client.register_streams(
-        [
-            {
-                "source_id": SOURCE,
-                "stream_name": probe,
-                "property_uri": f"urn:soft-sensors:probe-{probe}",
-                "unit": UNIT,
-                "quantity_kind": QUANTITY,
-                "value_kind": "numeric",
-                "data_source": SOURCE,
-            }
-            for probe in ("a1", "a2", "b1")
-        ]
-    )
-    client.insert_graph_file(DIRECTORY / "metadata.ttl", source_id="soft-sensor-layout")
 
 
 tanks = aq.Query().entity(TANK, alias="tank")

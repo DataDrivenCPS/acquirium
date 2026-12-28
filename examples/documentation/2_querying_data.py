@@ -8,6 +8,18 @@ import acquirium as aq
 
 acq = aq.init()
 
+# Read both lab streams at one snapshot, one row per reading.
+
+tds = acq.stream("lab-import", "effluent-tds")
+ph = acq.stream("lab-import", "effluent-ph")
+readings = acq.read([tds, ph])
+print(readings.columns)
+print(readings.height)
+
+# Line up exact timestamps. Only 10:10 has a pH reading.
+
+print(acq.read([tds, ph], shape="wide"))
+
 # Building a query
 
 q = acq.query().measurement()     # every registered stream
@@ -32,8 +44,6 @@ print(acq.query().measurement().where(label="effluent-tds").dataframe())
 
 # By source_id and stream_name:
 
-tds = acq.stream("lab-import", "effluent-tds")
-
 print(acq.query().measurement(stream=tds).dataframe())
 
 # Selecting a time range
@@ -53,7 +63,7 @@ print(q.metadata())
 
 # Reading one stream
 
-print(acq.stream("lab-import", "effluent-tds").dataframe())
+print(tds.dataframe())
 
 # Stop Acquirium.
 

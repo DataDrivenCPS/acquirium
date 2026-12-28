@@ -2,9 +2,13 @@
 
 The code of the tutorial pages, as Python scripts and Jupyter notebooks.
 
-- Run pages 1 to 4 in number order, in the same folder. Each one continues with the data of the one before.
-- Run `acquirium clear` before page 1, so the results match the pages. It erases the data Acquirium keeps in the current folder.
-- Before page 5, run `acquirium clear` again, and create its files with `acquirium example init`.
+Start in an empty folder. Run pages 1 to 4 in order using either the
+scripts or the notebooks. Page 1 writes lab readings. Page 2 uses
+`acq.read([tds, ph])` to get four readings and `shape="wide"` to line
+them up at three timestamps.
+
+For page 5, start in a **second empty folder** and run
+`acquirium example init` there. This keeps the lab and plant stores separate.
 
 | page | script | notebook |
 |---|---|---|
@@ -22,5 +26,9 @@ The code of the tutorial pages, as Python scripts and Jupyter notebooks.
 | Installing a transform | `plant_transforms.py`, `advanced_transforms.py`, `advanced_transforms.ipynb` |
 | Running experiments | `advanced_experiments.py`, `advanced_experiments.ipynb` |
 
-- The transform and experiments pages continue from page 5. Run them in the same folder, after `5_a_full_example`. The transform page also needs the `[[transforms]]` entry its script's docstring shows, in that folder's `acquirium.toml`.
+- Run the transform and experiments pages in the plant folder after page 5.
+  For the transform page, copy `plant_transforms.py` there and add the
+  `[[transforms]]` entry shown in the script or notebook to `acquirium.toml`.
+  The example writes 1,200,000 W for pump P1 and reads 1,200 kW with
+  `kw.dataframe(after=result)`.
 - The driver page uses a server of its own. Run it in the `driver/` folder.

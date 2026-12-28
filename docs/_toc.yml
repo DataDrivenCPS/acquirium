@@ -12,6 +12,7 @@ chapters:
   - file: tutorials/inserting-plant-model.md
   - file: tutorials/a-full-example.md
   - file: tutorials/advanced/first-soft-sensor.md
+  - file: tutorials/turbidity.md
   - file: tutorials/acquirium-at-a-glance.md
   - file: tutorials/advanced/_index.md
     sections:
@@ -27,6 +28,7 @@ chapters:
   - file: how-to/write-soft-sensors.md
   - file: how-to/simulate-transforms.md
   - file: how-to/check-deploy-transforms.md
+  - file: how-to/from-analysis-to-monitoring.md
   - file: how-to/observe.md
   - file: how-to/record-a-whole-model.md
   - file: how-to/record-experiments.md

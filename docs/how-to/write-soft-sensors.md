@@ -155,6 +155,8 @@ See [where outputs attach](../reference/transforms/outputs.md#where-outputs-atta
 To replace a measurement's default reading with a cleaned version while keeping
 `view("raw")` for the originals, subclass
 [`aq.CanonicalTransform`](../reference/transforms/outputs.md#canonical-measurements).
+The [turbidity tutorial](../tutorials/turbidity.md) follows a correction through
+a cleaner and an alarm.
 
 ## Publish multiple outputs
 
@@ -179,7 +181,10 @@ Read a specific port downstream with `summary.output("peak")`, or query with
 
 `parameters` sets defaults for every instance, and `scope_parameters` maps
 individual scope URIs to overrides; both arrive merged in
-`context["parameters"]`.
+`context["parameters"]`. In the
+[turbidity alarm](../tutorials/turbidity.md#sustained-turbidity-threshold), the
+combined outlet uses a limit of 0.3 NTU for five minutes, while the filters use
+0.5 NTU for fifteen minutes, both using the same class.
 
 Preview raising the alarm limit from `0.5` to `0.6` before editing the file:
 

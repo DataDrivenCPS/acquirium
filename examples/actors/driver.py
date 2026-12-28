@@ -22,7 +22,7 @@ class WaterTreatmentDriver(PollingIngestDriver):
         # Hold pressure at 3 and make up flux as pressure times permeability.
         # After 20 seconds, change permeability from 2 to 4, so flux goes from 6 to 12.
         # This lets us see the actor estimate the new permeability from the readings
-        # and the prediction app use that estimate for later pressure samples.
+        # and the prediction transform use that estimate for later pressure samples.
         pressure = 3.0
         permeability = 2.0 if now < self.permeability_change_at else 4.0
         self.add("pressure", pressure, now, source_id="membrane")

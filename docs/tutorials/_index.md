@@ -15,6 +15,7 @@ Then follow the core pages in number order:
 ## Derived streams and automation
 
 - [Build your first soft sensor](advanced/first-soft-sensor.md): install a threshold detector on a live signal and watch a correction update its output.
+- [Build a turbidity alarm pipeline](turbidity.md) and trace how late samples change the alarm.
 
 The [advanced topics](advanced/_index.md) cover continuous ingestion with drivers and tracking experiments.
 

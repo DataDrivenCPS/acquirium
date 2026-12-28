@@ -1,7 +1,6 @@
-"""Fit membrane permeability in an actor and apply it in a separate app."""
+"""Fit membrane permeability in an actor and apply it in a separate transform."""
 
 import pandas as pd
-import polars as pl
 
 import acquirium as aq
 
@@ -19,10 +18,10 @@ class MembraneFit(aq.Actor):
         # Both inputs come from the same published snapshot and training interval.
         end = pd.Timestamp(tick.scheduled_at)
         start = end - tick.interval
-        pressure = tick.snapshot.read("pressure", start=start, end=end)
-        flux = tick.snapshot.read("flux", start=start, end=end)
-        pairs = pressure.select("time", pl.col("value").alias("pressure")).join(
-            flux.select("time", pl.col("value").alias("flux")), on="time"
+        rows = tick.snapshot.read(["pressure", "flux"], start=start, end=end)
+        # Fit only simultaneous samples, even if one input missed the entire tick.
+        pairs = rows.pivot(
+            on="input", on_columns=["pressure", "flux"], index="time", values="value"
         ).drop_nulls()
         if pairs.is_empty():
             return aq.Transition(self.state)

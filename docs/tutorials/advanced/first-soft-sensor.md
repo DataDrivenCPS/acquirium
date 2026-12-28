@@ -183,4 +183,5 @@ remove the `[[transforms]]` entry if you want to start the tutorial over.
 
 ## Next steps
 
+- [Build a turbidity alarm pipeline](../turbidity.md) and trace how late samples change the alarm.
 - [Write a soft sensor](../../how-to/write-soft-sensors.md) to use this server to calculate a windowed mean and chain another detector.

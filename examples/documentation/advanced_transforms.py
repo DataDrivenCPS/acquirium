@@ -10,26 +10,19 @@ file if it does not exist:
 import acquirium as aq
 from plant_transforms import pump_power_kw
 
-# The server installs the transforms acquirium.toml lists as it starts.
 acq = aq.init()
 try:
-    # One instance per pump, each with the stream its input matched.
-    for instance in acq.inspect_transform("pump-power-kw")["transform"]["instances"]:
-        print(instance["scope"], instance["status"], instance["inputs"]["power"]["matches"])
+    # The plant model identifies pump P1 as urn:swro/P1.
+    conversion = acq.list_transforms()["pump-power-kw"]
+    conversion.wait()
+    kw = conversion.instance("urn:swro/P1").outputs["power"]
 
-    readings = acq.query().entity("pump", alias="pump").measurement(transform="pump-power-kw")
-    print(readings.dataframe(shape="narrow", limit=3))
+    # Read the converted sample once live evaluation reaches this write.
+    at = "2026-01-01T00:00:00Z"
+    result = acq.insert_timeseries("csv-data", "P1-mechanical-power", [(at, 1_200_000.0)])
+    print(kw.dataframe(start=at, end=at, after=result)["value"].item())  # 1200.0
 
-    # A new reading is converted as it arrives.
-    result = acq.insert_timeseries(
-        source_id="csv-data", stream_name="P1-mechanical-power",
-        rows=[("2026-01-01", 1_200_000.0)],
-    )
-    acq.wait(result)
-    print(readings.dataframe(shape="narrow", start="2026-01-01"))
-
-    # Preview shows what installing a changed declaration would do, without
-    # installing it: here, the same transform, so nothing is recalculated.
+    # Previewing the installed declaration needs no recalculation.
     print(acq.preview(pump_power_kw))
 finally:
     aq.shutdown()

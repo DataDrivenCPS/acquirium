@@ -23,6 +23,8 @@ The guides assume that you followed the [tutorial](../tutorials/_index.md), and 
 
 ## Soft sensors and transforms
 
+- [Take a calculation from analysis to live monitoring](from-analysis-to-monitoring.md) with the building and membrane examples.
+
 - [Write a soft sensor](write-soft-sensors.md) by choosing inputs, windows, outputs, and per-scope settings.
 - [Try a transform before deployment](simulate-transforms.md) on local frames or stored readings and compare scores.
 - [Install, inspect, and repair transforms](check-deploy-transforms.md) to preview changes, inspect status, and recover a failed calculation.

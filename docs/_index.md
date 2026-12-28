@@ -38,10 +38,12 @@ temperature of *every* tank, use the graph to find the matching streams.
 | Write, read, and correct readings | [Get started](getting-started.md) and [correct a reading](how-to/correct-a-reading.md) |
 | Learn streams, metadata, and queries step by step | [Follow the tutorials](tutorials/_index.md) |
 | Calculate a derived stream on live data | [Build your first soft sensor](tutorials/advanced/first-soft-sensor.md) |
+| Build a multi-stage turbidity alarm | [Build a turbidity alarm pipeline](tutorials/turbidity.md) |
 | Write a transform with custom windows and parameters | [Write a soft sensor](how-to/write-soft-sensors.md) |
 | Try a transform locally before deploying | [Try a transform before deployment](how-to/simulate-transforms.md) |
 | Find sensors by equipment, location, or units | [Explore a model](how-to/explore-a-model.md) and [build a query](reference/query/building.md) |
 | Collect readings continuously | [Write a driver](tutorials/advanced/writing-a-driver.md) |
+| Monitor a model as readings arrive | [Compare scores and follow a live actor](how-to/from-analysis-to-monitoring.md) |
 | Run on a timer and keep state | [Define an actor](reference/actors.md) |
 | Compare repeated runs of a model | [Record experiments](how-to/record-experiments.md) |
 | Diagnose a server or follow a deployment | [Check a server](how-to/observe.md) and [interpret status](reference/server/cli.md#acquirium-status) |
