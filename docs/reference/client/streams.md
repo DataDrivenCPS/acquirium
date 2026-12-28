@@ -7,6 +7,7 @@ A stream is one series of timestamped values. It is identified by a `source_id` 
 | Item | Purpose |
 |---|---|
 | [`Acquirium.register_streams`](#acquiriumregister_streams) | Register streams and their metadata |
+| [`Acquirium.read`](#acquiriumread) | Read several streams at one snapshot |
 | [`Acquirium.stream`](#acquiriumstream) | Return a handle for one stream |
 | [`Acquirium.reference_uri`](#acquiriumreference_uri) | The `stream_uri` of a `source_id` and `stream_name` pair |
 | [`Stream`](#stream) | Handle for one stream |
@@ -217,6 +218,40 @@ Two handles are equal when their `stream_uri` is equal. `str(stream)` returns th
 **Attributes**
 
 - `stream_uri` (`str`): the URI of the stream.
+
+## `Acquirium.read`
+
+Read several streams together when a write could arrive between separate
+requests. Suppose a pump reports flow every minute and its operating mode
+only when it changes.
+
+```python
+flow = acq.stream("pump", "flow")
+mode = acq.stream("pump", "mode")
+readings = acq.read([flow, mode])
+print(readings.columns)
+```
+
+```text
+['time', 'stream_uri', 'number', 'text']
+```
+
+Use `acq.read([flow, mode], shape="wide")` for one row per timestamp.
+For example, if only flow reported at 10:01, the result looks like this.
+
+| time (UTC) | flow | mode |
+|---|---:|---|
+| 10:00 | 1.5 | AUTO |
+| 10:01 | 2.5 | null |
+
+Wide reads align exact times without filling gaps. A stream with both
+numbers and text gets a separate `_text` column for text. Ambiguous or
+reserved names use stream URIs. Repeated handles read the stream once.
+
+Both shapes accept the same inclusive `start` and `end` as `Stream.dataframe`.
+`order` and `limit` apply to each stream before alignment. Use `epoch` to
+revisit a snapshot, `after` to wait through a write, or `view="raw"` to
+read original samples.
 
 ## `Stream.between`
 

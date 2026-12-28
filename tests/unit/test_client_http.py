@@ -382,6 +382,20 @@ def test_one_request_reads_several_streams_as_their_own_reads(client):
     missing = f"urn:client-test:{uuid4().hex}"
     epoch = client.engine_snapshot()["epoch"]
 
+    acq = Acquirium(health_timeout=None)
+    acq.client = client
+    streams = [acq.stream(source, "flow"), acq.stream(source, "mode")]
+    with patch.object(client._http, "post", wraps=client._http.post) as post:
+        wide = acq.read(streams, shape="wide", epoch=epoch)
+        post.assert_called_once()
+    assert wide.rows() == list(zip(at, [1., 2., 3.], ["AUTO", "HAND", None]))
+    other = acq.stream(source + "-other", "flow")
+    duplicate = acq.read([streams[0], other], shape="wide")
+    assert duplicate.columns == ["time", flow, str(other)]
+    assert duplicate[str(other)].null_count() == 3
+    with pytest.raises(ValueError, match="shape"):
+        acq.read(streams, shape="unsupported")
+
     options = dict(start=at[1].isoformat(), limit=1, order="desc", epoch=epoch)
     frame = client.timeseries_df_many([flow, mode, missing, flow], **options)
     assert frame.columns == ["ts", "uri", "number", "text"]

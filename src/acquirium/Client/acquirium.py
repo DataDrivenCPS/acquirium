@@ -350,7 +350,38 @@ class Acquirium:
         if source is None:
             raise TypeError("stream() requires a URI or a source and name")
         stream_uri = compute_stream_uri(str(source), name) if name is not None else source
-        return Stream(str(stream_uri), self.client)
+        return Stream(str(stream_uri), self.client, _name=name)
+
+    def read(self, streams: Iterable[Stream], *, shape: str = "long", start=None, end=None,
+             limit=None, order="asc", view="canonical", epoch=None, after=None) -> pl.DataFrame:
+        """Read stream handles at one snapshot, with inclusive bounds and a per-stream limit.
+
+        Long rows keep time, stream_uri, number and text. Wide rows align
+        exact timestamps and leave missing samples null. A mixed stream
+        gets an additional text column. No interpolation or aggregation.
+        """
+        if shape not in ("long", "wide"):
+            raise ValueError("shape must be 'long' or 'wide'")
+        names = {}
+        for stream in streams:
+            if not isinstance(stream, Stream):
+                raise TypeError("read expects a collection of Stream handles")
+            if stream._client is not None and stream._client.base_url != self.client.base_url:
+                raise ValueError("cannot read a stream from another server")
+            if stream._after is not None:
+                after = max(after or 0, stream._after)
+            names[stream.stream_uri] = stream._name or stream.stream_uri
+        if not names:
+            raise ValueError("read requires at least one stream")
+        from acquirium.Client.streams import inclusive_bounds
+        rows = self.client.timeseries_df_many(
+            list(names), **inclusive_bounds(start, end), value_mode="typed",
+            limit=limit, order=order, view=view, epoch=epoch, after=after,
+        ).rename({"ts": "time", "uri": "stream_uri"})
+        if shape == "long":
+            return rows
+        from acquirium.Client.data_object import wide_readings
+        return wide_readings(rows, names, order)
 
     def point(self, uri: str) -> Point:
         """Return a lightweight semantic point handle for experiment variables."""

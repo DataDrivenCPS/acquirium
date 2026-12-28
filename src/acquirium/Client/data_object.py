@@ -284,6 +284,27 @@ def _with_mapped_column(tall: pl.DataFrame, keys: list[str], fn, name: str) -> p
     return tall.join(mapping, on=keys, how="left")
 
 
+def wide_readings(rows: pl.DataFrame, names: dict[str, str], order: str) -> pl.DataFrame:
+    """Use short names only when they cannot hide another stream or its text."""
+    from collections import Counter
+
+    counts = Counter(names.values())
+    labels = {}
+    for uri, name in names.items():
+        if counts[name] > 1 or name == "time" or name.endswith("_text") or name in names:
+            name = uri
+        labels[uri] = name
+    tall = _value_columns(rows).with_columns(pl.col("stream_uri").replace_strict(labels))
+    wide = _pivot_split_values(tall, "stream_uri")
+    # A stream with no samples still gets a column in the requested table.
+    missing = [pl.lit(None).alias(name) for name in labels.values() if name not in wide.columns]
+    wide = wide.with_columns(missing)
+    columns = [col for label in labels.values() for col in (label, label + "_text")
+               if col in wide.columns]
+    wide = wide.select("time", *dict.fromkeys(columns))
+    return wide.reverse() if order == "desc" else wide
+
+
 def _pivot_split_values(tall: pl.DataFrame, pivot_key: str) -> pl.DataFrame:
     """Pivot numeric and text readings separately to retain their dtypes.
 
@@ -316,7 +337,7 @@ def _pivot_split_values(tall: pl.DataFrame, pivot_key: str) -> pl.DataFrame:
             })
         parts.append(text_wide)
     if not parts:
-        return pl.DataFrame(schema={"time": pl.Datetime(time_zone="UTC")})
+        return tall.select("time").head(0)
     wide = parts[0]
     for part in parts[1:]:
         wide = wide.join(part, on="time", how="full", coalesce=True)

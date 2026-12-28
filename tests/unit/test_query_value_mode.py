@@ -174,6 +174,13 @@ def test_typed_stream_keeps_nanoseconds_and_types_across_pages(tmp_path):
             else:
                 assert alone["ts"].equals(grouped["ts"])
                 assert alone["value"].to_list() == [n if t is None else t for _, n, t in expected]
+        long = acq.read([stream, stream])
+        assert long.columns == ["time", "stream_uri", "number", "text"]
+        assert long.drop("stream_uri").equals(result)
+        wide = acq.read([stream], shape="wide", order="desc")
+        assert wide["mix"].to_list() == [None, None, 1.]
+        assert wide["mix_text"].to_list() == ["fault", "1.0", None]
+        assert acq.read([stream], shape="wide", limit=0).schema["time"] == schema["time"]
         pages = list(acq.client.timeseries_batches(uri, value_mode="typed", start_ns=1, end_ns=1000))
         assert [len(page) for page in pages] == [1, 1]
 
