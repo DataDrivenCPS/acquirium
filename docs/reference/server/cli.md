@@ -208,7 +208,8 @@ acquirium transform inspect NAME [--scope URI] [--status STATE] [--json] [--watc
 ```
 
 Shows the transform's declaration and each instance's scope, bindings, the stage
-each input reads, output streams, and any warnings or failures.
+each input reads, output streams, and any warnings or failures (as JSON by
+default; use `--watch` for a live summary table).
 
 | argument or option | meaning |
 |---|---|
@@ -236,11 +237,11 @@ List shows counts. Inspect shows one row per matching instance. Use `--scope` an
 ```text
 Acquirium — Transform status                    Refreshing every 2s
 
-Transform   Scope        Status       Active     Next window       Progress
-cleaning    engineering  Backfilling  unbounded  2025-03-15 10:00  2s ago
-cleaning    library      Current      unbounded  —                 —
-cleaning    annex        Held         unbounded  2025-03-15 08:00  —
-cleaning    office       Failed       unbounded  2025-01-04 12:00  —
+Transform   Scope        Status       Active  Next window       Progress
+cleaning    engineering  Backfilling  all     2025-03-15 10:00  2s ago
+cleaning    library      Current      all     —                 —
+cleaning    annex        Held         all     2025-03-15 08:00  —
+cleaning    office       Failed       all     2025-01-04 12:00  —
 
 1 current · 1 backfilling · 1 held · 1 failed
 

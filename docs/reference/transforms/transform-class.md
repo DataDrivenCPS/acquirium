@@ -230,96 +230,56 @@ reaches the next. An instance's values reach the calculation only through
 
 ### What a calculation is
 
-Installing captures the whole file that defines the class and the local
-modules it imports. That bundle is what the worker runs, byte for byte, so
-moving or deleting the originals changes nothing until the next
-`acquirium reload`.
+Installing captures the class's file, local modules it imports, and pinned
+versions of installed distributions it uses. Editing files on disk leaves
+running calculations unchanged until the next `acquirium reload`.
 
-Imports are read from the file's syntax, so every `import` statement counts,
-including those inside methods and the `if __name__ == "__main__":` block:
+Imports are collected from syntax (including inside methods and
+`if __name__ == "__main__":`):
 
-- Standard-library modules and Acquirium are part of the runtime.
-- A module beside the file, a module that no distribution owns (one found
-  through `PYTHONPATH`, say), or a distribution installed from a local
-  directory is captured as source, and its own imports are followed.
-- Any other installed distribution must be installed where the server runs.
+- Standard-library modules and Acquirium are part of the worker runtime.
+- Sibling modules, modules on `PYTHONPATH`, and distributions installed from a
+  local directory are captured as source (recursively).
+- All other installed distributions must be installed in the server's Python
+  environment. Manage external packages and model assets as part of that
+  environment, and finish any spawned work before `calculate` returns.
 
 ### Which code changes trigger a rebuild?
 
-Acquirium follows the names a transform reads back to their definitions,
-including functions, constants, classes and imports inside methods.
-It follows aliases and imports across files.
+Acquirium traces names a transform reads—functions, constants, classes,
+aliases, and in-method imports—back to their definitions:
 
 | Edit | Effect |
 | --- | --- |
-| Edit `calibration.double`, imported through `helpers.double` | Rebuild transforms that call that helper |
-| Edit the same helper when a method only has a local variable called `double` | Keep that method's results |
-| Change comments, blank lines or formatting | Keep results |
-| Rename a local variable or rewrite an expression | Rebuild the calculations that use the edited code |
+| Edit `calibration.double`, imported through `helpers.double` | Rebuilds transforms that call that helper |
+| Edit the same helper when a method only has a local variable named `double` | Keeps that method's results |
+| Change comments, blank lines, or formatting | Keeps results |
+| Rename a local variable or rewrite an expression | Rebuilds calculations using that code |
+| Upgrade Python, Acquirium runtime, or a used package | Rebuilds on next `acquirium reload` (restart workers after upgrading packages) |
 
-Run `acquirium reload --dry-run` to [see the affected transforms](deploying.md#previewing-a-change).
-Unrelated transforms keep their installed code across restarts and corrections to old readings.
-
-#### After upgrading packages
-
-Workers check Python, Polars, PyArrow, the installed Acquirium source and
-the versions of libraries the calculation uses. Restart after changing
-packages. Preview the first reload in case a runtime change requires a rebuild.
-
+Run `acquirium reload --dry-run` to [see affected transforms](deploying.md#previewing-a-change).
 A CLI-only upgrade can reuse calculations limited to supported declaration
-classes. Other Acquirium calls and dynamic lookups also depend on the
-Acquirium version.
+classes; dynamic lookups and other Acquirium calls also pin the Acquirium version.
 
-#### Code that runs on import
+- **Import-time code and side effects:** Top-level statements other than
+  definitions (except a bare `if __name__ == "__main__":` without `else`),
+  unused imports (such as plugin imports), and definitions that call bundle code
+  or mutate bundle objects count for every transform loading that module.
+  Library calls (`aq.FixedBucket("1h")`, `np.array(WEIGHTS)`) are treated as
+  local to their arguments, and instance declarations (`Cleaning(...)`) count
+  for nothing unless `__init__` is customized. Put library-wide setup calls
+  like `np.seterr(all="ignore")` at module top level so every transform tracks
+  them.
+- **Statement order:** Moving definitions is safe unless a name is reassigned
+  before/after use (`X = 1; VALUE = X; X = 2`) or depends on import-time code
+  (preview reports `(statement order)`).
+- **Dynamic lookups:** `getattr(helpers, name)`, passing modules around,
+  `from helpers import *`, `globals()`, `eval`, and `exec` widen tracking to
+  `(whole module)`. `importlib.import_module("name")` works for literal names
+  and fails installation for computed names.
 
-Code that runs as a module loads counts more widely, since it can change
-what other definitions hold:
-
-- Statements that do more than define names, such as a configuration call,
-  a loop or an `if`, count for every transform that loads the module. Only
-  an `if __name__ == "__main__":` block without `else` is left out, since a
-  worker never runs the file as `__main__`.
-- A definition whose value, class body, decorators or default arguments
-  call code of the bundle, pass an object of it to a call, or store into
-  one, counts for every transform that reads something that code can
-  reach. `other = X.append(2)` counts wherever `X` is read, and a
-  decorator that registers functions counts wherever its registry is read.
-  Library calls, such as `aq.FixedBucket("1h")` or `np.array(WEIGHTS)`, are
-  assumed to change only the arguments they are given, and declaring an
-  instance such as `Cleaning(name=..., for_each=...)` counts for nothing
-  unless the class defines `__init__` or a similar hook.
-- A library imported but never read, for what importing it does
-  (registering a plugin, say), is pinned for every transform that loads the
-  module.
-
-#### Does statement order matter?
-
-Moving a definition is safe when each name it uses has one definition
-and none of its dependencies run code that can affect the bundle on import.
-
-With `X = 1`, `VALUE = X`, then `X = 2`, moving the assignment to `VALUE`
-can change its value. The preview shows `(statement order)` when only
-the order changed.
-
-#### Dynamic lookups
-
-When the code does not show which definition it uses, Acquirium counts more:
-
-- Looking a helper up by name (`getattr(helpers, name)`), passing a module
-  around, or `from helpers import *` counts the whole module.
-- `globals()`, `eval` or `exec` count the whole module that uses them.
-- `importlib.import_module("scoring")` with a literal name is followed like
-  an `import` statement. With a computed name, installing fails, since no
-  capture can know which module it loads: import the module with an import
-  statement instead.
-
-A dry run lists the modules counted whole, and why.
-
-Acquirium does not run the code to find what it uses. State that a
-library call made from a definition changes inside the library, or that one
-library changes in another, is not followed; make such calls statements of
-their own (`np.seterr(all="ignore")`), which count for every transform. The file is run as a top-level module, so it cannot use relative
-imports; its helpers can.
+The worker executes the transform file as a top-level module, so it cannot use
+relative imports (its imported helpers may).
 
 ### Input frames
 
