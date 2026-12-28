@@ -26,12 +26,20 @@ The driver also changes the simulated membrane's permeability from 2 to 4
 after 20 seconds. A training window that spans the change may yield an
 intermediate fit. Predictions follow as each new fit becomes effective.
 
-While the server runs, inspect the streams in a Python session:
+The fitting actor reads both inputs with
+`tick.snapshot.read(["pressure", "flux"], start=start, end=end)`.
+Only pairs with the same timestamp contribute to the fit. If the interval
+contains no complete pairs, the actor keeps its previous state.
+
+While the server runs, inspect the streams in a Python session.
 
 ```python
 import acquirium as aq
 
 client = aq.Acquirium(server_url="127.0.0.1", server_port=8000)
+pressure = client.stream("membrane", "pressure")
+flux = client.stream("membrane", "flux")
+print(client.read([pressure, flux], shape="wide", order="desc", limit=5))
 print(client.stream("actor:turbidity-alarm", "alarm").dataframe().tail(5))
 print(client.stream("actor:membrane-fit", "permeability").dataframe().tail(10))
 print(client.query().measurement(transform="predict-membrane-flux").dataframe().tail(10))

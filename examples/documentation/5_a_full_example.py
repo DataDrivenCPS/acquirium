@@ -2,10 +2,9 @@
 
 The code of the tutorial page "5 - A Full Example": the seawater desalination plant that ships with Acquirium, with one year of data.
 
-Before each run, erase the stored data and create the example files:
+Start in a new folder and create the example files:
 
-    acquirium clear
-    acquirium example init --force
+    acquirium example init
 """
 
 import polars as pl
@@ -33,9 +32,10 @@ acq.register_streams([
 
 times = data["time"].to_list()
 
-print(acq.insert_timeseries_batch("csv-data", {
+result = acq.insert_timeseries_batch("csv-data", {
     name: list(zip(times, data[name].to_list())) for name in stream_names
-}))
+})
+print(result.rows_inserted)
 
 # 3. Find what is not connected
 #
@@ -121,7 +121,7 @@ ro = acq.query().entity(uri="wbs:RO", alias="ro")
 
 print(ro.measurement(direction="upstream", quantity_kind="pressure").metadata())
 
-# The pump power of the first three hours of July:
+# The pump power from midnight through 03:00 UTC on July 1:
 
 print(q.dataframe(
     start="2025-07-01",
