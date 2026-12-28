@@ -51,7 +51,7 @@ def test_notebook_needs_no_network_capture_or_graph(monkeypatch):
     b = pl.DataFrame({"time": [HOUR, 2 * HOUR], "value": [4, 8]})
     params = {"factors": [2]}
     periods = [(0, 1), (HOUR, 2 * HOUR), (0, HOUR)]
-    expected = Notebook.simulate(inputs={"a": a, "b": b}, parameters=params, ranges=[(0, 2 * HOUR)])
+    expected = Notebook.simulate(inputs={"a": a, "b": b}, parameters=params, start=0, end=2 * HOUR)
     assert expected["sum"]["value"].to_list() == [14, 28]
     assert expected["where"]["text"].to_list() == ["Notebook"] * 2
     assert params == {"factors": [2]}

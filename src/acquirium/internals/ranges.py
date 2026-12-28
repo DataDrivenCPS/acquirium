@@ -3,6 +3,15 @@
 from acquirium.internals.timestamps import time_ns
 
 
+def select_ranges(ranges, start, end):
+    """Keep the common single interval and disjoint ranges mutually exclusive."""
+    if start is None and end is None:
+        return ranges
+    if ranges is not None:
+        raise ValueError("use start and end or ranges, not both")
+    return [(start, end)]
+
+
 def ranges_ns(ranges) -> list[tuple[int | None, int | None]] | None:
     """Parse each pair before merging so a wider range cannot hide a bad one."""
     if ranges is None:

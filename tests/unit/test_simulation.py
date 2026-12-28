@@ -125,7 +125,7 @@ def test_pca_disjoint_weeks_read_overlap_once_and_match_deployment(system, monke
 
     # The first and last score of each week must see the same inputs when
     # evaluated alone, including the sample on the look-back boundary.
-    separate = pl.concat([client.simulate(score, ranges=[pair])["score"] for pair in periods])
+    separate = pl.concat([client.simulate(score, start=pair[0], end=pair[1])["score"] for pair in periods])
     assert_frame_equal(trial, separate, check_exact=True)
     assert trial.height == 2 * 7 * 24
     assert trial["time"].to_physical().to_list() == [t for a, b in periods for t in range(a, b, HOUR)]
@@ -264,7 +264,7 @@ def test_partial_rolling_windows_use_converted_history_and_inclusive_lookahead(s
         column = "text" if port == "note" else "value"
         stored = client.stream(uri=output_reference(summary.name, scope, port)).dataframe()
         assert_frame_equal(output.select("time", pl.col(column).alias("value")), stored, check_exact=True)
-    assert client.simulate(summary, ranges=[(7 * DAY, None)])["count"].is_empty()
+    assert client.simulate(summary, start=7 * DAY)["count"].is_empty()
 
 
 def test_short_spans_do_not_transfer_readings_between_grid_points(system, monkeypatch):

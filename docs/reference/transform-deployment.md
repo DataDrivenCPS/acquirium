@@ -202,23 +202,21 @@ run separately where published scores change.
 
 ### Confirm from Python
 
-Use the same selection for preview and submission. An empty list is invalid.
+Use `start` and `end` for one half-open interval or `ranges` for several.
 Review the direct and potential downstream window counts before continuing.
 
 ```python
 name = "building-pca-score"
 scopes = ["urn:building-pca:hq"]
-day = [("2025-10-01", "2025-10-02")]
-preview = client.preview_recompute(name, scopes=scopes, ranges=day)
-print(preview["windows"], preview["potential_windows"])
+preview = client.preview_recompute(name, scopes=scopes, start="2025-10-01", end="2025-10-02")
+print(preview)
 ```
 
 Save a unique request ID before submitting. Use a new ID for each new run.
 
 ```python
 request_id = "hq-oct-1-run-1"
-job = client.recompute(name, scopes=scopes, ranges=day,
-                       expect=preview["expect"], request_id=request_id)
+job = preview.run(request_id=request_id)
 print(job.wait(timeout=60))
 ```
 
