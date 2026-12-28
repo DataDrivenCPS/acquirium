@@ -205,10 +205,13 @@ import acquirium as aq
 from examples.transformation.sine_threshold import high_wave
 
 client = aq.Acquirium(server_url="127.0.0.1", server_port=8000)
-for report in client.preview(high_wave):
-    for instance in report["instances"]:
-        print(report["name"], instance["scope"], instance["status"], instance.get("work"))
+preview = client.preview(high_wave)
+print(preview)
 ```
+
+The summary includes downstream readers. Iterate over `preview` for the
+requested declarations in order. Use `preview.reports` for every report,
+including readers affected by the proposed change.
 
 A bound instance carries `work` and optional change metadata:
 

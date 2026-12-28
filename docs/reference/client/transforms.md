@@ -5,16 +5,16 @@ title: Transforms and engine status
 | Method | Result |
 | --- | --- |
 | [`scopes(transform, *, ready_only=False)`](#scopes) | Resolve scopes of a local proposal or installed name |
-| [`simulate(transform, *, scope=None, ranges=None, parameters=None, compare=False)`](#simulate) | Return one Polars frame per port for one independent calculation |
+| [`simulate(transform, *, scope=None, start=None, end=None, ranges=None, parameters=None, compare=False)`](#simulate) | Return one Polars frame per port for one independent calculation |
 | `reload(dry_run=False, allow_replacement=False)` | Validate and install configured transforms and actors. Use `dry_run=True` to preview conflicts and `allow_replacement=True` to accept replacements for this reload. See [ReloadError and its report](../transforms/deploying.md#when-a-reload-is-refused) for `.report`, `.stage` and `.conflicts`. |
-| `preview(*instances)` | Report each instance, its bindings and the work installing it would involve, changing nothing |
+| `preview(*instances)` | Print the impact including downstream work. Iterate over requested reports in order or use `preview.reports` for all reports |
 | `list_transforms()` | Read a mapping of names to handles with server counts |
 | `inspect_transform(name, *, status=None, scope=None)` | Report one transform's instances, bindings, warnings and failures |
 | `engine_status()` | Report publication progress, capacity and failures |
 | `engine_snapshot()` | Capture a published epoch and active plan |
 | `retry_engine()` | Request another attempt for failed operators |
-| `preview_recompute(name, scopes=None, ranges=None)` | Estimate work per scope without running calculations. The `downstream` map lists readers, paths (`via`), earliest anchors and potential work. Treat window and row counts as upper bounds and check `uncertain`. |
-| `recompute(name, scopes=None, ranges=None, request_id=None, expect=None)` | Rerun selected windows. The returned `Recomputation` supports `status()` and `wait(timeout=)`. With `expect`, changing the selection raises `RecomputeSelectionMismatch`. Removing or replacing a target raises `RecomputeTargetChanged`. |
+| `preview_recompute(name, scopes=None, ranges=None, *, start=None, end=None)` | Print estimated work per scope. Call `preview.run()` to submit that selection. The `downstream` map lists readers, paths (`via`), earliest anchors and potential work. Treat window and row counts as upper bounds and check `uncertain`. |
+| `recompute(name, scopes=None, ranges=None, *, start=None, end=None, request_id=None, expect=None)` | Rerun selected windows. The returned `Recomputation` supports `status()` and `wait(timeout=)`. With `expect`, changing the selection raises `RecomputeSelectionMismatch`. Removing or replacing a target raises `RecomputeTargetChanged`. |
 | `recomputation(request_id)` | The `Recomputation` admitted under that ID |
 | `pause(name, wait=False)` | Pause all scopes. The result gives `transform`, `state` and `since`. The state moves from `pausing` to `paused` when in-flight work publishes. Pass `wait=True` to wait for that transition or a number of seconds to limit the wait. |
 | `resume(name)` | Evaluate a paused transform again, without waiting for its catch-up |
@@ -67,7 +67,7 @@ backfill. Readiness says nothing about execution progress.
 ## Simulate
 
 ```text
-client.simulate(transform, *, scope=None, ranges=None, parameters=None, compare=False)
+client.simulate(transform, *, scope=None, start=None, end=None, ranges=None, parameters=None, compare=False)
 ```
 
 Pass a **local instance** with its input bindings. Only the client runs
@@ -79,8 +79,9 @@ your own frames, use [the class method](../transforms/transform-class.md#offline
 - `scope` selects one identifier. Omit it only when exactly one scope
   matches before filtering by readiness. The selected scope must be ready.
   Loop over `client.scopes(transform, ready_only=True)` for multiple scopes.
-- `ranges` selects [window anchors](../transforms/transform-class.md#selecting-windows)
-  within the proposed instance's resolved activity bounds. Omit it for
+- Use `start` (inclusive) and `end` (exclusive) for one interval. Either bound
+  can be omitted. For disjoint intervals, pass `ranges` instead. Both forms select [window anchors](../transforms/transform-class.md#selecting-windows)
+  within the proposed instance's resolved activity bounds. Omit all bounds for
   all eligible history. A fixed bucket can return timestamps beyond the
   exclusive range end if its anchor was selected.
 - `parameters` is a JSON-compatible mapping. Its keys override the
@@ -150,7 +151,7 @@ Choose the question your application needs to answer.
 The `failures` map includes outputs that are **behind**, even during normal
 backfill. Check the reason and frontier for the output you need. A false
 `plan_current` means the published plan has yet to catch up with the graph.
-The receipt sets a lower bound. A read with `after=receipt.sequence`
+The receipt sets a lower bound. A read with `after=result`, `after=receipt` or `after=[first, second]`
 also waits for live evaluation. Without an explicit `epoch`, the read selects
 the latest snapshot after the wait, including corrections published since
 that receipt.
@@ -195,19 +196,17 @@ refresh when you wait.
 - **Maintenance.** Use `acq.pause(name, wait=True)` to let in-flight work
   finish. The pause applies across scopes and survives restart. Writes
   continue. `acq.resume(name)` lets it catch up in the background.
-- **Deliberate rerun.** Save the preview and pass its confirmation with
-  the same scope and range selection. For example, with an installed
-  transform and one of its scope identifiers:
+- **Deliberate rerun.** Review one scope for October 1. The preview keeps
+  the selection and checks the installed plan again on submission.
 
 ```python
 from uuid import uuid4
 
-selection = dict(scopes=[scope], ranges=[("2025-10-01", "2025-10-02")])
-preview = acq.preview_recompute(name, **selection)
-print(preview["windows"])
-# After reviewing the preview, keep this ID for reconnecting.
+preview = acq.preview_recompute(name, scopes=[scope], start="2025-10-01", end="2025-10-02")
+print(preview)
+# After review, save an ID if you need to reconnect.
 request_id = uuid4().hex
-job = acq.recompute(name, request_id=request_id, expect=preview["expect"], **selection)
+job = preview.run(request_id=request_id)
 print(job.status())
 print(acq.recomputation(request_id).wait(timeout=120))
 ```

@@ -35,11 +35,10 @@ df = pl.DataFrame(signals)
 df = df.with_columns(pl.Series("time", times))
 
 # Only score October 1; each window still reads the prior 30 days from `df`.
-day = [("2025-10-01", "2025-10-02")]
 local = PCAScore.simulate(
     inputs={"sensors": df},
     parameters={"components": 2},
-    ranges=day,
+    start="2025-10-01", end="2025-10-02",
 )
 print(local["score"].head(3))
 ```
@@ -125,7 +124,7 @@ each hour and runs the calculation in your Python process.
 
 ```python
 building = buildings[0]
-trial = client.simulate(score, scope=building, ranges=day)
+trial = client.simulate(score, scope=building, start="2025-10-01", end="2025-10-02")
 print(trial["score"].head(3))
 ```
 
@@ -141,7 +140,7 @@ one call.
 trial = client.simulate(
     score,
     scope=building,
-    ranges=day,
+    start="2025-10-01", end="2025-10-02",
     parameters={"components": 1},
     compare=True,
 )
@@ -167,7 +166,7 @@ single-window `ranges` argument you can copy to replay just that window:
 
 ```python
 try:
-    client.simulate(score, scope=building, ranges=day, parameters={"components": "two"})
+    client.simulate(score, scope=building, start="2025-10-01", end="2025-10-02", parameters={"components": "two"})
 except TypeError as error:
     print(error.__notes__[-1])
 ```
@@ -180,9 +179,8 @@ hourly, so the range from midnight up to 01:00 selects one score. It still
 receives 30 days of history.
 
 ```python
-first_hour = [("2025-10-01T00:00:00Z", "2025-10-01T01:00:00Z")]
 fixed = client.simulate(
-    score, scope=building, ranges=first_hour, parameters={"components": 2},
+    score, scope=building, start="2025-10-01", end="2025-10-01T01:00:00Z", parameters={"components": 2},
 )
 ```
 
@@ -192,14 +190,11 @@ Check what installing `score` would change. The temporary server already
 has this two-component model, so the preview reports no work.
 
 ```python
-report = client.preview(score)[0]
-for instance in report["instances"]:
-    work = instance["work"]
-    print(instance["scope"], work["change"], work["windows"])
+print(client.preview(score))
 ```
 
 ```text
-urn:building-pca:hq unchanged 0
+Nothing would change.
 ```
 
 If you used the temporary server, clean it up now.

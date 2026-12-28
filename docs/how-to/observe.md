@@ -229,7 +229,7 @@ reading versions (`versions`) on large archives; check `unavailable`,
 `retention`, and `truncated` in the response.
 
 ```python
-job = acq.recompute("hourly-mean", scopes=[hall.scope], ranges=[("2025-01-01", "2025-01-02")])
+job = acq.recompute("hourly-mean", scopes=[hall.scope], start="2025-01-01", end="2025-01-02")
 print(job.status())
 done = job.wait(timeout=300)
 again = acq.recomputation(job.request_id)

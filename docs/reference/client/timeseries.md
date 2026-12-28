@@ -2,7 +2,7 @@
 title: Time series
 ---
 
-These methods write or remove individual observations. A stream must be registered with [`register_streams`](streams.md#acquiriumregister_streams) before values are inserted into it. To read values back, use [`Stream.dataframe`](streams.md#streamdataframe) for one stream or a [query](../query/_index.md) for several.
+These methods write or remove individual observations. A stream must be registered with [`register_streams`](streams.md#acquiriumregister_streams) before values are inserted into it. To read values back, use [`Stream.dataframe`](streams.md#streamdataframe) for one stream, [`acq.read`](streams.md#acquiriumread) for several handles, or a [query](../query/_index.md) to find streams by metadata.
 
 | Item | Purpose |
 |---|---|
@@ -20,6 +20,12 @@ The three insert methods share these rules.
 - A stream registered without a `value_kind` is numeric. Booleans count as numbers and travel as `1.0` or `0.0` on numeric streams, and as `"True"` or `"False"` on text streams.
 - Inserts return a `WriteResult` with `result.rows_inserted`, `result.published` and one `Receipt` per request in `result.receipts`. Dictionary access still works. By default the client waits up to 30 seconds for publication. Pass `wait=0` for durable acceptance, then call `acq.wait(result)` to wait through live evaluation.
 - Pass a stable `request_id` to retry the same payload. Escapement deduplicates requests within its retry window. The client retries requests refused with HTTP 503 for up to `retry_for` seconds (60 by default).
+
+To read a calculated stream after writing its input, pass the result
+directly to `output.dataframe(after=result)`. This waits for live evaluation.
+A pending write (`result.published == False`) may still publish after
+the server's `wait` budget expires. The HTTP `timeout` limits how long the
+client waits for a response on each attempt.
 
 See [Wait for a write](transforms.md#wait-for-a-write) before comparing derived and source data.
 

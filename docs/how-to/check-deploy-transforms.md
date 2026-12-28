@@ -68,14 +68,11 @@ import acquirium as aq
 from examples.transformation.wave_calculations import transforms
 
 client = aq.Acquirium(server_url="127.0.0.1", server_port=8000)
-for report in client.preview(*transforms):
-    print(report["name"], report["warnings"])
-    for instance in report["instances"]:
-        print(" ", instance["scope"], instance["status"], instance.get("work"))
+print(client.preview(*transforms))
 ```
 
-Check `status` (`ready`, `waiting` for missing streams, or `ambiguous` if a
-single-stream input matched multiple streams) before inspecting `work`. See
+Look for changes to `wave-mean` and potential work in `high-mean`.
+Check warnings for missing or ambiguous inputs. See
 [preview fields](../reference/transforms/deploying.md#previewing-a-change) for
 the full schema, or use [simulation](simulate-transforms.md) with `compare=True`
 to compare output values.
@@ -239,17 +236,19 @@ completion.
 
 ### Confirm and reconnect from Python
 
-Pass the preview's `expect` token and a unique `request_id` so the server can
-verify the selection and let you reconnect after a timeout or disconnect:
+Review the work for the sine wave. Give this run a unique ID if you
+might need to reconnect.
 
 ```python
-name = "wave-mean"
-scopes = ["urn:example:sine-wave"]
-preview = client.preview_recompute(name, scopes=scopes)
-print(preview["windows"], preview["potential_windows"])
+preview = client.preview_recompute("wave-mean", scopes=["urn:example:sine-wave"])
+print(preview)
+```
 
+Once the scope and window count look right, submit that preview.
+
+```python
 request_id = "wave-mean-rerun-1"
-job = client.recompute(name, scopes=scopes, expect=preview["expect"], request_id=request_id)
+job = preview.run(request_id=request_id)
 print(job.wait(timeout=60))
 ```
 

@@ -117,11 +117,12 @@ one day of a two-year archive this way.
 
 ## Offline simulation
 
-`Transform.simulate(*, inputs, scope=None, parameters=None, ranges=None)`
+`Transform.simulate(*, inputs, scope=None, parameters=None, start=None, end=None, ranges=None)`
 is an inherited class method. Call it on your subclass, including one
 defined in a notebook. It requires no declaration instance, client, graph
 or database. Supply the calculation's units and any history or look-ahead
-it needs. Use [`client.simulate`](../client/transforms.md#simulate) when
+it needs. Use `start` and `end` for one interval (end excluded), or `ranges`
+for several. Use [`client.simulate`](../client/transforms.md#simulate) when
 you need stored readings, graph aliases or automatic unit conversion.
 
 `inputs` maps every declared label to local readings. Each frame can

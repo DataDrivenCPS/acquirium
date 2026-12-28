@@ -10,6 +10,7 @@ for an example of reading a known stream.
 | Item | Purpose |
 |---|---|
 | [`Acquirium.register_streams`](#acquiriumregister_streams) | Register streams and their metadata |
+| [`Acquirium.read`](#acquiriumread) | Read several streams at one snapshot |
 | [`Acquirium.stream`](#acquiriumstream) | Return a handle for one stream |
 | [`Acquirium.reference_uri`](#acquiriumreference_uri) | The `stream_uri` of a `source_id` and `stream_name` pair |
 | [`Acquirium.preview_stream_deletion`](#acquiriumpreview_stream_deletion) | What deleting a stream would do |
@@ -160,6 +161,40 @@ The generated property is removed and its metadata moves to `property_uri`:
 - A value given in the connecting call wins over the value the generated property had.
 
 In the example, `urn:ex:tank-1-temp` now has the unit `DEG_C` and the label `"Tank temperature"`. Once a stream is connected, registering it again without `property_uri` describes the connected property.
+
+## `Acquirium.read`
+
+Read several streams together when a write could arrive between separate
+requests. Suppose a pump reports flow every minute and its operating mode
+only when it changes.
+
+```python
+flow = acq.stream("pump", "flow")
+mode = acq.stream("pump", "mode")
+readings = acq.read([flow, mode])
+print(readings.columns)
+```
+
+```text
+['time', 'stream_uri', 'number', 'text']
+```
+
+Use `acq.read([flow, mode], shape="wide")` for one row per timestamp.
+For example, if only flow reported at 10:01, the result looks like this.
+
+| time (UTC) | flow | mode |
+|---|---:|---|
+| 10:00 | 1.5 | AUTO |
+| 10:01 | 2.5 | null |
+
+Wide reads align exact times without filling gaps. A stream with both
+numbers and text gets a separate `_text` column for text. Ambiguous or
+reserved names use stream URIs. Repeated handles read the stream once.
+
+Both shapes accept the same inclusive `start` and `end` as `Stream.dataframe`.
+`order` and `limit` apply to each stream before alignment. Use `epoch` to
+revisit a snapshot, `after` to wait through a write, or `view="raw"` to
+read original samples.
 
 ## `Acquirium.stream`
 
@@ -353,7 +388,10 @@ print(repr(interval))
 Stream.dataframe(*, start=None, end=None, **options)
 ```
 
-Reads the values of the stream.
+Reads the values of the stream. Here and in `acq.read`, an inclusive end
+includes the entire named microsecond. Supply seven to nine fractional
+digits to select through an exact nanosecond, even when the last digits
+are zero.
 
 **Parameters**
 
@@ -362,6 +400,7 @@ Reads the values of the stream.
 - `limit` (`int`, optional): largest number of rows to return.
 - `order` (`str`, default `"asc"`): `"asc"` for oldest first, `"desc"` for newest first.
 - `timeout` (`float`, default `60.0`): seconds to wait for the server.
+- `after`: wait for live evaluation through a write result, receipt, collection of writes or saved sequence number.
 - `epoch` (`int`, optional): read at a published epoch. See [historical stream metadata](../../explanation/escapement-core.md#historical-stream-metadata) for epochs from before catalog history.
 - `view` (`str`, default `"canonical"`): `"canonical"` reads the last replacement and `"raw"` the original input.
 - `value_mode` (`str`, default `"default"`): which values are returned.
