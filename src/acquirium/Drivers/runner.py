@@ -114,7 +114,7 @@ class DriverRunner:
         self._stop_event.set()
 
     def _poll_graph_version(self) -> None:
-        """Fire on_graph_change() when the server's source generation advances.
+        """Fire on_graph_change() when the server graph changes.
 
         Polled on its own cadence rather than every tick: graph mutations are
         rare, while the tick interval is the driver's data cadence and may be
@@ -126,12 +126,17 @@ class DriverRunner:
             return
         self._last_graph_poll = now
         try:
-            source_version = int(self.acquirium_cli.graph_status()["source_version"])
+            status = self.acquirium_cli.graph_status()
+            source_version = int(status["source_version"])
         except Exception:
             return
         if source_version == self.source_version:
             return
         self.source_version = source_version
+        try:
+            self.driver._graph_changed()
+        except Exception:
+            self.logger.exception("rechecking unit conflicts failed")
         try:
             self.driver.on_graph_change()
         except Exception:

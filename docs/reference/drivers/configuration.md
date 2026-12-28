@@ -135,6 +135,13 @@ Note that the server imports the class. The file or module must exist on the mac
 | `stopped` | The loop ended without an error |
 | `failed: <error>` | The loop ended with an error |
 
+A driver can register a deleted stream again on its next delivery.
+To [retire a channel](../client/streams.md#retire-a-source-stream), stop collecting it first.
+
+A unit warning means the server kept a [corrected unit](../../explanation/units.md#drivers-that-disagree).
+Collection continues with the supplied values. Check the sensor settings and
+update the declaration if needed. Use `--json` for the complete report.
+
 Use `acquirium driver inspect NAME` for the latest activity from the child.
 `last_attempt`, `last_success` and `last_rows` describe source contact.
 `last_write` records admission. `last_error` and `last_write_error` retain the

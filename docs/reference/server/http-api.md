@@ -265,7 +265,26 @@ keys of `properties` are predicate IRIs.
 ```
 
 Validation conflicts return HTTP 400 before graph writes. A successful
-response includes `ok` and any registration `warnings`.
+response includes `ok`, `warnings`, `changed` and `unit_conflicts`. Each conflict
+identifies the source and stream, the supplied unit and the retained unit.
+The server preserves an explicit correction across registration. A batch
+containing a blocked stream returns 409 without registering any streams.
+
+### Stream deletion
+
+Send a JSON object with `source_id` and `stream_name` to
+`POST /streams/delete/preview`. Review the physical readings, graph edits,
+affected calculations and drivers. To confirm, send the same fields with
+the returned `expect` and a unique, nonempty `request_id` to
+`POST /streams/delete`. A stale preview returns 409. Retry a lost reply with
+the original ID. Inspect the returned status for an interrupted step.
+
+`GET /streams/deleted` returns deletion history in `{"streams": [...]}`.
+Filter by `source_id`. An unfinished deletion blocks registration and writes
+with 409 `stream_deleting`. After completion, register again before writing.
+A write to a missing registration returns 400 `stream_unregistered`.
+See [retiring a stream](../client/streams.md#retire-a-source-stream) for
+ownership restrictions and recovery.
 
 ### `POST /insert_timeseries`
 
@@ -431,6 +450,20 @@ Resolve multiple fields of a structured record to semantic concepts in a single 
 ```
 
 **Response** `{"matches": {"temperature": [...], "unit": [...]}}`
+
+### `POST /units/correct`
+
+Correct the unit a stream, or a property and the streams that read it, is read in. Stored values do not change. See [Units](../../explanation/units.md#correcting-a-unit).
+
+```json
+{"node": "urn:acquirium#ec8b5c2b-fd8a-5569-ba4a-836757d27b08", "unit": "http://qudt.org/vocab/unit/DEG_C", "relabel": true}
+```
+
+`node` is a stream reference or a property URI. `unit` is a unit URI or text, or `null` to clear the unit. `relabel` must be `true` when the streams have stored readings; it is not saved. Writes to those streams wait while the server checks for readings.
+
+**Response** `{"ok": true, "changed": bool, "target": ..., "streams": [...], "before": ..., "after": ..., "recorded": n}`, as [`correct_unit`](../client/metadata.md#acquiriumcorrect_unit) describes.
+
+409 `unit_relabel_required` (in `detail.error`) means the streams have stored readings and `relabel` was not `true`. 404 `unit_target_without_streams` means `node` is neither a stream nor a property with streams. 400 means the correction is not allowed, for example a unit that does not convert to the property's, or a unit the plant model gives. Neither writes anything.
 
 ---
 
@@ -630,12 +663,14 @@ List the drivers running on this server. Takes no parameters.
 ```
 
 A running child with a collection or submission failure is `degraded`.
+Streams that keep a corrected unit count toward `unit_warnings` and continue collecting.
 An exited child is `stopped` or `failed: exit code <code>`.
 
 ### `GET /drivers/inspect`
 
 Pass the driver `name` to retrieve process details, declared sources, stream
 counts and the latest [activity report](../drivers/configuration.md#driver-status).
+The `unit_conflicts` list reports supplied and retained units.
 An unknown driver returns 404.
 
 ### `GET /drivers/{name}/logs`

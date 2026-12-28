@@ -4,6 +4,10 @@ Drivers declare streams before sending observations. Polling and event
 drivers can buffer individual readings, while file and polling drivers can
 submit whole frames. The lifetime of a buffered batch ends when the server
 accepts it into the inbox, and the engine publishes it separately.
+
+A missing registration invalidates the driver's cache. Register the
+declared channels again and resend the original batch with its original
+request ID. A deletion still in progress leaves the whole batch pending.
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from rdflib import URIRef
 
+from acquirium.Client.client import UnregisteredStreamError
 from acquirium.DriverState import DriverState
 from acquirium.internals.models import MAX_REQUEST_ROWS, compute_stream_uri
 from acquirium.internals._log import timed_debug
@@ -308,16 +313,20 @@ class Driver(ABC):
         the framework flushes accepted observations after this method returns.
         """
 
-    def health(self) -> dict[str, Any]:
-        """Drivers without ingestion have no sources to report by default."""
-        return {}
-
     def _after_setup(self) -> None:
         """Framework hook run after :meth:`setup`; driver authors do not override it."""
 
     def _shutdown(self) -> None:
         """Framework hook for orderly shutdown; driver authors override :meth:`stop`."""
         self.stop()
+
+    def health(self) -> dict[str, Any]:
+        """What the runner reports to the server about this driver: see
+        ``IngestDriver.health``. A driver that ingests nothing reports nothing."""
+        return {}
+
+    def _graph_changed(self) -> None:
+        """Framework hook: the server's graph changed."""
 
 
 def _sanitize_filename(name: str) -> str:
@@ -370,9 +379,6 @@ class IngestDriver(Driver):
         self._ready: deque[_IngestBatch] = deque()
         self._queued_rows = 0
         self._declaration_lock = threading.Lock()
-        # Remember accepted sources until a multi-source delivery finishes.
-        # Only the sender for this batch writes its progress.
-        self._delivered: dict[str, dict[str, dict]] = {}
         # Process-local evidence only. Event drivers can acknowledge batches
         # from another thread even while the runner is idle.
         self._activity = dict(last_attempt=None, last_success=None, last_write=None,
@@ -381,6 +387,13 @@ class IngestDriver(Driver):
         self._activity_changed = None
         self._declarations: dict[tuple[str, str], dict[str, Any]] = {}
         self._registered: set[tuple[str, str]] = set()
+        # Streams whose unit an operator corrected and whose declared unit
+        # disagrees, by (source_id, stream_name): the unit this driver
+        # supplies and the unit the server keeps. They are still collected
+        # and count as active. Guarded by the declaration lock.
+        self._unit_conflicts: dict[tuple[str, str], dict[str, Any]] = {}
+        # Retain accepted replies until every source in a batch succeeds.
+        self._replies: dict[str, dict] = {}
 
     def declare(
         self,
@@ -477,13 +490,21 @@ class IngestDriver(Driver):
                 if key not in self._registered
             }
 
-        if specs:
-            self.aq.register_streams([
-                {"source_id": source, "stream_name": name, **meta}
-                for (source, name), meta in specs.items()
-            ])
+        if not specs:
+            return
+        result = self.aq.register_streams([
+            {"source_id": source, "stream_name": name, **meta}
+            for (source, name), meta in specs.items()
+        ])
         with self._declaration_lock:
             self._registered.update(specs)
+            # A registration that agrees again clears its stream's warning.
+            for key in specs:
+                self._unit_conflicts.pop(key, None)
+            conflicts = result.get("unit_conflicts", []) if isinstance(result, dict) else []
+            for conflict in conflicts:
+                key = (conflict["source_id"], conflict["stream_name"])
+                self._unit_conflicts[key] = {"supplied": conflict["supplied"], "retained": conflict["retained"]}
 
     def add(
         self,
@@ -507,7 +528,6 @@ class IngestDriver(Driver):
         with self._declaration_lock:
             if key not in self._declarations:
                 raise UndeclaredStreamError(f"observation stream {key!r} was not declared")
-
         if ts is None:
             ts = datetime.now(timezone.utc)
         elif ts.tzinfo is None:
@@ -639,37 +659,44 @@ class IngestDriver(Driver):
             ]
 
         total, receipts = 0, []
-        accepted = self._delivered.setdefault(request_id, {}) if request_id and len(batches) > 1 else {}
-        for source, payload, source_request_id in batches:
-            if source not in accepted:
+        for source, payload, rid in batches:
+            result = self._replies.get(rid)
+            if result is None:
                 try:
-                    reply = self._submit(source, payload, source_request_id or str(uuid.uuid4()))
-                except Exception as error:
-                    self._write_result(error)
+                    result = self._submit(source, payload, rid or str(uuid.uuid4()))
+                    if not result.get("ok", True):
+                        raise RuntimeError(f"observation insertion reported failure: {result!r}")
+                except Exception as exc:
+                    self._write_result(exc)
                     raise
-                accepted[source] = reply
                 self._write_result(None)
-            result = accepted[source]
-            total += int(result.get("rows_inserted", len(payload)))
-            receipts += result["receipts"]
-        self._delivered.pop(request_id, None)
-        # Drivers return on admission. client.wait(receipts) waits through live evaluation.
+                if rid and len(batches) > 1:
+                    self._replies[rid] = result
+            total += int(result.get("rows_inserted", 0))
+            receipts.extend(result["receipts"])
+        for _, _, rid in batches:
+            self._replies.pop(rid, None)
         return {"ok": True, "rows_inserted": total, "receipts": receipts}
 
-    def _submit(self, source, payload, request_id):
-        """Submit one source under its stable key. Return after durable admission."""
+    def _submit(self, source: str, payload: "pl.DataFrame", request_id: str):
+        """Repair a missing registration once. Other failures leave the batch pending."""
         import polars as pl
 
+        if payload.schema["value"] == pl.Object:
+            send, data = self.aq.insert_timeseries_batch, _json_observations(payload)
+        else:
+            send, data = self.aq.insert_timeseries_arrow, payload.to_arrow()
         options = dict(request_id=request_id, wait=0, retry_for=DRIVER_CAPACITY_RETRY_S)
-        with timed_debug(logger, "%s.submit_observations source=%s rows=%d",
-                         self.__class__.__name__, source, len(payload)):
-            if payload.schema["value"] == pl.Object:
-                result = self.aq.insert_timeseries_batch(source, _json_observations(payload), **options)
-            else:
-                result = self.aq.insert_timeseries_arrow(source, payload.to_arrow(), **options)
-        if not result.get("ok", True):
-            raise RuntimeError(f"observation insertion reported failure: {result!r}")
-        return result
+        try:
+            return send(source, data, **options)
+        except UnregisteredStreamError:
+            # The producer still declares these channels. Preserve the payload
+            # and ID so an earlier delivery with a lost reply stays deduplicated.
+            with self._declaration_lock:
+                for name in payload["stream_name"].unique():
+                    self._registered.discard((source, name))
+            self.register_declared()
+            return send(source, data, **options)
 
     def _write_result(self, error):
         """A failed send may already have reached the server. Keep collection status separate."""
@@ -700,15 +727,35 @@ class IngestDriver(Driver):
             else:
                 self._activity["last_error"] = dict(at=now, kind=type(error).__name__)
 
-    def health(self) -> dict[str, Any]:
-        """Take one consistent copy of the declared sources and activity."""
+    def _graph_changed(self) -> None:
+        """Register the streams with a unit conflict again at the next insert.
+        A changed graph may hold a new correction of their unit, which their
+        declaration may now agree with; registering again clears or renews
+        the warning."""
         with self._declaration_lock:
-            sources = {source for source, _ in self._declarations}
+            for key in self._unit_conflicts:
+                self._registered.discard(key)
+
+    def health(self) -> dict[str, Any]:
+        """Report declared channels, activity and unit conflicts."""
+        with self._declaration_lock:
+            activity = self._activity.copy()
+            keys = set(self._declarations)
             if self._source_id is not None:
-                sources.add(self._source_id)
-            count = len(self._declarations)
-            return {"sources": sorted(sources), "streams": {"total": count, "active": count},
-                    "activity": self._activity.copy()}
+                sources = {self._source_id}
+            else:
+                sources = set()
+            sources |= {source for source, _ in keys}
+            unit_conflicts = [
+                {"source_id": source, "stream_name": name, **entry}
+                for (source, name), entry in sorted(self._unit_conflicts.items())
+            ]
+        return {
+            "activity": activity,
+            "sources": sorted(sources),
+            "streams": {"total": len(keys), "active": len(keys)},
+            "unit_conflicts": unit_conflicts,
+        }
 
     def normalize_observations(self, observations: "pl.DataFrame | None") -> "pl.DataFrame":
         """Build the upload frame with UTC timestamps and preserved value types.

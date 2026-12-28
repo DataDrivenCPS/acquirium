@@ -71,9 +71,15 @@ When `property_uri` already has metadata in the graph, the values in the call ar
 - A `quantity_kind`, `medium`, `substance` or `data_source` that differs from the property's raises `ValueError`, and nothing is written.
 - A `unit` that differs is accepted when the two units can be converted into each other. It is then recorded as the unit the stream's values are stored in, and the property keeps its own unit. A unit that cannot be converted raises `ValueError`.
 
+A stream whose unit was corrected with [`correct_unit`](metadata.md#acquiriumcorrect_unit) keeps the corrected unit. A `unit` that differs from it is not written: the call warns with a `UserWarning` and lists the stream in `unit_conflicts`. The stream is registered otherwise, and its readings are accepted as sent. See [Units](../../explanation/units.md#drivers-that-disagree).
+
 **Returns**
 
-`None`.
+A `dict`:
+
+- `changed` (`bool`): whether the graph needed any write.
+- `warnings` (`list[str]`): the warnings also emitted as `UserWarning`.
+- `unit_conflicts` (`list[dict]`): one entry per stream that keeps a corrected unit, with `source_id`, `stream_name`, `supplied` (the unit URI given) and `retained` (the unit URI kept, or `None` when the unit was cleared).
 
 **Raises**
 
@@ -354,14 +360,17 @@ shape: (1, 2)
 ## `Stream.insert_metadata`
 
 ```python
-Stream.insert_metadata(values)
+Stream.insert_metadata(values, *, relabel=False)
 ```
 
 Attaches metadata to the stream. It is written on the property of the stream, with the rules of [`Acquirium.insert_metadata`](metadata.md#acquiriuminsert_metadata). `acq.insert_metadata(stream, values)` does the same.
 
+`unit` is the exception: it corrects the unit of this stream alone, as [`Acquirium.correct_unit`](metadata.md#acquiriumcorrect_unit) does, and other streams on the same property keep theirs.
+
 **Parameters**
 
 - `values` (`dict`): the keys and values to write.
+- `relabel` (`bool`, default `False`): allow a `unit` correction of a stream that has stored readings. It applies to this call only.
 
 **Returns**
 
@@ -370,6 +379,7 @@ A `dict`, as [`Acquirium.insert_metadata`](metadata.md#acquiriuminsert_metadata)
 **Raises**
 
 - `ValueError`: when the stream is not registered, or when it is connected to several properties. In the second case pass the URI of one property to `Acquirium.insert_metadata`.
+- `UnitRelabelRequired`: when `unit` changes the unit of a stream with stored readings and `relabel` is not `True`. Nothing is written.
 
 **Example**
 
@@ -433,3 +443,50 @@ shape: (2, 2)
 │ 2026-01-01 02:00:00 UTC ┆ 3.5   │
 └─────────────────────────┴───────┘
 ```
+
+## Retire a source stream
+
+Suppose the plant driver reports both supply and return temperatures.
+You want to remove supply and keep collecting return.
+
+1. Remove supply from the driver's configuration or code and restart it.
+   For graph-driven collection, update the mapping that publishes supply.
+   Check that no other producer or buffered delivery will send it.
+2. Preview the readings, graph links and calculations that would change.
+3. Confirm the deletion.
+
+```sh
+acquirium stream delete supply --source plant --dry-run
+acquirium stream delete supply --source plant
+```
+
+If the driver still reports supply, it can register the name again on its
+next delivery. The new stream starts empty. Buffered readings can arrive
+with earlier timestamps. A direct client must register before writing.
+
+In Python, keep the preview and a unique ID for this operation.
+
+```python
+target = dict(source_id="plant", stream_name="supply")
+preview = client.preview_stream_deletion(**target)
+print(preview)
+# After reviewing the impact
+record = client.delete_stream(**target, expect=preview["expect"],
+                              request_id="plant-supply-retirement-1")
+```
+
+A changed graph or plan requires a fresh review. Deletion blocks writes
+and registration, drains accepted writes, removes the registration, updates
+dependent transforms and retires the readings. Retained snapshots can still
+read the previous history.
+
+An interrupted deletion keeps the stream blocked until it finishes.
+Check `client.deleted_streams()` or `acquirium stream list --deleted` for
+progress and past requests. If you lose the reply, retry with the same
+source, name and request ID. The CLI prints the ID before submitting.
+Use `--yes --request-id ID` to retry a confirmed request. A new ID can
+delete a replacement.
+
+For an actor output, remove the port from the declaration and successfully
+reload first. Stopping the child leaves its ownership in force. Transform
+outputs and experiment streams also have to be retired through their owners.

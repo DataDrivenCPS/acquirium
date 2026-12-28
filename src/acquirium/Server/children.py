@@ -300,10 +300,10 @@ class ChildSupervisor:
         if record["kind"] == "driver":
             health = record.get("health", {})
             activity = health.get("activity", {})
-            if code is None and (activity.get("failing") or activity.get("write_failing") or health.get("suspended")):
+            if code is None and (activity.get("failing") or activity.get("write_failing")):
                 status = "degraded"
             info.update(activity=activity, streams=health.get("streams"),
-                        suspended=len(health.get("suspended", ())), unit_warnings=len(health.get("unit_conflicts", ())))
+                        unit_warnings=len(health.get("unit_conflicts", ())))
             if inspect:
                 info.update(health)
         return {**info, "pid": record["proc"].pid, "status": status}
