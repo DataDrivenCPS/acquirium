@@ -576,11 +576,6 @@ class AcquiriumClient(GraphReads):
         _raise_for_status(response)
         return response.json().get("matches", [])
 
-    def resolve_point_metadata(self, *args, **kwargs):
-        """Alias of :meth:`resolve_property_metadata`."""
-        return self.resolve_property_metadata(*args, **kwargs)
-
-
     def _resolve_texts(self, texts: dict[str, tuple[str, Optional[str]]], min_score: float) -> dict[str, Optional[str]]:
         """Resolve ``{label: (text, kind)}`` jointly on the server; see ``GraphReads.resolve_fields``."""
         body = {
