@@ -33,8 +33,8 @@ Configured drivers and transforms may still be starting when this endpoint answe
 ### `GET /diagnostics`
 
 Returns `versions`, `environment`, `storage`, `resources` and one
-`observation` in the format of `GET /status`. The top-level `memory` and
-`engine` fields come from this same sample. `storage.layout` identifies
+`observation` in the format of `GET /status`. Read engine and memory figures
+from `observation.engine` and `observation.memory`. `storage.layout` identifies
 the format the engine opened. Check compatibility with the destination
 release's [dry run](copy-readings.md) before copying data.
 
@@ -42,6 +42,7 @@ release's [dry run](copy-readings.md) before copying data.
 
 Returns `observed_at`, `reachable`, `uptime`, `engine`, `memory`, `startup`,
 `actors`, `drivers`, `transforms`, `issues`, `errors` and `unavailable`.
+`errors` contains the entries in `issues` with severity `error`.
 A failed component leaves a null section and an explanation in
 `unavailable`. The other sections remain usable. See
 [operational checks](cli.md#acquirium-status) for exit codes.

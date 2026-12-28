@@ -30,8 +30,8 @@ temperature stream.
 
 ```python
 temperature = acq.stream("building", "temperature")
-print(temperature.latest_timestamp())
-print(temperature.age())
+reading = acq.freshness([temperature])[str(temperature)]
+print(reading.latest, reading.age)
 ```
 
 ## Pause one calculation
@@ -252,7 +252,6 @@ print(driver.last_attempt, driver.last_success, driver.last_rows)
 print(driver.last_write, driver.last_error, driver.last_write_error)
 refreshed = driver.status()
 meter = acq.stream("meter", "power")
-print(meter.latest_timestamp(), meter.age())
 for uri, reading in acq.freshness([meter, acq.stream("meter", "flow")], view="raw").items():
     print(uri, reading.observed_at, reading.latest, reading.age)
 ```
