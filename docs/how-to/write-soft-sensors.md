@@ -151,25 +151,12 @@ means = (client.query().measurement(alias="wave", uri="urn:example:sine-wave")
          .measurement(frm="wave", alias="mean", transform="wave-mean", port="mean"))
 ```
 
-<<<<<<< HEAD
 See [where outputs attach](../reference/transforms/outputs.md#where-outputs-attach).
 To replace a measurement's default reading with a cleaned version while keeping
 `view("raw")` for the originals, subclass
 [`aq.CanonicalTransform`](../reference/transforms/outputs.md#canonical-measurements).
-=======
-A transform scoped by an entity attaches its outputs to that entity instead, so
-`.entity(...).measurement(transform=..., port=...)` finds them; see
-[where outputs attach](../reference/transforms/outputs.md#where-outputs-attach). A
-query follows the output's canonical stage, while `output()` reads the transform's
-own stage.
-
-The alarm stores the mean only where it exceeds the limit. When a correction
-takes the mean below it, Acquirium retracts that alarm row.
-
-For a cleaning stage that becomes the default value for an existing
-measurement, use [`aq.CanonicalTransform`](../reference/transforms/outputs.md#canonical-measurements).
-Read with `view("raw")` to see the originals. The [turbidity tutorial](../tutorials/turbidity.md) follows a correction through a cleaner and an alarm.
->>>>>>> 5d622785 (Run tank, membrane and turbidity examples against shared tested declarations)
+The [turbidity tutorial](../tutorials/turbidity.md) follows a correction through
+a cleaner and an alarm.
 
 ## Publish multiple outputs
 
