@@ -79,3 +79,10 @@ def wait_sequence(writes: Write | Iterable[Write], server: str) -> int:
                 raise ValueError("a receipt needs a nonnegative integer sequence")
             highest = max(highest, sequence)
     return highest
+
+
+def read_sequence(after, server: str) -> int | None:
+    """Accept the same writes as wait(), as well as a saved sequence number."""
+    if after is None or type(after) is int:
+        return after
+    return wait_sequence(after, server)

@@ -492,7 +492,26 @@ def test_wait_uses_one_snapshot_for_results_receipts_and_saved_replies(offline):
                                         params={"after": sequence, "timeout": 7, "built": True}, timeout=12)
     assert not first.published
 
+    from dataclasses import replace
+    import polars as pl
+    pending = replace(acq.stream("meter", "flow"), _after=7)
+    with patch.object(offline, "timeseries_df", return_value=pl.DataFrame()) as fetch:
+        pending.dataframe(after=first)
+        assert fetch.call_args.kwargs["after"] == 7
+        pending.dataframe(after=result)
+        assert fetch.call_args.kwargs["after"] == 9
+
+    # Both HTTP transports take the same evaluation barrier as wait().
+    with patch.object(offline._http, "get") as get, patch.object(offline._http, "post") as post:
+        for after, expected in [(first, 4), (result, 9), ([deletion, result], 12), (9, 9), ([], 0)]:
+            offline._timeseries(30, uri="flow", after=after, value_mode="typed")
+            assert get.call_args.kwargs["params"]["after"] == expected
+            offline._timeseries(30, uris=["flow"], after=after, value_mode="typed")
+            assert post.call_args.kwargs["json"]["after"] == expected
+
     with patch.object(offline._http, "get") as get:
+        with pytest.raises(ValueError, match="another server"):
+            acq.stream("meter", "flow").dataframe(after=Receipt({"sequence": 1}, server="other"))
         with pytest.raises(ValueError, match="another server"):
             acq.wait([result, Receipt({"sequence": 1}, server="https://other.example")])
         with pytest.raises(ValueError, match="sequence"):

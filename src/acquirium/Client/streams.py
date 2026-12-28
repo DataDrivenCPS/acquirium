@@ -11,6 +11,7 @@ import polars as pl
 from acquirium.internals.timestamps import time_ns
 from acquirium.internals.timestamps import to_timestamp as _utc
 from acquirium.internals.models import compute_stream_uri
+from acquirium.Client.writes import read_sequence
 
 
 def _bound(value: datetime | str) -> datetime:
@@ -84,10 +85,16 @@ class Stream:
         """
         if self._client is None:
             raise RuntimeError("this stream handle is not bound to a client")
+        if self._after is not None:
+            # A caller-supplied barrier cannot undo the handle's own pending write.
+            after = options.get("after")
+            if after is None:
+                options["after"] = self._after
+            else:
+                options["after"] = max(self._after, read_sequence(after, self._client.base_url))
         frame = self._client.timeseries_df(
             self.stream_uri,
             **inclusive_bounds(start, end),
-            **({"after": self._after} if self._after is not None else {}),
             **options,
         )
         return samples_frame(frame)
