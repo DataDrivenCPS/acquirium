@@ -501,6 +501,12 @@ def test_wait_uses_one_snapshot_for_results_receipts_and_saved_replies(offline):
         pending.dataframe(after=result)
         assert fetch.call_args.kwargs["after"] == 9
 
+    with patch.object(offline, "timeseries_df_many", return_value=pl.DataFrame(
+        schema={"ts": pl.Datetime("ns", "UTC"), "uri": pl.String}
+    )) as fetch:
+        acq.read([pending], after=[first, result])
+        assert fetch.call_args.kwargs["after"] == 9
+
     # Both HTTP transports take the same evaluation barrier as wait().
     with patch.object(offline._http, "get") as get, patch.object(offline._http, "post") as post:
         for after, expected in [(first, 4), (result, 9), ([deletion, result], 12), (9, 9), ([], 0)]:
