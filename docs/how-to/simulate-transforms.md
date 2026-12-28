@@ -19,7 +19,7 @@ or define an independent transform in a notebook cell. A class can run
 without a client, graph, database or deployment.
 
 ```python
-import pandas as pd
+from datetime import datetime, timezone
 import polars as pl
 import acquirium as aq
 
@@ -27,14 +27,20 @@ from declarations import PCAScore, SOURCE, score
 from readings import readings
 
 times, signals = readings()
-start = pd.Timestamp("2025-09-01", tz="UTC").value
-end = pd.Timestamp("2025-10-02", tz="UTC").value
-keep = (times >= start) & (times < end)
-columns = {"time": times[keep]}
+
+# Build a wide table with a UTC time column and one column per sensor,
+# named by stream URI (as required by collection inputs in simulate()).
+df = pl.DataFrame({"time": pl.Series(times).cast(pl.Datetime("ns", "UTC"))})
 for name, values in signals.items():
     stream_uri = str(aq.Stream.from_source(SOURCE, name))
-    columns[stream_uri] = values[keep]
-df = pl.DataFrame(columns)
+    df = df.with_columns(pl.Series(stream_uri, values))
+
+# Keep September through October 1: 30 days of training data plus the day to score.
+df = df.filter(
+    (pl.col("time") >= datetime(2025, 9, 1, tzinfo=timezone.utc))
+    & (pl.col("time") < datetime(2025, 10, 2, tzinfo=timezone.utc))
+)
+
 day = [("2025-10-01", "2025-10-02")]
 local = PCAScore.simulate(
     inputs={"sensors": df}, parameters={"components": 2}, ranges=day,
@@ -78,9 +84,11 @@ config = Path(scratch.name) / "acquirium.toml"
 spec = str(Path("declarations.py").resolve()) + ":transforms"
 config.write_text(f"[[transforms]]\nspec = {json.dumps(spec)}\n")
 client = aq.init(config, data_dir=scratch.name, exact_only=True)
+# Register the four sensor streams and insert the same September–October 1 readings.
 streams = []
 batch = {}
-for name, values in signals.items():
+timestamps = df["time"].to_list()
+for name in signals:
     streams.append({
         "source_id": SOURCE,
         "stream_name": name,
@@ -88,7 +96,8 @@ for name, values in signals.items():
         "value_kind": "numeric",
         "data_source": SOURCE,
     })
-    batch[name] = list(zip(times[keep].tolist(), values[keep].tolist()))
+    stream_uri = str(aq.Stream.from_source(SOURCE, name))
+    batch[name] = list(zip(timestamps, df[stream_uri].to_list()))
 
 client.register_streams(streams)
 client.insert_graph_file("metadata.ttl", source_id="building-pca-layout")
