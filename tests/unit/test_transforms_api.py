@@ -422,7 +422,7 @@ def test_preview_reports_bindings_and_repair_work_without_installing(system):
     work = tank1(report)["work"]
     assert (work["windows"], work["input_rows"], work["output_rows"]) == (1, 2, 0)
     assert [change["change"] for change in report["changes"]] == ["added"] * 3
-    assert client.list_transforms()["transforms"] == []
+    assert client.list_transforms() == {}
     assert not list(manager.graph_store.data_graph("derived:preview"))
 
     install(manager, transform)
@@ -571,3 +571,71 @@ def test_activity_bounds_survive_restart_without_a_rebuild(server, tmp_path):
                      for instance in epoch["report"].get("instances", {}).values()
                      if instance.get("evaluated")]
         assert evaluated == []
+
+
+def test_summary_handles_follow_names_and_retained_changes(system, monkeypatch):
+    manager, client, module = system
+    declaration = module.Mean(name="tracked", for_each=tanks(client),
+                              inputs={"turbidity": turbidity(tanks(client))})
+    before = manager.core.engine.snapshot().epoch
+    install(manager, declaration)
+
+    # Neither listing nor an empty filter may hash the plan or its scopes.
+    with monkeypatch.context() as patch:
+        def unexpected(*args):
+            raise AssertionError("expanded a version during compact inspection")
+
+        patch.setattr("acquirium.transforms._digest", unexpected)
+        listing = client.list_transforms()
+        handle = listing["tracked"]
+        assert handle.summary["instance_statuses"] == {"active": 2, "waiting": 1}
+        assert handle.instances(status="failed") == []
+        patch.setattr(client.client._http, "get", unexpected)
+        assert "tracked" in repr(listing)
+
+    tank = handle.instance(f"{T}tank1")
+    assert tank.status()["scope"] == tank.scope
+    assert tank.outputs["mean"].history()["versions"][0]["number"] == 2
+    assert handle.activity(after=before)["events"]
+    change, = handle.history(after=before, scope=tank.scope)["events"]
+    assert change["rows"]["instances_since"] == 1
+    assert change["examples"]["bindings_since"]["instance"] == tank.scope
+    install(manager)
+    assert handle.status() is None
+    assert handle.history(after=before)["events"][-1]["action"] == "removed"
+    install(manager, declaration)
+    assert handle.status()["epoch"] > handle.summary["epoch"]
+    assert [e["action"] for e in handle.history(after=before)["events"]] == [
+        "installed", "removed", "installed"]
+
+
+@pytest.mark.parametrize("kind", ["history", "activity"])
+@pytest.mark.parametrize("after, start, end", [(None, 100, 700), (0, 0, 600), (200, 200, 700)])
+def test_transform_history_paging_keeps_first_boundary(kind, after, start, end):
+    """An empty middle page and concurrent writes must not change the range."""
+    from unittest.mock import Mock
+    from acquirium.Client.observations import TransformHandle
+
+    calls = []
+
+    def observe(path, **params):
+        assert path == "transforms/meter" and params["scope"] == "hall" and params["kind"] == kind
+        latest = 900 if calls else 700
+        count = params["limit"]
+        assert 1 <= count <= 256
+        left = latest - count if params["after"] is None else params["after"]
+        right = min(latest, left + count)
+        calls.append((left, right))
+        return dict(after=left, through=right, latest=latest, retention=0,
+                    events=[i for i in (start + 1, end, end + 1) if left < i <= right],
+                    unavailable=[i for i in (start + 2, end - 1) if left < i <= right])
+
+    client = Mock()
+    client.observation.side_effect = observe
+    handle = TransformHandle(client, {"name": "meter"})
+    result = getattr(handle, kind)(after=after, limit=600, scope="hall")
+    assert result == dict(after=start, through=end, latest=700, retention=0,
+                          events=[start + 1, end], unavailable=[start + 2, end - 1])
+    assert sum(right - left for left, right in calls) == end - start
+    with pytest.raises(ValueError, match="limit"):
+        getattr(handle, kind)(limit=0)

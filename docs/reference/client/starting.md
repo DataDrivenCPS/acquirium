@@ -182,3 +182,8 @@ http://127.0.0.1:50737
 
 - `Acquirium.client`: the lower-level HTTP client that the methods on these pages call. It has a few methods with no counterpart on `Acquirium`, such as `sparql_query` (see [Graph](graph.md#reading-the-graph)).
 - `Acquirium.study`: the entry point for experiments, with `define`, `get` and `all`. See the [experiment reference](../experiments/_index.md).
+
+## Version checks
+
+Run `acquirium --version` for the local installation. Run `acquirium status --verbose`
+to compare the client and server. Use the same release for both.

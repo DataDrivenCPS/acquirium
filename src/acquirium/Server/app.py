@@ -19,12 +19,15 @@ from fastapi import Body, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse, Response
 from pydantic import BaseModel, Field, StrictBool
 from datetime import datetime
+import time
+from acquirium.internals.versions import environment
 import uuid
 
 from acquirium import views
 from acquirium.Server.recompute import RecomputePreviewStale, RecomputeSelectionMismatch, RecomputeTargetChanged
 from acquirium.Server import simulation
 from acquirium.Server.deletion import PreviewStale, StreamIdentityChanged
+from acquirium.Server.pause import UnknownTransform
 from acquirium.Storage.stream_lifecycle import StreamDeleting, UnregisteredStream
 from acquirium.Server import deployment
 from acquirium.Server.config import load_active_config
@@ -72,6 +75,8 @@ def _engine_http_error(error: Exception) -> HTTPException:
         if isinstance(error, RecomputePreviewStale):
             detail["preview"] = error.preview
         return HTTPException(status_code=409, detail=detail)
+    if isinstance(error, UnknownTransform):
+        return HTTPException(status_code=404, detail=str(error))
     if isinstance(error, UnregisteredStream):
         return HTTPException(status_code=400, detail={"error": "stream_unregistered", "message": str(error)})
     if isinstance(error, StreamDeleting):
@@ -388,16 +393,14 @@ async def _wait_until_healthy(base_url: str) -> bool:
     return False
 
 
-async def _start_config_drivers(supervisor: ChildSupervisor, cfg: dict) -> None:
+async def _start_config_drivers(supervisor: ChildSupervisor, cfg: dict) -> list[str]:
     """Start every [[drivers]] entry from the config as a driver process.
 
     The caller must wait for /health first (_wait_until_healthy) — driver
     processes talk to this server over HTTP. The supervisor runs setup serially.
     """
     entries = cfg.get("drivers", [])
-    if not entries:
-        return
-
+    failed = []
     for entry in entries:
         spec = entry.get("spec")
         if not spec:
@@ -414,7 +417,9 @@ async def _start_config_drivers(supervisor: ChildSupervisor, cfg: dict) -> None:
             )
             log.info("Started config driver '%s' (%s)", info["name"], spec)
         except Exception:
+            failed.append(entry.get("name") or spec.rsplit(":", 1)[-1])
             log.exception("Config driver %s failed to start", spec)
+    return failed
 
 
 def _reload_config(cfg: dict, actors: ActorSupervisor, *, dry_run: bool = False,
@@ -469,6 +474,11 @@ class TimeseriesInfoRequest(BaseModel):
     uris: list[str]
     view: View = "canonical"
     epoch: int | None = Field(default=None, ge=0)
+
+
+class BoundsRequest(TimeseriesInfoRequest):
+    """A stream handle can carry a write that must be visible on read."""
+    after: int | None = Field(default=None, ge=0)
 
 
 class RecordFieldSpec(BaseModel):
@@ -541,6 +551,7 @@ async def lifespan(app: FastAPI):
     # the configured actors and transforms. Drivers load their plant models during
     # setup, so application queries resolve against the intended graph. A
     # configuration that fails to install leaves the recovered transforms running.
+    app.state.started = time.monotonic()
     app.state.startup = {"installed": False, "error": None, "failure": None, "resolved": False}
 
     async def _startup_drivers() -> None:
@@ -550,7 +561,7 @@ async def lifespan(app: FastAPI):
                 app.state.startup["error"] = "the server never became healthy"
                 return
             if not reload_mode:
-                await _start_config_drivers(supervisor, _cfg)
+                app.state.startup["failed_drivers"] = await _start_config_drivers(supervisor, _cfg)
             try:
                 result = await asyncio.to_thread(_reload_config, _cfg, actors, config_file=loaded_config.path)
                 app.state.startup["result"] = result
@@ -763,17 +774,23 @@ def list_namespaces() -> dict[str, str]:
 
 @app.get("/transforms")
 @_engine_errors
-def list_transforms() -> dict[str, Any]:
+def list_transforms(name: str | None = None) -> dict[str, Any]:
     """List every installed transform, including waiting, ambiguous and failed ones."""
-    return {"ok": True, "transforms": app.state.manager.transforms.list()}
+    try:
+        rows = app.state.manager.transforms.list(name)
+    except KeyError:
+        rows = []
+    return {"ok": True, "transforms": rows}
 
 
 @app.get("/transforms/{name}")
 @_engine_errors
-def inspect_transform(name: str) -> dict[str, Any]:
+def inspect_transform(name: str, status: str | None = None, scope: str | None = None,
+                      definition: bool = True) -> dict[str, Any]:
     """Read one installed transform's declaration, instances, and progress."""
     try:
-        return {"ok": True, "transform": app.state.manager.transforms.inspect(name)}
+        return {"ok": True, "transform": app.state.manager.transforms.inspect(
+            name, status=status, scope=scope, definition=definition)}
     except KeyError:
         raise HTTPException(status_code=404, detail=f"unknown transform {name!r}")
 
@@ -862,6 +879,67 @@ def simulation_inputs(request: SimulationRequest):
         app.state.manager.transforms, request.transform, request.scope, request.ranges,
         app.state.read_batch_size, request.baseline,
     ))
+
+
+@app.post("/transforms/{name}/pause")
+@_engine_errors
+def pause_transform(name: str, wait: float = Query(0, ge=0, allow_inf_nan=False)) -> dict[str, Any]:
+    """Pause every scope of a transform. Returns once the pause is applied:
+    ``state`` is ``pausing`` while work that was evaluating it publishes,
+    then ``paused``. ``wait`` seconds (at most 30) first wait for
+    ``paused``. Writes go on being accepted. Pausing a paused transform
+    changes nothing; an unknown transform is 404."""
+    return app.state.manager.pauses.pause(name, wait=wait)
+
+
+@app.get("/transforms/{name}/pause")
+@_engine_errors
+def pause_status(name: str, wait: float = Query(0, ge=0, allow_inf_nan=False)) -> dict[str, Any]:
+    """Whether a transform is ``running``, ``pausing`` or ``paused``.
+    ``wait`` seconds (at most 30) first wait while it is ``pausing``."""
+    return app.state.manager.pauses.status(name, wait=wait)
+
+
+@app.post("/transforms/{name}/resume")
+@_engine_errors
+def resume_transform(name: str) -> dict[str, Any]:
+    """Resume a paused transform once the resume is applied, without
+    waiting for the catch-up it starts. Resuming a running transform
+    changes nothing; an unknown transform is 404."""
+    return app.state.manager.pauses.resume(name)
+
+
+@app.get("/observations/transforms/{name}")
+@_engine_errors
+def transform_records(name: str, kind: Literal["history", "activity"],
+                      after: int | None = Query(None, ge=0), limit: int = Query(32, ge=1, le=256),
+                      scope: str | None = None):
+    """Read one epoch page, including for a name no longer installed."""
+    from acquirium.Server.observations import records
+    return records(app.state.manager.core.engine, name, kind, after, limit, scope)
+
+
+@app.get("/observations/versions")
+@_engine_errors
+def reading_versions(stream: str, start: int | None = None, end: int | None = None,
+                     after: int | None = Query(None, ge=0), limit: int = Query(1000, ge=1, le=10000),
+                     epoch: int | None = Query(None, ge=0)):
+    """Versions of the physical stream lifetime visible at the selected epoch."""
+    import pyarrow as pa
+
+    engine = app.state.manager.core.engine
+    snapshot = engine.snapshot(epoch)
+    rows = []
+    batches = snapshot.versions([stream], start=start, end=end, after=after)
+    with pa.RecordBatchReader.from_stream(batches) as reader:
+        for batch in reader:
+            page = batch.slice(0, limit + 1 - len(rows))
+            page = page.set_column(1, "time_ns", page.column(1).cast(pa.int64()))
+            rows.extend(page.to_pylist())
+            if len(rows) > limit:
+                break
+    return dict(epoch=snapshot.epoch, retention=engine.status()["retention"],
+                truncated=len(rows) > limit, versions=rows[:limit])
 
 
 class RecomputeRequest(BaseModel):
@@ -1431,8 +1509,8 @@ def read_timeseries(request: Request, req: TimeseriesRead):
 
 @app.post("/timeseries_info")
 @_engine_errors
-def timeseries_info(req: TimeseriesInfoRequest) -> dict[str, Any]:
-    return app.state.manager.timeseries_info_batch(req.uris, view=req.view, epoch=req.epoch)
+def timeseries_info(req: BoundsRequest) -> dict[str, Any]:
+    return app.state.manager.timeseries_info_batch(req.uris, view=req.view, epoch=req.epoch, after=req.after)
 
 
 @app.post("/timeseries_exists")
@@ -1723,3 +1801,77 @@ def conversion_factors(req: ConversionFactorsRequest) -> dict[str, Any]:
         return app.state.manager.get_conversion_factors(req.from_unit, req.to_unit)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+def _server_memory():
+    """Report this process alone. getrusage reports bytes on macOS and KiB on Linux."""
+    import psutil
+
+    try:
+        import resource
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        peak_bytes = int(peak if sys.platform == "darwin" else peak * 1024)
+    except ImportError:
+        peak_bytes = None
+    try:
+        current = psutil.Process().memory_info().rss
+    except psutil.Error:
+        current = None
+    return {"pid": os.getpid(), "rss_bytes": current, "peak_rss_bytes": peak_bytes}
+
+
+def _descendant_memory():
+    """Sample workers and other descendants independently as they come and go."""
+    import psutil
+
+    try:
+        children = psutil.Process().children(recursive=True)
+    except psutil.Error:
+        return None
+    samples = []
+    for child in children:
+        try:
+            samples.append({"pid": child.pid, "rss_bytes": child.memory_info().rss})
+        except psutil.NoSuchProcess:
+            continue
+        except psutil.AccessDenied:
+            samples.append({"pid": child.pid, "rss_bytes": None})
+    return samples
+
+
+def _actor_status():
+    """Include failed setups even when no child reached the running state."""
+    rows = app.state.actors.status()
+    failures = {row["name"]: row["status"] for row in rows if row["status"].startswith("failed")}
+    return dict(running=[row["name"] for row in rows if row["status"] == "running"],
+                stopped=[row["name"] for row in rows if row["status"] != "running"],
+                failed=sorted(failures), failures=failures)
+
+
+def _startup_summary():
+    """Keep installation results, bindings and declaration files out of status."""
+    state = app.state.startup
+    return {key: state[key] for key in ("installed", "resolved", "error", "failed_drivers") if key in state}
+
+
+@app.get("/status")
+def operational_status(verbose: bool = False):
+    """One round trip, with independent samples of each component."""
+    from acquirium.operations import observe
+
+    readers = dict(
+        uptime=lambda: time.monotonic() - app.state.started,
+        engine=lambda: app.state.manager.core.engine.status(),
+        transforms=lambda: app.state.manager.transforms.list(),
+        drivers=lambda: [{key: value for key, value in row.items() if key != "spec"}
+                         for row in app.state.drivers.list_drivers()],
+        actors=_actor_status,
+        startup=_startup_summary,
+    )
+    if verbose:
+        readers.update(
+            server=environment,
+            resources=lambda: app.state.manager.resources,
+            memory=lambda: dict(server=_server_memory(), descendants=_descendant_memory()),
+        )
+    return observe(readers)
