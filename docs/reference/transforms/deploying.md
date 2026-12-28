@@ -170,7 +170,7 @@ Installed now
 To continue, fix the configuration and run `acquirium reload`, or accept the
 conflicts with `acquirium reload --allow-replacement`. Either one installs
 the configuration and starts the actors from their checkpoints. Until then,
-`acquirium doctor` shows the startup failure. A refused reload on a running
+`acquirium status` shows the startup failure. A refused reload on a running
 server never stops actors that are already running.
 
 ## Previewing a change

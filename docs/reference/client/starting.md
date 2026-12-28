@@ -185,12 +185,11 @@ http://127.0.0.1:50737
 ## Version checks
 
 Run `acquirium --version` to check the local installation. Run
-`acquirium doctor` to compare client and server versions. Use the same
+`acquirium status --verbose` to compare client and server versions. Use the same
 release for both.
 
-Versions come from package metadata. Distinct candidate builds must carry
-distinct package versions to be told apart; `acquirium --version` and
-`acquirium doctor` report them. See [Command line](../server/cli.md#acquirium-doctor).
+Versions come from installed package metadata. Two builds with the same
+version will look identical.
 
 ## Other attributes
 

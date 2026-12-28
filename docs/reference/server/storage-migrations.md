@@ -5,7 +5,7 @@ title: Storage upgrades and backups
 ## Choose the upgrade path
 
 Start with `acquirium --version` in the destination environment. Check the
-server's versions and storage information with `acquirium doctor`. The
+server's versions and storage information with `acquirium status --verbose`. The
 format number in the diagnostic output identifies how the data was stored.
 A matching package version alone does not establish compatibility.
 

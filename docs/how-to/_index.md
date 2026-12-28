@@ -29,7 +29,7 @@ The guides assume that you followed the [tutorial](../tutorials/_index.md), and 
 
 ## Troubleshooting
 
-- Run `acquirium doctor` to check versions, health and what needs attention, and `acquirium doctor --report` to write a bug report. See [Command line](../reference/server/cli.md#acquirium-doctor).
+- Run [`acquirium status --verbose`](../reference/server/cli.md#acquirium-status) to compare versions and check resource settings and memory.
 
 ## Experiments
 

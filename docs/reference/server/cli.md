@@ -22,7 +22,6 @@ With uv, run it as `uv run acquirium ...`.
 | [`acquirium transform recompute` and `recompute-status`](#pause-and-recompute) | replay selected windows and follow the request |
 | [`acquirium reload`](#acquirium-reload) | install the configured transforms and actors, or preview the change |
 | [`acquirium status`](#acquirium-status) | sample operational progress and check for errors |
-| [`acquirium doctor`](#acquirium-doctor) | check versions, health and status; write a bug report |
 | [`acquirium config init`](#acquirium-config-init) | write a starter `acquirium.toml` |
 | [`acquirium example init`](#acquirium-example-init) | create the files of the example plant |
 | [`acquirium clear`](#acquirium-clear) | erase the stored data of a data folder |
@@ -318,8 +317,8 @@ Inspect `catch_up` with `--json`. A dry run cannot wait.
 ## `acquirium status`
 
 ```sh
-acquirium status [--check] [--json] [--config PATH] [--server-url HOST] [--server-port PORT]
-acquirium status --watch [-n SECONDS]
+acquirium status [--verbose] [--check] [--json] [--config PATH] [--server-url HOST] [--server-port PORT]
+acquirium status --watch [--verbose] [-n SECONDS]
 ```
 
 Read [operational facts](../../how-to/observe.md) in one request.
@@ -329,82 +328,16 @@ when errors are present, or 1 with `--check` if errors are reported.
 Invalid arguments exit 2. An unreachable server or unavailable required
 observation exits 3. Preserve the output for partial results.
 
-## `acquirium doctor`
+Add `--verbose` (`-v`) to compare client and server versions, check effective
+resource settings and see memory use by process. The client version remains
+available if the server is unreachable. For the local version alone, use
+`acquirium --version`.
 
-```bash
-acquirium doctor [--json] [--report] [--transform NAME | --driver NAME] [--config PATH] [--server-url HOST] [--server-port PORT]
-```
-
-Checks the client, the server and what the server runs. It shows the following:
-
-- the Acquirium, Escapement and Python versions and the operating system on both ends
-- the storage layout the server's engine opened
-- the server's health and the result of its startup install
-- engine faults and the resource settings
-- current resident memory (RSS) for the server and each visible descendant,
-  including workers, and the server process lifetime peak where available
-- the transforms, actors and drivers that need attention
-
-The current server supplies one operational observation with its environment
-and resource settings. The server records `observed_at` and the client
-records `generated_at` on its own clock. Selecting a transform or driver
-adds one inspection that may reflect later changes. Doctor requires the
-current diagnostics endpoint. A missing observation fails the command.
-
-In `--json`, see `server.memory.server` and `server.memory.descendants`.
-Each sample includes a PID and `rss_bytes`. The server also reports
-`peak_rss_bytes`. Unavailable measurements are null. Workers can exit during
-sampling. Shared pages count in multiple processes, and individual peaks may
-occur at different times. Use host memory and swap readings to assess headroom.
-
-For a large copy, sample doctor on both servers before loading, during
-steady work and again after the queues drain. Measure the migration CLI
-separately on its own host. Resident memory can remain high after buffers
-are freed. Repeat the same read against a stationary archive to distinguish
-growth across operations from growth with archive size. A DuckDB buffer
-limit covers only part of the server's memory. Track the worker processes
-and host swap activity before increasing concurrency.
-
-Anything the server does not report shows as `unknown` or `not reported`.
-Acquirium never infers the layout from a package version. When the server
-cannot be reached, the client section still prints and the command exits 1.
-
-| option | meaning |
-|---|---|
-| `--json` | print the diagnostics document as JSON |
-| `--report` | print a Markdown bug report instead; with `--json`, its fields as JSON |
-| `--transform NAME` | include one transform: its status, pause, bindings per instance, progress and error |
-| `--driver NAME` | include one running driver: its status, stream counts and unit warnings |
-
-### Writing a bug report
-
-`acquirium doctor --report` prints Markdown to paste into an issue. It holds
-versions, the operating system, resource settings, server and deployment
-status, and the components that are failing, paused or degraded. It ends with
-headings for reproduction steps and expected and actual behavior, which you
-fill in. Name one `--transform` or `--driver` to add its details:
-
-```text
-$ acquirium doctor --report --transform high-wave
-...
-### Transform `high-wave`
-
-- Status: active
-- Instance: urn:example:sine-wave: active
-  - input wave: bound, 1 stream(s) matched
-```
-
-A target that is not installed or running is reported as not available, and
-naming both `--transform` and `--driver` exits with status 2.
-
-The report is generated on your machine, and nothing is sent anywhere. It
-selects its fields explicitly instead of copying server documents. Free text
-such as error messages keeps only its first line. Connection strings,
-credentials in URLs, common secret fields such as `password` and `access_token`
-in assignments and quoted dictionaries, and authorization headers are
-removed. Standalone numbers, which may be readings, become `<n>`.
-Identifiers and timestamps keep their digits. Read the report before you
-share it.
+With `--verbose --json`, read `client` and `server` for runtime details,
+`resources` for settings and `memory` for resident memory in bytes.
+The DuckDB buffer limit covers only part of the server's memory.
+See [memory and settings](../../how-to/observe.md#check-memory-and-settings).
+Text and JSON can include sensitive error messages.
 
 ## `acquirium config init`
 

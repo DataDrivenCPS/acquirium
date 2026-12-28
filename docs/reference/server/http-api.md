@@ -30,22 +30,19 @@ Configured drivers and transforms may still be starting when this endpoint answe
 [`GET /drivers/list`](#get-driverslist) lists drivers, and
 [`GET /transforms`](#transforms) reports transform status.
 
-### `GET /diagnostics`
-
-Returns `versions`, `environment`, `storage`, `resources` and one
-`observation` in the format of `GET /status`. Read engine and memory figures
-from `observation.engine` and `observation.memory`. `storage.layout` identifies
-the format the engine opened. Check compatibility with the destination
-release's [dry run](copy-readings.md) before copying data.
-
 ### `GET /status`
 
-Returns `observed_at`, `reachable`, `uptime`, `engine`, `memory`, `startup`,
+Returns `observed_at`, `reachable`, `uptime`, `engine`, `startup`,
 `actors`, `drivers`, `transforms`, `issues`, `errors` and `unavailable`.
 `errors` contains the entries in `issues` with severity `error`.
 A failed component leaves a null section and an explanation in
 `unavailable`. The other sections remain usable. See
 [operational checks](cli.md#acquirium-status) for exit codes.
+
+Use `GET /status?verbose=true` to include `server` (versions and runtime),
+`resources` (effective settings) and `memory` (server and descendant RSS
+in bytes). The client adds its own runtime details locally. Read
+`engine.layout` for the storage format.
 
 ### `GET /graph_version`
 

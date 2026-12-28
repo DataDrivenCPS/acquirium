@@ -22,7 +22,7 @@ an automatic port, persistent storage and exact matching by default.
 
 ### Resource settings
 
-Run `acquirium doctor` to check the effective settings and process memory.
+Run `acquirium status --verbose` to check the effective settings and process memory.
 Use `acquirium status --watch` during the workload. Look for a fault,
 paused calculation or missing input first. Compare several samples to
 distinguish a temporary burst from a growing backlog.

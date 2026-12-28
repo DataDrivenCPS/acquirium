@@ -4,8 +4,8 @@ title: Check a server and follow a deployment
 
 Run `acquirium status` for a server overview. Use
 `acquirium transform inspect NAME` for one calculation and
-`acquirium doctor` for versions, resources and reported problems.
-Status and doctor use the same health rules. Each command takes a new sample.
+`acquirium status --verbose` for versions, settings and memory.
+Each command takes a new sample.
 An incomplete sample still shows known failures.
 Use **history** for plan changes and **activity** for recorded calculation outcomes.
 
@@ -22,7 +22,7 @@ temperatures. Replace these example names with the ones on your server.
 | Results are arriving late | Run `acquirium status --watch`. Check whether pending writes and background builds are decreasing. |
 | One calculation stopped | Run `acquirium transform inspect anomaly-score`. Look for a failure, missing input or paused upstream calculation. |
 | A calculation needs to wait until a quieter period | Pause it as shown below. Other calculations can keep running. |
-| You need help diagnosing a failure | Run `acquirium doctor --report > report.md` and review the file before sharing it. |
+| Memory use is rising | Run `acquirium status --verbose` to see which processes are using memory. |
 
 A driver can successfully deliver old readings. With `acq` connected to
 the server, check the timestamp of the latest event in the building’s
@@ -88,8 +88,8 @@ for issue in report.issues:
 # In a script, use raise SystemExit(report.exit_code(check=True)).
 ```
 
-Each request samples engine progress, transforms, drivers, actors, startup
-and memory independently. Compare the published, evaluated and eligible
+Each request samples engine progress, transforms, drivers, actors and startup
+independently. Compare the published, evaluated and eligible
 epochs in `report.engine`. Transform summaries include their own epoch.
 Concurrent writes can advance the server between samples. A failed calculation
 or storage fault appears in `report.errors`. Pauses are informational, unit
@@ -97,14 +97,20 @@ conflicts are warnings, and pending writes and builds are ordinary progress.
 An unavailable section takes precedence over faults for the
 [exit code](../reference/server/cli.md#acquirium-status). Inspect the
 remaining facts before retrying. Printing the report makes no further
-requests. Use [doctor](../reference/server/cli.md#acquirium-doctor) to check
-versions and configuration. Select `--report` before sharing diagnostics
-and review the resulting text for sensitive names.
+requests.
 
-`report.memory["server"]` gives current RSS and the process lifetime peak
-in bytes when available. `descendants` includes workers and other children,
-with current RSS per PID. Shared pages can appear more than once. Peaks
-from different processes may be reached at different times.
+### Check memory and settings
+
+Run `acquirium status --verbose` or call `report = acq.status(verbose=True)`.
+Compare the client and server versions and check the effective worker
+counts and DuckDB memory limit in `report.resources`.
+
+`report.memory["server"]` gives current and peak resident memory in bytes.
+`report.memory["descendants"]` shows current usage for each child process.
+Adding those numbers can count shared pages twice. Check host memory and
+swap to see how much room remains.
+
+Review text and JSON before sharing them. Errors can reveal sensitive data.
 
 A status observation reads current maintenance records, with additional work
 for pending plan activations. A broad backfill can make a short summary more
