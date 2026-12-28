@@ -87,9 +87,13 @@ With an existing client `acq` and a proposed transform instance `sensor`,
 check how it fits alongside installed transforms.
 
 ```python
-for report in acq.preview(sensor):
-    print(report["name"], report["instances"])
+preview = acq.preview(sensor)
+print(preview)
 ```
+
+If an alarm reads the sensor, the preview also shows which alarm
+windows might change. Iterating over `preview` returns the requested
+transforms in order. Use `preview.reports` for the full set.
 
 ### After a package upgrade
 

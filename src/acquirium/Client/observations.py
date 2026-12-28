@@ -1,6 +1,23 @@
 """Explicit observations. Handles keep only the client and the data already read."""
 
 
+class TransformPreview(list):
+    """Iterate requested declarations in caller order. Print the whole impact."""
+
+    def __init__(self, declarations, reports):
+        self.reports = reports
+        by_name = {report["name"]: report for report in reports}
+        super().__init__(by_name[item.name] for item in declarations)
+
+    def __repr__(self):
+        from acquirium.views import deployment_preview
+
+        lines = deployment_preview(self.reports)
+        for report in self.reports:
+            lines.extend(f"{report['name']}: {warning}" for warning in report.get("warnings", []))
+        return "\n".join(lines)
+
+
 class TransformHandle:
     """Wait for one observed generation across all its scopes."""
 
