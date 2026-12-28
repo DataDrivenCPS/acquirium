@@ -129,7 +129,10 @@ def test_preview_changes_nothing_then_recompute_evaluates_the_ranges(system):
               manager.core.engine.status()["accepted"])
     wanted = [(HOUR, 2 * HOUR)]
 
-    preview = client.preview_recompute(name, scopes=[tank1], ranges=wanted)
+    with pytest.raises(ValueError, match="or ranges"):
+        client.preview_recompute(name, start=0, ranges=wanted)
+    preview = client.preview_recompute(name, scopes=[tank1], start=HOUR, end=2 * HOUR)
+    assert f"Recompute {name}" in str(preview)
 
     assert (manager.graph_status()["source_version"], manager.transforms.plan_digest(),
             manager.core.engine.status()["accepted"]) == before
@@ -141,7 +144,7 @@ def test_preview_changes_nothing_then_recompute_evaluates_the_ranges(system):
     assert set(preview["expect"]) == {"graph_revision", "plan", "targets", "selection"}
     assert set(preview["expect"]["targets"]) == {tank1}
 
-    handle = client.recompute(name, scopes=[tank1], ranges=wanted, expect=preview["expect"])
+    handle = preview.run()
     initial = repr(handle)
     status = handle.wait(timeout=30)
     assert handle.request_id in initial and repr(handle) == initial
@@ -247,7 +250,7 @@ def test_a_preview_of_30_never_becomes_130(system):
     more_tanks(client, plant, range(31, 131), "rc-grow-130")
     accepted = manager.core.engine.status()["accepted"]
     with pytest.raises(RecomputePreviewStale) as stale:
-        client.recompute(name, expect=preview["expect"])
+        preview.run()
     assert manager.core.engine.status()["accepted"] == accepted
     fresh = stale.value.preview
     assert len(fresh["instances"]) == 130 and fresh["expect"] != preview["expect"]
@@ -483,7 +486,7 @@ def test_selection_and_request_identity_at_both_boundaries(system):
     assert response.status_code == 400 and "request_id" in response.text
     assert manager.core.engine.status()["accepted"] == before
     preview = client.preview_recompute(name, scopes=iter([first]), ranges=iter([(-1, 0), (0, HOUR)]))
-    job = client.recompute(name, scopes=[first], ranges=[(-1, HOUR)], expect=preview["expect"], request_id="retry")
+    job = preview.run(request_id="retry")
     assert job.wait(timeout=30)["state"] == "complete"
     with pytest.raises(HTTPError):
         client.recompute(name, scopes=[second], request_id="retry")

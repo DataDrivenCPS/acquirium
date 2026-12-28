@@ -32,6 +32,7 @@ from acquirium.transforms import (
 )
 from acquirium.capture import capture, positional_parameters
 from acquirium.internals.timestamps import time_ns
+from acquirium.internals.ranges import select_ranges
 
 _WINDOWS = (Pointwise, FixedBucket, Rolling)
 
@@ -365,7 +366,7 @@ class Transform:
         return len(parameters) == 4
 
     @classmethod
-    def simulate(cls, *, inputs, scope=None, parameters=None, ranges=None):
+    def simulate(cls, *, inputs, scope=None, parameters=None, start=None, end=None, ranges=None):
         """Run independent windows locally on pandas or Polars frames.
 
         Supply every label in calculation units, including any history or
@@ -373,7 +374,7 @@ class Transform:
         per port. No client, graph or deployable source file is required.
         """
         from acquirium.simulation import offline
-        return offline(cls, inputs, scope, parameters, ranges)
+        return offline(cls, inputs, scope, parameters, select_ranges(ranges, start, end))
 
     def __init__(self, *, name, inputs, for_each=None, parameters=None, scope_parameters=None,
                  active_from=None, active_until=None, scope_active=None):
@@ -500,13 +501,13 @@ class CanonicalTransform:
             raise ValueError(f"{cls.__name__}.calculate must take (self, readings, context)")
 
     @classmethod
-    def simulate(cls, *, inputs, scope=None, parameters=None, ranges=None):
+    def simulate(cls, *, inputs, scope=None, parameters=None, start=None, end=None, ranges=None):
         """Run on a local 'measurement' frame already in calculation units.
 
         The cleaned output frame is returned on the 'canonical' port.
         """
         from acquirium.simulation import offline
-        return offline(cls, inputs, scope, parameters, ranges)
+        return offline(cls, inputs, scope, parameters, select_ranges(ranges, start, end))
 
     def __init__(self, *, name, measurement, parameters=None, scope_parameters=None, unit=None):
         cls = type(self)

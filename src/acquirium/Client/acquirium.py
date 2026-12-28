@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from acquirium.internals.ranges import select_ranges
+from .observations import RecomputePreview, TransformPreview
 from typing import Any, Iterable, Mapping, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -442,7 +444,7 @@ class Acquirium:
             transform = proposal_for(self.client, transform).to_dict()
         return self.client.transform_scopes(transform, ready_only)
 
-    def simulate(self, transform: Transform | CanonicalTransform, *, scope=None, ranges=None,
+    def simulate(self, transform: Transform | CanonicalTransform, *, scope=None, start=None, end=None, ranges=None,
                  parameters=None, compare: bool | str = False) -> dict[str, pl.DataFrame]:
         """Calculate one scope locally against a single read-only server snapshot.
 
@@ -455,9 +457,9 @@ class Acquirium:
         Stops at the first calculation error.
         """
         from acquirium.simulation import stored
-        return stored(self.client, transform, scope, parameters, ranges, compare)
+        return stored(self.client, transform, scope, parameters, select_ranges(ranges, start, end), compare)
 
-    def preview(self, *declarations: Transform | CanonicalTransform) -> list[dict[str, Any]]:
+    def preview(self, *declarations: Transform | CanonicalTransform) -> TransformPreview:
         """Report what installing ``declarations`` beside the installed transforms would do.
 
         Nothing is installed: transforms are deployed only by listing them in
@@ -488,11 +490,10 @@ class Acquirium:
         # The server orders them by what each reads.
         result = self.client.preview_transforms([bind_queries(declaration, self.client).to_dict()
                                                  for declaration in declarations])
-        from .observations import TransformPreview
         return TransformPreview(declarations, result["transforms"])
 
     def preview_recompute(self, name: str, scopes: Iterable[str] | None = None,
-                          ranges: Iterable[tuple] | None = None) -> dict[str, Any]:
+                          ranges: Iterable[tuple] | None = None, *, start=None, end=None) -> RecomputePreview:
         """What :meth:`recompute` would do now. Changes nothing.
 
         The result has ``transform``, ``ranges``, ``base`` (the epoch it was
@@ -517,13 +518,15 @@ class Acquirium:
 
         ::
 
-            preview = aq.preview_recompute("PCAScore", ranges=[(start, end)])
-            aq.recompute("PCAScore", ranges=[(start, end)], expect=preview["expect"]).wait()
+            preview = aq.preview_recompute("building-pca-score", start=start, end=end)
+            print(preview)
+            preview.run().wait()
         """
-        return self.client.preview_recompute(name, scopes, ranges)
+        report = self.client.preview_recompute(name, scopes, select_ranges(ranges, start, end))
+        return RecomputePreview(self.client, report)
 
     def recompute(self, name: str, scopes: Iterable[str] | None = None,
-                  ranges: Iterable[tuple] | None = None, *, request_id: str | None = None,
+                  ranges: Iterable[tuple] | None = None, *, start=None, end=None, request_id: str | None = None,
                   expect: dict | None = None) -> Recomputation:
         """Evaluate transform ``name`` again over ``ranges``, whether or not
         its inputs changed, after its code or environment changed outside
@@ -552,7 +555,8 @@ class Acquirium:
         changed. Resending with the same ``request_id`` returns the same
         request.
         """
-        return self.client.recompute(name, scopes, ranges, request_id=request_id, expect=expect)
+        return self.client.recompute(name, scopes, select_ranges(ranges, start, end),
+                                     request_id=request_id, expect=expect)
 
     def recomputation(self, request_id: str) -> Recomputation:
         """The :class:`Recomputation` admitted under ``request_id``, from any

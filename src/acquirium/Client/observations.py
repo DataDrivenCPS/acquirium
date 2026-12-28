@@ -18,6 +18,29 @@ class TransformPreview(list):
         return "\n".join(lines)
 
 
+class RecomputePreview(dict):
+    """Confirm the reviewed selection, even when the caller used generators."""
+
+    def __init__(self, client, report):
+        from copy import deepcopy
+
+        super().__init__(report)
+        self._client = client
+        # Keep the server's normalized selection independent of edits to the report.
+        self._expect = deepcopy(report["expect"])
+
+    def __repr__(self):
+        from acquirium.views import recompute_preview
+
+        return "\n".join(recompute_preview(self))
+
+    def run(self, *, request_id: str | None = None):
+        """Submit this selection. The server rejects a stale plan or changed targets."""
+        selected = self._expect["selection"]
+        return self._client.recompute(selected["transform"], selected["scopes"], selected["ranges"],
+                                      request_id=request_id, expect=self._expect)
+
+
 class TransformHandle:
     """Wait for one observed generation across all its scopes."""
 
