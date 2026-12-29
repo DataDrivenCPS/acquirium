@@ -44,7 +44,7 @@ from acquirium.TextMatch.qudt_store import QUDTStore
 from acquirium.TextMatch.resolver import ConceptResolver
 from acquirium.TextMatch.unit_key import UnitKeyIndex
 
-from acquirium.internals._log import StartupProgress, timed_debug
+from acquirium.internals._log import StartupProgress, insert_phases, timed_debug
 
 logger = logging.getLogger("acquirium.manager")
 
@@ -909,13 +909,14 @@ class Manager:
         """Resolve Arrow stream names to references and preserve the value column's dtype."""
         import polars as pl
 
-        names = frame["stream_name"].unique().to_list()
-        if any(not isinstance(name, str) or not name for name in names):
-            raise ValueError("stream_name must be a nonempty string")
-        refs = {name: str(compute_stream_uri(source_id, name)) for name in names}
-        if not {"ts", "value"}.issubset(frame.columns):
-            raise ValueError("Arrow ingest requires ts and value columns")
-        frame = frame.select(pl.col("stream_name").replace_strict(refs).alias("stream_uri"), "ts", "value")
+        with insert_phases.phase("name streams"):
+            names = frame["stream_name"].unique().to_list()
+            if any(not isinstance(name, str) or not name for name in names):
+                raise ValueError("stream_name must be a nonempty string")
+            refs = {name: str(compute_stream_uri(source_id, name)) for name in names}
+            if not {"ts", "value"}.issubset(frame.columns):
+                raise ValueError("Arrow ingest requires ts and value columns")
+            frame = frame.select(pl.col("stream_name").replace_strict(refs).alias("stream_uri"), "ts", "value")
         return self._ingest(source_id, frame, request_id)
 
     def _ingest(self, source_id, frame, request_id, *, replace=()) -> IngestResult:
@@ -925,11 +926,12 @@ class Manager:
         refs = set(frame["stream_uri"].unique().to_list()) | set(replace)
         # Hold admission through validation and submission so deletion drains both.
         with self.lifecycle.admitting(refs):
-            kinds = self._validate_refs(source_id, refs)
-            # Attach the registered kinds so the engine adapter can normalize readings.
-            frame = frame.with_columns(
-                pl.col("stream_uri").replace_strict(kinds, return_dtype=pl.String).alias("value_kind")
-            )
+            with insert_phases.phase("check streams"):
+                kinds = self._validate_refs(source_id, refs)
+                # Attach the registered kinds so the engine adapter can normalize readings.
+                frame = frame.with_columns(
+                    pl.col("stream_uri").replace_strict(kinds, return_dtype=pl.String).alias("value_kind")
+                )
             return self.core.ingest(source_id, request_id or str(uuid.uuid4()), frame, replace=replace)
 
     def _validate_refs(self, source, references):

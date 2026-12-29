@@ -20,6 +20,7 @@ from fastapi.responses import StreamingResponse, Response
 from pydantic import BaseModel, Field, StrictBool
 from datetime import datetime
 import time
+from acquirium.internals._log import insert_phases
 from acquirium.internals.versions import environment
 import uuid
 
@@ -528,7 +529,7 @@ async def lifespan(app: FastAPI):
 
     # Shutdown signal for the insert summary logger thread.
     summary_stop = threading.Event()
-    start_insert_summary_thread(summary_stop, interval=10.0)
+    start_insert_summary_thread(summary_stop, interval=10.0, engine_status=m.core.engine.status)
 
     # Drivers run as child processes that connect back over HTTP.
     _host, _port, _use_ssl = _self_connect_cfg(_cfg)
@@ -1334,7 +1335,8 @@ def insert_timeseries(streams: Annotated[list[StreamInsert], Body()], wait: floa
             replace=replaced.get((source_id, request_id), ()),
         )
         total += result.rows_inserted
-        receipts.append(_receipt(result.receipt, source_id, request_id, wait))
+        with insert_phases.phase("receipt"):
+            receipts.append(_receipt(result.receipt, source_id, request_id, wait))
     insert_stats.record(origin="http", rows=sum(len(s.values) for s in streams),
                         streams=[s.stream_name for s in streams])
     return {"ok": True, "rows_inserted": total, "receipts": receipts}
@@ -1346,23 +1348,28 @@ async def insert_timeseries_arrow(request: Request, wait: float = Query(30, ge=0
     request_id = request.headers.get("X-Acquirium-Request-Id")
     if not request_id:
         raise ValueError("X-Acquirium-Request-Id is required")
-    return await asyncio.to_thread(_insert_arrow_body, await request.body(), request_id, wait)
+    with insert_phases.phase("receive"):
+        body = await request.body()
+    return await asyncio.to_thread(_insert_arrow_body, body, request_id, wait)
 
 
 def _insert_arrow_body(body: bytes, request_id: str, wait: float):
     """Submit the Arrow rows as one request per source under the supplied ID."""
-    with ipc.open_stream(body) as reader:
-        frame = pl.from_arrow(reader.read_all())
-    if not {"source_id", "stream_name"}.issubset(frame.columns):
-        raise ValueError("Arrow ingest requires source_id and stream_name columns")
+    with insert_phases.phase("decode"):
+        with ipc.open_stream(body) as reader:
+            frame = pl.from_arrow(reader.read_all())
+        if not {"source_id", "stream_name"}.issubset(frame.columns):
+            raise ValueError("Arrow ingest requires source_id and stream_name columns")
+        by_source = frame.partition_by("source_id", as_dict=True)
     receipts, total = [], 0
-    for (source,), source_frame in frame.partition_by("source_id", as_dict=True).items():
+    for (source,), source_frame in by_source.items():
         source_id = str(source)
         result = app.state.manager.insert_timeseries_frame(
             source_id, source_frame, request_id=request_id,
         )
         total += result.rows_inserted
-        receipts.append(_receipt(result.receipt, source_id, request_id, wait))
+        with insert_phases.phase("receipt"):
+            receipts.append(_receipt(result.receipt, source_id, request_id, wait))
     insert_stats.record(origin="arrow", rows=len(frame),
                         streams=frame["stream_name"].unique().to_list())
     return {"ok": True, "rows_inserted": total, "receipts": receipts}

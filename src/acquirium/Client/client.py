@@ -26,6 +26,7 @@ from rdflib import Graph
 from rdflib.namespace import NamespaceManager
 import logging
 from acquirium.Client.writes import Receipt, Write, WriteResult, read_sequence, wait_sequence
+from acquirium.internals._log import insert_phases
 logger = logging.getLogger(__name__)
 
 DEFAULT_HEALTH_REQUEST_TIMEOUT = 30.0
@@ -1631,16 +1632,18 @@ class AcquiriumClient(GraphReads):
                   for offset in range(0, len(table), MAX_REQUEST_ROWS)]
 
         def send(chunk, request_id, wait):
-            chunk = chunk.append_column("source_id", pa.repeat(source_id, len(chunk)))
-            buf = io.BytesIO()
-            with ipc.new_stream(buf, chunk.schema) as writer:
-                writer.write_table(chunk)
+            with insert_phases.phase("encode"):
+                chunk = chunk.append_column("source_id", pa.repeat(source_id, len(chunk)))
+                buf = io.BytesIO()
+                with ipc.new_stream(buf, chunk.schema) as writer:
+                    writer.write_table(chunk)
             headers = {"Content-Type": "application/vnd.apache.arrow.stream",
                        "X-Acquirium-Request-Id": request_id}
             # Bytes rather than the buffer, so a resend sends the whole body again.
-            return self._post_admitted("/insert_timeseries_arrow", retry_for=retry_for,
-                                       data=buf.getvalue(), headers=headers,
-                                       params={"wait": wait}, timeout=timeout).json()
+            with insert_phases.phase("post"):
+                return self._post_admitted("/insert_timeseries_arrow", retry_for=retry_for,
+                                           data=buf.getvalue(), headers=headers,
+                                           params={"wait": wait}, timeout=timeout).json()
         return _send_in_order(chunks, request_id or str(uuid.uuid4()), wait, send, self.base_url)
 
     def query_logs(

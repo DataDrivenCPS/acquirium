@@ -14,6 +14,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from escapement import Engine, Receipt
 
+from acquirium.internals._log import insert_phases
 from acquirium.internals.models import MAX_REQUEST_ROWS
 from acquirium.internals.timestamps import iso_from_ns, time_ns, times_ns
 from acquirium.Storage.values import split_values
@@ -171,7 +172,9 @@ class Core:
         if not deleted.any():
             # split_values keeps row order, so the usual all-upsert request
             # needs no row index to restore it.
-            return self._write_readings(source, request_id, split_values(frame), replace)
+            with insert_phases.phase("split values"):
+                rows = split_values(frame)
+            return self._write_readings(source, request_id, rows, replace)
         frame = frame.with_row_index("_row")
         rows = pl.concat([
             frame.filter(deleted).select(
@@ -186,13 +189,15 @@ class Core:
 
     def _write_readings(self, source, request_id, rows, replace):
         # A row with neither a number nor text deletes the key.
-        rows = latest_per_key(rows)
-        count = rows.height - rows["operation"].eq("delete").sum()
-        payload = rows.select(
-            pl.col("stream_uri").alias("stream"), pl.col("ts").alias("time"), "number", "text"
-        ).to_arrow()
-        deletes = [(stream, None, None) for stream in replace]
-        receipt = self.engine.write(source, request_id, payload, deletes=deletes)
+        with insert_phases.phase("sort"):
+            rows = latest_per_key(rows)
+            count = rows.height - rows["operation"].eq("delete").sum()
+            payload = rows.select(
+                pl.col("stream_uri").alias("stream"), pl.col("ts").alias("time"), "number", "text"
+            ).to_arrow()
+            deletes = [(stream, None, None) for stream in replace]
+        with insert_phases.phase("engine write"):
+            receipt = self.engine.write(source, request_id, payload, deletes=deletes)
         return IngestResult(receipt, count)
 
     def clear(self, source: str, request_id: str, streams):

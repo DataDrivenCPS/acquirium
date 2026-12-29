@@ -31,7 +31,7 @@ from rdflib import URIRef
 from acquirium.Client.client import UnregisteredStreamError
 from acquirium.DriverState import DriverState
 from acquirium.internals.models import MAX_REQUEST_ROWS, compute_stream_uri
-from acquirium.internals._log import timed_debug
+from acquirium.internals._log import insert_phases, timed_debug
 
 logger = logging.getLogger("acquirium.driver")
 
@@ -638,13 +638,15 @@ class IngestDriver(Driver):
         frame (a whole file, say) into requests the server accepts.
         """
 
-        with timed_debug(logger, "%s.normalize_observations", self.__class__.__name__):
+        with (timed_debug(logger, "%s.normalize_observations", self.__class__.__name__),
+              insert_phases.phase("normalize")):
             df = self.normalize_observations(observations)
         if df.is_empty():
             logger.debug("%s.insert_observations: empty after normalize, skipping", self.__class__.__name__)
             return {"ok": True, "rows_inserted": 0, "receipts": []}
 
-        self.register_declared(df)
+        with insert_phases.phase("register"):
+            self.register_declared(df)
 
         if "source_id" not in df.columns:
             batches = [(self.source_id, df, request_id)]
@@ -685,7 +687,8 @@ class IngestDriver(Driver):
         if payload.schema["value"] == pl.Object:
             send, data = self.aq.insert_timeseries_batch, _json_observations(payload)
         else:
-            send, data = self.aq.insert_timeseries_arrow, payload.to_arrow()
+            with insert_phases.phase("to arrow"):
+                send, data = self.aq.insert_timeseries_arrow, payload.to_arrow()
         options = dict(request_id=request_id, wait=0, retry_for=DRIVER_CAPACITY_RETRY_S)
         try:
             return send(source, data, **options)
@@ -985,12 +988,16 @@ class FileIngestDriver(IngestDriver):
         # shows up, so a model's bindings are complete from the first tick.
         self.register_declared()
 
-        for path in sorted({
-            match
-            for pattern in self.file_patterns
-            for match in self.watch_dir.rglob(pattern)
-            if match.is_file()
-        }):
+        with timed_debug(logger, "%s: list files", type(self).__name__):
+            paths = sorted({
+                match
+                for pattern in self.file_patterns
+                for match in self.watch_dir.rglob(pattern)
+                if match.is_file()
+            })
+        insert_phases.drain()
+        for path in paths:
+            started = time.perf_counter()
             key = str(path)
             cursor = self._cursors.get(key)
             unsent = self._unsent.get(key)
@@ -1013,6 +1020,7 @@ class FileIngestDriver(IngestDriver):
             if next_cursor == cursor:
                 continue
 
+            read_done = time.perf_counter()
             # A failed insert leaves the cursor at the start of this page,
             # and the page in _unsent for the next tick.
             if observations is not None and not observations.is_empty():
@@ -1025,9 +1033,17 @@ class FileIngestDriver(IngestDriver):
                     type(self).__name__, path.name, result.get("rows_inserted", 0),
                 )
 
+            insert_done = time.perf_counter()
             self._unsent.pop(key, None)
             self._cursors[key] = next_cursor
             self.state.set("cursors", self._cursors)
+            if logger.isEnabledFor(logging.DEBUG):
+                saved = time.perf_counter()
+                logger.debug(
+                    "%s: %s timing: read %.1f ms, insert %.1f ms, save cursor %.1f ms; phases: %s",
+                    type(self).__name__, path.name, (read_done - started) * 1000,
+                    (insert_done - read_done) * 1000, (saved - insert_done) * 1000, insert_phases.summary(),
+                )
 
 
 class EventIngestDriver(IngestDriver):

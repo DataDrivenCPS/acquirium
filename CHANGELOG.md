@@ -65,6 +65,8 @@ change in any release.
   `setup()` still wins.
 
 ### Added
+- `acquirium server --verbose` reports where insert time goes: per file in a
+  file driver, and every 10 seconds the server's steps and the engine's progress.
 - `value_mode="typed"` keeps numbers and text separate. Typed GET and POST
   label each row with the requested URI even when reading a canonical stage.
   `timeseries_df`, `timeseries_df_many` and `timeseries_batches` accept exact

@@ -62,7 +62,7 @@ The command keeps running until it is stopped with Ctrl+C.
 | `--port`, `-p` `<int>` | port to listen on; overrides `server.port` |
 | `--reload` | restart the server when the code changes, for development |
 | `--workers`, `-w` `<int>` | number of worker processes. It must be 1, because the graph store can only be opened by one process |
-| `--verbose`, `-v` | print DEBUG logs of Acquirium |
+| `--verbose`, `-v` | print DEBUG logs of Acquirium, including the time spent in each step of an insert and the engine's progress every 10 seconds |
 
 If the config has `server.enabled = false`, no server is started.
 The drivers of the config are sent to the server named in its `[driver]` section, as `acquirium driver start` does.
