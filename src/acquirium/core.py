@@ -65,7 +65,7 @@ def _coalesced(numbers, texts) -> pa.Array:
     )
 
 
-def _project(rows: pa.RecordBatch, labels: dict[str, list[str]], mode: str, single: str | None):
+def _project(rows: pa.RecordBatch, labels: dict[str, list[str]], mode: str, single: bool):
     """Project one engine batch, repeating rows for each requested alias.
 
     Only ordinary single-stream reads use the original single value column
@@ -75,9 +75,9 @@ def _project(rows: pa.RecordBatch, labels: dict[str, list[str]], mode: str, sing
     numbers, texts = rows["number"], rows["text"]
     if mode == "coalesce":
         texts = _coalesced(numbers, texts)
-    if single is not None and mode != "typed":
+    if single and mode != "typed":
         values = numbers if mode == "numeric" else texts
-        uris = pa.repeat(pa.scalar(single, pa.string()), len(times))
+        uris = rows["stream"].cast(pa.string())
         yield pa.RecordBatch.from_arrays([times, values, uris], schema=schema(mode))
         return
 
@@ -118,6 +118,53 @@ def frame_batches(frames: dict[str, pl.DataFrame], batch_size: int):
                 number=missing if is_text else value, text=value if is_text else missing,
             )
             yield from rows.to_arrow().cast(LABELLED_SCHEMA).to_batches()
+
+
+def _scan(snapshot, streams, **options):
+    """Yield the engine batches of one read."""
+    with pa.RecordBatchReader.from_stream(snapshot.read(streams, **options)) as reader:
+        yield from reader
+
+
+def _history(snapshot, streams, *, limit=None, newest_first=False, **options):
+    """Yield the readings of several streams in time order, as the engine
+    batches of one stream would hold them.
+
+    Where several have a reading at the same time, the one of the first of
+    those ``streams`` counts.
+    """
+    scans = [
+        (rows for rows in _scan(snapshot, [stream], limit=limit, newest_first=newest_first, **options) if rows.num_rows)
+        for stream in streams
+    ]
+    until, first, order = (pc.greater_equal, max, "descending") if newest_first else (pc.less_equal, min, "ascending")
+    waiting = {i: rows for i, scan in enumerate(scans) if (rows := next(scan, None)) is not None}
+    while waiting:
+        # Each stream is known until the end of its batch, so all of them are until the first end.
+        end = first((rows["time"][-1] for rows in waiting.values()), key=lambda time: time.value)
+        parts = []
+        for i, rows in list(waiting.items()):
+            count = pc.sum(until(rows["time"], end)).as_py()
+            parts.append(rows.slice(0, count))
+            rows = rows.slice(count) if count < rows.num_rows else next(scans[i], None)
+            if rows is None:
+                del waiting[i]
+            else:
+                waiting[i] = rows
+        parts = [part for part in parts if part.num_rows]
+        merged = parts[0]
+        if len(parts) > 1:
+            merged = pa.concat_batches(parts)
+            # The sort is stable, so equal times keep the order of the streams.
+            merged = merged.take(pc.array_sort_indices(merged["time"], order=order))
+            times = merged["time"]
+            merged = merged.filter(pa.concat_arrays([pa.array([True]), pc.not_equal(times[1:], times[:-1])]))
+        if limit is not None:
+            merged = merged.slice(0, limit)
+            limit -= merged.num_rows
+        yield merged
+        if limit == 0:
+            return
 
 
 def _by_stream(rows: pa.RecordBatch):
@@ -278,7 +325,7 @@ class Core:
         result yields a batch so Arrow readers receive the requested schema.
         """
         return self._pages({stream: (stream, mode)}, start=start, end=end, limit=limit, order=order,
-                           batch_size=batch_size, snapshot=snapshot, single=stream)
+                           batch_size=batch_size, snapshot=snapshot, single=True)
 
     def labelled_batches(
         self,
@@ -295,7 +342,8 @@ class Core:
         ``snapshot``, or the latest one, as ``LABELLED_SCHEMA`` batches.
 
         ``reads`` maps each label, the URI a caller asked for, to the
-        ``(stream, mode)`` it reads. ``limit`` and ``order`` apply to each
+        ``(stream, mode)`` it reads. A tuple of streams is read as one
+        history: see ``_history``. ``limit`` and ``order`` apply to each
         label on its own, so a label gets the rows ``batches`` would give it.
         A label's rows arrive in that order, though the batches of different
         labels may interleave. Even an empty result yields a batch.
@@ -315,50 +363,60 @@ class Core:
         lo, hi = _read_range(start, end, None, "asc", 1)
         # One scan per value mode. A stream with several labels is scanned once for each.
         scans: list[tuple[str, dict[str, str]]] = []
+        histories = {}
         for label, (stream, mode) in reads.items():
+            if isinstance(stream, tuple):
+                histories[label] = stream, mode
+                continue
             labels = next((labels for scanned, labels in scans if scanned == mode and stream not in labels), None)
             if labels is None:
                 labels = {}
                 scans.append((mode, labels))
             labels[stream] = label
-        for mode, labels in scans:
-            values = _VALUES[mode]
-            with pa.RecordBatchReader.from_stream(
-                snapshot.read(list(labels), start=lo, end=hi, values=values)
-            ) as reader:
-                parts = (part for rows in reader for part in _by_stream(rows))
-                for stream, group in groupby(parts, key=itemgetter(0)):
-                    yield labels[stream], (
-                        pl.DataFrame({"ts": pl.from_arrow(rows["time"]), "value": pl.from_arrow(rows[values])})
-                        for _, rows in group
-                    )
 
-    def _pages(self, reads, *, start, end, limit, order, batch_size, snapshot, single=None):
+        def page(rows, mode):
+            return pl.DataFrame({"ts": pl.from_arrow(rows["time"]), "value": pl.from_arrow(rows[_VALUES[mode]])})
+
+        for mode, labels in scans:
+            batches = _scan(snapshot, list(labels), start=lo, end=hi, values=_VALUES[mode])
+            parts = (part for rows in batches for part in _by_stream(rows))
+            for stream, group in groupby(parts, key=itemgetter(0)):
+                yield labels[stream], (page(rows, mode) for _, rows in group)
+        for label, (streams, mode) in histories.items():
+            batches = _history(snapshot, streams, start=lo, end=hi, values=_VALUES[mode])
+            yield label, (page(rows, mode) for rows in batches)
+
+    def _pages(self, reads, *, start, end, limit, order, batch_size, snapshot, single=False):
         """Validate before streaming, then filter before each per-stream limit."""
         lo, hi = _read_range(start, end, limit, order, batch_size)
-        result_schema = schema(reads[single][1]) if single is not None else LABELLED_SCHEMA
+        result_schema = schema(next(iter(reads.values()))[1]) if single else LABELLED_SCHEMA
+        # One scan per value mode: Escapement filters by kind before the limit, so each
+        # stream gives exactly the rows its mode selects. A history has scans of its own.
         groups: dict[str, dict[str, list[str]]] = {}
+        histories = []
         for label, (stream, mode) in reads.items():
             if mode not in _VALUES:
                 raise ValueError("mode must be numeric, text, coalesce or typed")
-            groups.setdefault(mode, {}).setdefault(stream, []).append(label)
+            if isinstance(stream, tuple):
+                histories.append((mode, {stream: [label]}))
+            else:
+                groups.setdefault(mode, {}).setdefault(stream, []).append(label)
         if snapshot is None:
             snapshot = self.engine.snapshot()
 
         def pages():
             found = False
-            # One scan per value mode: Escapement filters by
-            # kind before the limit, so each stream gives exactly the rows its
-            # mode selects.
-            for mode, labels in groups.items():
-                data = snapshot.read(list(labels), start=lo, end=hi, limit=limit,
-                                     newest_first=order == "desc", values=_VALUES[mode])
-                with pa.RecordBatchReader.from_stream(data) as reader:
-                    for rows in reader:
-                        for batch in _project(rows, labels, mode, single):
-                            for offset in range(0, batch.num_rows, batch_size):
-                                found = True
-                                yield batch.slice(offset, batch_size)
+            options = dict(start=lo, end=hi, limit=limit, newest_first=order == "desc")
+            scans = [(mode, labels, _scan(snapshot, list(labels), values=_VALUES[mode], **options))
+                     for mode, labels in groups.items()]
+            scans += [(mode, labels, _history(snapshot, *labels, values=_VALUES[mode], **options))
+                      for mode, labels in histories]
+            for mode, labels, batches in scans:
+                for rows in batches:
+                    for batch in _project(rows, labels, mode, single):
+                        for offset in range(0, batch.num_rows, batch_size):
+                            found = True
+                            yield batch.slice(offset, batch_size)
             if not found:
                 yield pa.RecordBatch.from_pylist([], schema=result_schema)
 

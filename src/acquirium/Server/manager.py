@@ -736,26 +736,33 @@ class Manager:
         snapshot = self.core.engine.snapshot(epoch)
         return self._resolve_at(uris, view, self._catalog_at(snapshot), snapshot=snapshot)
 
+    @classmethod
+    def _resolve_at(cls, uris, view, catalog, *, snapshot=None):
+        """Resolve each point and replacement chain to one stream."""
+        streams = cls._streams_at(uris, view, catalog, snapshot=snapshot)
+        for uri, found in streams.items():
+            if len(found) != 1:
+                raise ValueError(f"point {uri!r} has multiple references; select an explicit stream_uri")
+        return {uri: found[0] for uri, found in streams.items()}
+
     @staticmethod
-    def _resolve_at(uris, view, catalog, *, snapshot=None):
-        """Resolve each point and replacement chain using the caller's catalog."""
+    def _streams_at(uris, view, catalog, *, snapshot=None):
+        """Resolve each point and replacement chain using the caller's catalog.
+
+        A point has several streams when its readings changed name, as a column
+        of a log file can from one version to the next.
+        """
         from acquirium.replacements import STORAGE_VIEWS, ready_canonical
 
         if view not in STORAGE_VIEWS:
             raise ValueError("view must be 'canonical' or 'raw'")
         points = catalog["points"]
         replacements = {} if view == "stored" else catalog[view]
-        refs_by_uri, stages = {}, {}
-        for uri in uris:
-            refs = points.get(uri, (uri,))
-            if len(refs) != 1:
-                raise ValueError(f"point {uri!r} has multiple references; select an explicit stream_uri")
-            ref = next(iter(refs))
-            refs_by_uri[uri] = ref
-            stages[ref] = replacements.get(ref, ref)
+        refs_by_uri = {uri: points.get(uri, (uri,)) for uri in uris}
+        stages = {ref: replacements.get(ref, ref) for refs in refs_by_uri.values() for ref in refs}
         if view == "canonical" and snapshot is not None:
             stages = ready_canonical(snapshot, stages)
-        return {uri: stages[ref] for uri, ref in refs_by_uri.items()}
+        return {uri: tuple(dict.fromkeys(stages[ref] for ref in refs)) for uri, refs in refs_by_uri.items()}
 
     def timeseries_batch(self, uri, start=None, end=None, limit=None, order="asc",
                          batch_size=10_000, value_mode="default", epoch=None, after=None,
@@ -820,12 +827,38 @@ class Manager:
 
     def _resolve_reads(self, uris, view, mode, snapshot):
         """The ``(stream, kind)`` that each URI reads at ``snapshot``. In ``default``
-        mode that is the kind of the stream itself."""
+        mode that is the kind of the stream itself. A point with several streams
+        reads a tuple of them, as one history."""
         catalog = self._catalog_at(snapshot)
-        return {
-            uri: (stream, normalize_value_kind(catalog["kinds"].get(stream, "numeric")) if mode == "default" else mode)
-            for uri, stream in self._resolve_at(uris, view, catalog, snapshot=snapshot).items()
-        }
+        reads = {}
+        for uri, streams in self._streams_at(uris, view, catalog, snapshot=snapshot).items():
+            if len(streams) > 1:
+                streams = self._one_history(uri, streams, mode, catalog, snapshot)
+            kind = normalize_value_kind(catalog["kinds"].get(streams[0], "numeric")) if mode == "default" else mode
+            reads[uri] = (streams if len(streams) > 1 else streams[0], kind)
+        return reads
+
+    @staticmethod
+    def _one_history(point, streams, mode, catalog, snapshot):
+        """The streams of a point, the one that was read last first. Where two
+        have a reading at the same time that one counts: it has the name in use now.
+
+        Raise when their values cannot stand in one column.
+        """
+        kinds, units = set(), set()
+        for stream in streams:
+            kinds.add(normalize_value_kind(catalog["kinds"].get(stream, "numeric")))
+            # A stream without a unit of its own has the unit of its point.
+            units.update(own or shared for shared, own in catalog["raw_units"].get(stream, ()) if own or shared)
+        if mode == "default" and len(kinds) > 1:
+            raise ValueError(f"point {point!r} has streams of numbers and of text; "
+                             "select a value_mode or an explicit stream_uri")
+        if len(units) > 1:
+            raise ValueError(f"point {point!r} has streams in different units ({', '.join(sorted(units))}); "
+                             "select an explicit stream_uri")
+        last = {row["stream"]: row["last"] for row in snapshot.extent(list(streams))}
+        # Streams without readings come last, and the name settles a draw.
+        return tuple(sorted(streams, key=lambda stream: (stream in last, last.get(stream), stream), reverse=True))
 
     def _pinned_read(self, uris, view, value_mode, epoch, after, *, single, **bounds):
         """Resolve all requested labels and value kinds at the snapshot we read.
@@ -907,11 +940,24 @@ class Manager:
         return self.core.engine.snapshot(), current
 
     def timeseries_info_batch(self, uris, *, view="canonical", epoch=None, after=None):
-        """Resolve and count streams at the requested epoch or the latest snapshot."""
+        """Resolve and count streams at the requested epoch or the latest snapshot.
+
+        For a point with several streams, a time that two of them share counts twice.
+        """
         snapshot = self._read_snapshot(epoch, after)
-        keys = self._resolve_at(uris, view, self._catalog_at(snapshot), snapshot=snapshot)
-        info = self.core.info(set(keys.values()), snapshot=snapshot)
-        return {uri: info[key] for uri, key in keys.items()}
+        streams = self._streams_at(uris, view, self._catalog_at(snapshot), snapshot=snapshot)
+        info = self.core.info({stream for own in streams.values() for stream in own}, snapshot=snapshot)
+
+        def together(own):
+            """The counts and bounds of all the streams of one URI."""
+            found = [info[stream] for stream in own if info[stream]["row_count"]]
+            return dict(
+                row_count=sum(each["row_count"] for each in found),
+                earliest=min((each["earliest"] for each in found), default=None),
+                latest=max((each["latest"] for each in found), default=None),
+            )
+
+        return {uri: together(own) for uri, own in streams.items()}
 
     def timeseries_exists_batch(self, uris: list[str], *, view="canonical", epoch=None) -> list[str]:
         """The stream or point URIs among ``uris`` that have any row."""
