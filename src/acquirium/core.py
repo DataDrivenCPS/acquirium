@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from itertools import groupby
+from operator import itemgetter
 from pathlib import Path
 
 import polars as pl
@@ -100,6 +102,32 @@ def _project(rows: pa.RecordBatch, labels: dict[str, list[str]], mode: str, sing
             batch = batch.filter(pc.is_valid(index))
         if batch.num_rows:
             yield batch
+
+
+def frame_batches(frames: dict[str, pl.DataFrame], batch_size: int):
+    """Yield frames of ``ts`` and ``value`` as ``LABELLED_SCHEMA`` batches, each
+    under its label."""
+    # Even an empty result yields a batch, so Arrow readers receive the schema.
+    yield pa.RecordBatch.from_pylist([], schema=LABELLED_SCHEMA)
+    for label, frame in frames.items():
+        value, missing = pl.col("value"), pl.lit(None)
+        is_text = frame.schema["value"] == pl.String
+        for page in frame.iter_slices(batch_size):
+            rows = page.select(
+                "ts", pl.lit(label).alias("uri"),
+                number=missing if is_text else value, text=value if is_text else missing,
+            )
+            yield from rows.to_arrow().cast(LABELLED_SCHEMA).to_batches()
+
+
+def _by_stream(rows: pa.RecordBatch):
+    """Split an engine batch, whose rows are ordered by stream, into one part per stream."""
+    streams = rows["stream"]
+    runs = pc.run_end_encode(streams.indices)
+    start = 0
+    for end, index in zip(runs.run_ends.to_pylist(), runs.values.to_pylist()):
+        yield streams.dictionary[index].as_py(), rows.slice(start, end - start)
+        start = end
 
 
 def latest_per_key(rows: pl.DataFrame) -> pl.DataFrame:
@@ -274,6 +302,36 @@ class Core:
         """
         return self._pages(reads, start=start, end=end, limit=limit,
                            order=order, batch_size=batch_size, snapshot=snapshot)
+
+    def stream_pages(self, reads, *, start=None, end=None, snapshot):
+        """Yield each label of ``reads`` with the pages of its readings, one
+        label after the other.
+
+        ``reads`` is as in ``labelled_batches``, with numeric and text modes
+        only. A page is a frame of ``ts`` and ``value``, oldest first. As with
+        ``itertools.groupby``, use the pages of a label before asking for the
+        next one. A label without readings is left out.
+        """
+        lo, hi = _read_range(start, end, None, "asc", 1)
+        # One scan per value mode. A stream with several labels is scanned once for each.
+        scans: list[tuple[str, dict[str, str]]] = []
+        for label, (stream, mode) in reads.items():
+            labels = next((labels for scanned, labels in scans if scanned == mode and stream not in labels), None)
+            if labels is None:
+                labels = {}
+                scans.append((mode, labels))
+            labels[stream] = label
+        for mode, labels in scans:
+            values = _VALUES[mode]
+            with pa.RecordBatchReader.from_stream(
+                snapshot.read(list(labels), start=lo, end=hi, values=values)
+            ) as reader:
+                parts = (part for rows in reader for part in _by_stream(rows))
+                for stream, group in groupby(parts, key=itemgetter(0)):
+                    yield labels[stream], (
+                        pl.DataFrame({"ts": pl.from_arrow(rows["time"]), "value": pl.from_arrow(rows[values])})
+                        for _, rows in group
+                    )
 
     def _pages(self, reads, *, start, end, limit, order, batch_size, snapshot, single=None):
         """Validate before streaming, then filter before each per-stream limit."""

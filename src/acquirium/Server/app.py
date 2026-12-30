@@ -17,7 +17,7 @@ import pyoxigraph as ox
 from urllib.parse import quote, unquote
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse, Response
-from pydantic import BaseModel, Field, StrictBool
+from pydantic import BaseModel, Field, StrictBool, StrictFloat, StrictInt
 from datetime import datetime
 import time
 from acquirium.internals._log import insert_phases
@@ -48,6 +48,7 @@ import pyarrow as pa
 import polars as pl
 
 from acquirium.internals.timestamps import to_timestamp
+from acquirium.reductions import Align, Resample
 from acquirium.internals.internals_namespaces import PLANT_URI
 from acquirium.Storage.values import normalize_value_mode
 from acquirium.Server.insert_stats import insert_stats, start_insert_summary_thread
@@ -1512,6 +1513,81 @@ def read_timeseries(request: Request, req: TimeseriesRead):
     )
     return _arrow_response(batches)
 
+
+class ResampleReduction(BaseModel):
+    """The fields of ``reductions.Resample``. ``agg`` is one aggregate for every
+    URI, or an object that names one for each."""
+    model_config = {"extra": "forbid"}
+    kind: Literal["resample"]
+    every: str
+    agg: str | dict[str, str] = "mean"
+    origin: StrictInt | str = 0
+    label: str = "center"
+
+    def plans(self, uris: list[str]) -> dict[str, Resample]:
+        """The ``Resample`` or ``Align`` of each URI."""
+        plan = {"resample": Resample, "align": Align}[self.kind]
+        fields = {name: _for_each(name, value, uris) for name, value in self if name != "kind"}
+        return {uri: plan(**{name: values[uri] for name, values in fields.items()}) for uri in uris}
+
+
+Fill = str | StrictFloat | None
+
+
+class AlignReduction(ResampleReduction):
+    """The fields of ``reductions.Align``. ``fill`` can name one for each URI too."""
+    kind: Literal["align"]
+    fill: Fill | dict[str, Fill] = None
+
+
+def _for_each(name: str, value, uris: list[str]) -> dict[str, Any]:
+    """The value for each URI, from one for all of them or an object that names them."""
+    if not isinstance(value, dict):
+        return dict.fromkeys(uris, value)
+    if value.keys() != set(uris):
+        raise ValueError(f"{name} must name every requested URI and no other: "
+                         f"{', '.join(sorted(value.keys() ^ set(uris)))}")
+    return value
+
+
+class ReducedRead(BaseModel):
+    """The body of ``POST /timeseries/reduced``. An unknown field is an error, so
+    that no request is answered with something other than what it asks for."""
+    model_config = {"extra": "forbid"}
+    uris: list[str] = Field(min_length=1)
+    reduce: Annotated[ResampleReduction | AlignReduction, Field(discriminator="kind")]
+    start: str | None = None
+    end: str | None = None
+    start_ns: int | None = None
+    end_ns: int | None = None
+    value_mode: str = "default"
+    epoch: int | None = None
+    after: int | None = None
+    view: View = "canonical"
+
+
+@app.post("/timeseries/reduced")
+@_engine_errors
+def read_reduced_timeseries(request: Request, req: ReducedRead):
+    """Read one value per time bucket, or values at shared grid times, for
+    several streams at one epoch.
+
+    The response has the columns of ``POST /timeseries``, by URI in the order
+    asked for and oldest first. A grid time without a value has a row with
+    neither ``number`` nor ``text``. Only readings from ``start`` until ``end``
+    are used, also to fill grid times.
+    """
+    batches = app.state.manager.timeseries_reduced(
+        req.reduce.plans(list(dict.fromkeys(req.uris))),
+        start=req.start_ns if req.start_ns is not None else req.start,
+        end=req.end_ns if req.end_ns is not None else req.end,
+        epoch=req.epoch,
+        after=req.after,
+        view=req.view,
+        batch_size=request.app.state.read_batch_size,
+        value_mode=req.value_mode,
+    )
+    return _arrow_response(batches)
 
 
 @app.post("/timeseries_info")

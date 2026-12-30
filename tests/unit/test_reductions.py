@@ -17,9 +17,14 @@ def readings(*rows):
     })
 
 
+def reduce_all(streams, how):
+    """Reduce every stream of a ``{name: pages}`` dictionary with the same ``how``."""
+    return reduce_streams(streams.items(), dict.fromkeys(streams, how))
+
+
 def reduced(page, how):
     """The (seconds, value) rows of one stream after ``how``."""
-    frame = reduce_streams({"s": [page]}, how)["s"]
+    frame = reduce_all({"s": [page]}, how)["s"]
     return [(ns / SECOND, value) for ns, value in zip(frame["ts"].cast(pl.Int64), frame["value"])]
 
 
@@ -44,6 +49,14 @@ def test_a_shifted_origin_moves_the_buckets_and_empty_ones_only_show_when_aligne
     assert reduced(FLOW, Resample("10s", origin=5 * SECOND, label="left")) == [(-5, 1.0), (5, 3.0), (25, 8.0)]
     assert reduced(FLOW, Align("10s", origin=5 * SECOND, label="left")) == [
         (-5, 1.0), (5, 3.0), (15, None), (25, 8.0)]
+
+
+@pytest.mark.parametrize("how", [Resample, Align])
+def test_an_origin_can_be_any_time_on_the_grid(how):
+    # Both are whole steps away from 5 s. The second is 285 years before the epoch, near the
+    # earliest time that can be stored.
+    for origin in (35 * SECOND, (5 - 9 * 10**9) * SECOND):
+        assert reduced(FLOW, how("10s", origin=origin)) == reduced(FLOW, how("10s", origin=5 * SECOND))
 
 
 def test_align_takes_the_readings_around_each_grid_time():
@@ -76,7 +89,7 @@ def test_a_reading_exactly_at_an_empty_grid_time_is_its_value(fill):
     # the first reading of its stream and only another stream has an earlier grid time.
     streams = {"both": [readings((5, 1.0), (20, 7.0))], "late": [readings((20, 7.0), (31, 8.0))],
                "early": [readings((5, 1.0))]}
-    frames = reduce_streams(streams, Align("10s", label="right", fill=fill))
+    frames = reduce_all(streams, Align("10s", label="right", fill=fill))
     assert frames["both"]["value"].to_list()[:2] == [1.0, 7.0]
     assert frames["late"]["value"].to_list()[:2] == [None, 7.0]
 
@@ -100,7 +113,7 @@ def test_aligned_streams_share_their_grid_times():
 
     def values(fill):
         """The values of each stream, after checking that the times are the same."""
-        frames = reduce_streams(streams, Align("10s", fill=fill))
+        frames = reduce_all(streams, Align("10s", fill=fill))
         assert all(frame["ts"].equals(frames["long"]["ts"]) for frame in frames.values())
         return {name: frame["value"].to_list() for name, frame in frames.items()}
 
@@ -109,6 +122,22 @@ def test_aligned_streams_share_their_grid_times():
     assert values("interpolate")["short"] == [None, 7.0, pytest.approx(7 + 2 * 9 / 17), 9.0, None]
     assert values("ffill")["short"] == [None, 7.0, 7.0, 9.0, 9.0]
     assert values(0) == {"long": [1.0, 2.0, 3.0, 4.0, 5.0], "short": [0.0, 7.0, 0.0, 9.0, 0.0], "silent": [0.0] * 5}
+
+
+def test_streams_on_one_grid_can_each_have_their_own_method():
+    # The flow is averaged. The tank is read less often than the grid, so it follows the
+    # line between its readings. Nothing was read for the valve, which still gets a frame.
+    streams = [("flow", [readings((8, 1.0), (12, 3.0), (20, 5.0))]), ("tank", [readings((5, 5.0), (25, 25.0))])]
+    how = {"valve": Align("10s", fill=0), "tank": Align("10s", "interpolate"), "flow": Align("10s")}
+    frames = reduce_streams(streams, how)
+    assert {name: frame["value"].to_list() for name, frame in frames.items()} == {
+        "valve": [0.0, 0.0, 0.0], "tank": [10.0, 20.0, None], "flow": [2.0, 5.0, None]}
+    assert list(frames) == list(how)
+
+    # Methods can differ, grids cannot.
+    for other in (Align("5s"), Align("10s", origin=1), Resample("10s")):
+        with pytest.raises(ValueError, match="must share every and origin"):
+            reduce_streams([], {"a": Align("10s"), "b": other})
 
 
 @pytest.mark.parametrize("agg, number, text", [
@@ -141,15 +170,16 @@ def test_every_aggregate_reduces_numbers_and_those_that_can_reduce_text(agg, num
 def test_where_a_page_ends_has_no_effect(how):
     # Buckets of several readings, a gap, and a bucket that spans several pages.
     page = readings(*((second, float(second % 5)) for second in (*range(0, 23), 47, 48, *range(50, 60))))
-    whole = reduce_streams({"s": [page]}, how)["s"]
+    whole = reduce_all({"s": [page]}, how)["s"]
     for size in (1, 2, 7, 34):
         pages = [page.slice(start, size) for start in range(0, page.height, size)]
-        assert reduce_streams({"s": [page.head(0), *pages]}, how)["s"].equals(whole)
+        assert reduce_all({"s": [page.head(0), *pages]}, how)["s"].equals(whole)
 
 
 @pytest.mark.parametrize("make, message", [
     (lambda: Resample("0s"), "every must be a positive duration"),
     (lambda: Resample("5 m"), "every must be a duration"),
+    (lambda: Resample("36501d"), "every must be at most 36500d"),
     (lambda: Resample("1h", "average"), "agg must be one of mean"),
     (lambda: Resample("1h", label="middle"), "label must be one of left, center, right"),
     (lambda: Resample("1h", origin="yesterday"), "invalid timestamp"),

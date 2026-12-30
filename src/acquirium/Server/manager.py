@@ -18,7 +18,8 @@ from rdflib import Graph, RDF, URIRef
 from rdflib.namespace import NamespaceManager
 from acquirium.Storage.graph_store import OxigraphGraphStore
 
-from acquirium.core import Core, IngestResult
+from acquirium.core import Core, IngestResult, frame_batches
+from acquirium.reductions import reduce_streams
 from acquirium.Server.pause import Pauses
 from acquirium.Server.deletion import Deletions
 from acquirium.Storage.stream_lifecycle import StreamLifecycle, UnregisteredStream
@@ -779,6 +780,28 @@ class Manager:
         return self._pinned_read(uris, view, value_mode, epoch, after, single=False,
                                  start=start, end=end, limit=limit, order=order, batch_size=batch_size)
 
+    def timeseries_reduced(self, how, start=None, end=None, batch_size=10_000, value_mode="default",
+                           epoch=None, after=None, view="canonical"):
+        """Reduce the readings of several URIs at one epoch, as ``LABELLED_SCHEMA`` batches.
+
+        ``how`` maps each URI to its ``Resample`` or ``Align``. The rows come in
+        the order of its URIs, each oldest first. Everything is computed before this
+        returns, so its errors reach HTTP before it sends headers.
+        """
+        mode = normalize_value_mode(value_mode)
+        if mode in ("coalesce", "typed"):
+            raise ValueError(f"value_mode={mode!r} mixes numbers and text: reduce one with 'numeric' or 'text'")
+        snapshot = self._read_snapshot(epoch, after)
+        reads = self._resolve_reads(how, view, mode, snapshot)
+        for uri, (_, kind) in reads.items():
+            if kind == "text":
+                try:
+                    how[uri].check_text()
+                except ValueError as error:
+                    raise ValueError(f"{uri} is read as text: {error}") from None
+        frames = reduce_streams(self.core.stream_pages(reads, start=start, end=end, snapshot=snapshot), how)
+        return frame_batches(frames, batch_size)
+
     def _read_snapshot(self, epoch, after):
         """Wait for live evaluation, then enforce the requested historical cut."""
         if after is not None:
@@ -788,6 +811,15 @@ class Manager:
             if epoch is not None and epoch < self.core.epochs_of([after])[0]:
                 raise ValueError("epoch precedes the after receipt")
         return self.core.engine.snapshot(epoch)
+
+    def _resolve_reads(self, uris, view, mode, snapshot):
+        """The ``(stream, kind)`` that each URI reads at ``snapshot``. In ``default``
+        mode that is the kind of the stream itself."""
+        catalog = self._catalog_at(snapshot)
+        return {
+            uri: (stream, normalize_value_kind(catalog["kinds"].get(stream, "numeric")) if mode == "default" else mode)
+            for uri, stream in self._resolve_at(uris, view, catalog, snapshot=snapshot).items()
+        }
 
     def _pinned_read(self, uris, view, value_mode, epoch, after, *, single, **bounds):
         """Resolve all requested labels and value kinds at the snapshot we read.
@@ -801,13 +833,7 @@ class Manager:
 
         def pinned_batches():
             snapshot = self._read_snapshot(epoch, after)
-            catalog = self._catalog_at(snapshot)
-            streams = self._resolve_at(uris, view, catalog, snapshot=snapshot)
-            reads = {}
-            for uri, stream in streams.items():
-                kind = (normalize_value_kind(catalog["kinds"].get(stream, "numeric"))
-                        if mode == "default" else mode)
-                reads[uri] = (stream, kind)
+            reads = self._resolve_reads(uris, view, mode, snapshot)
             if single and mode != "typed":
                 stream, kind = reads[uris[0]]
                 batches = self.core.batches(stream, mode=kind, snapshot=snapshot, **bounds)

@@ -30,6 +30,8 @@ LABELS = ("left", "center", "right")
 FILLS = ("ffill", "interpolate")
 # The most grid times one stream can be aligned to: a year of seconds is 32 million.
 MAX_GRID_TIMES = 50_000_000
+# Times are 64-bit nanoseconds, which span 584 years.
+MAX_EVERY = "36500d"
 
 _TS = pl.Datetime("ns", "UTC")
 
@@ -60,6 +62,8 @@ class Resample:
     def __post_init__(self):
         if self.every_ns <= 0 or self.every_ns % 1000:
             raise ValueError("every must be a positive duration of whole microseconds")
+        if self.every_ns > duration_ns(MAX_EVERY, "every"):
+            raise ValueError(f"every must be at most {MAX_EVERY}, not {self.every!r}")
         time_ns(self.origin)
         _one_of("label", self.label, LABELS)
         self._check_method()
@@ -74,6 +78,11 @@ class Resample:
         return duration_ns(self.every, "every")
 
     @property
+    def origin_ns(self) -> int:
+        """The first ``origin + k * every`` from the epoch on, which stands for the same grid."""
+        return time_ns(self.origin) % self.every_ns
+
+    @property
     def label_ns(self) -> int:
         """How far after the start of its bucket a label lies."""
         return {"left": 0, "center": self.every_ns // 2, "right": self.every_ns}[self.label]
@@ -81,7 +90,7 @@ class Resample:
     @property
     def first_start_ns(self) -> int:
         """The start of one bucket; the others are whole steps away from it."""
-        return time_ns(self.origin)
+        return self.origin_ns
 
     def check_text(self) -> None:
         """Raise unless this can reduce a stream of text."""
@@ -125,7 +134,7 @@ class Align(Resample):
     @property
     def first_start_ns(self) -> int:
         # The labels sit on the grid here, so the buckets move and not the labels.
-        return time_ns(self.origin) - self.label_ns
+        return self.origin_ns - self.label_ns
 
     def check_text(self) -> None:
         super().check_text()
@@ -133,27 +142,35 @@ class Align(Resample):
             raise ValueError(f"fill={self.fill!r} needs numbers; text allows ffill or None")
 
 
-def reduce_streams(streams: Mapping[str, Iterable[pl.DataFrame]], how: Resample) -> dict[str, pl.DataFrame]:
-    """Reduce each stream to a frame of ``ts`` and ``value``, oldest first.
+def reduce_streams(streams: Iterable[tuple[str, Iterable[pl.DataFrame]]],
+                   how: Mapping[str, Resample]) -> dict[str, pl.DataFrame]:
+    """Reduce each stream in ``how`` to a frame of ``ts`` and ``value``, oldest first.
 
-    A stream comes as pages of ``ts`` (UTC nanoseconds) and ``value`` (numbers or
-    text), its readings in time order and each time at most once. Where a page
-    ends has no effect on the result.
+    ``streams`` gives the name of a stream with its pages of ``ts`` (UTC
+    nanoseconds) and ``value`` (numbers or text), the readings in time order and
+    each time at most once. Where a page ends has no effect on the result. The
+    pages of a stream are used up before the next stream is asked for. A stream
+    that never comes has no readings.
 
     ``Align`` gives all the streams the same times, from the first grid time
-    that any of them has readings for to the last.
+    that any of them has readings for to the last. Streams aligned together can
+    differ in how a value is computed, but not in their grid.
     """
-    buckets = {name: _buckets(pages, how) for name, pages in streams.items()}
-    if isinstance(how, Align):
-        found = [frame["label"] for frame in buckets.values() if frame.height]
-        if found:
-            first, last = min(labels[0] for labels in found), max(labels[-1] for labels in found)
-            count = (last - first) // how.every_ns + 1
-            if count > MAX_GRID_TIMES:
-                raise ValueError(f"every={how.every!r} gives {count:,} grid times over this range, "
-                                 f"more than {MAX_GRID_TIMES:,}: use a longer one or a shorter range")
-            grid = pl.DataFrame({"label": pl.int_range(first, last + 1, how.every_ns, eager=True)})
-            buckets = {name: _on_grid(grid, frame, how) for name, frame in buckets.items()}
+    grids = {(plan.every_ns, plan.origin_ns) if isinstance(plan, Align) else None for plan in how.values()}
+    if len(grids) > 1:
+        raise ValueError("streams that are aligned together must share every and origin")
+    buckets = {name: _buckets(pages, how[name]) for name, pages in streams}
+    buckets = {name: buckets[name] if name in buckets else _buckets((), plan) for name, plan in how.items()}
+    found = [frame["label"] for frame in buckets.values() if frame.height]
+    if found and None not in grids:
+        ((every, _),) = grids
+        first, last = min(labels[0] for labels in found), max(labels[-1] for labels in found)
+        count = (last - first) // every + 1
+        if count > MAX_GRID_TIMES:
+            raise ValueError(f"every={next(iter(how.values())).every!r} gives {count:,} grid times over this "
+                             f"range, more than {MAX_GRID_TIMES:,}: use a longer one or a shorter range")
+        grid = pl.DataFrame({"label": pl.int_range(first, last + 1, every, eager=True)})
+        buckets = {name: _on_grid(grid, frame, how[name]) for name, frame in buckets.items()}
     return {name: frame.select(pl.col("label").cast(_TS).alias("ts"), "value") for name, frame in buckets.items()}
 
 
