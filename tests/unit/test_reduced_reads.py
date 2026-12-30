@@ -1,4 +1,4 @@
-"""Read streams as buckets or on shared grid times through ``POST /timeseries/reduced``."""
+"""Read streams as buckets or on shared grid times with ``reduce`` in ``POST /timeseries``."""
 
 from datetime import datetime, timedelta, timezone
 
@@ -43,7 +43,7 @@ def plant(tmp_path_factory):
 def ask(http, uris, reduce, **fields):
     """The response to one request, with a mean of ten minutes unless ``reduce`` says otherwise."""
     reduce = {"kind": "resample", "every": "10m", **reduce}
-    return http.post("/timeseries/reduced", json={"uris": uris, "reduce": reduce, **fields})
+    return http.post("/timeseries", json={"uris": uris, "reduce": reduce, **fields})
 
 
 def read(http, uris, reduce, **fields):
@@ -100,6 +100,17 @@ def test_two_names_of_one_stream_can_be_reduced_differently(plant):
     assert rows == {FLOW: [(0, 1.0)], FLOW_POINT: [(0, 9.0)]}
 
 
+def test_limit_and_order_apply_to_the_reduced_rows(plant):
+    http, _ = plant
+    # The newest bucket of each stream, still made of all its readings. The means of the flow
+    # are 2, 6 and 9, and its bucket from 10 to 20 minutes has two readings.
+    newest = {"order": "desc", "limit": 2}
+    assert read(http, [FLOW, TANK], {"label": "left"}, **newest) == {FLOW: [(30, 9.0), (10, 6.0)],
+                                                                    TANK: [(40, 80.0), (20, 50.0)]}
+    assert read(http, [FLOW], {"label": "left"}, limit=1) == {FLOW: [(0, 2.0)]}
+    assert read(http, [FLOW], {}, limit=0) == {}
+
+
 def test_readings_outside_the_range_are_never_used(plant):
     http, _ = plant
     # The range takes the flow at 12 and 18 minutes. The reading at 4 minutes is not used to
@@ -138,7 +149,9 @@ def test_a_correction_changes_the_value_from_its_epoch_on(plant):
     ([FLOW], {}, {"start": at(2).isoformat(), "end": at(1).isoformat()}, 400, "start must not exceed end"),
     # A field that does not exist, or does not apply, is not passed over in silence.
     ([FLOW], {"fill": 0}, {}, 422, "fill"),
-    ([FLOW], {}, {"limit": 5}, 422, "limit"),
+    ([FLOW], {}, {"every": "5m"}, 422, "every"),
+    ([FLOW], {}, {"limit": -1}, 400, "limit must be nonnegative"),
+    ([FLOW], {}, {"order": "newest"}, 400, "order must be"),
     ([FLOW], {"kind": "align", "fill": True}, {}, 422, "fill"),
     ([FLOW], {"kind": "downsample"}, {}, 422, "downsample"),
     ([], {}, {}, 422, "uris"),

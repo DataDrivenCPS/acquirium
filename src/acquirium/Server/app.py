@@ -1468,52 +1468,6 @@ def get_timeseries(
     return _arrow_response(batches)
 
 
-class TimeseriesRead(BaseModel):
-    """The body of ``POST /timeseries``: the query parameters of
-    ``GET /timeseries``, with ``uris`` in place of ``uri``."""
-    uris: list[str] = Field(min_length=1)
-    start: str | None = None
-    end: str | None = None
-    start_ns: int | None = None
-    end_ns: int | None = None
-    limit: int | None = None
-    order: str = "asc"
-    value_mode: str = "default"
-    epoch: int | None = None
-    after: int | None = None
-    view: View = "canonical"
-
-
-@app.post("/timeseries")
-@_engine_errors
-def read_timeseries(request: Request, req: TimeseriesRead):
-    """Read several streams at one epoch as one Arrow stream of ``ts``,
-    ``uri``, ``number`` and ``text``.
-
-    Each row's ``uri`` is the requested URI it belongs to, and sets
-    ``number`` or ``text`` as its stream's value mode selects. ``limit`` and
-    ``order`` apply to each URI, so a URI gets the rows ``GET /timeseries``
-    returns for it at that epoch. The URIs travel in the body because a
-    query's worth of stream URIs can exceed what a request line holds.
-    """
-    if req.order not in ("asc", "desc"):
-        raise ValueError("order must be 'asc' or 'desc'")
-    normalize_value_mode(req.value_mode)
-    batches = app.state.manager.timeseries_batches_many(
-        req.uris,
-        start=req.start_ns if req.start_ns is not None else req.start,
-        end=req.end_ns if req.end_ns is not None else req.end,
-        epoch=req.epoch,
-        after=req.after,
-        view=req.view,
-        limit=req.limit,
-        order=req.order,
-        batch_size=request.app.state.read_batch_size,
-        value_mode=req.value_mode,
-    )
-    return _arrow_response(batches)
-
-
 class ResampleReduction(BaseModel):
     """The fields of ``reductions.Resample``. ``agg`` is one aggregate for every
     URI, or an object that names one for each."""
@@ -1550,40 +1504,59 @@ def _for_each(name: str, value, uris: list[str]) -> dict[str, Any]:
     return value
 
 
-class ReducedRead(BaseModel):
-    """The body of ``POST /timeseries/reduced``. An unknown field is an error, so
-    that no request is answered with something other than what it asks for."""
+class TimeseriesRead(BaseModel):
+    """The body of ``POST /timeseries``: the query parameters of
+    ``GET /timeseries``, with ``uris`` in place of ``uri``, and ``reduce``. An
+    unknown field is an error, so that a misspelled one is not passed over."""
     model_config = {"extra": "forbid"}
     uris: list[str] = Field(min_length=1)
-    reduce: Annotated[ResampleReduction | AlignReduction, Field(discriminator="kind")]
+    reduce: Annotated[ResampleReduction | AlignReduction, Field(discriminator="kind")] | None = None
     start: str | None = None
     end: str | None = None
     start_ns: int | None = None
     end_ns: int | None = None
+    limit: int | None = None
+    order: str = "asc"
     value_mode: str = "default"
     epoch: int | None = None
     after: int | None = None
     view: View = "canonical"
 
 
-@app.post("/timeseries/reduced")
+@app.post("/timeseries")
 @_engine_errors
-def read_reduced_timeseries(request: Request, req: ReducedRead):
-    """Read one value per time bucket, or values at shared grid times, for
-    several streams at one epoch.
+def read_timeseries(request: Request, req: TimeseriesRead):
+    """Read several streams at one epoch as one Arrow stream of ``ts``,
+    ``uri``, ``number`` and ``text``.
 
-    The response has the columns of ``POST /timeseries``, by URI in the order
-    asked for and oldest first. A grid time without a value has a row with
-    neither ``number`` nor ``text``. Only readings from ``start`` until ``end``
-    are used, also to fill grid times.
+    Each row's ``uri`` is the requested URI it belongs to, and sets
+    ``number`` or ``text`` as its stream's value mode selects. ``limit`` and
+    ``order`` apply to each URI, so a URI gets the rows ``GET /timeseries``
+    returns for it at that epoch. The URIs travel in the body because a
+    query's worth of stream URIs can exceed what a request line holds.
+
+    With ``reduce`` the rows are one value per time bucket (``resample``) or
+    values at grid times that all the URIs share (``align``), by URI in the order
+    asked for. A grid time without a value has a row with neither ``number`` nor
+    ``text``. Only readings from ``start`` until ``end`` are used, also to fill
+    grid times, and ``limit`` counts the rows that remain for each URI.
     """
-    batches = app.state.manager.timeseries_reduced(
-        req.reduce.plans(list(dict.fromkeys(req.uris))),
+    if req.order not in ("asc", "desc"):
+        raise ValueError("order must be 'asc' or 'desc'")
+    normalize_value_mode(req.value_mode)
+    manager = app.state.manager
+    if req.reduce is None:
+        read = functools.partial(manager.timeseries_batches_many, req.uris)
+    else:
+        read = functools.partial(manager.timeseries_reduced, req.reduce.plans(list(dict.fromkeys(req.uris))))
+    batches = read(
         start=req.start_ns if req.start_ns is not None else req.start,
         end=req.end_ns if req.end_ns is not None else req.end,
         epoch=req.epoch,
         after=req.after,
         view=req.view,
+        limit=req.limit,
+        order=req.order,
         batch_size=request.app.state.read_batch_size,
         value_mode=req.value_mode,
     )

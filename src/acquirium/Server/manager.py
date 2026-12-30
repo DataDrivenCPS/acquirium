@@ -780,14 +780,18 @@ class Manager:
         return self._pinned_read(uris, view, value_mode, epoch, after, single=False,
                                  start=start, end=end, limit=limit, order=order, batch_size=batch_size)
 
-    def timeseries_reduced(self, how, start=None, end=None, batch_size=10_000, value_mode="default",
-                           epoch=None, after=None, view="canonical"):
+    def timeseries_reduced(self, how, start=None, end=None, limit=None, order="asc",
+                           batch_size=10_000, value_mode="default", epoch=None, after=None,
+                           view="canonical"):
         """Reduce the readings of several URIs at one epoch, as ``LABELLED_SCHEMA`` batches.
 
-        ``how`` maps each URI to its ``Resample`` or ``Align``. The rows come in
-        the order of its URIs, each oldest first. Everything is computed before this
-        returns, so its errors reach HTTP before it sends headers.
+        ``how`` maps each URI to its ``Resample`` or ``Align``, and the rows come in
+        the order of its URIs. ``limit`` and ``order`` apply to the reduced rows of
+        each URI, never to the readings behind them. Everything is computed before
+        this returns, so its errors reach HTTP before it sends headers.
         """
+        if limit is not None and limit < 0:
+            raise ValueError("limit must be nonnegative")
         mode = normalize_value_mode(value_mode)
         if mode in ("coalesce", "typed"):
             raise ValueError(f"value_mode={mode!r} mixes numbers and text: reduce one with 'numeric' or 'text'")
@@ -800,7 +804,9 @@ class Manager:
                 except ValueError as error:
                     raise ValueError(f"{uri} is read as text: {error}") from None
         frames = reduce_streams(self.core.stream_pages(reads, start=start, end=end, snapshot=snapshot), how)
-        return frame_batches(frames, batch_size)
+        if order == "desc":
+            frames = {uri: frame.reverse() for uri, frame in frames.items()}
+        return frame_batches({uri: frame[:limit] for uri, frame in frames.items()}, batch_size)
 
     def _read_snapshot(self, epoch, after):
         """Wait for live evaluation, then enforce the requested historical cut."""
