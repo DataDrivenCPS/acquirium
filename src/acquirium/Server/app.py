@@ -48,7 +48,7 @@ import pyarrow as pa
 import polars as pl
 
 from acquirium.internals.timestamps import to_timestamp
-from acquirium.reductions import Align, Resample
+from acquirium.reductions import Align, Changes, Resample
 from acquirium.internals.internals_namespaces import PLANT_URI
 from acquirium.Storage.values import normalize_value_mode
 from acquirium.Server.insert_stats import insert_stats, start_insert_summary_thread
@@ -1494,6 +1494,15 @@ class AlignReduction(ResampleReduction):
     fill: Fill | dict[str, Fill] = None
 
 
+class ChangesReduction(BaseModel):
+    """Asks for ``reductions.Changes``, which has no options."""
+    model_config = {"extra": "forbid"}
+    kind: Literal["changes"]
+
+    def plans(self, uris: list[str]) -> dict[str, Changes]:
+        return dict.fromkeys(uris, Changes())
+
+
 def _for_each(name: str, value, uris: list[str]) -> dict[str, Any]:
     """The value for each URI, from one for all of them or an object that names them."""
     if not isinstance(value, dict):
@@ -1510,7 +1519,7 @@ class TimeseriesRead(BaseModel):
     unknown field is an error, so that a misspelled one is not passed over."""
     model_config = {"extra": "forbid"}
     uris: list[str] = Field(min_length=1)
-    reduce: Annotated[ResampleReduction | AlignReduction, Field(discriminator="kind")] | None = None
+    reduce: Annotated[ResampleReduction | AlignReduction | ChangesReduction, Field(discriminator="kind")] | None = None
     start: str | None = None
     end: str | None = None
     start_ns: int | None = None
@@ -1535,11 +1544,12 @@ def read_timeseries(request: Request, req: TimeseriesRead):
     returns for it at that epoch. The URIs travel in the body because a
     query's worth of stream URIs can exceed what a request line holds.
 
-    With ``reduce`` the rows are one value per time bucket (``resample``) or
-    values at grid times that all the URIs share (``align``), by URI in the order
-    asked for. A grid time without a value has a row with neither ``number`` nor
-    ``text``. Only readings from ``start`` until ``end`` are used, also to fill
-    grid times, and ``limit`` counts the rows that remain for each URI.
+    With ``reduce`` the rows are one value per time bucket (``resample``), values
+    at grid times that all the URIs share (``align``) or the readings where the
+    value changed (``changes``), by URI in the order asked for. A grid time
+    without a value has a row with neither ``number`` nor ``text``. Only readings
+    from ``start`` until ``end`` are used, also to fill grid times and to find
+    changes, and ``limit`` counts the rows that remain for each URI.
     """
     if req.order not in ("asc", "desc"):
         raise ValueError("order must be 'asc' or 'desc'")

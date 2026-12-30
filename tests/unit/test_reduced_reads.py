@@ -1,4 +1,4 @@
-"""Read streams as buckets or on shared grid times with ``reduce`` in ``POST /timeseries``."""
+"""Read streams as buckets, on shared grid times or as changes with ``reduce`` in ``POST /timeseries``."""
 
 from datetime import datetime, timedelta, timezone
 
@@ -42,7 +42,8 @@ def plant(tmp_path_factory):
 
 def ask(http, uris, reduce, **fields):
     """The response to one request, with a mean of ten minutes unless ``reduce`` says otherwise."""
-    reduce = {"kind": "resample", "every": "10m", **reduce}
+    if reduce.get("kind") != "changes":
+        reduce = {"kind": "resample", "every": "10m", **reduce}
     return http.post("/timeseries", json={"uris": uris, "reduce": reduce, **fields})
 
 
@@ -92,6 +93,20 @@ def test_align_gives_every_stream_the_same_times(plant):
         PUMP: [(0, "Run"), (10, "Off"), (20, "Off"), (30, "Run"), (40, "Run")],
         SPARE: [(minute, None) for minute in (0, 10, 20, 30, 40)],
     }
+
+
+def test_changes_leave_out_the_readings_that_repeat_the_one_before(plant):
+    http, _ = plant
+    changes = {"kind": "changes"}
+    assert read(http, [PUMP, SPARE], changes) == {PUMP: [(2, "Run"), (9, "Off"), (33, "Run")]}
+    # The state now, and since when.
+    assert read(http, [PUMP], changes, order="desc", limit=1) == {PUMP: [(33, "Run")]}
+    # The range starts with a reading, whatever the state was before it.
+    assert read(http, [PUMP], changes, start=at(5).isoformat()) == {PUMP: [(8, "Run"), (9, "Off"), (33, "Run")]}
+
+    # The tank is a stream of numbers, so its fault code is only seen when asked for.
+    assert read(http, [TANK], changes) == {TANK: [(0, 0.0), (25, 50.0), (40, 80.0)]}
+    assert read(http, [TANK], changes, value_mode="typed") == {TANK: [(0, 0.0), (25, 50.0), (27, "FAULT"), (40, 80.0)]}
 
 
 def test_two_names_of_one_stream_can_be_reduced_differently(plant):
@@ -145,10 +160,12 @@ def test_a_correction_changes_the_value_from_its_epoch_on(plant):
     ([FLOW, PUMP], {}, {}, 400, f"{PUMP} is read as text: agg='mean' needs numbers"),
     ([FLOW, PUMP], {"agg": {FLOW: "mean"}}, {}, 400, f"agg must name every requested URI and no other: {PUMP}"),
     ([FLOW], {"kind": "align", "fill": {FLOW: 0, TANK: 0}}, {}, 400, f"fill must name every requested URI and no other: {TANK}"),
-    ([FLOW], {}, {"value_mode": "coalesce"}, 400, "mixes numbers and text"),
+    ([FLOW], {}, {"value_mode": "typed"}, 400, "mixes numbers and text"),
+    ([FLOW], {"kind": "changes"}, {"value_mode": "coalesce"}, 400, "mixes numbers and text"),
     ([FLOW], {}, {"start": at(2).isoformat(), "end": at(1).isoformat()}, 400, "start must not exceed end"),
     # A field that does not exist, or does not apply, is not passed over in silence.
     ([FLOW], {"fill": 0}, {}, 422, "fill"),
+    ([FLOW], {"kind": "changes", "every": "1h"}, {}, 422, "every"),
     ([FLOW], {}, {"every": "5m"}, 422, "every"),
     ([FLOW], {}, {"limit": -1}, 400, "limit must be nonnegative"),
     ([FLOW], {}, {"order": "newest"}, 400, "order must be"),

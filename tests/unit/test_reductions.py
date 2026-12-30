@@ -4,7 +4,7 @@ import polars as pl
 import pytest
 
 from acquirium import reductions
-from acquirium.reductions import AGGREGATES, Align, Resample, reduce_streams
+from acquirium.reductions import AGGREGATES, Align, Changes, Resample, reduce_streams
 
 SECOND = 10**9
 
@@ -162,7 +162,26 @@ def test_every_aggregate_reduces_numbers_and_those_that_can_reduce_text(agg, num
         assert reduced(states, Resample("10s", agg)) == [(5, text)]
 
 
+def test_changes_keep_the_first_reading_and_each_different_one():
+    # Going back to an earlier value is a change too. The gap before 90 s is not.
+    pump = readings((0, "Run"), (5, "Run"), (9, "Off"), (12, "Run"), (90, "Run"))
+    assert reduced(pump, Changes()) == [(0, "Run"), (9, "Off"), (12, "Run")]
+    assert reduced(readings((0, 0.0), (5, 0.0), (9, 1.0), (12, 1.0)), Changes()) == [(0, 0.0), (9, 1.0)]
+
+    # A sensor that gives a fault code between its numbers changed twice there. The text "1" is
+    # not the number 1.
+    seconds = readings(*((second, None) for second in range(6))).select("ts")
+    mixed = seconds.with_columns(number=pl.Series([1.0, 1.0, None, None, 1.0, None]),
+                                 text=pl.Series([None, None, "FAULT", "FAULT", None, "1"]))
+    frame = reduce_all({"s": [mixed]}, Changes())["s"]
+    assert frame.equals(mixed[[0, 2, 4, 5]])
+
+    # A stream without readings has no changes.
+    assert reduce_streams([], {"s": Changes()})["s"].is_empty()
+
+
 @pytest.mark.parametrize("how", [
+    Changes(),
     *(Resample("10s", agg) for agg in AGGREGATES),
     Align("7s", "median", origin=3 * SECOND, fill="interpolate"),
     Align("4s", "interpolate", label="right"),

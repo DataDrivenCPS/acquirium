@@ -19,7 +19,7 @@ from rdflib.namespace import NamespaceManager
 from acquirium.Storage.graph_store import OxigraphGraphStore
 
 from acquirium.core import Core, IngestResult, frame_batches
-from acquirium.reductions import reduce_streams
+from acquirium.reductions import Changes, reduce_streams
 from acquirium.Server.pause import Pauses
 from acquirium.Server.deletion import Deletions
 from acquirium.Storage.stream_lifecycle import StreamLifecycle, UnregisteredStream
@@ -792,16 +792,17 @@ class Manager:
                            view="canonical"):
         """Reduce the readings of several URIs at one epoch, as ``LABELLED_SCHEMA`` batches.
 
-        ``how`` maps each URI to its ``Resample`` or ``Align``, and the rows come in
-        the order of its URIs. ``limit`` and ``order`` apply to the reduced rows of
-        each URI, never to the readings behind them. Everything is computed before
-        this returns, so its errors reach HTTP before it sends headers.
+        ``how`` maps each URI to its ``Resample``, ``Align`` or ``Changes``, and the
+        rows come in the order of its URIs. ``limit`` and ``order`` apply to the
+        reduced rows of each URI, never to the readings behind them. Everything is
+        computed before this returns, so its errors reach HTTP before it sends headers.
         """
         if limit is not None and limit < 0:
             raise ValueError("limit must be nonnegative")
         mode = normalize_value_mode(value_mode)
-        if mode in ("coalesce", "typed"):
-            raise ValueError(f"value_mode={mode!r} mixes numbers and text: reduce one with 'numeric' or 'text'")
+        if mode == "coalesce" or (mode == "typed" and not all(isinstance(plan, Changes) for plan in how.values())):
+            raise ValueError(f"value_mode={mode!r} mixes numbers and text: reduce one with 'numeric' or 'text'. "
+                             "Only changes can be found in both, with 'typed'")
         snapshot = self._read_snapshot(epoch, after)
         reads = self._resolve_reads(how, view, mode, snapshot)
         for uri, (_, kind) in reads.items():

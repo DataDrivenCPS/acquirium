@@ -1,8 +1,9 @@
-"""Put the readings of streams on a time grid when they are read.
+"""Reduce the readings of streams when they are read.
 
 ``Resample`` gives one value per bucket of readings. ``Align`` gives every
 stream a value at the same grid times, so that streams can be compared row by
-row. Both compute each value once, from the stored readings: nothing here
+row. ``Changes`` keeps the readings where the value became another one. The
+first two compute each value once, from the stored readings: nothing here
 takes a value that was already averaged. In particular, a grid time with no
 readings of its own is filled from the readings on either side of it, not from
 the averages of the neighbouring buckets.
@@ -142,15 +143,29 @@ class Align(Resample):
             raise ValueError(f"fill={self.fill!r} needs numbers; text allows ffill or None")
 
 
+@dataclass(frozen=True)
+class Changes:
+    """The readings whose value is not the one of the reading before.
+
+    The first reading always counts, so the rows give the value of the stream at
+    any later time up to its last reading. They do not show where readings are
+    missing: a pump that ran before and after an outage did not change.
+    """
+
+    def check_text(self) -> None:
+        """Text can change as numbers can."""
+
+
 def reduce_streams(streams: Iterable[tuple[str, Iterable[pl.DataFrame]]],
-                   how: Mapping[str, Resample]) -> dict[str, pl.DataFrame]:
+                   how: Mapping[str, Resample | Changes]) -> dict[str, pl.DataFrame]:
     """Reduce each stream in ``how`` to a frame of ``ts`` and ``value``, oldest first.
 
     ``streams`` gives the name of a stream with its pages of ``ts`` (UTC
     nanoseconds) and ``value`` (numbers or text), the readings in time order and
     each time at most once. Where a page ends has no effect on the result. The
     pages of a stream are used up before the next stream is asked for. A stream
-    that never comes has no readings.
+    that never comes has no readings. For ``Changes``, a stream that mixes
+    numbers and text can have ``number`` and ``text`` in place of ``value``.
 
     ``Align`` gives all the streams the same times, from the first grid time
     that any of them has readings for to the last. Streams aligned together can
@@ -159,8 +174,12 @@ def reduce_streams(streams: Iterable[tuple[str, Iterable[pl.DataFrame]]],
     grids = {(plan.every_ns, plan.origin_ns) if isinstance(plan, Align) else None for plan in how.values()}
     if len(grids) > 1:
         raise ValueError("streams that are aligned together must share every and origin")
-    buckets = {name: _buckets(pages, how[name]) for name, pages in streams}
-    buckets = {name: buckets[name] if name in buckets else _buckets((), plan) for name, plan in how.items()}
+
+    def reduce(pages, plan):
+        return _changes(pages) if isinstance(plan, Changes) else _buckets(pages, plan)
+
+    buckets = {name: reduce(pages, how[name]) for name, pages in streams}
+    buckets = {name: buckets[name] if name in buckets else reduce((), plan) for name, plan in how.items()}
     found = [frame["label"] for frame in buckets.values() if frame.height]
     if found and None not in grids:
         ((every, _),) = grids
@@ -171,7 +190,30 @@ def reduce_streams(streams: Iterable[tuple[str, Iterable[pl.DataFrame]]],
                              f"range, more than {MAX_GRID_TIMES:,}: use a longer one or a shorter range")
         grid = pl.DataFrame({"label": pl.int_range(first, last + 1, every, eager=True)})
         buckets = {name: _on_grid(grid, frame, how[name]) for name, frame in buckets.items()}
-    return {name: frame.select(pl.col("label").cast(_TS).alias("ts"), "value") for name, frame in buckets.items()}
+    return {
+        name: frame.select(pl.col("label").cast(_TS).alias("ts"), *_values(frame)) for name, frame in buckets.items()
+    }
+
+
+def _values(frame: pl.DataFrame) -> list[str]:
+    """The columns that hold the readings: ``value``, or ``number`` and ``text``."""
+    return [name for name in ("value", "number", "text") if name in frame.columns]
+
+
+def _changes(pages: Iterable[pl.DataFrame]) -> pl.DataFrame:
+    """The readings that differ from the one before, with their time as ``label``."""
+    kept: list[pl.DataFrame] = []
+    last = None  # the last reading of the pages so far, which the next one is compared with
+    for page in pages:
+        rows = page.select(pl.col("ts").cast(_TS).cast(pl.Int64).alias("label"), *_values(page))
+        compared = rows if last is None else pl.concat([last, rows])
+        # The first row has nothing before it and always stays.
+        changed = compared.filter(
+            pl.any_horizontal(pl.col(name).ne_missing(pl.col(name).shift(1)) for name in _values(rows)))
+        kept.append(changed if last is None else changed.slice(1))
+        if rows.height:
+            last = rows.tail(1)
+    return pl.concat(kept) if kept else pl.DataFrame(schema={"label": pl.Int64, "value": pl.Float64})
 
 
 def _buckets(pages: Iterable[pl.DataFrame], how: Resample) -> pl.DataFrame:

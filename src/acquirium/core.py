@@ -105,18 +105,16 @@ def _project(rows: pa.RecordBatch, labels: dict[str, list[str]], mode: str, sing
 
 
 def frame_batches(frames: dict[str, pl.DataFrame], batch_size: int):
-    """Yield frames of ``ts`` and ``value`` as ``LABELLED_SCHEMA`` batches, each
-    under its label."""
+    """Yield frames of ``ts`` and ``value``, or ``number`` and ``text``, as
+    ``LABELLED_SCHEMA`` batches, each under its label."""
     # Even an empty result yields a batch, so Arrow readers receive the schema.
     yield pa.RecordBatch.from_pylist([], schema=LABELLED_SCHEMA)
     for label, frame in frames.items():
-        value, missing = pl.col("value"), pl.lit(None)
-        is_text = frame.schema["value"] == pl.String
+        if "value" in frame.columns:
+            frame = frame.rename({"value": "text" if frame.schema["value"] == pl.String else "number"})
+        columns = [pl.col(name) if name in frame.columns else pl.lit(None).alias(name) for name in ("number", "text")]
         for page in frame.iter_slices(batch_size):
-            rows = page.select(
-                "ts", pl.lit(label).alias("uri"),
-                number=missing if is_text else value, text=value if is_text else missing,
-            )
+            rows = page.select("ts", pl.lit(label).alias("uri"), *columns)
             yield from rows.to_arrow().cast(LABELLED_SCHEMA).to_batches()
 
 
@@ -355,10 +353,10 @@ class Core:
         """Yield each label of ``reads`` with the pages of its readings, one
         label after the other.
 
-        ``reads`` is as in ``labelled_batches``, with numeric and text modes
-        only. A page is a frame of ``ts`` and ``value``, oldest first. As with
-        ``itertools.groupby``, use the pages of a label before asking for the
-        next one. A label without readings is left out.
+        ``reads`` is as in ``labelled_batches``, without coalesced reads. A page is
+        a frame of ``ts`` and ``value``, oldest first. Typed reads have ``number`` and
+        ``text`` in place of ``value``. As with ``itertools.groupby``, use the pages of
+        a label before asking for the next one. A label without readings is left out.
         """
         lo, hi = _read_range(start, end, None, "asc", 1)
         # One scan per value mode. A stream with several labels is scanned once for each.
@@ -375,7 +373,9 @@ class Core:
             labels[stream] = label
 
         def page(rows, mode):
-            return pl.DataFrame({"ts": pl.from_arrow(rows["time"]), "value": pl.from_arrow(rows[_VALUES[mode]])})
+            values = {"number": "number", "text": "text"} if mode == "typed" else {"value": _VALUES[mode]}
+            return pl.DataFrame({"ts": pl.from_arrow(rows["time"])}
+                                | {name: pl.from_arrow(rows[column]) for name, column in values.items()})
 
         for mode, labels in scans:
             batches = _scan(snapshot, list(labels), start=lo, end=hi, values=_VALUES[mode])
