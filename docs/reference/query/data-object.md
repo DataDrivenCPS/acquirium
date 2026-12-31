@@ -223,6 +223,7 @@ The server computes the values from the stored readings when they are first need
 - When the readings of a property come from several streams, such as a log column that was renamed, they are read as one history. The streams must have the same unit.
 - A unit conversion before or after this call gives the values that converting every reading first would give.
 - The `start` and `end` given to `data()` select the readings. `limit` and `order` select from the buckets.
+- A bucket that is cut by `start` or `end` uses only its readings inside that range: with `start` at 10:20, the hourly bucket from 10:00 is computed from the readings from 10:20 on.
 
 **Parameters**
 
