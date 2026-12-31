@@ -746,17 +746,20 @@ class Manager:
         return {uri: found[0] for uri, found in streams.items()}
 
     @staticmethod
-    def _streams_at(uris, view, catalog, *, snapshot=None):
+    def _streams_at(uris, view, catalog, *, snapshot=None, streams=None):
         """Resolve each point and replacement chain using the caller's catalog.
 
         A point has several streams when its readings changed name, as a column
-        of a log file can from one version to the next.
+        of a log file can from one version to the next. ``streams`` states the
+        streams of some ``uris`` in place of the catalog.
         """
         from acquirium.replacements import STORAGE_VIEWS, ready_canonical
 
         if view not in STORAGE_VIEWS:
             raise ValueError("view must be 'canonical' or 'raw'")
-        points = catalog["points"]
+        if unknown := (streams or {}).keys() - set(uris):
+            raise ValueError(f"streams must only name requested uris, not {', '.join(sorted(unknown))}")
+        points = catalog["points"] | (streams or {})
         replacements = {} if view == "stored" else catalog[view]
         refs_by_uri = {uri: points.get(uri, (uri,)) for uri in uris}
         stages = {ref: replacements.get(ref, ref) for refs in refs_by_uri.values() for ref in refs}
@@ -773,29 +776,30 @@ class Manager:
 
     def timeseries_batches_many(self, uris, start=None, end=None, limit=None, order="asc",
                                 batch_size=10_000, value_mode="default", epoch=None, after=None,
-                                view="canonical"):
+                                view="canonical", streams=None):
         """Read several URIs' views at one epoch as ``LABELLED_SCHEMA`` batches.
 
         Each row's ``uri`` is the URI that asked for it. ``limit`` and
         ``order`` apply per URI, and a ``default`` mode reads each stream in
         its own kind, so every URI gets the rows ``timeseries_batch`` would
-        give it at the same epoch.
+        give it at the same epoch. ``streams`` can state the streams of a URI.
         """
         uris = list(dict.fromkeys(uris))
         if not uris:
             raise ValueError("uris must name at least one stream")
-        return self._pinned_read(uris, view, value_mode, epoch, after, single=False,
+        return self._pinned_read(uris, view, value_mode, epoch, after, single=False, streams=streams,
                                  start=start, end=end, limit=limit, order=order, batch_size=batch_size)
 
     def timeseries_reduced(self, how, start=None, end=None, limit=None, order="asc",
                            batch_size=10_000, value_mode="default", epoch=None, after=None,
-                           view="canonical"):
+                           view="canonical", streams=None):
         """Reduce the readings of several URIs at one epoch, as ``LABELLED_SCHEMA`` batches.
 
         ``how`` maps each URI to its ``Resample``, ``Align`` or ``Changes``, and the
         rows come in the order of its URIs. ``limit`` and ``order`` apply to the
-        reduced rows of each URI, never to the readings behind them. Everything is
-        computed before this returns, so its errors reach HTTP before it sends headers.
+        reduced rows of each URI, never to the readings behind them. ``streams`` can
+        state the streams of a URI. Everything is computed before this returns, so
+        its errors reach HTTP before it sends headers.
         """
         if limit is not None and limit < 0:
             raise ValueError("limit must be nonnegative")
@@ -804,7 +808,7 @@ class Manager:
             raise ValueError(f"value_mode={mode!r} mixes numbers and text: reduce one with 'numeric' or 'text'. "
                              "Only changes can be found in both, with 'typed'")
         snapshot = self._read_snapshot(epoch, after)
-        reads = self._resolve_reads(how, view, mode, snapshot)
+        reads = self._resolve_reads(how, view, mode, snapshot, streams)
         for uri, (_, kind) in reads.items():
             if kind == "text":
                 try:
@@ -826,17 +830,17 @@ class Manager:
                 raise ValueError("epoch precedes the after receipt")
         return self.core.engine.snapshot(epoch)
 
-    def _resolve_reads(self, uris, view, mode, snapshot):
+    def _resolve_reads(self, uris, view, mode, snapshot, streams=None):
         """The ``(stream, kind)`` that each URI reads at ``snapshot``. In ``default``
         mode that is the kind of the stream itself. A point with several streams
         reads a tuple of them, as one history."""
         catalog = self._catalog_at(snapshot)
         reads = {}
-        for uri, streams in self._streams_at(uris, view, catalog, snapshot=snapshot).items():
-            if len(streams) > 1:
-                streams = self._one_history(uri, streams, mode, catalog, snapshot)
-            kind = normalize_value_kind(catalog["kinds"].get(streams[0], "numeric")) if mode == "default" else mode
-            reads[uri] = (streams if len(streams) > 1 else streams[0], kind)
+        for uri, own in self._streams_at(uris, view, catalog, snapshot=snapshot, streams=streams).items():
+            if len(own) > 1:
+                own = self._one_history(uri, own, mode, catalog, snapshot)
+            kind = normalize_value_kind(catalog["kinds"].get(own[0], "numeric")) if mode == "default" else mode
+            reads[uri] = (own if len(own) > 1 else own[0], kind)
         return reads
 
     @staticmethod
@@ -861,7 +865,7 @@ class Manager:
         # Streams without readings come last, and the name settles a draw.
         return tuple(sorted(streams, key=lambda stream: (stream in last, last.get(stream), stream), reverse=True))
 
-    def _pinned_read(self, uris, view, value_mode, epoch, after, *, single, **bounds):
+    def _pinned_read(self, uris, view, value_mode, epoch, after, *, single, streams=None, **bounds):
         """Resolve all requested labels and value kinds at the snapshot we read.
 
         ``after`` first waits for live evaluation. Resolution and
@@ -873,7 +877,7 @@ class Manager:
 
         def pinned_batches():
             snapshot = self._read_snapshot(epoch, after)
-            reads = self._resolve_reads(uris, view, mode, snapshot)
+            reads = self._resolve_reads(uris, view, mode, snapshot, streams)
             if single and mode != "typed":
                 stream, kind = reads[uris[0]]
                 batches = self.core.batches(stream, mode=kind, snapshot=snapshot, **bounds)

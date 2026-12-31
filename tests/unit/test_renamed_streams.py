@@ -78,6 +78,25 @@ def test_a_renamed_point_is_reduced_from_its_whole_history(plant):
     assert (aligned[5], aligned[35]) == (1.5, 5.5)
 
 
+def test_a_request_can_state_the_streams_of_a_name(plant):
+    _, http, _ = plant
+
+    def read(streams, uris=(PRESSURE, "old only")):
+        response = http.post("/timeseries", json={"uris": uris, "streams": streams, "reduce": {
+            "kind": "resample", "every": "1h", "agg": "count"}})
+        if response.status_code != 200:
+            return response.status_code, str(response.json()["detail"])
+        frame = pl.read_ipc_stream(response.content)
+        return dict(zip(frame["uri"], frame["number"]))
+
+    # Any name can stand for a stream. The point keeps its own streams unless they are stated.
+    assert read({"old only": [OLD]}) == {PRESSURE: 6.0, "old only": 4.0}
+    assert read({"old only": [OLD], PRESSURE: [NEW]}) == {PRESSURE: 3.0, "old only": 4.0}
+    # A stated name that is not asked for is a mistake, and so is one without streams.
+    assert read({"other": [OLD]}) == (400, "streams must only name requested uris, not other")
+    assert read({PRESSURE: []})[0] == 422
+
+
 def test_a_name_that_must_be_one_stream_is_still_refused(plant):
     manager, _, _ = plant
     with pytest.raises(ValueError, match="multiple references; select an explicit stream_uri"):

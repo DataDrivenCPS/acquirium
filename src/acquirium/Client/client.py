@@ -660,6 +660,8 @@ class AcquiriumClient(GraphReads):
         end_ns: int | None = None,
         after: int | Write | Iterable[Write] | None = None,
         view: str = "canonical",
+        streams: Mapping[str, list[str]] | None = None,
+        reduce: Mapping[str, Any] | None = None,
     ) -> pl.DataFrame:
         """Read several streams at one epoch in one request.
 
@@ -671,10 +673,17 @@ class AcquiriumClient(GraphReads):
         ones ``timeseries_df`` returns for it at the same epoch. Pass
         ``epoch`` to read where an earlier call read; without it the server
         reads its latest epoch.
+
+        ``streams`` and ``reduce`` are the fields of ``POST /timeseries``. The
+        first states which streams some of the ``uris`` stand for. The second
+        asks for one value per time bucket, for values at shared grid times or
+        for changes only. :class:`~acquirium.Client.data_object.DataObject` has
+        a method for each: ``resample``, ``align`` and ``changes``.
         """
+        options = {name: value for name, value in (("streams", streams), ("reduce", reduce)) if value is not None}
         with self._timeseries(
             timeout, uris=list(uris), start=start, end=end, start_ns=start_ns, end_ns=end_ns,
-            limit=limit, order=order, value_mode=value_mode, epoch=epoch, after=after, view=view,
+            limit=limit, order=order, value_mode=value_mode, epoch=epoch, after=after, view=view, **options,
         ) as response:
             return pl.concat(list(_arrow_batches(response)))
 

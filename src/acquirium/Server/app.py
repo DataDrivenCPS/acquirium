@@ -1515,10 +1515,16 @@ def _for_each(name: str, value, uris: list[str]) -> dict[str, Any]:
 
 class TimeseriesRead(BaseModel):
     """The body of ``POST /timeseries``: the query parameters of
-    ``GET /timeseries``, with ``uris`` in place of ``uri``, and ``reduce``. An
-    unknown field is an error, so that a misspelled one is not passed over."""
+    ``GET /timeseries``, with ``uris`` in place of ``uri``, and ``streams`` and
+    ``reduce``. An unknown field is an error, so that a misspelled one is not
+    passed over.
+
+    ``streams`` states which streams to read for some of the ``uris``, as one
+    history each. A point then reads only the streams of one source, or a name
+    of the caller's own stands for a stream that is asked for twice."""
     model_config = {"extra": "forbid"}
     uris: list[str] = Field(min_length=1)
+    streams: dict[str, Annotated[list[str], Field(min_length=1)]] | None = None
     reduce: Annotated[ResampleReduction | AlignReduction | ChangesReduction, Field(discriminator="kind")] | None = None
     start: str | None = None
     end: str | None = None
@@ -1569,6 +1575,7 @@ def read_timeseries(request: Request, req: TimeseriesRead):
         order=req.order,
         batch_size=request.app.state.read_batch_size,
         value_mode=req.value_mode,
+        streams=req.streams,
     )
     return _arrow_response(batches)
 
