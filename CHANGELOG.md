@@ -63,6 +63,9 @@ change in any release.
 - A driver's `source_id` from its `[[drivers]]` config is set before `setup()`
   runs, as the error for a missing `source_id` said. A value assigned in
   `setup()` still wins.
+- The server raises its limit on open files when it starts. Reads that open
+  many Parquet files of a large store could fail with "Too many open files",
+  first on macOS, which allows 256 by default.
 
 ### Added
 - `DataObject.resample()`, `align()` and `changes()`: one value per time
