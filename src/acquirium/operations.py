@@ -138,6 +138,9 @@ def issues(data):
         if warnings := row.get("unit_warnings"):
             add("warning", "driver", "unit_conflict",
                 f"{warnings} stream(s) keep a corrected unit; collection continues", name)
+        if refused := row.get("refused_files"):
+            add("warning", "driver", "refused_files",
+                f"{refused} file(s) refused and skipped until they change; see acquirium driver inspect {name}", name)
         if row.get("activity", {}).get("failing"):
             add("error", "driver", "collection", "Latest collection failed", name)
         if row.get("activity", {}).get("write_failing"):

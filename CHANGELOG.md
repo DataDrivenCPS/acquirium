@@ -42,6 +42,10 @@ change in any release.
   processes without a terminal, so it could only log that it was skipped.
 
 ### Fixed
+- A file whose readings the server refuses no longer blocks the files after it.
+  `FileIngestDriver` skips the file until it changes, the graph changes or the
+  driver restarts, and `acquirium status` warns about it. It used to send the
+  same file first on every tick.
 - Historical reads use the stream catalog saved in Escapement at their epoch.
   Snapshots and open Arrow responses keep their epoch pinned against retention
   while open.

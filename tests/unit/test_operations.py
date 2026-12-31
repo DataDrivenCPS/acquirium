@@ -62,6 +62,15 @@ def test_check_reports_faults_without_treating_progress_as_failure(client, faile
     client._http.close.assert_called_once()
 
 
+def test_files_the_server_refused_are_a_warning():
+    report = observe(dict(engine=dict, uptime=lambda: 1, startup=dict, transforms=list,
+                          drivers=lambda: [dict(name="plant", status="running", refused_files=2)],
+                          actors=lambda: dict(running=[], failed=[], stopped=[])))
+    issue, = [issue for issue in report["issues"] if issue["component"] == "driver"]
+    assert (issue["severity"], issue["name"]) == ("warning", "plant")
+    assert "2 file(s) refused" in issue["message"]
+
+
 def test_unreachable_and_invalid_viewer_options(client):
     client._http.get.side_effect = requests.ConnectionError("offline")
     run = CliRunner()

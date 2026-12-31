@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from rdflib import URIRef
+from requests import HTTPError
 
 from acquirium.Client.client import UnregisteredStreamError
 from acquirium.DriverState import DriverState
@@ -48,6 +49,18 @@ class UndeclaredStreamError(ValueError):
 
 class DriverBufferFull(RuntimeError):
     """Raised when an ingest driver's in-memory observation buffer is full."""
+
+
+def _refused(error: Exception) -> bool:
+    """Whether the observations themselves are at fault, so that sending them
+    again cannot succeed: they name an undeclared stream, or the server read
+    them and found them invalid. A lost connection, a full inbox, a missing
+    registration or a deletion in progress can pass, and are not refusals."""
+    if isinstance(error, UndeclaredStreamError):
+        return True
+    # The subclasses of HTTPError name conditions of the stream, not of its data.
+    return (type(error) is HTTPError and error.response is not None
+            and error.response.status_code in {400, 413, 422})
 
 
 @dataclass(frozen=True)
@@ -909,7 +922,8 @@ class FileIngestDriver(IngestDriver):
     Configure ``source_id``, ``watch_dir``, and ``glob``, then implement
     :meth:`read`. The framework owns discovery, per-file cursors persisted
     across restarts, stream registration, insertion, and error isolation so one
-    unreadable file cannot stall the rest.
+    unreadable file, or one whose data the server refuses, cannot stall the
+    rest. A refused file is skipped until it changes or the driver restarts.
 
     Example::
 
@@ -978,6 +992,30 @@ class FileIngestDriver(IngestDriver):
         # observations, request ID). Keep the exact page for retries after
         # a lost reply. A process restart rereads from the saved cursor.
         self._unsent: dict[str, tuple[Any, Any, Any, str]] = {}
+        # A page the server refused, by file: its cursor, what the file
+        # looked like when it was read, and the reason. Sending it again would
+        # fail again, so the file waits for a change. A restart tries it once more.
+        self._skipped: dict[str, tuple[Any, tuple[int, int] | None, str]] = {}
+
+    def health(self) -> dict[str, Any]:
+        """Add the files being skipped to the report of ``IngestDriver.health``."""
+        skipped = [{"file": file, "reason": reason}
+                   for file, (_, _, reason) in sorted(self._skipped.copy().items())]
+        return {**super().health(), "skipped_files": skipped}
+
+    def _graph_changed(self) -> None:
+        super()._graph_changed()
+        # The change may declare a stream that a refused file names.
+        self._skipped.clear()
+
+    @staticmethod
+    def _version(path: Path) -> tuple[int, int] | None:
+        """The file's modification time and size, or ``None`` once it is gone."""
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        return stat.st_mtime_ns, stat.st_size
 
     def tick(self) -> None:
         """Read one page from each matching file and checkpoint its cursor."""
@@ -985,6 +1023,7 @@ class FileIngestDriver(IngestDriver):
         # shows up, so a model's bindings are complete from the first tick.
         self.register_declared()
 
+        waiting: list[str] = []
         for path in sorted({
             match
             for pattern in self.file_patterns
@@ -993,10 +1032,15 @@ class FileIngestDriver(IngestDriver):
         }):
             key = str(path)
             cursor = self._cursors.get(key)
+            version = self._version(path)
+            if key in self._skipped and self._skipped[key][:2] == (cursor, version):
+                waiting.append(path.name)
+                continue
             unsent = self._unsent.get(key)
             if unsent is not None and unsent[0] == cursor:
                 _, next_cursor, observations, request_id = unsent
             else:
+                unsent = None
                 self.collection_attempt()
                 try:
                     batch = self.read(path, cursor)
@@ -1017,7 +1061,19 @@ class FileIngestDriver(IngestDriver):
             # and the page in _unsent for the next tick.
             if observations is not None and not observations.is_empty():
                 self._unsent[key] = (cursor, next_cursor, observations, request_id)
-                result = self.insert_observations(observations, request_id=request_id)
+                try:
+                    result = self.insert_observations(observations, request_id=request_id)
+                except Exception as exc:
+                    if not _refused(exc):
+                        raise
+                    del self._unsent[key]
+                    # The file may have changed since a resent page was read.
+                    # Read it again next tick rather than skip it.
+                    if unsent is None:
+                        self._skipped[key] = (cursor, version, str(exc))
+                    logger.error("%s: the readings of %s were refused; skipping the file until it changes: %s",
+                                 type(self).__name__, path.name, exc)
+                    continue
                 if not result.get("ok", False):
                     raise RuntimeError(f"observation insertion failed for {path.name}: {result!r}")
                 logger.info(
@@ -1026,8 +1082,12 @@ class FileIngestDriver(IngestDriver):
                 )
 
             self._unsent.pop(key, None)
+            self._skipped.pop(key, None)
             self._cursors[key] = next_cursor
             self.state.set("cursors", self._cursors)
+        if waiting:
+            logger.warning("%s: %d refused file(s) still skipped, unchanged since: %s", type(self).__name__,
+                           len(waiting), ", ".join(waiting[:5]) + (", ..." if len(waiting) > 5 else ""))
 
 
 class EventIngestDriver(IngestDriver):

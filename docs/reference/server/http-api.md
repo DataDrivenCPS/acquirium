@@ -647,7 +647,7 @@ Signal a driver to stop, wait up to 10 seconds for the current tick, run its `st
 
 ### `GET /drivers/list`
 
-List the drivers running on this server. Takes no parameters. Each driver has `streams` (`active` and `total` declared), and `unit_warnings`, the number of its streams that keep a corrected unit the driver's declaration contradicts. Those streams are still collected and count as active.
+List the drivers running on this server. Takes no parameters. Each driver has `streams` (`active` and `total` declared), and `unit_warnings`, the number of its streams that keep a corrected unit the driver's declaration contradicts. Those streams are still collected and count as active. `refused_files` is the number of files a file driver skips because the server refused their readings. `GET /drivers/inspect` lists them with the reasons in `skipped_files`.
 
 **Response**
 

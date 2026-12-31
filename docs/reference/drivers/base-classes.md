@@ -177,7 +177,7 @@ Driver that reads files from a watched directory. Implement [`read(path, cursor)
 
 - `ValueError`: from `setup()`, when `source_id`, `watch_dir` or `glob` is missing or empty.
 
-On each tick the class visits the matching files in sorted order. A file whose `read` raises is logged and skipped, and the other files are still read. A file whose `read` returns the same cursor as before is skipped. The cursors are saved in [`self.state`](state.md) under the key `"cursors"`.
+On each tick the class visits the matching files in sorted order. A file whose `read` raises is logged and skipped, and the other files are still read. The same applies when the server refuses the readings themselves, for example a time outside the range it can store. That file is not read again until it changes, the graph changes or the driver restarts, and `acquirium status` warns about it. A large file is sent in several requests, so the part before the refused request is already stored. When the server cannot be reached or its inbox is full, the tick ends and the same rows are sent again on the next one. A file whose `read` returns the same cursor as before is skipped. The cursors are saved in [`self.state`](state.md) under the key `"cursors"`.
 
 **Example**
 
