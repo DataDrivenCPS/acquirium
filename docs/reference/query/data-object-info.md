@@ -23,8 +23,8 @@ d = q.data(start=start, end=end)
 | [`DataObject.bindings`](#dataobjectbindings) | One record per matched stream |
 | [`DataObject.refresh_stats`](#dataobjectrefresh_stats) | Forget the cached statistics |
 
-`total_rows`, `time_range` and `bindings` read stream statistics from the server. The statistics are fetched once, on first use, for every stream of the `data()` call. The objects returned by `by()` and `convert_to()` share them.
-The statistics describe everything stored in the streams. They do not depend on the `start` and `end` given to `data()`.
+`total_rows`, `time_range` and `bindings` read stream statistics from the server. The statistics are fetched once, on first use, for every stream of the `data()` call. The objects returned by `by()`, `convert_to()`, `resample()`, `align()` and `changes()` share them.
+The statistics describe everything stored in the streams. They do not depend on the `start` and `end` given to `data()`, and they count the stored readings, also for an object that is resampled.
 
 ## `DataObject.metadata`
 

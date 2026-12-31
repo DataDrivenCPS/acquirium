@@ -289,8 +289,8 @@ the name.
 | `POST /insert_timeseries_arrow` | Arrow `source_id, stream_name, ts, value`; required `X-Acquirium-Request-Id` |
 | `POST /delete_timeseries` | `{source_id, stream_name, timestamps: [UTC-ns], request_id}` |
 | `GET /timeseries` | [Read one stream](#get-timeseries) as Arrow |
-| `POST /timeseries` | [Read a group](#post-timeseries) at one epoch |
-| `POST /timeseries_info` | `{uris: [...], view: "canonical", epoch: optional, after: optional}` to counts and UTC bounds after the supplied sequence |
+| `POST /timeseries` | [Read a group](#post-timeseries) at one epoch, or [reduce it](#reduce) to buckets, shared times or changes |
+| `POST /timeseries_info` | `{uris: [...], view: "canonical", epoch: optional, after: optional}` to counts and UTC bounds after the supplied sequence. For a property with several streams, a time that two of them share counts twice |
 | `POST /timeseries_exists` | Same read selectors; returns `{uris: [...]}` with rows present |
 | `GET /engine/status` | Admission, publication and evaluation progress, backlog, faults and process information |
 | `GET /engine/snapshot` | Published epoch, applied sequence, complete active plan, per-operator failures. Returns once the plan reflects the metadata graph as of the request; while a transform install is under way it waits up to 30 s, and `plan_current` is `false` if the plan is still behind |
@@ -364,7 +364,8 @@ including a schema when the selection is empty.
 ### `POST /timeseries`
 
 Send a JSON object with a nonempty `uris` array in place of the GET query
-parameter `uri`. The other fields are shared.
+parameter `uri`. The other fields are shared, except `streams` and `reduce`,
+which only POST has. A field that is not listed here fails with HTTP 422.
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
@@ -377,6 +378,8 @@ parameter `uri`. The other fields are shared.
 | `limit` | unlimited | Maximum rows per URI after value filtering, including zero |
 | `order` | `asc` | Oldest first (`asc`) or newest first (`desc`) within each URI |
 | `value_mode` | `default` | [Which values to return](../../explanation/values.md#numbers-and-text) |
+| `streams` (POST) | omitted | `{uri: [stream, ...]}`: the streams to read for some of the `uris`, in place of their own |
+| `reduce` (POST) | omitted | [Return buckets, shared times or changes](#reduce) in place of readings |
 
 The URI identifies what you requested. The view selects the values, the
 snapshot fixes when the selection is evaluated, and the value mode determines
@@ -390,6 +393,14 @@ even when a canonical stage supplies the values or falls back during backfill.
 Distinct URIs resolving to one stage each get its readings. Repeated identical
 URIs count once. Rows for different URIs can interleave. Empty or unknown
 streams contribute no rows.
+
+**A property with several streams** is read as one history in time order, as
+when a column of a log file was renamed. Where two streams have a reading at
+the same time, the stream that was read last counts. `limit` and `order` apply
+to the whole history. Streams in different units fail with HTTP 400, and so do
+streams of numbers and of text in the `default` mode. Use `streams` to read only
+some of them. A key of `streams` can also be a name of your own, listed in
+`uris`, to ask for one stream twice.
 
 **Other GET modes** retain `ts` (timestamp[ns, UTC]), `value` (Float64 or
 UTF-8) and `uri` (the resolved physical stream).
@@ -409,6 +420,48 @@ for page in client.timeseries_batches(uris[0], value_mode="typed", view="stored"
 `timeseries_df(uri, ...)` and `timeseries_batches(uri, ...)` use GET.
 All three methods use half-open ranges. In contrast, the higher-level
 `Stream.dataframe(end=...)` includes the entire final microsecond.
+
+#### `reduce`
+
+The server computes these values from the stored readings between the bounds.
+The response has the columns of every POST read. Its rows come by URI, in the
+order of `uris`, and `limit` and `order` apply to the reduced rows.
+
+```json
+{
+  "uris": ["urn:plant/flow", "urn:plant/level"],
+  "start": "2026-01-01", "end": "2026-01-08",
+  "reduce": {
+    "kind": "align", "every": "5m",
+    "agg": {"urn:plant/flow": "mean", "urn:plant/level": "interpolate"}
+  }
+}
+```
+
+| `kind` | Rows |
+| --- | --- |
+| `resample` | One value per bucket of `every`. A bucket without readings has no row |
+| `align` | A value for every URI at the same times. A time without a value has a row with neither `number` nor `text` |
+| `changes` | The first reading and each later one whose value differs from the one before. It has no other fields |
+
+| Field of `reduce` | Default | Meaning |
+| --- | --- | --- |
+| `every` | required | Width of a bucket or step between two times, such as `10s`, `5m` or `1h30m`; at most `36500d` |
+| `agg` | `mean` | `mean`, `min`, `max`, `sum`, `count`, `first`, `last`, `median`, `mode` or `closest`; for `align` also `interpolate` |
+| `origin` | `0` | A bucket edge or grid time: UTC nanoseconds or an ISO 8601 timestamp |
+| `label` | `center` | `left`, `center` or `right` |
+| `fill` (`align`) | `null` | `ffill`, `interpolate`, a number, or `null` to leave empty times empty |
+
+`agg` and `fill` can be an object with one value for each requested URI. It must
+name them all. [`DataObject.resample`](../query/data-object.md#dataobjectresample)
+and [`DataObject.align`](../query/data-object.md#dataobjectalign) explain the
+options.
+
+Text allows `count`, `first`, `last`, `mode` and `closest`, filled with `ffill`
+or `null`. `resample` and `align` read either numbers or text, so `value_mode`
+must not be `coalesce` or `typed`. `changes` accepts `typed`, which finds changes
+between numbers and text too. Values are in the unit of the stream. A request that
+cannot be computed fails with HTTP 400 before any row is sent.
 
 ## Semantic resolution
 

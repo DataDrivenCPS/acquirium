@@ -95,6 +95,10 @@ The result is a polars dataframe.
 If you use pandas, convert it with `q.dataframe().to_pandas()`.
 To open it in Excel, save it as a CSV file with `q.dataframe().write_csv("readings.csv")`.
 
+The rows above only line up when the streams were read at the same moment.
+[`q.data().align("5m")`](../reference/query/data-object.md#dataobjectalign) gives every stream a value at the same times,
+and [`q.data().resample("1h")`](../reference/query/data-object.md#dataobjectresample) gives one value per hour.
+
 The other format is **narrow**, which gives one row per reading.
 This is useful when the streams do not share timestamps, or for text values.
 
