@@ -14,7 +14,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from escapement import Engine, Receipt
 
-from acquirium.internals.models import MAX_REQUEST_ROWS
+from acquirium.internals.models import MAX_REQUEST_ROWS, MAX_TABLE_ROWS
 from acquirium.internals.timestamps import iso_from_ns, time_ns, times_ns
 from acquirium.Storage.values import split_values
 
@@ -137,6 +137,14 @@ def _read_range(start, end, limit, order, batch_size):
     return lo, hi
 
 
+# Room for the largest Arrow insert. Escapement counts its own encoding, which
+# repeats the stream URI on every row. It publishes up to ``epoch_requests``
+# waiting requests at once and holds them all in memory, so larger requests
+# need a lower count than its default of 128. A limit on the rows of an epoch
+# would not slow small requests down as this one does.
+_REQUEST_LIMITS = {"max_request_rows": MAX_TABLE_ROWS, "max_request_bytes": 128 << 20, "epoch_requests": 8}
+
+
 class Core:
     """Acquirium's Arrow transport for Escapement."""
 
@@ -144,9 +152,10 @@ class Core:
         """Open the store with Escapement’s default version cleanup."""
         if "history_epochs" in settings or "retention" in settings:
             raise ValueError("Remove history_epochs and retention. Escapement manages old versions automatically.")
-        self.engine = Engine.open(path, **settings)
+        self.engine = Engine.open(path, **{**_REQUEST_LIMITS, **settings})
 
-    def ingest(self, source: str, request_id: str, frame: pl.DataFrame, *, replace=()) -> IngestResult:
+    def ingest(self, source: str, request_id: str, frame: pl.DataFrame, *, replace=(),
+               max_rows: int = MAX_REQUEST_ROWS) -> IngestResult:
         """Submit ``stream_uri``, timezone-aware ``ts`` and ``value`` rows, or rows
         with ``operation`` ``"delete"``. Each value is stored as its row's
         ``value_kind`` (numeric when absent; see ``split_values``).
@@ -155,8 +164,8 @@ class Core:
         request, so it holds exactly the rows supplied for it. The result
         includes the receipt and the normalized upsert count."""
         replace = sorted(set(replace))
-        if frame.height + len(replace) > MAX_REQUEST_ROWS:
-            raise ValueError(f"a request may contain at most {MAX_REQUEST_ROWS:,} rows")
+        if frame.height + len(replace) > max_rows:
+            raise ValueError(f"a request may contain at most {max_rows:,} rows")
         dtype = frame.schema["ts"]
         if not isinstance(dtype, pl.Datetime) or dtype.time_zone is None:
             raise ValueError("ts must be a timezone-aware datetime column")

@@ -144,7 +144,7 @@ def test_migration_merges_with_live_readings_and_refuses_conflicts(tmp_path, mon
 
     sender.timeseries_batches.side_effect = source_batches
     # Flush a missing batch while the merge still has destination rows to read.
-    monkeypatch.setattr(migration, "MAX_REQUEST_ROWS", 1)
+    monkeypatch.setattr(migration, "TABLE_REQUEST_ROWS", 10)
 
     client = aq.init(data_dir=tmp_path, exact_only=True, timeout=60)
     try:
@@ -316,12 +316,12 @@ def test_migration_retries_transient_failures_and_rechecks_partial_copies(tmp_pa
         yield from _typed_pages(rows, **options)
 
     sender.timeseries_batches.side_effect = source_batches
-    monkeypatch.setattr(migration, "MAX_REQUEST_ROWS", 1)
+    monkeypatch.setattr(migration, "TABLE_REQUEST_ROWS", 10)
     monkeypatch.setattr(migration, "_RETRY_DELAY_S", 0)
 
     client = aq.init(data_dir=tmp_path, exact_only=True, timeout=60)
     try:
-        monkeypatch.setattr("acquirium.Client.client.MAX_REQUEST_ROWS", 1)
+        monkeypatch.setattr("acquirium.Client.client.TABLE_REQUEST_ROWS", 1)
         insert = client.client._post_admitted
         calls = []
 

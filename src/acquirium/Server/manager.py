@@ -34,7 +34,9 @@ from acquirium.internals.atomic_file import canonical_json
 from acquirium.internals.qudt_units import QUDTUnitConverter
 from acquirium.Server.config import OntologySource, check_storage_paths
 from acquirium.Server.memory import default_duckdb_memory_limit
-from acquirium.internals.models import LogEntry, TimeIntervalModel, compute_stream_uri
+from acquirium.internals.models import (
+    MAX_REQUEST_ROWS, MAX_TABLE_ROWS, LogEntry, TimeIntervalModel, compute_stream_uri,
+)
 from acquirium.internals.internals_namespaces import *
 
 from typing import Any
@@ -920,9 +922,9 @@ class Manager:
         if not {"ts", "value"}.issubset(frame.columns):
             raise ValueError("Arrow ingest requires ts and value columns")
         frame = frame.select(pl.col("stream_name").replace_strict(refs).alias("stream_uri"), "ts", "value")
-        return self._ingest(source_id, frame, request_id)
+        return self._ingest(source_id, frame, request_id, max_rows=MAX_TABLE_ROWS)
 
-    def _ingest(self, source_id, frame, request_id, *, replace=()) -> IngestResult:
+    def _ingest(self, source_id, frame, request_id, *, replace=(), max_rows=MAX_REQUEST_ROWS) -> IngestResult:
         """Submit ``stream_uri``/``ts``/``value`` rows, each value stored as its
         stream's declared kind."""
         import polars as pl
@@ -934,7 +936,8 @@ class Manager:
             frame = frame.with_columns(
                 pl.col("stream_uri").replace_strict(kinds, return_dtype=pl.String).alias("value_kind")
             )
-            return self.core.ingest(source_id, request_id or str(uuid.uuid4()), frame, replace=replace)
+            return self.core.ingest(source_id, request_id or str(uuid.uuid4()), frame,
+                                    replace=replace, max_rows=max_rows)
 
     def _validate_refs(self, source, references):
         """Each registered reference's value kind; unregistered or foreign

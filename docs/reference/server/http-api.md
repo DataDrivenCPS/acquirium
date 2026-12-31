@@ -286,7 +286,7 @@ the name.
 | `POST /stream_views` | `{uris: [...], epoch: optional}` returns the epoch and each reference's `current` and `raw` streams, with unit metadata when available |
 | `POST /sparql_snapshot` | Resolve SPARQL bindings and stream views at one published epoch |
 | `POST /insert_timeseries` | JSON list of `{source_id, stream_name, request_id, values, replace: false}`; items sharing a `request_id` form one atomic request, and `replace` makes that stream hold exactly `values` |
-| `POST /insert_timeseries_arrow` | Arrow `source_id, stream_name, ts, value`; required `X-Acquirium-Request-Id` |
+| `POST /insert_timeseries_arrow` | Arrow `source_id, stream_name, ts, value`, at most 260,000 rows; required `X-Acquirium-Request-Id` |
 | `POST /delete_timeseries` | `{source_id, stream_name, timestamps: [UTC-ns], request_id}` |
 | `GET /timeseries` | [Read one stream](#get-timeseries) as Arrow |
 | `POST /timeseries` | [Read a group](#post-timeseries) at one epoch |

@@ -51,6 +51,12 @@ The loops meet at three points:
 - **A full inbox pushes back.** The inbox holds `max_pending_requests`
   accepted writes (100,000 by default). If publication falls that far behind,
   inserts get 503, and drivers keep their rows and retry.
+- **File drivers keep pace.** A long inbox makes publication slower, as
+  clearing a published write rewrites the data of those still waiting. A file
+  driver therefore stays about one large file ahead: it reads the next file
+  while the last one publishes, and sends it once no more than 500,000 rows
+  wait. If they still wait after 5 minutes, the tick fails and the file is
+  sent on a later one.
 - **They share a store.** Admission and publication commit to the same database,
   so heavy publication can also lengthen the acceptance round trip.
 

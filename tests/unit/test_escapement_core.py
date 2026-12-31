@@ -10,6 +10,7 @@ import pytest
 from escapement import NotFound, Refused
 
 from acquirium.core import Core, LABELLED_SCHEMA, SCHEMA
+from acquirium.internals.models import MAX_TABLE_ROWS
 from acquirium.internals.timestamps import time_ns, times_ns
 from tests.epoch_helpers import plan, readings, value
 
@@ -139,6 +140,24 @@ def test_old_measurements_survive_version_cleanup_and_restart(tmp_path):
         assert value(core.engine.snapshot(), "urn:sensor", 1001) == 2
         with pa.RecordBatchReader.from_stream(core.engine.snapshot().versions()) as reader:
             assert reader.read_all()["number"].to_pylist() == [99, 2]
+
+
+def test_a_table_request_may_carry_more_rows_than_other_requests(core):
+    rows = pl.DataFrame({
+        "stream_uri": pl.Series(["urn:acquirium#00000000-0000-5000-8000-000000000001"]).new_from_index(0, MAX_TABLE_ROWS),
+        "ts": pl.int_range(MAX_TABLE_ROWS, eager=True).cast(pl.Datetime("ns", "UTC")),
+        "value": pl.Series(["a status message of some length"]).new_from_index(0, MAX_TABLE_ROWS),
+        "value_kind": pl.Series(["text"]).new_from_index(0, MAX_TABLE_ROWS),
+    })
+    for limit, options in ((10_000, {}), (MAX_TABLE_ROWS, {"max_rows": MAX_TABLE_ROWS})):
+        too_many = pl.concat([rows, rows.head(1)]).head(limit + 1)
+        with pytest.raises(ValueError, match=f"at most {limit:,} rows"):
+            core.ingest("gateway", "refused", too_many, **options)
+    result = core.ingest("gateway", "table", rows, max_rows=MAX_TABLE_ROWS)
+    assert result.rows_inserted == MAX_TABLE_ROWS
+    snapshot = core.wait(result.receipt)
+    with pa.RecordBatchReader.from_stream(snapshot.read(["urn:acquirium#00000000-0000-5000-8000-000000000001"])) as reader:
+        assert sum(batch.num_rows for batch in reader) == MAX_TABLE_ROWS
 
 
 def test_pages_preserve_nanoseconds_and_return_more_than_ten_thousand(core):

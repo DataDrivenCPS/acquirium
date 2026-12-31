@@ -10,6 +10,16 @@ change in any release.
 
 ## [Unreleased]
 
+- Arrow tables are inserted in requests of 130,000 to 260,000 rows instead of
+  10,000. An import of old data writes less than half as much to disk. JSON
+  inserts and event drivers keep the 10,000-row limit. Upgrade the server
+  before its clients and drivers: an older server refuses the larger requests.
+  A table resent under its own `request_id` splits differently after the
+  upgrade, so finish such retries first. A proxy in front of the server must
+  allow bodies of 128 MB.
+- File drivers stay about one large file ahead of publication. With larger
+  requests they could send files faster than Escapement publishes them, and
+  a long inbox slows publication and multiplies what it writes to disk.
 - `duckdb_memory_limit` defaults to a quarter of the machine's memory, or of
   the container's limit. DuckDB used to take up to 80%, which left too little
   for the server's other work during a large import. Set the key to change it.

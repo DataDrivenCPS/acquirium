@@ -17,7 +17,7 @@ from acquirium.Server.config import load_config
 from acquirium.Server.manager import Manager
 from acquirium.Server.memory import total_memory
 from acquirium.Storage import graph_store
-from acquirium.internals.models import compute_stream_uri
+from acquirium.internals.models import MAX_TABLE_ROWS, compute_stream_uri
 from tests import transform_calculations
 from tests.transform_helpers import captured, declare, deploy, stream_input
 from acquirium.transforms import Output
@@ -75,8 +75,12 @@ def test_default_resources_and_engine_managed_history(start):
         # Omitted overrides are left out, so Escapement's defaults apply:
         # build workers inherit the live count, and the budget is 500,000.
         assert "build_workers" not in settings
-        assert {"pass_rows", "epoch_requests", "partition_interval", "stream_groups",
+        assert {"pass_rows", "partition_interval", "stream_groups",
                 "seal_after", "change_log_rows", "settlement_rows"}.isdisjoint(settings)
+        # Arrow inserts may carry more rows than Escapement's default limits
+        # allow, and fewer requests may then share an epoch.
+        assert settings["max_request_rows"] == MAX_TABLE_ROWS
+        assert settings["epoch_requests"] * settings["max_request_rows"] < 2_500_000
 
 
 def test_escapements_own_memory_variable_still_applies(start):

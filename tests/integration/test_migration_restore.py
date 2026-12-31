@@ -208,7 +208,7 @@ def test_copy_restore_and_rollback(tmp_path, monkeypatch):
             send = target._post_admitted
 
             def lose_reply(path, **kwargs):
-                """Drop one HTTP reply inside a multi-request verification chunk."""
+                """Drop the reply to the first request of a copy."""
                 reply = send(path, **kwargs)
                 if path == "/insert_timeseries_arrow" and reply.json()["rows_inserted"] > 1_000:
                     # The first request can return immediately on admission.
@@ -218,6 +218,8 @@ def test_copy_restore_and_rollback(tmp_path, monkeypatch):
                 return reply
 
             with monkeypatch.context() as patch:
+                # Copy in several requests, so that the lost one leaves a part.
+                patch.setattr("acquirium.migration.TABLE_REQUEST_ROWS", 10_000)
                 patch.setattr(target, "_post_admitted", lose_reply)
                 with pytest.raises(ConnectionError, match="lost migration reply"):
                     migrate(source, target, dry_run=False, report=report.append)

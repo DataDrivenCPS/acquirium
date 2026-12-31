@@ -42,6 +42,14 @@ logger = logging.getLogger("acquirium.driver")
 # buffer keeps collecting while it waits.
 DRIVER_CAPACITY_RETRY_S = 300
 
+# How many accepted rows a file driver lets wait for publication before it
+# sends another file. The inbox itself would take far more. But Escapement
+# writes the data of every waiting request to disk again as it clears those it
+# publishes, so an import that runs ahead slows publication, which lets it run
+# further ahead. One large file keeps publication busy while the next is read.
+MAX_ROWS_AHEAD = 500_000
+_PACE_INTERVAL_S = 0.05
+
 
 class UndeclaredStreamError(ValueError):
     """Raised when observations refer to streams the driver did not declare."""
@@ -992,6 +1000,9 @@ class FileIngestDriver(IngestDriver):
         # observations, request ID). Keep the exact page for retries after
         # a lost reply. A process restart rereads from the saved cursor.
         self._unsent: dict[str, tuple[Any, Any, Any, str]] = {}
+        # The last sequence and the row count of each accepted page that may
+        # still wait for publication.
+        self._ahead: deque[tuple[int, int]] = deque()
         # A page the server refused, by file: its cursor, what the file
         # looked like when it was read, and the reason. Sending it again would
         # fail again, so the file waits for a change. A restart tries it once more.
@@ -1016,6 +1027,24 @@ class FileIngestDriver(IngestDriver):
         except OSError:
             return None
         return stat.st_mtime_ns, stat.st_size
+
+    def _keep_pace(self) -> None:
+        """Wait while more than ``MAX_ROWS_AHEAD`` accepted rows are unpublished.
+
+        Raise after ``DRIVER_CAPACITY_RETRY_S``, as an insert into a full inbox
+        does. The files stay where they are, so sending more would only fill
+        the disk with a second copy that nothing publishes."""
+        deadline = time.monotonic() + DRIVER_CAPACITY_RETRY_S
+        while sum(rows for _, rows in self._ahead) > MAX_ROWS_AHEAD:
+            status = self.aq.engine_status()
+            while self._ahead and self._ahead[0][0] <= status["applied"]:
+                self._ahead.popleft()
+            if sum(rows for _, rows in self._ahead) <= MAX_ROWS_AHEAD:
+                return
+            if time.monotonic() >= deadline:
+                reason = status["fault"] or "publication is not keeping up"
+                raise RuntimeError(f"accepted readings still wait to publish, so no more files are sent: {reason}")
+            time.sleep(_PACE_INTERVAL_S)
 
     def tick(self) -> None:
         """Read one page from each matching file and checkpoint its cursor."""
@@ -1061,6 +1090,7 @@ class FileIngestDriver(IngestDriver):
             # and the page in _unsent for the next tick.
             if observations is not None and not observations.is_empty():
                 self._unsent[key] = (cursor, next_cursor, observations, request_id)
+                self._keep_pace()
                 try:
                     result = self.insert_observations(observations, request_id=request_id)
                 except Exception as exc:
@@ -1076,6 +1106,9 @@ class FileIngestDriver(IngestDriver):
                     continue
                 if not result.get("ok", False):
                     raise RuntimeError(f"observation insertion failed for {path.name}: {result!r}")
+                if result["receipts"]:
+                    self._ahead.append((max(receipt["sequence"] for receipt in result["receipts"]),
+                                        result["rows_inserted"]))
                 logger.info(
                     "%s: %s — inserted %d observation(s)",
                     type(self).__name__, path.name, result.get("rows_inserted", 0),

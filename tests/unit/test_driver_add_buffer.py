@@ -10,10 +10,13 @@ from unittest.mock import MagicMock
 import polars as pl
 import pytest
 
+from acquirium.Drivers import Driver as driver_module
 from acquirium.Drivers.Driver import (
     DRIVER_CAPACITY_RETRY_S,
     DriverBufferFull,
     EventIngestDriver,
+    FileBatch,
+    FileIngestDriver,
     IngestDriver,
     PollingIngestDriver,
     UndeclaredStreamError,
@@ -645,6 +648,84 @@ def test_file_retry_keeps_the_page_and_acknowledged_sources_until_cursor_commit(
     assert not driver.health()["activity"]["write_failing"]
     reopened = make_driver(Files, tmp_path, source_id="files", watch_dir=str(tmp_path), glob="*.csv")
     assert reopened.state.get("cursors") == {str(path): 1}
+
+
+class _Pages(FileIngestDriver):
+    """One page of ten rows from each file."""
+
+    def setup(self):
+        super().setup()
+        self.declare("flow")
+
+    def read(self, path, cursor):
+        if cursor:
+            return FileBatch(None, cursor)
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        return FileBatch(pl.DataFrame({
+            "ts": [start + timedelta(seconds=i) for i in range(10)],
+            "stream_name": ["flow"] * 10, "value": [1.0] * 10}), 1)
+
+
+def _paced_driver(tmp_path, files, status):
+    """A driver over ``files`` files whose engine answers with ``status(accepted)``,
+    and the number of unpublished rows as each file was sent."""
+    for i in range(files):
+        (tmp_path / f"{i:02}.csv").touch()
+    driver = make_driver(_Pages, tmp_path, source_id="files", watch_dir=str(tmp_path), glob="*.csv")
+    accepted, ahead = [0], []
+
+    def insert(source, table, **options):
+        accepted[0] += 1
+        ahead.append(sum(rows for _, rows in driver._ahead))
+        return {"ok": True, "rows_inserted": len(table), "receipts": [{"sequence": accepted[0]}]}
+
+    driver.aq.insert_timeseries_arrow.side_effect = insert
+    driver.aq.engine_status.side_effect = lambda: {"fault": None, **status(accepted[0])}
+    return driver, ahead
+
+
+def test_a_file_driver_does_not_run_ahead_of_publication(tmp_path, monkeypatch):
+    monkeypatch.setattr(driver_module, "MAX_ROWS_AHEAD", 25)
+    monkeypatch.setattr(driver_module, "_PACE_INTERVAL_S", 0)
+    published = [0]
+
+    def status(accepted):
+        # One request publishes for every few times the driver asks.
+        published[0] = min(accepted, published[0] + 0.25)
+        return {"applied": int(published[0])}
+
+    driver, ahead = _paced_driver(tmp_path, 12, status)
+    driver.tick()
+    assert ahead == [0, 10, 20] + [20] * 9
+    assert len(driver.state.get("cursors")) == 12
+
+
+def test_small_files_are_sent_without_asking_for_progress(tmp_path):
+    driver, ahead = _paced_driver(tmp_path, 12, lambda accepted: {"applied": 0})
+    driver.tick()
+    assert len(ahead) == 12
+    driver.aq.engine_status.assert_not_called()
+
+
+@pytest.mark.parametrize("fault, reason", [("disk full", "disk full"), (None, "not keeping up")])
+def test_a_file_driver_stops_sending_while_nothing_publishes(tmp_path, monkeypatch, fault, reason):
+    """The files are still there, and copying them all into the inbox would fill the disk."""
+    monkeypatch.setattr(driver_module, "MAX_ROWS_AHEAD", 25)
+    monkeypatch.setattr(driver_module, "DRIVER_CAPACITY_RETRY_S", 0)
+    applied = [0]
+    driver, ahead = _paced_driver(tmp_path, 7, lambda accepted: {"applied": applied[0], "fault": fault})
+    for _ in range(3):
+        with pytest.raises(RuntimeError, match=reason):
+            driver.tick()
+    assert ahead == [0, 10, 20] and len(driver.state.get("cursors")) == 3
+    # Once publication catches up, the page read before is sent first.
+    applied[0] = 100
+    ids = [call.kwargs["request_id"] for call in driver.aq.insert_timeseries_arrow.call_args_list]
+    waiting = driver._unsent[str(tmp_path / "03.csv")][3]
+    driver.tick()
+    assert len(driver.state.get("cursors")) == 7
+    sent = [call.kwargs["request_id"] for call in driver.aq.insert_timeseries_arrow.call_args_list]
+    assert sent[:4] == [*ids, waiting] and len(sent) == 7
 
 
 def test_poll_retries_unacknowledged_frame_before_sampling_again(tmp_path):
