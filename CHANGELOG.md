@@ -63,8 +63,24 @@ change in any release.
 - A driver's `source_id` from its `[[drivers]]` config is set before `setup()`
   runs, as the error for a missing `source_id` said. A value assigned in
   `setup()` still wins.
+- The server raises its limit on open files when it starts. Reads that open
+  many Parquet files of a large store could fail with "Too many open files",
+  first on macOS, which allows 256 by default.
 
 ### Added
+- `DataObject.resample()`, `align()` and `changes()`: one value per time
+  bucket, a value of every property at the same times, or only the readings
+  where the value changed. The server computes them from the stored readings, so
+  a value is never averaged twice. `agg` and `fill` can differ per data alias.
+  See [the reference](docs/reference/query/data-object.md#dataobjectresample).
+- `reduce` in `POST /timeseries` asks for the same over HTTP, and `streams`
+  states which streams to read for a URI. `client.timeseries_df_many()` takes both.
+  The body refuses fields it does not know.
+- A property whose readings come from several streams, such as a renamed log
+  column, reads as one history in `GET` and `POST /timeseries` and in
+  `/timeseries_info`. These requests failed with "multiple references" before.
+- `acquirium server --verbose` reports where insert time goes: per file in a
+  file driver, and every 10 seconds the server's steps and the engine's progress.
 - `value_mode="typed"` keeps numbers and text separate. Typed GET and POST
   label each row with the requested URI even when reading a canonical stage.
   `timeseries_df`, `timeseries_df_many` and `timeseries_batches` accept exact

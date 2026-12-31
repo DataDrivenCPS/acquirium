@@ -8,13 +8,15 @@ values. That layout feeds both per-alias reads and wide pivots.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from datetime import datetime
-from typing import Any, Iterator, Sequence, TYPE_CHECKING
+from datetime import datetime, timedelta
+from typing import Any, Iterator, Mapping, Sequence, TYPE_CHECKING
 import polars as pl
 import warnings
 
 from acquirium.Client.streams import Stream, inclusive_bounds
 from acquirium.Storage.values import normalize_value_mode
+from acquirium.internals.timestamps import time_ns
+from acquirium.reductions import Align, Changes, Resample
 from acquirium.replacements import QUERY_VIEWS, input_view
 
 if TYPE_CHECKING:
@@ -310,9 +312,13 @@ def _pivot_split_values(tall: pl.DataFrame, pivot_key: str) -> pl.DataFrame:
 
     A key with both kinds keeps its numeric column and gets a second column
     with the ``_text`` suffix. Join both pivots on the full set of timestamps.
+    A row without a value, such as an empty time of an aligned stream, keeps
+    its time and is a null in the column its key has anyway.
     """
     parts: list[pl.DataFrame] = []
-    numeric_rows = tall.filter(pl.col("value_numeric").is_not_null())
+    empty = pl.col("value_numeric").is_null() & pl.col("value_text").is_null()
+    only_text = pl.col("value_numeric").is_null().all().over(pivot_key) & pl.col("value_text").is_not_null().any().over(pivot_key)
+    numeric_rows = tall.filter(pl.col("value_numeric").is_not_null() | (empty & ~only_text))
     if not numeric_rows.is_empty():
         parts.append(
             numeric_rows.pivot(
@@ -322,7 +328,7 @@ def _pivot_split_values(tall: pl.DataFrame, pivot_key: str) -> pl.DataFrame:
                 aggregate_function="first",
             )
         )
-    text_rows = tall.filter(pl.col("value_text").is_not_null())
+    text_rows = tall.filter(pl.col("value_text").is_not_null() | (empty & only_text))
     if not text_rows.is_empty():
         text_wide = text_rows.pivot(
             values="value_text",
@@ -353,6 +359,10 @@ class BindingInfo:
     ``row_count`` / ``earliest`` / ``latest`` are stream statistics. A
     ``DataObject`` fills them on the first read of a statistic, not when it
     is built, so read them through ``DataObject.bindings``.
+
+    A resampled, aligned or changes-only object reads the streams of a point
+    as one history. Such a binding names them in ``streams``, and its
+    ``stream_uri`` is the URI of the point.
     """
     nid: int
     property_uri: str
@@ -367,6 +377,58 @@ class BindingInfo:
     property_label: str | None = None      # rdfs:label on the property (display name)
     source_id: str | None = None        # acq:sourceId on the ext reference (the datasource)
     stream_name: str | None = None         # acq:refName on the ext reference (the driver's stream name)
+    streams: tuple[str, ...] = ()          # the streams read as one history, when there are several
+
+    def parts(self) -> tuple[str, ...]:
+        """The URI of every stream behind the binding."""
+        return self.streams or (self.stream_uri,)
+
+
+def _duration(us: int) -> str:
+    """Microseconds as text that ``every`` takes, such as ``"1h30m"``."""
+    text = ""
+    for unit, size in (("d", 86_400_000_000), ("h", 3_600_000_000), ("m", 60_000_000),
+                       ("s", 1_000_000), ("ms", 1000), ("us", 1)):
+        count, us = divmod(us, size)
+        text += f"{count}{unit}" if count else ""
+    return text
+
+
+@dataclass(frozen=True)
+class _Reduction:
+    """What the server makes of the readings before it sends them."""
+    kind: str                                   # "resample", "align" or "changes"
+    plans: dict[str, Resample | Changes]        # by data alias
+    # How many of the object's conversions were recorded before the reduction. A
+    # number to fill with is in the unit that the values had then.
+    converted: int
+
+    def __str__(self) -> str:
+        if self.kind == "changes":
+            return "reduced to changes"
+        every = next((_duration(plan.every_ns // 1000) for plan in self.plans.values()), "")
+        return f"{'resampled' if self.kind == 'resample' else 'aligned'} every {every}"
+
+    def agg(self, alias: str) -> str | None:
+        return getattr(self.plans.get(alias), "agg", None)
+
+    def number(self, alias: str) -> float | None:
+        """The number that fills the empty times of an alias, if that is its method."""
+        fill = getattr(self.plans.get(alias), "fill", None)
+        return None if isinstance(fill, str) else fill
+
+    def request(self, aliases: dict[str, str]) -> dict[str, Any]:
+        """The ``reduce`` field for requested names, each with its data alias."""
+        if self.kind == "changes":
+            return {"kind": "changes"}
+        plans = {name: self.plans[alias] for name, alias in aliases.items()}
+        shared = next(iter(plans.values()))
+        body = {"kind": self.kind, "every": _duration(shared.every_ns // 1000), "origin": time_ns(shared.origin),
+                "label": shared.label, "agg": {name: plan.agg for name, plan in plans.items()}}
+        if self.kind == "align":
+            # The server fills before units are converted, so a number is filled in here.
+            body["fill"] = {name: plan.fill if isinstance(plan.fill, str) else None for name, plan in plans.items()}
+        return body
 
 
 def _graph_data_aliases(qg: QueryGraph | None) -> list[str]:
@@ -455,6 +517,9 @@ class DataObject:
     _conversions: list[tuple[tuple[str, str, str], str, str]] = field(
         default_factory=list, repr=False
     )
+
+    # Set by resample(), align() and changes(): every fetch asks for this.
+    _reduction: _Reduction | None = field(default=None, repr=False)
 
     # ------------------------------------------------------------------
     # Construction
@@ -624,13 +689,13 @@ class DataObject:
         targets = {key: target for key, _, target in self._conversions}
         filled: list[BindingInfo] = []
         for b in self._bindings:
-            info = stats.get(b.stream_uri)
+            infos = [stats[ref] for ref in b.parts() if ref in stats]
             filled.append(replace(
                 b,
                 property_unit=targets.get(self._key(b), b.property_unit),
-                row_count=info.row_count if info else 0,
-                earliest=info.earliest if info else None,
-                latest=info.latest if info else None,
+                row_count=sum(info.row_count for info in infos),
+                earliest=min((info.earliest for info in infos if info.earliest is not None), default=None),
+                latest=max((info.latest for info in infos if info.latest is not None), default=None),
             ))
         return filled
 
@@ -638,7 +703,7 @@ class DataObject:
         """The statistics cache, made from this object's bindings if it has none."""
         if self._stats is None:
             self._stats = _StreamStats(
-                self._client, sorted({b.stream_uri for b in self._bindings}),
+                self._client, sorted({ref for b in self._bindings for ref in b.parts()}),
                 self._query_params.get("view", "canonical"),
                 self._query_params.get("epoch"),
             )
@@ -680,6 +745,29 @@ class DataObject:
             ((pl.col(value_col) + src_off) * src_mult / tgt_mult - tgt_off).alias(value_col)
         )
 
+    def _agg(self, alias: str) -> str | None:
+        """The aggregate behind the values of an alias, or None for readings."""
+        return self._reduction.agg(alias) if self._reduction is not None else None
+
+    def _converted(self, df: pl.DataFrame, alias: str, factors: dict) -> pl.DataFrame:
+        """Convert the values of one alias, also when they are reduced already.
+
+        The mean of converted readings is the converted mean, and so for every
+        other aggregate but two: a count has no unit, and a sum of n readings
+        would need the offset between two temperature scales n times.
+        """
+        agg = self._agg(alias)
+        if agg == "count":
+            return df
+        if agg == "sum" and factors["from_offset"] * factors["from_multiplier"] != (
+            factors["to_offset"] * factors["to_multiplier"]
+        ):
+            raise ValueError(
+                f"the sum of alias {alias!r} cannot be converted from {factors['from_uri']} to "
+                f"{factors['to_uri']}, whose zeros differ; use agg='mean'"
+            )
+        return self._apply_conversion(df, factors)
+
     def _property_labels(self) -> dict[str, str]:
         """``{property_uri: rdfs:label}`` for display naming.
 
@@ -711,8 +799,10 @@ class DataObject:
 
         The property's annotation, else the external reference's unit (Case
         3.2), else None; overlaid with any conversion recorded for this
-        binding by ``convert_to()``.
+        binding by ``convert_to()``. A number of readings has no unit.
         """
+        if self._agg(b.alias) == "count":
+            return None
         unit = b.property_unit or b.stream_unit
         key = self._key(b)
         for k, _, to_unit in self._conversions:
@@ -750,16 +840,21 @@ class DataObject:
         Bindings with the same stream URI and view share one sample request,
         bounded by the given window. Values are auto-converted from the
         external reference's unit to the annotated unit, then the
-        conversions recorded by ``convert_to()`` are applied.
+        conversions recorded by ``convert_to()`` are applied. A reduction is
+        computed by the server, before any conversion.
         The frame has one row per observation and entity context, in the
         standard tall layout. Does not touch ``self``.
         """
+        reduction = self._reduction
         cast_value = self._query_params.get("cast_value")
         value_mode = normalize_value_mode(self._query_params.get("value_mode"))
 
         # A caller can still convert the object after materialization.
         # Coalesce only for display so stored text never needs reparsing.
         if value_mode == "coalesce":
+            value_mode = "typed"
+        if reduction is not None and reduction.kind == "changes" and value_mode == "default":
+            # A stream of numbers can hold text, such as a fault code. That is a change too.
             value_mode = "typed"
 
         # Cache conversion factors to avoid repeated server calls
@@ -781,14 +876,20 @@ class DataObject:
         # by several data nodes (a pump's measurement node and its connection
         # point's, say) has one binding per node; they share the stream's rows
         # and differ only in alias, point, unit and entity columns below.
+        if reduction is None:
+            names = {self._key(binding): binding.stream_uri for binding in bindings}
+            options = {}
+        else:
+            names, options = self._reduced_request(bindings)
         rows = self._client.timeseries_df_many(
-            list(dict.fromkeys(binding.stream_uri for binding in bindings)),
+            list(dict.fromkeys(names.values())),
             **bounds,
             limit=limit,
             order=order,
             value_mode=value_mode,
             epoch=epoch,
             view=view,
+            **options,
         )
         # A stream with no rows in the window has no partition.
         fetched = {
@@ -798,7 +899,7 @@ class DataObject:
 
         frames: list[pl.DataFrame] = []
         for binding in bindings:
-            df = fetched.get(binding.stream_uri)
+            df = fetched.get(names[self._key(binding)])
             if df is None:
                 continue
             df = df.with_columns(
@@ -814,11 +915,10 @@ class DataObject:
             if binding.stream_unit and target_unit and binding.stream_unit != target_unit:
                 # The user did not ask for this conversion, so a failure is a
                 # warning they can see; the raw values are returned as stored.
+                factors = None
                 try:
                     factors = _get_factors(binding.stream_unit, target_unit)
-                    if factors.get("compatible", False):
-                        df = self._apply_conversion(df, factors)
-                    else:
+                    if not factors.get("compatible", False):
                         warnings.warn(
                             f"point <{binding.property_uri}> is annotated {target_unit} but its "
                             f"stream is stored in {binding.stream_unit}, which does not convert; "
@@ -826,6 +926,7 @@ class DataObject:
                             UserWarning,
                             stacklevel=4,
                         )
+                        factors = None
                 except Exception as e:
                     warnings.warn(
                         f"could not convert point <{binding.property_uri}> from its stored unit "
@@ -834,6 +935,8 @@ class DataObject:
                         UserWarning,
                         stacklevel=4,
                     )
+                if factors is not None:
+                    df = self._converted(df, binding.alias, factors)
 
             # Resolve entity columns for this data key
             if len(binding.entity_contexts) <= 1:
@@ -856,7 +959,9 @@ class DataObject:
         # Apply the conversions convert_to() recorded on this object. The
         # user asked for these, so a failure is an error, not a frame in
         # the wrong unit.
-        for key, from_unit, to_unit in self._conversions:
+        for i, (key, from_unit, to_unit) in enumerate(self._conversions):
+            if reduction is not None and i == reduction.converted:
+                tall = self._numbers_filled(tall)
             alias, property_uri, _ref = key
             try:
                 factors = _get_factors(from_unit, to_unit)
@@ -871,13 +976,48 @@ class DataObject:
                     f"<{property_uri}> (alias '{alias}')"
                 )
             mask = self._binding_mask(key)
-            converted = self._apply_conversion(tall.filter(mask), factors)
+            converted = self._converted(tall.filter(mask), alias, factors)
             tall = pl.concat([tall.filter(~mask), converted], how="vertical")
+        if reduction is not None and reduction.converted >= len(self._conversions):
+            tall = self._numbers_filled(tall)
 
         # Reorder columns for consistency
         base_cols = ["data_alias", "property_uri", "stream_uri"] + self._entity_columns + ["time", "value_numeric", "value_text"]
         existing = [c for c in base_cols if c in tall.columns]
         return tall.select(existing)
+
+    def _reduced_request(self, bindings: list[BindingInfo]) -> tuple[dict, dict[str, Any]]:
+        """What to ask the server for: a name for each binding, and the
+        ``streams`` and ``reduce`` fields of the request.
+
+        Bindings with the same streams and the same method share one name. It
+        shows up in the server's errors, so it says the alias and the point.
+        """
+        names: dict[tuple, str] = {}
+        streams: dict[str, list[str]] = {}
+        aliases: dict[str, str] = {}
+        by_binding = {}
+        for binding in bindings:
+            asked = (binding.parts(), self._reduction.plans[binding.alias])
+            if asked not in names:
+                name = names[asked] = f"{binding.alias} <{binding.property_uri}>"
+                streams[name], aliases[name] = list(binding.parts()), binding.alias
+            by_binding[self._key(binding)] = names[asked]
+        return by_binding, {"streams": streams, "reduce": self._reduction.request(aliases)}
+
+    def _numbers_filled(self, tall: pl.DataFrame) -> pl.DataFrame:
+        """Fill the empty times of each alias that is aligned with a number for them."""
+        empty = pl.col("value_numeric").is_null() & pl.col("value_text").is_null()
+        for alias in tall["data_alias"].unique():
+            number = self._reduction.number(alias)
+            if number is None:
+                continue
+            mine = pl.col("data_alias") == alias
+            if tall.filter(mine)["value_text"].count():
+                raise ValueError(f"fill={number!r} needs numbers and alias {alias!r} has text; use 'ffill' or None")
+            tall = tall.with_columns(
+                pl.when(mine & empty).then(pl.lit(float(number))).otherwise("value_numeric").alias("value_numeric"))
+        return tall
 
     def _materialize(self) -> None:
         """Fetch all time-series data and populate _tall. Idempotent."""
@@ -991,6 +1131,9 @@ class DataObject:
                 f"Available: {self.entity_aliases}"
             )
 
+        if self._reduction is not None and self._reduction.kind == "align":
+            # The groups share the times of the whole object, so fetch it as one.
+            self._materialize()
         if self._materialized:
             # Fast path: use _tall
             if self._tall is None or self._tall.is_empty():
@@ -998,8 +1141,8 @@ class DataObject:
             for entity_uri in self._tall[col].drop_nulls().unique().sort().to_list():
                 sub_tall = self._tall.filter(pl.col(col) == entity_uri)
                 sub_bindings = [
-                    b for b in self._bindings
-                    if any(ctx.get(col) == entity_uri for ctx in b.entity_contexts)
+                    replace(b, entity_contexts=contexts) for b in self._bindings
+                    if (contexts := [ctx for ctx in b.entity_contexts if ctx.get(col) == entity_uri])
                 ]
                 yield entity_uri, DataObject(
                     _bindings=sub_bindings,
@@ -1011,6 +1154,7 @@ class DataObject:
                     _conversions=self._conversions,
                     _materialized=True,
                     _stats=self._stats,
+                    _reduction=self._reduction,
                 )
             return
 
@@ -1042,6 +1186,7 @@ class DataObject:
                 _materialized=False,
                 _conversions=list(self._conversions),
                 _stats=self._stats,
+                _reduction=self._reduction,
             )
 
     # ------------------------------------------------------------------
@@ -1328,16 +1473,22 @@ class DataObject:
         if refs is not None:
             bindings = [b for b in bindings if b.stream_uri in refs]
 
+        # Aligned streams share their times, so ask for all of them. The newest time
+        # can be an empty one, so ask for every row too.
+        aligned = self._reduction is not None and self._reduction.kind == "align"
         if bindings and self._client is not None:
             tall = self._fetch_tall(
-                bindings,
+                self._bindings if aligned else bindings,
                 start=self._query_params.get("start"),
                 end=self._query_params.get("end"),
-                limit=1,
+                limit=None if aligned else 1,
                 order="desc",
             )
         else:
             tall = self._empty_tall()
+        if aligned:
+            wanted = pl.any_horizontal(self._binding_mask(self._key(b)) for b in bindings) if bindings else pl.lit(False)
+            tall = tall.filter(wanted & pl.any_horizontal(pl.col("value_numeric", "value_text").is_not_null()))
 
         newest = (
             tall.sort("time", descending=True)
@@ -1364,7 +1515,8 @@ class DataObject:
         if not self._bindings:
             return True
         stats = self._shared_stats().get()
-        return not any((info := stats.get(b.stream_uri)) is not None and info.row_count > 0 for b in self._bindings)
+        return not any((info := stats.get(ref)) is not None and info.row_count > 0
+                       for b in self._bindings for ref in b.parts())
 
     # ------------------------------------------------------------------
     # Stats (fetched on first use, no materialization needed)
@@ -1387,6 +1539,205 @@ class DataObject:
     def bindings(self) -> list[BindingInfo]:
         """Read-only access to binding metadata, stream statistics included."""
         return self._stats_bindings()
+
+    # ------------------------------------------------------------------
+    # Resampling, alignment and changes
+    # ------------------------------------------------------------------
+
+    def resample(
+        self,
+        every: "timedelta | str",
+        agg: "str | Mapping[str, str]" = "mean",
+        *,
+        origin: "datetime | int | str" = 0,
+        label: str = "center",
+    ) -> "DataObject":
+        """Return a new DataObject with one value per time bucket of each point.
+
+        The server computes the values from the stored readings when they are
+        first needed, and only they travel. Buckets are ``every`` wide and start
+        at ``origin + k * every``. A bucket without readings has no row; use
+        :meth:`align` for the same times in every stream. The streams of a
+        point, such as a log column and its later name, count as one.
+
+        Unit conversions, before or after this call, apply to the values as if
+        every reading had been converted. The ``start`` and ``end`` of the object
+        bound the readings, and its ``limit`` the buckets of each point.
+
+        Args:
+            every: Width of a bucket: a timedelta or text such as ``"10s"``,
+                ``"5m"``, ``"1h30m"`` or ``"1d"``.
+            agg: ``"mean"``, ``"min"``, ``"max"``, ``"sum"``, ``"count"``,
+                ``"first"``, ``"last"``, ``"median"``, ``"mode"`` or ``"closest"``
+                (to the label). A dictionary gives one for each data alias.
+            origin: A time at which a bucket starts. The Unix epoch by default,
+                so hours and days start on the hour and at midnight UTC.
+            label: The moment of its bucket that a value is stamped with:
+                ``"left"``, ``"center"`` or ``"right"``. It never changes the value.
+
+        Raises:
+            KeyError: If ``agg`` names an unknown data alias.
+            ValueError: For an option that is not one of the above, and for an
+                object that is resampled, aligned or reduced to changes already.
+
+        Example::
+
+            q.data(start=start).resample("1h").dataframe()
+            q.data().resample("1d", {"flow": "sum", "pump": "last"})
+        """
+        aggs = self._for_each_alias("agg", agg)
+        return self._reduced("resample", {
+            alias: Resample(every, aggs[alias], origin, label) for alias in self.aliases})
+
+    def align(
+        self,
+        every: "timedelta | str | None" = None,
+        agg: "str | Mapping[str, str]" = "mean",
+        *,
+        fill: "str | float | None | Mapping[str, str | float | None]" = None,
+        origin: "datetime | int | str" = 0,
+        label: str = "center",
+    ) -> "DataObject":
+        """Return a new DataObject with a value of every point at the same times.
+
+        The times are ``origin + k * every``, from the first that any point has
+        readings for to the last. Each value is computed once, from the stored
+        readings around its time, and an empty time is filled from the readings
+        on either side of it, never from averages. Otherwise this works like
+        :meth:`resample`.
+
+        Args:
+            every: The step of the shared times. By default the usual time
+                between two readings of the stream that is read most often. The
+                call then reads up to 1,000 of the newest readings of each stream.
+            agg: As for :meth:`resample`, over the readings within half a step
+                of each time. ``"interpolate"`` takes the straight line between
+                the readings before and after each time, for a stream with fewer
+                readings than there are times.
+            fill: What a time without readings gets. ``None`` leaves it empty,
+                ``"ffill"`` repeats the last reading, ``"interpolate"`` takes the
+                straight line between the readings on either side, and a number,
+                in the unit of the object, is used as it is.
+            origin: A time on the grid.
+            label: Which readings belong to a time: ``"center"`` those around
+                it, ``"left"`` those of the step that starts there, and ``"right"``
+                those of the step that ends there.
+
+            ``agg`` and ``fill`` can be dictionaries with one for each data alias.
+
+        Raises:
+            KeyError: If ``agg`` or ``fill`` names an unknown data alias.
+            ValueError: As for :meth:`resample`, and without ``every`` when no
+                stream has two readings.
+
+        Example::
+
+            d.align("5m", {"flow": "mean", "tank": "interpolate"}).dataframe()
+        """
+        aggs, fills = self._for_each_alias("agg", agg), self._for_each_alias("fill", fill)
+        self._check_not_reduced("align")
+        if every is None:
+            every = self._usual_spacing()
+        return self._reduced("align", {
+            alias: Align(every, aggs[alias], origin, label, fills[alias]) for alias in self.aliases})
+
+    def changes(self) -> "DataObject":
+        """Return a new DataObject with only the readings where the value changed.
+
+        Each point keeps its first reading and every later one whose value is
+        not the one before, which suits states and alarms: they repeat one value
+        for days. ``latest()`` then gives the value now and since when. Missing
+        readings do not show. Unless the object was built with a ``value_mode``,
+        text in a stream of numbers, such as a fault code, is included.
+
+        Raises:
+            ValueError: If the object is resampled, aligned or reduced to
+                changes already.
+
+        Example::
+
+            q.data(start=start).changes()["pump"]
+        """
+        return self._reduced("changes", dict.fromkeys(self.aliases, Changes()))
+
+    def _for_each_alias(self, name: str, value) -> dict[str, Any]:
+        """The value for each data alias, from one for all or a dictionary with one for each."""
+        if not isinstance(value, Mapping):
+            return dict.fromkeys(self.aliases, value)
+        for alias in value:
+            if alias not in self.aliases:
+                raise KeyError(f"Data alias '{alias}' not found. Available: {self.aliases}")
+        if missing := [alias for alias in self.aliases if alias not in value]:
+            raise ValueError(f"{name} must name every data alias; {', '.join(map(repr, missing))} not given")
+        return dict(value)
+
+    def _check_not_reduced(self, method: str) -> None:
+        if self._reduction is not None:
+            raise ValueError(f"{method}() needs the stored readings, but this object is {self._reduction}; "
+                             "call it on the object that data() returned")
+
+    def _reduced(self, kind: str, plans: dict[str, Resample | Changes]) -> "DataObject":
+        """This object with its values reduced by the server, on the next fetch."""
+        self._check_not_reduced(kind)
+        bindings, conversions = self._one_binding_per_point()
+        reduced = replace(self, _bindings=bindings, _conversions=conversions, _stats=self._shared_stats(),
+                          _reduction=_Reduction(kind, plans, len(conversions)))
+        if bindings:
+            # Rows fetched before are readings. The new object asks for its own.
+            reduced._tall, reduced._materialized = None, False
+        return reduced
+
+    def _one_binding_per_point(self) -> tuple[list[BindingInfo], list]:
+        """The bindings and conversions with the streams of each point taken together."""
+        points: dict[tuple[int, str], list[BindingInfo]] = {}
+        for b in self._bindings:
+            points.setdefault((b.nid, b.property_uri), []).append(b)
+        bindings, keys = [], {}
+        for own in points.values():
+            first = together = own[0]
+            if len(own) > 1:
+                units = {b.stream_unit or b.property_unit for b in own} - {None}
+                if len(units) > 1:
+                    raise ValueError(
+                        f"the streams of point <{first.property_uri}> (alias '{first.alias}') are stored in "
+                        f"different units ({', '.join(sorted(units))}), so they are not one history; "
+                        "select one of them in the query")
+                sources = {b.source_id for b in own}
+                together = replace(
+                    first,
+                    stream_uri=first.property_uri,
+                    streams=tuple(b.stream_uri for b in own),
+                    entity_contexts=_deduplicate_contexts([ctx for b in own for ctx in b.entity_contexts]),
+                    stream_unit=next(iter(units), None),
+                    source_id=first.source_id if len(sources) == 1 else None,
+                    stream_name=" + ".join(b.stream_name or b.stream_uri for b in own),
+                )
+            bindings.append(together)
+            # convert_to() converted all of them alike, so the first speaks for the others.
+            keys[self._key(first)] = self._key(together)
+        return bindings, [(keys[key], *units) for key, *units in self._conversions if key in keys]
+
+    def _usual_spacing(self) -> str:
+        """The median time between the newest readings of the stream that is read
+        most often, to the millisecond."""
+        bindings, _ = self._one_binding_per_point()
+        streams = {b.parts()[0]: list(b.parts()) for b in bindings}
+        if streams:
+            mode = normalize_value_mode(self._query_params.get("value_mode"))
+            rows = self._client.timeseries_df_many(
+                list(streams), streams=streams, limit=1000, order="desc",
+                **inclusive_bounds(self._query_params.get("start"), self._query_params.get("end")),
+                value_mode="typed" if mode in ("default", "coalesce") else mode,
+                epoch=self._query_params.get("epoch"), view=self._query_params.get("view", "canonical"),
+            )
+            spacings = rows.group_by("uri").agg(
+                (-pl.col("ts").cast(pl.Int64).diff()).median().alias("ns"))["ns"].drop_nulls()
+            if len(spacings):
+                spacing = spacings.min()
+                # Whole milliseconds keep the jitter of a clock out of the grid.
+                step = 1000 if spacing >= 1_000_000 else 1
+                return _duration(max(round(spacing / 1000 / step), 1) * step)
+        raise ValueError("align() found no stream with two readings to take the step from; pass every")
 
     # ------------------------------------------------------------------
     # Unit conversion
@@ -1466,6 +1817,10 @@ class DataObject:
         if alias is not None and alias not in self.aliases:
             raise KeyError(f"Data alias '{alias}' not found. Available: {self.aliases}")
         affected = [b for b in self._bindings if alias is None or b.alias == alias]
+        for b in affected:
+            if self._agg(b.alias) == "count":
+                raise ValueError(f"convert_to: alias {b.alias!r} is a number of readings, which has no unit; "
+                                 "pass alias to convert another one")
 
         # Resolve a convertible pair per (source, target) — the server picks,
         # among the top matches for a free-text side, the candidate that is
@@ -1506,7 +1861,7 @@ class DataObject:
             factors = {(f["from_uri"], f["to_uri"]): f for f in raw_pairs.values()}
             for key, fu, tu in conversions:
                 mask = self._binding_mask(key)
-                converted = self._apply_conversion(tall.filter(mask), factors[(fu, tu)])
+                converted = self._converted(tall.filter(mask), key[0], factors[(fu, tu)])
                 tall = pl.concat([tall.filter(~mask), converted], how="vertical")
 
         return replace(self, _tall=tall, _conversions=self._conversions + conversions)
@@ -1517,22 +1872,25 @@ class DataObject:
 
     def __repr__(self) -> str:
         aliases = self.aliases
+        tail = f", {self._reduction}" if self._reduction is not None else ""
         if self._materialized:
             # The tall frame holds one copy of a reading per entity context;
             # count readings, as the lazy estimate and dataframe() do.
             n_rows = 0
             if self._tall is not None and not self._tall.is_empty():
                 n_rows = self._tall.select(["data_alias", "property_uri", "stream_uri", "time"]).n_unique()
-            return f"DataObject({n_rows} rows, aliases={aliases}, entities={self.entity_aliases})"
+            return f"DataObject({n_rows} rows, aliases={aliases}, entities={self.entity_aliases}{tail})"
 
         if not self._stats_loaded:
             # The repr never fetches: say how many streams, not how many rows.
-            n_streams = len({b.stream_uri for b in self._bindings})
+            n_streams = len({ref for b in self._bindings for ref in b.parts()})
             return (f"DataObject(lazy, {n_streams} streams, aliases={aliases}, "
-                    f"entities={self.entity_aliases})")
+                    f"entities={self.entity_aliases}{tail})")
         total = self.total_rows
         earliest, latest = self.time_range
         time_str = ""
         if earliest and latest:
             time_str = f", range={earliest.isoformat()} to {latest.isoformat()}"
-        return f"DataObject(lazy, ~{total} rows{time_str}, aliases={aliases}, entities={self.entity_aliases})"
+        # The rows of a reduced object are not known before it is fetched.
+        rows = "stored readings" if tail else "rows"
+        return f"DataObject(lazy, ~{total} {rows}{time_str}, aliases={aliases}, entities={self.entity_aliases}{tail})"

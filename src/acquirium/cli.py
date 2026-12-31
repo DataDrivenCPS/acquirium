@@ -1069,6 +1069,32 @@ def migrate(
         raise typer.Exit(1) from None
 
 
+# A read can open every Parquet file of the store at once, and a large store has hundreds.
+_OPEN_FILES = 8192
+
+
+def _raise_open_file_limit() -> None:
+    """Let the server and the processes it starts open enough files for a large store.
+
+    macOS allows a process 256 by default and Linux often 1,024. A process may
+    raise that itself, up to a hard limit. A limit that is high enough stays.
+    """
+    try:
+        import resource
+    except ImportError:
+        return  # Windows has no such limit.
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    # RLIM_INFINITY is negative on some systems, so compare it before the numbers.
+    wanted = _OPEN_FILES if hard == resource.RLIM_INFINITY else min(_OPEN_FILES, hard)
+    if soft == resource.RLIM_INFINITY or soft >= wanted:
+        return
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+    except (OSError, ValueError) as error:
+        typer.echo(f"Warning: the server can open only {soft} files at once ({error}). "
+                   "Reads of a large store may fail with 'Too many open files'.", err=True)
+
+
 def _run_uvicorn(
     application: object,
     *,
@@ -1079,6 +1105,7 @@ def _run_uvicorn(
     sockets: list[object] | None = None,
 ) -> None:
     """Run uvicorn for both the public CLI and aq.init()'s private mode."""
+    _raise_open_file_limit()
     import uvicorn
 
     import asyncio

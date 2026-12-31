@@ -9,7 +9,7 @@ import pyarrow.compute as pc
 import pytest
 from escapement import NotFound, Refused
 
-from acquirium.core import Core, LABELLED_SCHEMA, SCHEMA
+from acquirium.core import Core, LABELLED_SCHEMA, SCHEMA, _history
 from acquirium.internals.timestamps import time_ns, times_ns
 from tests.epoch_helpers import plan, readings, value
 
@@ -228,6 +228,32 @@ def test_labelled_reads_give_each_label_its_own_read(core):
     assert empty[0].schema == LABELLED_SCHEMA
     with pytest.raises(ValueError, match="mode must be"):
         core.labelled_batches({"urn:sensor": ("urn:sensor", "default")})
+
+
+@pytest.mark.parametrize("newest_first", [False, True])
+@pytest.mark.parametrize("sizes", [(1, 1, 1), (2, 3, 1), (5, 2, 9), (99, 99, 99)])
+def test_a_history_does_not_depend_on_where_the_pages_of_its_streams_end(sizes, newest_first):
+    # The first two streams alternate and share the times 4 and 7. The third starts after a gap.
+    streams = {"a": [1, 2, 4, 5, 7, 11], "b": [3, 4, 6, 7, 8], "c": [20, 21, 22]}
+
+    class Pages:
+        """A snapshot that serves each stream in pages of its own size."""
+
+        def read(self, names, *, limit, newest_first):
+            (name,) = names
+            rows = pa.table({"stream": pa.array([name] * len(streams[name])).dictionary_encode(),
+                             "time": pa.array(streams[name], pa.timestamp("ns", "UTC"))})
+            rows = rows[::-1] if newest_first else rows
+            size = sizes[list(streams).index(name)]
+            return pa.RecordBatchReader.from_batches(rows.schema, rows[:limit].combine_chunks().to_batches(size))
+
+    # The first stream that has a time gives the reading for it.
+    first = {time: name for name in reversed(streams) for time in streams[name]}
+    expected = sorted(first.items(), reverse=newest_first)
+    for limit in (None, 1, 4, 100):
+        batches = list(_history(Pages(), list(streams), limit=limit, newest_first=newest_first))
+        rows = [(time.value, name.as_py()) for batch in batches for time, name in zip(batch["time"], batch["stream"])]
+        assert rows == expected[:limit]
 
 
 @pytest.mark.parametrize("explicit_operations", [

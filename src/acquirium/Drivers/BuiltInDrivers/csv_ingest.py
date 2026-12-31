@@ -10,6 +10,7 @@ import polars as pl
 
 from acquirium.Drivers.Driver import FileBatch, FileIngestDriver
 from acquirium.Drivers.tabular import to_observations
+from acquirium.internals._log import insert_phases
 
 logger = logging.getLogger("acquirium.csv_ingest")
 
@@ -117,33 +118,36 @@ class CSVIngestDriver(FileIngestDriver):
         # A content-located header overrides skip_rows: everything above the
         # line carrying the marker values is banner, however much of it there is.
         markers = _as_tuple(cfg.get("header_contains", []), "header_contains")
-        if markers:
-            skip_rows = frozenset(range(1, _header_line(path, markers, separator, encoding)))
-        else:
-            skip_rows = _skip_rows_for(cfg.get("skip_rows", []), path, self.watch_dir)
+        with insert_phases.phase("find header"):
+            if markers:
+                skip_rows = frozenset(range(1, _header_line(path, markers, separator, encoding)))
+            else:
+                skip_rows = _skip_rows_for(cfg.get("skip_rows", []), path, self.watch_dir)
 
-        text = _read_text(path, encoding)
-        if skip_rows:
-            text = "".join(
-                line for n, line in enumerate(text.splitlines(keepends=True), 1)
-                if n not in skip_rows
-            )
-        if ragged == "skip":
-            text = _drop_ragged_lines(text, separator, path)
+        with insert_phases.phase("read text"):
+            text = _read_text(path, encoding)
+            if skip_rows:
+                text = "".join(
+                    line for n, line in enumerate(text.splitlines(keepends=True), 1)
+                    if n not in skip_rows
+                )
+            if ragged == "skip":
+                text = _drop_ragged_lines(text, separator, path)
 
         null_values = list(_as_tuple(cfg.get("null_values", []), "null_values"))
-        df = pl.read_csv(
-            StringIO(text),
-            separator=separator,
-            # Timestamp parsing happens after column discovery. Letting the CSV
-            # reader guess here can irreversibly interpret 12/1 as 12 January.
-            try_parse_dates=False,
-            skip_rows_after_header=offset,
-            encoding=encoding,
-            truncate_ragged_lines=ragged != "error",
-            null_values=null_values or None,
-            infer_schema=False,
-        )
+        with insert_phases.phase("parse csv"):
+            df = pl.read_csv(
+                StringIO(text),
+                separator=separator,
+                # Timestamp parsing happens after column discovery. Letting the CSV
+                # reader guess here can irreversibly interpret 12/1 as 12 January.
+                try_parse_dates=False,
+                skip_rows_after_header=offset,
+                encoding=encoding,
+                truncate_ragged_lines=ragged != "error",
+                null_values=null_values or None,
+                infer_schema=False,
+            )
         skip_cols = [c for c in _as_tuple(cfg.get("skip_cols", []), "skip_cols") if c in df.columns]
         if skip_cols:
             df = df.drop(skip_cols)
@@ -154,20 +158,22 @@ class CSVIngestDriver(FileIngestDriver):
         layout = cfg.get("format")
         if layout is None:
             raise ValueError("CSV ingestion requires driver.format = 'wide' or 'narrow'")
-        observations = to_observations(
-            df,
-            time_col=cfg.get("time_col"),
-            date_col=cfg.get("date_col"),
-            clock_col=cfg.get("clock_col"),
-            id_col=cfg.get("id_col", "id"),
-            value_col=cfg.get("value_col", "value"),
-            layout=layout,
-            date_format=cfg.get("date_format"),
-            timezone=cfg.get("timezone", "UTC"),
-            day_first=bool(cfg.get("day_first", False)),
-        )
-        for name in observations["stream_name"].unique():
-            self.declare_stream(name)
+        with insert_phases.phase("reshape"):
+            observations = to_observations(
+                df,
+                time_col=cfg.get("time_col"),
+                date_col=cfg.get("date_col"),
+                clock_col=cfg.get("clock_col"),
+                id_col=cfg.get("id_col", "id"),
+                value_col=cfg.get("value_col", "value"),
+                layout=layout,
+                date_format=cfg.get("date_format"),
+                timezone=cfg.get("timezone", "UTC"),
+                day_first=bool(cfg.get("day_first", False)),
+            )
+        with insert_phases.phase("declare"):
+            for name in observations["stream_name"].unique():
+                self.declare_stream(name)
         # One input row can produce several observations. Move the cursor
         # by frame rows so it stays in the units used by the CSV reader.
         return FileBatch(observations, offset + len(df))

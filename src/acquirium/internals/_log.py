@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
 from contextlib import contextmanager
 from typing import Iterator
@@ -72,6 +73,51 @@ class StartupProgress:
             raise
         else:
             self._logger.info("%s (done in %.1fs)", label, time.perf_counter() - start)
+
+
+class PhaseTimes:
+    """Add up the time spent in each named phase of a repeated operation.
+
+    Inserting one large file takes hundreds of requests, so a DEBUG line for
+    every step would drown the log. Callers wrap each step in ``phase`` and
+    log ``summary()`` now and then. Phases must not nest, so that their times
+    add up. Threads share the totals, which can then exceed the elapsed time.
+    Nothing is recorded unless ``logger`` is at DEBUG.
+    """
+
+    def __init__(self, logger: logging.Logger) -> None:
+        self._logger = logger
+        self._lock = threading.Lock()
+        self._totals: dict[str, tuple[int, float]] = {}
+
+    @contextmanager
+    def phase(self, name: str) -> Iterator[None]:
+        if not self._logger.isEnabledFor(logging.DEBUG):
+            yield
+            return
+        start = time.perf_counter()
+        try:
+            yield
+        finally:
+            elapsed = time.perf_counter() - start
+            with self._lock:
+                calls, total = self._totals.get(name, (0, 0.0))
+                self._totals[name] = calls + 1, total + elapsed
+
+    def drain(self) -> dict[str, tuple[int, float]]:
+        """The calls and seconds of each phase since the last drain."""
+        with self._lock:
+            totals, self._totals = self._totals, {}
+        return totals
+
+    def summary(self) -> str:
+        """Drain the phases into text, such as ``parse 41.0 ms, post 3275.1 ms/226``."""
+        return ", ".join(f"{name} {seconds * 1000:.1f} ms" + (f"/{calls}" if calls > 1 else "")
+                         for name, (calls, seconds) in self.drain().items())
+
+
+# Where insert time goes in this process: the server's or a driver's.
+insert_phases = PhaseTimes(logging.getLogger("acquirium.insert"))
 
 
 @contextmanager

@@ -18,7 +18,8 @@ from rdflib import Graph, RDF, URIRef
 from rdflib.namespace import NamespaceManager
 from acquirium.Storage.graph_store import OxigraphGraphStore
 
-from acquirium.core import Core, IngestResult
+from acquirium.core import Core, IngestResult, frame_batches
+from acquirium.reductions import Changes, reduce_streams
 from acquirium.Server.pause import Pauses
 from acquirium.Server.deletion import Deletions
 from acquirium.Storage.stream_lifecycle import StreamLifecycle, UnregisteredStream
@@ -44,7 +45,7 @@ from acquirium.TextMatch.qudt_store import QUDTStore
 from acquirium.TextMatch.resolver import ConceptResolver
 from acquirium.TextMatch.unit_key import UnitKeyIndex
 
-from acquirium.internals._log import StartupProgress, timed_debug
+from acquirium.internals._log import StartupProgress, insert_phases, timed_debug
 
 logger = logging.getLogger("acquirium.manager")
 
@@ -735,26 +736,36 @@ class Manager:
         snapshot = self.core.engine.snapshot(epoch)
         return self._resolve_at(uris, view, self._catalog_at(snapshot), snapshot=snapshot)
 
+    @classmethod
+    def _resolve_at(cls, uris, view, catalog, *, snapshot=None):
+        """Resolve each point and replacement chain to one stream."""
+        streams = cls._streams_at(uris, view, catalog, snapshot=snapshot)
+        for uri, found in streams.items():
+            if len(found) != 1:
+                raise ValueError(f"point {uri!r} has multiple references; select an explicit stream_uri")
+        return {uri: found[0] for uri, found in streams.items()}
+
     @staticmethod
-    def _resolve_at(uris, view, catalog, *, snapshot=None):
-        """Resolve each point and replacement chain using the caller's catalog."""
+    def _streams_at(uris, view, catalog, *, snapshot=None, streams=None):
+        """Resolve each point and replacement chain using the caller's catalog.
+
+        A point has several streams when its readings changed name, as a column
+        of a log file can from one version to the next. ``streams`` states the
+        streams of some ``uris`` in place of the catalog.
+        """
         from acquirium.replacements import STORAGE_VIEWS, ready_canonical
 
         if view not in STORAGE_VIEWS:
             raise ValueError("view must be 'canonical' or 'raw'")
-        points = catalog["points"]
+        if unknown := (streams or {}).keys() - set(uris):
+            raise ValueError(f"streams must only name requested uris, not {', '.join(sorted(unknown))}")
+        points = catalog["points"] | (streams or {})
         replacements = {} if view == "stored" else catalog[view]
-        refs_by_uri, stages = {}, {}
-        for uri in uris:
-            refs = points.get(uri, (uri,))
-            if len(refs) != 1:
-                raise ValueError(f"point {uri!r} has multiple references; select an explicit stream_uri")
-            ref = next(iter(refs))
-            refs_by_uri[uri] = ref
-            stages[ref] = replacements.get(ref, ref)
+        refs_by_uri = {uri: points.get(uri, (uri,)) for uri in uris}
+        stages = {ref: replacements.get(ref, ref) for refs in refs_by_uri.values() for ref in refs}
         if view == "canonical" and snapshot is not None:
             stages = ready_canonical(snapshot, stages)
-        return {uri: stages[ref] for uri, ref in refs_by_uri.items()}
+        return {uri: tuple(dict.fromkeys(stages[ref] for ref in refs)) for uri, refs in refs_by_uri.items()}
 
     def timeseries_batch(self, uri, start=None, end=None, limit=None, order="asc",
                          batch_size=10_000, value_mode="default", epoch=None, after=None,
@@ -765,19 +776,49 @@ class Manager:
 
     def timeseries_batches_many(self, uris, start=None, end=None, limit=None, order="asc",
                                 batch_size=10_000, value_mode="default", epoch=None, after=None,
-                                view="canonical"):
+                                view="canonical", streams=None):
         """Read several URIs' views at one epoch as ``LABELLED_SCHEMA`` batches.
 
         Each row's ``uri`` is the URI that asked for it. ``limit`` and
         ``order`` apply per URI, and a ``default`` mode reads each stream in
         its own kind, so every URI gets the rows ``timeseries_batch`` would
-        give it at the same epoch.
+        give it at the same epoch. ``streams`` can state the streams of a URI.
         """
         uris = list(dict.fromkeys(uris))
         if not uris:
             raise ValueError("uris must name at least one stream")
-        return self._pinned_read(uris, view, value_mode, epoch, after, single=False,
+        return self._pinned_read(uris, view, value_mode, epoch, after, single=False, streams=streams,
                                  start=start, end=end, limit=limit, order=order, batch_size=batch_size)
+
+    def timeseries_reduced(self, how, start=None, end=None, limit=None, order="asc",
+                           batch_size=10_000, value_mode="default", epoch=None, after=None,
+                           view="canonical", streams=None):
+        """Reduce the readings of several URIs at one epoch, as ``LABELLED_SCHEMA`` batches.
+
+        ``how`` maps each URI to its ``Resample``, ``Align`` or ``Changes``, and the
+        rows come in the order of its URIs. ``limit`` and ``order`` apply to the
+        reduced rows of each URI, never to the readings behind them. ``streams`` can
+        state the streams of a URI. Everything is computed before this returns, so
+        its errors reach HTTP before it sends headers.
+        """
+        if limit is not None and limit < 0:
+            raise ValueError("limit must be nonnegative")
+        mode = normalize_value_mode(value_mode)
+        if mode == "coalesce" or (mode == "typed" and not all(isinstance(plan, Changes) for plan in how.values())):
+            raise ValueError(f"value_mode={mode!r} mixes numbers and text: reduce one with 'numeric' or 'text'. "
+                             "Only changes can be found in both, with 'typed'")
+        snapshot = self._read_snapshot(epoch, after)
+        reads = self._resolve_reads(how, view, mode, snapshot, streams)
+        for uri, (_, kind) in reads.items():
+            if kind == "text":
+                try:
+                    how[uri].check_text()
+                except ValueError as error:
+                    raise ValueError(f"{uri} is read as text: {error}") from None
+        frames = reduce_streams(self.core.stream_pages(reads, start=start, end=end, snapshot=snapshot), how)
+        if order == "desc":
+            frames = {uri: frame.reverse() for uri, frame in frames.items()}
+        return frame_batches({uri: frame[:limit] for uri, frame in frames.items()}, batch_size)
 
     def _read_snapshot(self, epoch, after):
         """Wait for live evaluation, then enforce the requested historical cut."""
@@ -789,7 +830,42 @@ class Manager:
                 raise ValueError("epoch precedes the after receipt")
         return self.core.engine.snapshot(epoch)
 
-    def _pinned_read(self, uris, view, value_mode, epoch, after, *, single, **bounds):
+    def _resolve_reads(self, uris, view, mode, snapshot, streams=None):
+        """The ``(stream, kind)`` that each URI reads at ``snapshot``. In ``default``
+        mode that is the kind of the stream itself. A point with several streams
+        reads a tuple of them, as one history."""
+        catalog = self._catalog_at(snapshot)
+        reads = {}
+        for uri, own in self._streams_at(uris, view, catalog, snapshot=snapshot, streams=streams).items():
+            if len(own) > 1:
+                own = self._one_history(uri, own, mode, catalog, snapshot)
+            kind = normalize_value_kind(catalog["kinds"].get(own[0], "numeric")) if mode == "default" else mode
+            reads[uri] = (own if len(own) > 1 else own[0], kind)
+        return reads
+
+    @staticmethod
+    def _one_history(point, streams, mode, catalog, snapshot):
+        """The streams of a point, the one that was read last first. Where two
+        have a reading at the same time that one counts: it has the name in use now.
+
+        Raise when their values cannot stand in one column.
+        """
+        kinds, units = set(), set()
+        for stream in streams:
+            kinds.add(normalize_value_kind(catalog["kinds"].get(stream, "numeric")))
+            # A stream without a unit of its own has the unit of its point.
+            units.update(own or shared for shared, own in catalog["raw_units"].get(stream, ()) if own or shared)
+        if mode == "default" and len(kinds) > 1:
+            raise ValueError(f"point {point!r} has streams of numbers and of text; "
+                             "select a value_mode or an explicit stream_uri")
+        if len(units) > 1:
+            raise ValueError(f"point {point!r} has streams in different units ({', '.join(sorted(units))}); "
+                             "select an explicit stream_uri")
+        last = {row["stream"]: row["last"] for row in snapshot.extent(list(streams))}
+        # Streams without readings come last, and the name settles a draw.
+        return tuple(sorted(streams, key=lambda stream: (stream in last, last.get(stream), stream), reverse=True))
+
+    def _pinned_read(self, uris, view, value_mode, epoch, after, *, single, streams=None, **bounds):
         """Resolve all requested labels and value kinds at the snapshot we read.
 
         ``after`` first waits for live evaluation. Resolution and
@@ -801,13 +877,7 @@ class Manager:
 
         def pinned_batches():
             snapshot = self._read_snapshot(epoch, after)
-            catalog = self._catalog_at(snapshot)
-            streams = self._resolve_at(uris, view, catalog, snapshot=snapshot)
-            reads = {}
-            for uri, stream in streams.items():
-                kind = (normalize_value_kind(catalog["kinds"].get(stream, "numeric"))
-                        if mode == "default" else mode)
-                reads[uri] = (stream, kind)
+            reads = self._resolve_reads(uris, view, mode, snapshot, streams)
             if single and mode != "typed":
                 stream, kind = reads[uris[0]]
                 batches = self.core.batches(stream, mode=kind, snapshot=snapshot, **bounds)
@@ -875,11 +945,24 @@ class Manager:
         return self.core.engine.snapshot(), current
 
     def timeseries_info_batch(self, uris, *, view="canonical", epoch=None, after=None):
-        """Resolve and count streams at the requested epoch or the latest snapshot."""
+        """Resolve and count streams at the requested epoch or the latest snapshot.
+
+        For a point with several streams, a time that two of them share counts twice.
+        """
         snapshot = self._read_snapshot(epoch, after)
-        keys = self._resolve_at(uris, view, self._catalog_at(snapshot), snapshot=snapshot)
-        info = self.core.info(set(keys.values()), snapshot=snapshot)
-        return {uri: info[key] for uri, key in keys.items()}
+        streams = self._streams_at(uris, view, self._catalog_at(snapshot), snapshot=snapshot)
+        info = self.core.info({stream for own in streams.values() for stream in own}, snapshot=snapshot)
+
+        def together(own):
+            """The counts and bounds of all the streams of one URI."""
+            found = [info[stream] for stream in own if info[stream]["row_count"]]
+            return dict(
+                row_count=sum(each["row_count"] for each in found),
+                earliest=min((each["earliest"] for each in found), default=None),
+                latest=max((each["latest"] for each in found), default=None),
+            )
+
+        return {uri: together(own) for uri, own in streams.items()}
 
     def timeseries_exists_batch(self, uris: list[str], *, view="canonical", epoch=None) -> list[str]:
         """The stream or point URIs among ``uris`` that have any row."""
@@ -909,13 +992,14 @@ class Manager:
         """Resolve Arrow stream names to references and preserve the value column's dtype."""
         import polars as pl
 
-        names = frame["stream_name"].unique().to_list()
-        if any(not isinstance(name, str) or not name for name in names):
-            raise ValueError("stream_name must be a nonempty string")
-        refs = {name: str(compute_stream_uri(source_id, name)) for name in names}
-        if not {"ts", "value"}.issubset(frame.columns):
-            raise ValueError("Arrow ingest requires ts and value columns")
-        frame = frame.select(pl.col("stream_name").replace_strict(refs).alias("stream_uri"), "ts", "value")
+        with insert_phases.phase("name streams"):
+            names = frame["stream_name"].unique().to_list()
+            if any(not isinstance(name, str) or not name for name in names):
+                raise ValueError("stream_name must be a nonempty string")
+            refs = {name: str(compute_stream_uri(source_id, name)) for name in names}
+            if not {"ts", "value"}.issubset(frame.columns):
+                raise ValueError("Arrow ingest requires ts and value columns")
+            frame = frame.select(pl.col("stream_name").replace_strict(refs).alias("stream_uri"), "ts", "value")
         return self._ingest(source_id, frame, request_id)
 
     def _ingest(self, source_id, frame, request_id, *, replace=()) -> IngestResult:
@@ -925,11 +1009,12 @@ class Manager:
         refs = set(frame["stream_uri"].unique().to_list()) | set(replace)
         # Hold admission through validation and submission so deletion drains both.
         with self.lifecycle.admitting(refs):
-            kinds = self._validate_refs(source_id, refs)
-            # Attach the registered kinds so the engine adapter can normalize readings.
-            frame = frame.with_columns(
-                pl.col("stream_uri").replace_strict(kinds, return_dtype=pl.String).alias("value_kind")
-            )
+            with insert_phases.phase("check streams"):
+                kinds = self._validate_refs(source_id, refs)
+                # Attach the registered kinds so the engine adapter can normalize readings.
+                frame = frame.with_columns(
+                    pl.col("stream_uri").replace_strict(kinds, return_dtype=pl.String).alias("value_kind")
+                )
             return self.core.ingest(source_id, request_id or str(uuid.uuid4()), frame, replace=replace)
 
     def _validate_refs(self, source, references):

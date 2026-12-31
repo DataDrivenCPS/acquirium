@@ -21,6 +21,9 @@ d = q.data(start=start, end=end)
 | [`DataObject[alias]`](#dataobjectalias) | The time series of one alias |
 | [`DataObject.dataframe`](#dataobjectdataframe) | All time series as one table |
 | [`DataObject.latest`](#dataobjectlatest) | The newest reading of each property |
+| [`DataObject.resample`](#dataobjectresample) | One value per time bucket |
+| [`DataObject.align`](#dataobjectalign) | A value of every property at the same times |
+| [`DataObject.changes`](#dataobjectchanges) | Only the readings where the value changed |
 | [`DataObject.by`](#dataobjectby) | Split the object by entity |
 | [`DataObject.units`](#dataobjectunits) | The units of each alias |
 | [`DataObject.convert_to`](#dataobjectconvert_to) | Convert values to another unit |
@@ -207,6 +210,202 @@ shape: (2, 4)
 └────────────┴──────────────────────────────┴─────────────────────────┴───────────────┘
 ```
 
+## `DataObject.resample`
+
+```python
+DataObject.resample(every, agg="mean", *, origin=0, label="center")
+```
+
+Returns a new `DataObject` with one value per time bucket of each property. The original object is not changed.
+The server computes the values from the stored readings when they are first needed, and only the values are sent.
+
+- A bucket without readings has no row. To get the same times for every property, use [`DataObject.align`](#dataobjectalign).
+- When the readings of a property come from several streams, such as a log column that was renamed, they are read as one history. The streams must have the same unit.
+- A unit conversion before or after this call gives the values that converting every reading first would give.
+- The `start` and `end` given to `data()` select the readings. `limit` and `order` select from the buckets.
+- A bucket that is cut by `start` or `end` uses only its readings inside that range: with `start` at 10:20, the hourly bucket from 10:00 is computed from the readings from 10:20 on.
+
+**Parameters**
+
+- `every` (`timedelta | str`): the width of a bucket. Text is a number with `d`, `h`, `m`, `s`, `ms` or `us`, and parts can be combined: `"10s"`, `"1h30m"`.
+- `agg` (`str | dict[str, str]`, default `"mean"`): how a bucket becomes one value. A dictionary has one for each data alias.
+  - `"mean"`, `"median"`, `"min"`, `"max"`, `"sum"`: for numbers.
+  - `"count"`: the number of readings. The result has no unit.
+  - `"first"`, `"last"`: the first or last reading.
+  - `"mode"`: the value read most often. When several are, the smallest of them.
+  - `"closest"`: the reading closest to the label.
+- `origin` (`datetime | int | str`, default `0`): a time at which a bucket starts. A number is UTC nanoseconds since the Unix epoch. With the default, hours start on the hour and days at midnight UTC.
+- `label` (`str`, default `"center"`): the moment of its bucket that a value is stamped with: `"left"`, `"center"` or `"right"`. The value is the same for each.
+
+**Returns**
+
+`DataObject`. Its values are read like any other, with `dataframe()`, `d[alias]`, `latest()` or `by()`.
+
+**Raises**
+
+- `KeyError`: when `agg` has an alias that is not in the object.
+- `ValueError`: when `agg` is a dictionary without one of the aliases, or an option is not one of those above.
+- `ValueError`: when the object is already resampled, aligned or reduced to changes. That would average averages.
+
+Reading the values raises `HTTPError` when `agg` needs numbers and the streams hold text. Text allows `"count"`, `"first"`, `"last"`, `"mode"` and `"closest"`.
+
+**Example**
+
+```python
+d.resample("6h", label="left").dataframe()
+```
+
+```text
+shape: (4, 3)
+┌─────────────────────────┬────────────────────────┬────────────────────────┐
+│ time                    ┆ m__P1 mechanical power ┆ m__P2 mechanical power │
+│ ---                     ┆ ---                    ┆ ---                    │
+│ datetime[ns, UTC]       ┆ f64                    ┆ f64                    │
+╞═════════════════════════╪════════════════════════╪════════════════════════╡
+│ 2026-01-01 00:00:00 UTC ┆ 1.1693e6               ┆ 101444.957956          │
+│ 2026-01-01 06:00:00 UTC ┆ 1.2117e6               ┆ 119820.076485          │
+│ 2026-01-01 12:00:00 UTC ┆ 1.2461e6               ┆ 139982.560212          │
+│ 2026-01-01 18:00:00 UTC ┆ 1.2148e6               ┆ 120461.804555          │
+└─────────────────────────┴────────────────────────┴────────────────────────┘
+```
+
+The highest value of each bucket, in kilowatts:
+
+```python
+d.resample("6h", "max", label="left").convert_to("kW").dataframe()
+```
+
+```text
+shape: (4, 3)
+┌─────────────────────────┬────────────────────────┬────────────────────────┐
+│ time                    ┆ m__P1 mechanical power ┆ m__P2 mechanical power │
+│ ---                     ┆ ---                    ┆ ---                    │
+│ datetime[ns, UTC]       ┆ f64                    ┆ f64                    │
+╞═════════════════════════╪════════════════════════╪════════════════════════╡
+│ 2026-01-01 00:00:00 UTC ┆ 1212.552597            ┆ 110.942419             │
+│ 2026-01-01 06:00:00 UTC ┆ 1271.87248             ┆ 151.279521             │
+│ 2026-01-01 12:00:00 UTC ┆ 1267.525543            ┆ 151.867082             │
+│ 2026-01-01 18:00:00 UTC ┆ 1262.151946            ┆ 140.638529             │
+└─────────────────────────┴────────────────────────┴────────────────────────┘
+```
+
+## `DataObject.align`
+
+```python
+DataObject.align(every=None, agg="mean", *, fill=None, origin=0, label="center")
+```
+
+Returns a new `DataObject` with a value of every property at the same times, so that properties can be compared row by row.
+The times are `origin + k * every`, from the first that any property has readings for to the last.
+
+Each value is computed once, from the stored readings around its time. A time without readings is filled from the readings on either side of it, never from averages.
+Otherwise this works like [`DataObject.resample`](#dataobjectresample).
+
+**Parameters**
+
+- `every` (`timedelta | str | None`, default `None`): the step between two times. By default, the median time between two readings of the stream that is read most often. The call then reads up to 1,000 of the newest readings of each stream.
+- `agg` (`str | dict[str, str]`, default `"mean"`): as for `resample()`, over the readings around each time. `"interpolate"` takes the straight line between the readings before and after each time. Use it for a stream that is read less often than `every`.
+- `fill` (`str | float | None | dict`, default `None`): what a time without readings gets. A dictionary has one for each data alias.
+  - `None`: nothing. The value is null.
+  - `"ffill"`: the last reading before it.
+  - `"interpolate"`: the straight line between the last reading before it and the first one after it.
+  - A number: that number, in the unit the object has when `align()` is called.
+- `origin` (`datetime | int | str`, default `0`): one of the times.
+- `label` (`str`, default `"center"`): which readings belong to a time. `"center"` takes those from half a step before it to half a step after it, `"left"` those of the step that starts there, and `"right"` those of the step that ends there, which uses no later readings.
+
+Nothing is filled before the first reading of a stream, except with a number. After its last reading, only `"ffill"` and a number fill.
+`"sum"` and `"count"` can be filled with a number only.
+
+**Returns**
+
+`DataObject`.
+
+**Raises**
+
+- `KeyError` and `ValueError`: as for `resample()`.
+- `ValueError`: when `every` is `None` and no stream has two readings.
+
+**Example**
+
+The pumps are read every 10 minutes. These are their values every 15 minutes:
+
+```python
+d.align("15m", fill="interpolate").dataframe().head(4)
+```
+
+```text
+shape: (4, 3)
+┌─────────────────────────┬────────────────────────┬────────────────────────┐
+│ time                    ┆ m__P1 mechanical power ┆ m__P2 mechanical power │
+│ ---                     ┆ ---                    ┆ ---                    │
+│ datetime[ns, UTC]       ┆ f64                    ┆ f64                    │
+╞═════════════════════════╪════════════════════════╪════════════════════════╡
+│ 2026-01-01 00:00:00 UTC ┆ 1.1718e6               ┆ 102904.298764          │
+│ 2026-01-01 00:15:00 UTC ┆ 1.1582e6               ┆ 97469.285642           │
+│ 2026-01-01 00:30:00 UTC ┆ 1.1603e6               ┆ 102260.043218          │
+│ 2026-01-01 00:45:00 UTC ┆ 1.1740e6               ┆ 108422.114297          │
+└─────────────────────────┴────────────────────────┴────────────────────────┘
+```
+
+For an object with a flow that is read every few seconds and a tank level that is read every hour, give each its own method:
+
+```python
+d.align("5m", {"flow": "mean", "level": "interpolate"})
+```
+
+## `DataObject.changes`
+
+```python
+DataObject.changes()
+```
+
+Returns a new `DataObject` with the first reading of each property and every later one whose value differs from the one before.
+Use it for states and alarms, which repeat one value for a long time.
+
+- [`latest()`](#dataobjectlatest) then gives the value now and the time since when it holds.
+- A gap in the readings does not show: a pump that ran before and after it did not change.
+- Text in a stream of numbers, such as a fault code, is included. To leave it out, pass `value_mode="numeric"` to `data()`.
+
+**Parameters**
+
+None.
+
+**Returns**
+
+`DataObject`.
+
+**Raises**
+
+- `ValueError`: when the object is already resampled, aligned or reduced to changes.
+
+**Example**
+
+```python
+acq.register_streams([{"source_id": "plant-data", "stream_name": "P1-status", "value_kind": "text"}])
+acq.insert_timeseries("plant-data", "P1-status", [
+    ("2026-01-01T00:00:00Z", "ON"),
+    ("2026-01-01T06:00:00Z", "ON"),
+    ("2026-01-01T09:30:00Z", "OFF"),
+    ("2026-01-01T10:00:00Z", "ON"),
+    ("2026-01-01T18:00:00Z", "ON"),
+])
+status = acq.query().measurement(alias="status", stream=acq.stream("plant-data", "P1-status")).data()
+status.changes()["status"]
+```
+
+```text
+shape: (3, 3)
+┌─────────────────────────┬───────┬─────────────────────────────────┐
+│ time                    ┆ value ┆ property_uri                    │
+│ ---                     ┆ ---   ┆ ---                             │
+│ datetime[ns, UTC]       ┆ str   ┆ str                             │
+╞═════════════════════════╪═══════╪═════════════════════════════════╡
+│ 2026-01-01 00:00:00 UTC ┆ ON    ┆ urn:acquirium#e435d88d-e096-59… │
+│ 2026-01-01 09:30:00 UTC ┆ OFF   ┆ urn:acquirium#e435d88d-e096-59… │
+│ 2026-01-01 10:00:00 UTC ┆ ON    ┆ urn:acquirium#e435d88d-e096-59… │
+└─────────────────────────┴───────┴─────────────────────────────────┘
+```
+
 ## `DataObject.by`
 
 ```python
@@ -289,6 +488,9 @@ Returns a new `DataObject` with values converted to another unit. The original o
 - `ValueError`: when `from_unit` is `None` and a property has no unit.
 - `ValueError`: when the units cannot be converted into each other, or the unit text cannot be matched.
 - `ValueError`: when the object was created with `cast_value="str"`.
+- `ValueError`: when the values are resampled or aligned with `agg="count"`, which has no unit.
+
+Reading the values raises `ValueError` when they are sums and the zeros of the two units differ, as for °C and °F.
 
 **Example**
 

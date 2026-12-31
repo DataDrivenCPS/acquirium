@@ -26,6 +26,7 @@ from rdflib import Graph
 from rdflib.namespace import NamespaceManager
 import logging
 from acquirium.Client.writes import Receipt, Write, WriteResult, read_sequence, wait_sequence
+from acquirium.internals._log import insert_phases
 logger = logging.getLogger(__name__)
 
 DEFAULT_HEALTH_REQUEST_TIMEOUT = 30.0
@@ -659,6 +660,8 @@ class AcquiriumClient(GraphReads):
         end_ns: int | None = None,
         after: int | Write | Iterable[Write] | None = None,
         view: str = "canonical",
+        streams: Mapping[str, list[str]] | None = None,
+        reduce: Mapping[str, Any] | None = None,
     ) -> pl.DataFrame:
         """Read several streams at one epoch in one request.
 
@@ -670,10 +673,17 @@ class AcquiriumClient(GraphReads):
         ones ``timeseries_df`` returns for it at the same epoch. Pass
         ``epoch`` to read where an earlier call read; without it the server
         reads its latest epoch.
+
+        ``streams`` and ``reduce`` are the fields of ``POST /timeseries``. The
+        first states which streams some of the ``uris`` stand for. The second
+        asks for one value per time bucket, for values at shared grid times or
+        for changes only. :class:`~acquirium.Client.data_object.DataObject` has
+        a method for each: ``resample``, ``align`` and ``changes``.
         """
+        options = {name: value for name, value in (("streams", streams), ("reduce", reduce)) if value is not None}
         with self._timeseries(
             timeout, uris=list(uris), start=start, end=end, start_ns=start_ns, end_ns=end_ns,
-            limit=limit, order=order, value_mode=value_mode, epoch=epoch, after=after, view=view,
+            limit=limit, order=order, value_mode=value_mode, epoch=epoch, after=after, view=view, **options,
         ) as response:
             return pl.concat(list(_arrow_batches(response)))
 
@@ -1631,16 +1641,18 @@ class AcquiriumClient(GraphReads):
                   for offset in range(0, len(table), MAX_REQUEST_ROWS)]
 
         def send(chunk, request_id, wait):
-            chunk = chunk.append_column("source_id", pa.repeat(source_id, len(chunk)))
-            buf = io.BytesIO()
-            with ipc.new_stream(buf, chunk.schema) as writer:
-                writer.write_table(chunk)
+            with insert_phases.phase("encode"):
+                chunk = chunk.append_column("source_id", pa.repeat(source_id, len(chunk)))
+                buf = io.BytesIO()
+                with ipc.new_stream(buf, chunk.schema) as writer:
+                    writer.write_table(chunk)
             headers = {"Content-Type": "application/vnd.apache.arrow.stream",
                        "X-Acquirium-Request-Id": request_id}
             # Bytes rather than the buffer, so a resend sends the whole body again.
-            return self._post_admitted("/insert_timeseries_arrow", retry_for=retry_for,
-                                       data=buf.getvalue(), headers=headers,
-                                       params={"wait": wait}, timeout=timeout).json()
+            with insert_phases.phase("post"):
+                return self._post_admitted("/insert_timeseries_arrow", retry_for=retry_for,
+                                           data=buf.getvalue(), headers=headers,
+                                           params={"wait": wait}, timeout=timeout).json()
         return _send_in_order(chunks, request_id or str(uuid.uuid4()), wait, send, self.base_url)
 
     def query_logs(

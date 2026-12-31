@@ -81,11 +81,13 @@ shape: (4, 3)
 
 ## What was the average pump power on each day of a week?
 
-The result of `dataframe()` is a polars dataframe, so the daily average is one polars step.
+[`resample()`](../reference/query/data-object.md#dataobjectresample) gives one value per day.
+The server computes the averages, so only seven rows per pump are sent.
+With `label="left"`, each day is named by its start and not by its middle.
 
 ```python
-df = power.data().convert_to("kW").dataframe(start="2025-07-01", end="2025-07-07T23:00:00")
-df.group_by_dynamic("time", every="1d").agg(pl.all().exclude("time").mean())
+week = power.data(start="2025-07-01", end="2025-07-07T23:00:00").convert_to("kW")
+week.resample("1d", label="left").dataframe()
 ```
 ```text
 shape: (7, 3)

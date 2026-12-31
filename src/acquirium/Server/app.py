@@ -17,9 +17,10 @@ import pyoxigraph as ox
 from urllib.parse import quote, unquote
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse, Response
-from pydantic import BaseModel, Field, StrictBool
+from pydantic import BaseModel, Field, StrictBool, StrictFloat, StrictInt
 from datetime import datetime
 import time
+from acquirium.internals._log import insert_phases
 from acquirium.internals.versions import environment
 import uuid
 
@@ -47,6 +48,7 @@ import pyarrow as pa
 import polars as pl
 
 from acquirium.internals.timestamps import to_timestamp
+from acquirium.reductions import Align, Changes, Resample
 from acquirium.internals.internals_namespaces import PLANT_URI
 from acquirium.Storage.values import normalize_value_mode
 from acquirium.Server.insert_stats import insert_stats, start_insert_summary_thread
@@ -528,7 +530,7 @@ async def lifespan(app: FastAPI):
 
     # Shutdown signal for the insert summary logger thread.
     summary_stop = threading.Event()
-    start_insert_summary_thread(summary_stop, interval=10.0)
+    start_insert_summary_thread(summary_stop, interval=10.0, engine_status=m.core.engine.status)
 
     # Drivers run as child processes that connect back over HTTP.
     _host, _port, _use_ssl = _self_connect_cfg(_cfg)
@@ -1334,7 +1336,8 @@ def insert_timeseries(streams: Annotated[list[StreamInsert], Body()], wait: floa
             replace=replaced.get((source_id, request_id), ()),
         )
         total += result.rows_inserted
-        receipts.append(_receipt(result.receipt, source_id, request_id, wait))
+        with insert_phases.phase("receipt"):
+            receipts.append(_receipt(result.receipt, source_id, request_id, wait))
     insert_stats.record(origin="http", rows=sum(len(s.values) for s in streams),
                         streams=[s.stream_name for s in streams])
     return {"ok": True, "rows_inserted": total, "receipts": receipts}
@@ -1346,23 +1349,28 @@ async def insert_timeseries_arrow(request: Request, wait: float = Query(30, ge=0
     request_id = request.headers.get("X-Acquirium-Request-Id")
     if not request_id:
         raise ValueError("X-Acquirium-Request-Id is required")
-    return await asyncio.to_thread(_insert_arrow_body, await request.body(), request_id, wait)
+    with insert_phases.phase("receive"):
+        body = await request.body()
+    return await asyncio.to_thread(_insert_arrow_body, body, request_id, wait)
 
 
 def _insert_arrow_body(body: bytes, request_id: str, wait: float):
     """Submit the Arrow rows as one request per source under the supplied ID."""
-    with ipc.open_stream(body) as reader:
-        frame = pl.from_arrow(reader.read_all())
-    if not {"source_id", "stream_name"}.issubset(frame.columns):
-        raise ValueError("Arrow ingest requires source_id and stream_name columns")
+    with insert_phases.phase("decode"):
+        with ipc.open_stream(body) as reader:
+            frame = pl.from_arrow(reader.read_all())
+        if not {"source_id", "stream_name"}.issubset(frame.columns):
+            raise ValueError("Arrow ingest requires source_id and stream_name columns")
+        by_source = frame.partition_by("source_id", as_dict=True)
     receipts, total = [], 0
-    for (source,), source_frame in frame.partition_by("source_id", as_dict=True).items():
+    for (source,), source_frame in by_source.items():
         source_id = str(source)
         result = app.state.manager.insert_timeseries_frame(
             source_id, source_frame, request_id=request_id,
         )
         total += result.rows_inserted
-        receipts.append(_receipt(result.receipt, source_id, request_id, wait))
+        with insert_phases.phase("receipt"):
+            receipts.append(_receipt(result.receipt, source_id, request_id, wait))
     insert_stats.record(origin="arrow", rows=len(frame),
                         streams=frame["stream_name"].unique().to_list())
     return {"ok": True, "rows_inserted": total, "receipts": receipts}
@@ -1460,10 +1468,64 @@ def get_timeseries(
     return _arrow_response(batches)
 
 
+class ResampleReduction(BaseModel):
+    """The fields of ``reductions.Resample``. ``agg`` is one aggregate for every
+    URI, or an object that names one for each."""
+    model_config = {"extra": "forbid"}
+    kind: Literal["resample"]
+    every: str
+    agg: str | dict[str, str] = "mean"
+    origin: StrictInt | str = 0
+    label: str = "center"
+
+    def plans(self, uris: list[str]) -> dict[str, Resample]:
+        """The ``Resample`` or ``Align`` of each URI."""
+        plan = {"resample": Resample, "align": Align}[self.kind]
+        fields = {name: _for_each(name, value, uris) for name, value in self if name != "kind"}
+        return {uri: plan(**{name: values[uri] for name, values in fields.items()}) for uri in uris}
+
+
+Fill = str | StrictFloat | None
+
+
+class AlignReduction(ResampleReduction):
+    """The fields of ``reductions.Align``. ``fill`` can name one for each URI too."""
+    kind: Literal["align"]
+    fill: Fill | dict[str, Fill] = None
+
+
+class ChangesReduction(BaseModel):
+    """Asks for ``reductions.Changes``, which has no options."""
+    model_config = {"extra": "forbid"}
+    kind: Literal["changes"]
+
+    def plans(self, uris: list[str]) -> dict[str, Changes]:
+        return dict.fromkeys(uris, Changes())
+
+
+def _for_each(name: str, value, uris: list[str]) -> dict[str, Any]:
+    """The value for each URI, from one for all of them or an object that names them."""
+    if not isinstance(value, dict):
+        return dict.fromkeys(uris, value)
+    if value.keys() != set(uris):
+        raise ValueError(f"{name} must name every requested URI and no other: "
+                         f"{', '.join(sorted(value.keys() ^ set(uris)))}")
+    return value
+
+
 class TimeseriesRead(BaseModel):
     """The body of ``POST /timeseries``: the query parameters of
-    ``GET /timeseries``, with ``uris`` in place of ``uri``."""
+    ``GET /timeseries``, with ``uris`` in place of ``uri``, and ``streams`` and
+    ``reduce``. An unknown field is an error, so that a misspelled one is not
+    passed over.
+
+    ``streams`` states which streams to read for some of the ``uris``, as one
+    history each. A point then reads only the streams of one source, or a name
+    of the caller's own stands for a stream that is asked for twice."""
+    model_config = {"extra": "forbid"}
     uris: list[str] = Field(min_length=1)
+    streams: dict[str, Annotated[list[str], Field(min_length=1)]] | None = None
+    reduce: Annotated[ResampleReduction | AlignReduction | ChangesReduction, Field(discriminator="kind")] | None = None
     start: str | None = None
     end: str | None = None
     start_ns: int | None = None
@@ -1487,12 +1549,23 @@ def read_timeseries(request: Request, req: TimeseriesRead):
     ``order`` apply to each URI, so a URI gets the rows ``GET /timeseries``
     returns for it at that epoch. The URIs travel in the body because a
     query's worth of stream URIs can exceed what a request line holds.
+
+    With ``reduce`` the rows are one value per time bucket (``resample``), values
+    at grid times that all the URIs share (``align``) or the readings where the
+    value changed (``changes``), by URI in the order asked for. A grid time
+    without a value has a row with neither ``number`` nor ``text``. Only readings
+    from ``start`` until ``end`` are used, also to fill grid times and to find
+    changes, and ``limit`` counts the rows that remain for each URI.
     """
     if req.order not in ("asc", "desc"):
         raise ValueError("order must be 'asc' or 'desc'")
     normalize_value_mode(req.value_mode)
-    batches = app.state.manager.timeseries_batches_many(
-        req.uris,
+    manager = app.state.manager
+    if req.reduce is None:
+        read = functools.partial(manager.timeseries_batches_many, req.uris)
+    else:
+        read = functools.partial(manager.timeseries_reduced, req.reduce.plans(list(dict.fromkeys(req.uris))))
+    batches = read(
         start=req.start_ns if req.start_ns is not None else req.start,
         end=req.end_ns if req.end_ns is not None else req.end,
         epoch=req.epoch,
@@ -1502,9 +1575,9 @@ def read_timeseries(request: Request, req: TimeseriesRead):
         order=req.order,
         batch_size=request.app.state.read_batch_size,
         value_mode=req.value_mode,
+        streams=req.streams,
     )
     return _arrow_response(batches)
-
 
 
 @app.post("/timeseries_info")
