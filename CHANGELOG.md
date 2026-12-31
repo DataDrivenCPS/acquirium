@@ -10,6 +10,9 @@ change in any release.
 
 ## [Unreleased]
 
+- `duckdb_memory_limit` defaults to a quarter of the machine's memory, or of
+  the container's limit. DuckDB used to take up to 80%, which left too little
+  for the server's other work during a large import. Set the key to change it.
 - Replace `engine_workers` with `live_workers` and `memory_limit` with
   `duckdb_memory_limit`. Remove `engine_schema`. Unset `build_workers` inherits
   the live count. See [resource settings](docs/reference/server/configuration.md#resource-settings).

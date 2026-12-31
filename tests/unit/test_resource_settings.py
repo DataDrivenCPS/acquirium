@@ -12,8 +12,10 @@ import psutil
 import pytest
 
 import acquirium.core as core_module
+from acquirium.Server import memory
 from acquirium.Server.config import load_config
 from acquirium.Server.manager import Manager
+from acquirium.Server.memory import total_memory
 from acquirium.Storage import graph_store
 from acquirium.internals.models import compute_stream_uri
 from tests import transform_calculations
@@ -22,7 +24,7 @@ from acquirium.transforms import Output
 
 SERVER = '[server]\ndata_dir="data"\nexact_only=true\n'
 VARIABLES = ("ACQUIRIUM_RETENTION", "ACQUIRIUM_HISTORY_EPOCHS", "ACQUIRIUM_LIVE_WORKERS", "ACQUIRIUM_BUILD_WORKERS", "ACQUIRIUM_EVALUATION_ROW_BUDGET",
-             "ACQUIRIUM_DUCKDB_MEMORY_LIMIT", "ACQUIRIUM_ENGINE_WORKERS", "ACQUIRIUM_MEMORY_LIMIT", "ACQUIRIUM_ENGINE_SCHEMA")
+             "ACQUIRIUM_DUCKDB_MEMORY_LIMIT", "ESCAPEMENT_DUCKDB_MEMORY_LIMIT", "ACQUIRIUM_ENGINE_WORKERS", "ACQUIRIUM_MEMORY_LIMIT", "ACQUIRIUM_ENGINE_SCHEMA")
 
 
 @pytest.fixture
@@ -68,12 +70,36 @@ def test_default_resources_and_engine_managed_history(start):
     with closing(manager):
         assert settings["workers"] == 2
         assert "retention" not in settings and "history_epochs" not in settings
-        assert "memory_limit" not in settings and "schema" not in settings
+        assert settings["memory_limit"] == total_memory() // 4 and "schema" not in settings
+        assert manager.resources["duckdb_memory_limit"] == {"value": total_memory() // 4, "default": True}
         # Omitted overrides are left out, so Escapement's defaults apply:
         # build workers inherit the live count, and the budget is 500,000.
         assert "build_workers" not in settings
         assert {"pass_rows", "epoch_requests", "partition_interval", "stream_groups",
                 "seal_after", "change_log_rows", "settlement_rows"}.isdisjoint(settings)
+
+
+def test_escapements_own_memory_variable_still_applies(start):
+    manager, settings = start("", {"ESCAPEMENT_DUCKDB_MEMORY_LIMIT": "512MiB"})
+    with closing(manager):
+        assert "memory_limit" not in settings
+        assert manager.resources["duckdb_memory_limit"] == {"value": None, "default": True}
+
+
+def test_the_default_memory_limit_respects_a_container(tmp_path, monkeypatch):
+    host = psutil.virtual_memory().total
+    v2, v1 = tmp_path / "memory.max", tmp_path / "memory.limit_in_bytes"
+    monkeypatch.setattr(memory, "_CONTAINER_LIMITS", (v2, v1))
+    monkeypatch.delenv("ESCAPEMENT_DUCKDB_MEMORY_LIMIT", raising=False)
+    assert memory.total_memory() == host
+    # Neither version's way to say "no limit" is a limit.
+    v2.write_text("max\n")
+    v1.write_text("9223372036854771712\n")
+    assert memory.total_memory() == host
+    v1.write_text(f"{2 << 30}\n")
+    assert memory.default_duckdb_memory_limit() == 512 << 20
+    v2.write_text(f"{1 << 30}\n")
+    assert memory.default_duckdb_memory_limit() == 256 << 20
 
 
 @pytest.mark.parametrize("key", [

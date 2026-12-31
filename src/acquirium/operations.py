@@ -231,8 +231,11 @@ def issue_lines(data):
 def _resource(name, entry):
     """Show inherited worker counts and the scope of the DuckDB limit."""
     value, default = entry.get("value"), entry.get("default")
-    if name == "duckdb_memory_limit" and value is None:
-        return "DuckDB default (buffer manager only)"
+    if name == "duckdb_memory_limit":
+        if value is None:
+            return "set by ESCAPEMENT_DUCKDB_MEMORY_LIMIT (buffer manager only)"
+        shown = f"{value / 2**30:.1f} GiB" if isinstance(value, int) else value
+        return f"{shown}{' (default: a quarter of memory)' if default else ''}"
     shown = f"{value:,}" if isinstance(value, int) else str(value)
     if name == "build_workers" and default:
         return f"{shown} (default: same as live_workers)"
