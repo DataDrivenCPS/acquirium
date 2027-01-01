@@ -707,6 +707,50 @@ def test_small_files_are_sent_without_asking_for_progress(tmp_path):
     driver.aq.engine_status.assert_not_called()
 
 
+def test_a_backlog_defers_sealing_until_a_quiet_tick(tmp_path, monkeypatch):
+    monkeypatch.setattr(driver_module, "BACKLOG_ROWS", 30)
+    monkeypatch.setattr(driver_module, "_PACE_INTERVAL_S", 0)
+    applied = [0]
+    driver, _ = _paced_driver(tmp_path, 5, lambda accepted: {"applied": applied[0]})
+    driver.tick()
+    # From the page that made it a backlog, before sending it, and renewed since.
+    calls = [name for name, *_ in driver.aq.method_calls if name in {"insert_timeseries_arrow", "hold_file_import"}]
+    assert calls == ["insert_timeseries_arrow"] * 2 + ["hold_file_import", "insert_timeseries_arrow"] * 3
+    driver.aq.release_file_import.assert_not_called()
+
+    # The last readings must publish first: later ones would rewrite the seal.
+    monkeypatch.setattr(driver_module, "DRIVER_CAPACITY_RETRY_S", 0)
+    with pytest.raises(RuntimeError, match="not keeping up"):
+        driver.tick()
+    driver.aq.release_file_import.assert_not_called()
+    applied[0] = 5
+    driver.tick()
+    driver.tick()
+    holder = driver.aq.hold_file_import.call_args.args[0]
+    driver.aq.release_file_import.assert_called_once_with(holder)
+
+
+def test_small_ticks_never_defer_sealing(tmp_path, monkeypatch):
+    monkeypatch.setattr(driver_module, "BACKLOG_ROWS", 30)
+    driver, _ = _paced_driver(tmp_path, 2, lambda accepted: {"applied": accepted})
+    driver.tick()
+    for name in ("new1.csv", "new2.csv"):
+        (tmp_path / name).touch()
+        driver.tick()
+    driver.aq.hold_file_import.assert_not_called()
+    driver.aq.release_file_import.assert_not_called()
+
+
+def test_an_import_goes_on_when_the_server_cannot_defer_sealing(tmp_path, monkeypatch):
+    monkeypatch.setattr(driver_module, "BACKLOG_ROWS", 10)
+    driver, _ = _paced_driver(tmp_path, 3, lambda accepted: {"applied": accepted})
+    driver.aq.hold_file_import.side_effect = RuntimeError("404")
+    driver.tick()
+    driver.tick()
+    assert len(driver.state.get("cursors")) == 3
+    driver.aq.release_file_import.assert_not_called()
+
+
 @pytest.mark.parametrize("fault, reason", [("disk full", "disk full"), (None, "not keeping up")])
 def test_a_file_driver_stops_sending_while_nothing_publishes(tmp_path, monkeypatch, fault, reason):
     """The files are still there, and copying them all into the inbox would fill the disk."""

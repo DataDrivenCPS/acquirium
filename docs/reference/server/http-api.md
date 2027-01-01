@@ -297,9 +297,13 @@ the name.
 | `POST /engine/retry` | Request another attempt for failed operators |
 | `PUT /engine/migration` | Begin or resume deferring the first seal of source spans across restarts |
 | `DELETE /engine/migration` | Wait for evaluation and release the deferral after verification |
+| `PUT /engine/file-import/{holder}` | Defer the first seal of source spans while `holder` sends a backlog. Repeat it at least every 15 minutes, or the hold lapses |
+| `DELETE /engine/file-import/{holder}` | End that hold. Spans can seal once no holder is left |
 
-[The migration command](copy-readings.md) manages both requests. Neither
-takes a body. Both return 409 if a different source import is active.
+[The migration command](copy-readings.md) manages the two `migration`
+requests, and [file drivers](../../explanation/drivers.md) the two
+`file-import` requests. None takes a body. A migration takes the deferral over
+from file drivers, and returns 409 if any other source import is active.
 Releasing the deferral lets background storage maintenance proceed.
 
 Timeseries reads accept `view="canonical"` (the last canonical stage) or `"raw"`
