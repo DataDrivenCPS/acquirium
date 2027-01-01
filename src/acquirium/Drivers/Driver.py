@@ -50,6 +50,12 @@ DRIVER_CAPACITY_RETRY_S = 300
 MAX_ROWS_AHEAD = 500_000
 _PACE_INTERVAL_S = 0.05
 
+# A tick that sends this many rows is working through a backlog. Escapement
+# would seal the old readings of each file while the next one is read, and
+# then rewrite them, so the driver has it hold off until a tick sends less.
+# A file that only grows by new rows never gets here, and seals as usual.
+BACKLOG_ROWS = 500_000
+
 
 class UndeclaredStreamError(ValueError):
     """Raised when observations refer to streams the driver did not declare."""
@@ -1007,6 +1013,10 @@ class FileIngestDriver(IngestDriver):
         # looked like when it was read, and the reason. Sending it again would
         # fail again, so the file waits for a change. A restart tries it once more.
         self._skipped: dict[str, tuple[Any, tuple[int, int] | None, str]] = {}
+        # This process's name for its hold on the server's file import. A
+        # restarted driver takes a new one, and the old one lapses.
+        self._import_holder = str(uuid.uuid4())
+        self._importing = False
 
     def health(self) -> dict[str, Any]:
         """Add the files being skipped to the report of ``IngestDriver.health``."""
@@ -1028,18 +1038,38 @@ class FileIngestDriver(IngestDriver):
             return None
         return stat.st_mtime_ns, stat.st_size
 
-    def _keep_pace(self) -> None:
-        """Wait while more than ``MAX_ROWS_AHEAD`` accepted rows are unpublished.
+    def _hold_import(self) -> None:
+        """Defer, or keep deferring, the sealing of the readings being sent.
+
+        The import is correct without it and only writes more, so a server
+        that refuses, or is too old to know the request, does not stop it."""
+        try:
+            self.aq.hold_file_import(self._import_holder)
+            self._importing = True
+        except Exception as exc:
+            logger.warning("%s: importing without deferring seals, which writes more to disk: %s",
+                           type(self).__name__, exc)
+
+    def _release_import(self) -> None:
+        """Let the imported readings seal, once the last of them is published:
+        one that arrives in a sealed span would rewrite it. If this fails the
+        next tick tries again, and the server drops the hold in the end."""
+        self._keep_pace(0)
+        self.aq.release_file_import(self._import_holder)
+        self._importing = False
+
+    def _keep_pace(self, most: int) -> None:
+        """Wait while more than ``most`` accepted rows are unpublished.
 
         Raise after ``DRIVER_CAPACITY_RETRY_S``, as an insert into a full inbox
         does. The files stay where they are, so sending more would only fill
         the disk with a second copy that nothing publishes."""
         deadline = time.monotonic() + DRIVER_CAPACITY_RETRY_S
-        while sum(rows for _, rows in self._ahead) > MAX_ROWS_AHEAD:
+        while sum(rows for _, rows in self._ahead) > most:
             status = self.aq.engine_status()
             while self._ahead and self._ahead[0][0] <= status["applied"]:
                 self._ahead.popleft()
-            if sum(rows for _, rows in self._ahead) <= MAX_ROWS_AHEAD:
+            if sum(rows for _, rows in self._ahead) <= most:
                 return
             if time.monotonic() >= deadline:
                 reason = status["fault"] or "publication is not keeping up"
@@ -1052,6 +1082,7 @@ class FileIngestDriver(IngestDriver):
         # shows up, so a model's bindings are complete from the first tick.
         self.register_declared()
 
+        sent = 0
         waiting: list[str] = []
         for path in sorted({
             match
@@ -1090,7 +1121,10 @@ class FileIngestDriver(IngestDriver):
             # and the page in _unsent for the next tick.
             if observations is not None and not observations.is_empty():
                 self._unsent[key] = (cursor, next_cursor, observations, request_id)
-                self._keep_pace()
+                self._keep_pace(MAX_ROWS_AHEAD)
+                sent += len(observations)
+                if sent >= BACKLOG_ROWS:
+                    self._hold_import()
                 try:
                     result = self.insert_observations(observations, request_id=request_id)
                 except Exception as exc:
@@ -1118,6 +1152,10 @@ class FileIngestDriver(IngestDriver):
             self._skipped.pop(key, None)
             self._cursors[key] = next_cursor
             self.state.set("cursors", self._cursors)
+        # A backlog can take several ticks, when read() returns pages or files
+        # are still being copied here. It is over once a tick sends little.
+        if self._importing and sent < BACKLOG_ROWS:
+            self._release_import()
         if waiting:
             logger.warning("%s: %d refused file(s) still skipped, unchanged since: %s", type(self).__name__,
                            len(waiting), ", ".join(waiting[:5]) + (", ..." if len(waiting) > 5 else ""))

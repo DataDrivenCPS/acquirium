@@ -20,6 +20,9 @@ change in any release.
 - File drivers stay about one large file ahead of publication. With larger
   requests they could send files faster than Escapement publishes them, and
   a long inbox slows publication and multiplies what it writes to disk.
+- File drivers hold off sealing while they work through a large backlog.
+  Escapement used to seal old readings in the pauses between files, and then
+  rewrote those Parquet files for each file that followed.
 - `duckdb_memory_limit` defaults to a quarter of the machine's memory, or of
   the container's limit. DuckDB used to take up to 80%, which left too little
   for the server's other work during a large import. Set the key to change it.

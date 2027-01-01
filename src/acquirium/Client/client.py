@@ -1578,6 +1578,19 @@ class AcquiriumClient(GraphReads):
         response = self._http.delete(f"{self.base_url}/engine/migration", timeout=60)
         _raise_for_status(response)
 
+    def hold_file_import(self, holder):
+        """Keep old readings out of Parquet while ``holder`` sends a backlog.
+
+        Repeat this while the backlog lasts: the server drops a hold that is
+        not renewed within 15 minutes."""
+        response = self._http.put(f"{self.base_url}/engine/file-import/{quote(holder, safe='')}", timeout=60)
+        _raise_for_status(response)
+
+    def release_file_import(self, holder):
+        """End the hold of ``holder``. Releasing it twice is harmless."""
+        response = self._http.delete(f"{self.base_url}/engine/file-import/{quote(holder, safe='')}", timeout=60)
+        _raise_for_status(response)
+
     def engine_snapshot(self):
         """Read the latest published epoch, its plan, and which outputs are behind.
 

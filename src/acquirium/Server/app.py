@@ -33,6 +33,7 @@ from acquirium.Server import deployment
 from acquirium.Server.config import load_active_config
 from acquirium.Server.actors import ActorSupervisor, commit_transition, load_checkpoint
 from acquirium.Server.manager import Manager
+from acquirium.Server.source_import import ImportConflict, SourceImport
 from acquirium.transforms import RevisionConflict
 from acquirium.Storage.graph_store import sparql_results_to_rows as _sparql_results_to_rows
 from escapement import Capacity, Closed, Fault, NotFound, Refused, Timeout
@@ -59,10 +60,8 @@ log = logging.getLogger("acquirium.api")
 # "stored" reads one physical stage, the one an exact query selects.
 View = Literal["canonical", "raw", "stored"]
 
-# Migration copies one stream at a time, so no time prefix is complete
-# until every stream is verified. The endpoints own this full source range.
-_MIGRATION_RANGE = (-(1 << 63), (1 << 63) - 1)
-_migration_import_lock = threading.Lock()
+# The migration command and the file drivers share one deferral of first seals.
+_source_import = SourceImport()
 
 
 def _engine_http_error(error: Exception) -> HTTPException:
@@ -519,6 +518,8 @@ async def lifespan(app: FastAPI):
             m.recover_transforms()
         with startup.phase("Checking the query graph and stream references"):
             m._current_refs()
+        # Before any driver starts, which would hold the import again.
+        _source_import.recover(m.core.engine)
     except Exception as e:
         log.exception("Startup failed: %s", e)
         try:
@@ -600,6 +601,7 @@ async def lifespan(app: FastAPI):
             log.exception("Error stopping drivers and actors during shutdown")
         # Recovery uses the ledger and engine until the last journal update.
         await asyncio.to_thread(recovery.join)
+        _source_import.close()
         try:
             m.close()
         except Exception:
@@ -1058,16 +1060,12 @@ def begin_migration_import():
     """Defer first seals for a source migration, including after restart.
 
     Repeating the request resumes the same deferral. A source import
-    registered for a different range must finish before migration starts.
+    registered by another loader must finish before migration starts.
     """
-    engine = app.state.manager.core.engine
-    # Serialize the check and mutation so replaying an HTTP request is safe.
-    with _migration_import_lock:
-        pending = engine.pending_import("source")
-        if pending is None:
-            engine.begin_import("source", *_MIGRATION_RANGE)
-        elif pending != _MIGRATION_RANGE:
-            raise HTTPException(status_code=409, detail="A different source import is already active")
+    try:
+        _source_import.begin_migration(app.state.manager.core.engine)
+    except ImportConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     return {"ok": True}
 
 
@@ -1080,14 +1078,31 @@ def finish_migration_import():
     leaves the deferral in place. Eligible spans can seal in the background.
     """
     core = app.state.manager.core
-    engine = core.engine
-    with _migration_import_lock:
-        pending = engine.pending_import("source")
-        if pending == _MIGRATION_RANGE:
-            core.wait_for(engine.status()["applied"])
-            engine.advance_import("source", _MIGRATION_RANGE[1])
-        elif pending is not None:
-            raise HTTPException(status_code=409, detail="A different source import is already active")
+    try:
+        _source_import.finish_migration(
+            core.engine, lambda: core.wait_for(core.engine.status()["applied"]))
+    except ImportConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return {"ok": True}
+
+
+@app.put("/engine/file-import/{holder}")
+@_engine_errors
+def hold_file_import(holder: str):
+    """Defer first seals while a file driver works through a backlog.
+
+    Drivers share one deferral. Each repeats the request as it goes, since a
+    hold that is not renewed lapses; see ``acquirium.Server.source_import``.
+    """
+    _source_import.hold(app.state.manager.core.engine, holder)
+    return {"ok": True}
+
+
+@app.delete("/engine/file-import/{holder}")
+@_engine_errors
+def release_file_import(holder: str):
+    """End one driver's hold. The last one lets eligible spans seal."""
+    _source_import.release(app.state.manager.core.engine, holder)
     return {"ok": True}
 
 

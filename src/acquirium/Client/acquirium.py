@@ -636,6 +636,14 @@ class Acquirium:
         """
         return self.client.wait(receipt, timeout=timeout, built=built)
 
+    def hold_file_import(self, holder):
+        """Defer the sealing of old readings while a file driver sends a backlog."""
+        return self.client.hold_file_import(holder)
+
+    def release_file_import(self, holder):
+        """End the deferral that ``hold_file_import`` began for ``holder``."""
+        return self.client.release_file_import(holder)
+
     def engine_status(self):
         return self.client.engine_status()
 
