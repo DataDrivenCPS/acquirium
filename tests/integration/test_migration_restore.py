@@ -2,11 +2,16 @@
 
 HTTP exchanges
 travel over a pipe so the two FastAPI applications have separate managers.
+
+Both run the installed release by default. Set LEGACY_PYTHON to an interpreter
+with the previous Acquirium and Escapement to run the source on those instead.
+Escapement's release check does this to test moving between releases.
 """
 
 from base64 import b64decode, b64encode
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 from select import select
 from shutil import copytree
@@ -126,9 +131,11 @@ from acquirium.migration import migrate_readings as migrate
 
 @contextmanager
 def source_server(directory, *, seed=False, replay=False):
-    """Run the source application with its own interpreter and exclusive store."""
+    """Run the source application with its own interpreter and exclusive store.
+
+    LEGACY_PYTHON selects that interpreter; the default is this one."""
     command = [
-        sys.executable, "-BI", __file__, str(directory), "seed" if seed else "open",
+        os.environ.get("LEGACY_PYTHON") or sys.executable, "-BI", __file__, str(directory), "seed" if seed else "open",
     ]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as old:
         def forward(request):
