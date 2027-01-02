@@ -286,7 +286,7 @@ the name.
 | `POST /stream_views` | `{uris: [...], epoch: optional}` returns the epoch and each reference's `current` and `raw` streams, with unit metadata when available |
 | `POST /sparql_snapshot` | Resolve SPARQL bindings and stream views at one published epoch |
 | `POST /insert_timeseries` | JSON list of `{source_id, stream_name, request_id, values, replace: false}`; items sharing a `request_id` form one atomic request, and `replace` makes that stream hold exactly `values` |
-| `POST /insert_timeseries_arrow` | Arrow `source_id, stream_name, ts, value`; required `X-Acquirium-Request-Id` |
+| `POST /insert_timeseries_arrow` | Arrow `source_id, stream_name, ts, value`, at most 260,000 rows; required `X-Acquirium-Request-Id` |
 | `POST /delete_timeseries` | `{source_id, stream_name, timestamps: [UTC-ns], request_id}` |
 | `GET /timeseries` | [Read one stream](#get-timeseries) as Arrow |
 | `POST /timeseries` | [Read a group](#post-timeseries) at one epoch |
@@ -297,9 +297,13 @@ the name.
 | `POST /engine/retry` | Request another attempt for failed operators |
 | `PUT /engine/migration` | Begin or resume deferring the first seal of source spans across restarts |
 | `DELETE /engine/migration` | Wait for evaluation and release the deferral after verification |
+| `PUT /engine/file-import/{holder}` | Defer the first seal of source spans while `holder` sends a backlog. Repeat it at least every 15 minutes, or the hold lapses |
+| `DELETE /engine/file-import/{holder}` | End that hold. Spans can seal once no holder is left |
 
-[The migration command](copy-readings.md) manages both requests. Neither
-takes a body. Both return 409 if a different source import is active.
+[The migration command](copy-readings.md) manages the two `migration`
+requests, and [file drivers](../../explanation/drivers.md) the two
+`file-import` requests. None takes a body. A migration takes the deferral over
+from file drivers, and returns 409 if any other source import is active.
 Releasing the deferral lets background storage maintenance proceed.
 
 Timeseries reads accept `view="canonical"` (the last canonical stage) or `"raw"`
@@ -647,7 +651,7 @@ Signal a driver to stop, wait up to 10 seconds for the current tick, run its `st
 
 ### `GET /drivers/list`
 
-List the drivers running on this server. Takes no parameters. Each driver has `streams` (`active` and `total` declared), and `unit_warnings`, the number of its streams that keep a corrected unit the driver's declaration contradicts. Those streams are still collected and count as active.
+List the drivers running on this server. Takes no parameters. Each driver has `streams` (`active` and `total` declared), and `unit_warnings`, the number of its streams that keep a corrected unit the driver's declaration contradicts. Those streams are still collected and count as active. `refused_files` is the number of files a file driver skips because the server refused their readings. `GET /drivers/inspect` lists them with the reasons in `skipped_files`.
 
 **Response**
 

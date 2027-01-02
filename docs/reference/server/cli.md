@@ -32,7 +32,7 @@ works offline and never contacts a server:
 
 ```text
 $ acquirium --version
-acquirium 0.4.1 (escapement-db 0.5.0b2, Python 3.12.14)
+acquirium 0.4.1 (escapement-db 0.5.0b3, Python 3.12.14)
 ```
 
 ## Choosing the server

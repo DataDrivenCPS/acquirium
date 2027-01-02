@@ -243,6 +243,101 @@ def test_a_file_page_keeps_its_id_after_registration_and_reply_loss(server, tmp_
     assert values(client, source, "y") == [2.0, 4.0]
 
 
+def test_a_refused_file_does_not_block_the_files_after_it(server, tmp_path, caplog):
+    manager, http, client = server
+    source = "file-refused"
+    watch = tmp_path / "incoming"
+    watch.mkdir()
+
+    def line(minute, value):
+        return json.dumps({"minute": minute, "stream_name": "x", "value": value}) + "\n"
+
+    # Minutes from 2026 to the year 3166, past the last time a store can hold.
+    bad = watch / "a.jsonl"
+    bad.write_text(line(600_000_000, 1))
+    (watch / "b.jsonl").write_text(line(1, 2))
+    driver = start(Files, client, tmp_path, source, watch_dir=str(watch), glob="*.jsonl")
+    reads = []
+    read = driver.read
+    driver.read = lambda path, cursor: reads.append(path.name) or read(path, cursor)
+    driver.tick()
+    wait_all(manager)
+    assert values(client, source, "x") == [2.0]
+    assert set(driver._cursors) == {str(watch / "b.jsonl")}
+    assert "a.jsonl were refused" in caplog.text
+    # Later files still arrive, so only the report shows that one is missing.
+    health = driver.health()
+    assert not health["activity"]["write_failing"]
+    assert [entry["file"] for entry in health["skipped_files"]] == [str(bad)]
+    assert "400 error" in health["skipped_files"][0]["reason"]
+
+    # An unchanged file is not read again, and later ones still are.
+    (watch / "c.jsonl").write_text(line(2, 3))
+    driver.tick()
+    wait_all(manager)
+    assert reads == ["a.jsonl", "b.jsonl", "b.jsonl", "c.jsonl"]
+    assert "1 refused file(s) still skipped" in caplog.text
+    assert values(client, source, "x") == [2.0, 3.0]
+
+    # A changed graph may explain what was refused, so it is tried again.
+    driver._graph_changed()
+    driver.tick()
+    assert reads.count("a.jsonl") == 2
+    assert driver.health()["skipped_files"]
+
+    # A corrected file is read from the start.
+    bad.write_text(line(0, 1) + line(3, 4))
+    driver.tick()
+    wait_all(manager)
+    assert values(client, source, "x") == [1.0, 2.0, 3.0, 4.0]
+    assert driver._cursors[str(bad)] == 2 and not driver.health()["skipped_files"]
+
+
+def test_a_refused_page_that_was_waiting_is_read_again(server, tmp_path):
+    """The file may have been corrected while its page waited to be resent."""
+    manager, http, client = server
+    source = "file-refused-late"
+    watch = tmp_path / "incoming"
+    watch.mkdir()
+    page = watch / "a.jsonl"
+    page.write_text(json.dumps({"minute": 600_000_000, "stream_name": "x", "value": 1}) + "\n")
+    driver = start(Files, client, tmp_path, source, watch_dir=str(watch), glob="*.jsonl")
+    with unreachable(client), pytest.raises(ConnectionError):
+        driver.tick()
+    page.write_text(json.dumps({"minute": 0, "stream_name": "x", "value": 5}) + "\n")
+    driver.tick()
+    assert not driver._cursors and not driver._skipped
+    driver.tick()
+    wait_all(manager)
+    assert values(client, source, "x") == [5.0]
+
+
+@pytest.mark.parametrize("status, kind", [(500, "HTTPError"), (503, "HTTPError"), (400, "UnregisteredStreamError")])
+def test_failures_that_can_pass_still_stop_the_tick(server, tmp_path, status, kind):
+    """Skipping on these would lose readings the server never judged."""
+    import requests
+    from acquirium.Client.client import UnregisteredStreamError
+
+    manager, http, client = server
+    watch = tmp_path / "incoming"
+    watch.mkdir()
+    for name in ("a", "b"):
+        (watch / f"{name}.jsonl").write_text(json.dumps({"minute": 0, "stream_name": "x", "value": 1}) + "\n")
+    driver = start(Files, client, tmp_path, f"file-{status}", watch_dir=str(watch), glob="*.jsonl")
+    response = requests.Response()
+    response.status_code = status
+    error = {"HTTPError": requests.HTTPError, "UnregisteredStreamError": UnregisteredStreamError}[kind](response=response)
+
+    def fail(*args, **kwargs):
+        raise error
+
+    driver._submit = fail
+    with pytest.raises(requests.HTTPError):
+        driver.tick()
+    assert not driver._cursors and not driver._skipped
+    assert list(driver._unsent) == [str(watch / "a.jsonl")]
+
+
 class TwoSources(PollingIngestDriver):
     """One batch for two sources: ``m1/t`` and ``m2/u``."""
 

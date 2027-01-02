@@ -200,5 +200,6 @@ curl -H "Authorization: Bearer $ACQUIRIUM_TOKEN" https://plant.example.org/api/h
 **NOTE:** We're working on a built-in authentication system for Acquirium, which will be available in a future version.
 Currently Acquirium does not check tokens itself.
 Instead we use a reverse proxy, nginx, that is placed in front of the server and forwards only the requests with a known token.
+The proxy must accept large request bodies, as a table is sent in requests of up to 128 MB (`client_max_body_size 128m;` in nginx).
 Contact maintainers for more information.
 

@@ -20,8 +20,12 @@ whenever the graph changes. Experiment records are kept in a separate SQL ledger
 ## Writes
 
 A write request carries upserts or deletes for one source under a
-`request_id`, at most 10,000 rows. Larger imports are split into separate
-requests, each accepted on its own. Resending the same request ID with the same
+`request_id`, at most 10,000 rows, or 260,000 for an Arrow table. Larger
+imports are split into separate requests, each accepted on its own. The client
+and the file drivers split a large table into requests of at least 130,000
+rows. DuckDB writes inserts of that size straight to its compressed storage.
+It first logs smaller ones uncompressed, so an import in small requests writes
+more than twice as much to disk. Resending the same request ID with the same
 payload returns the original receipt within Escapement's retry window; a
 different payload under that ID is a conflict.
 

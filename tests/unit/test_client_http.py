@@ -345,6 +345,40 @@ def test_large_inserts_are_split_in_order_and_only_the_last_waits(offline):
     assert len(result["receipts"]) == 2
 
 
+def test_large_tables_are_split_into_equal_requests_that_fill_a_row_group(monkeypatch):
+    import pyarrow as pa
+    from acquirium.Client.client import _table_chunks
+    from acquirium.internals.models import MAX_TABLE_ROWS, TABLE_REQUEST_ROWS
+
+    # DuckDB writes a row group of this many rows without its write-ahead log.
+    assert TABLE_REQUEST_ROWS > 122_880
+    for rows, parts in [(0, 0), (1, 1), (TABLE_REQUEST_ROWS - 1, 1), (MAX_TABLE_ROWS - 1, 1),
+                        (MAX_TABLE_ROWS, 2), (763_215, 5)]:
+        table = pa.table({"value": pa.array(range(rows), pa.int64())})
+        chunks = _table_chunks(table)
+        sizes = [len(chunk) for chunk in chunks]
+        assert len(sizes) == parts and sum(sizes) == rows
+        if parts > 1:
+            assert min(sizes) >= TABLE_REQUEST_ROWS
+        assert all(size <= MAX_TABLE_ROWS for size in sizes)
+        if chunks:
+            assert pa.concat_tables(chunks).equals(table)
+
+    # Long text is split by size, however few the rows.
+    monkeypatch.setattr("acquirium.Client.client.TABLE_REQUEST_BYTES", 1000)
+    notes = pa.table({"value": ["x" * 400] * 10})
+    chunks = _table_chunks(notes)
+    assert pa.concat_tables(chunks).equals(notes)
+    assert all(chunk.nbytes <= 1000 for chunk in chunks)
+    # The limit holds for each request, however unevenly the text is spread.
+    uneven = pa.table({"value": ["x"] * 90 + ["x" * 400] * 10})
+    chunks = _table_chunks(uneven)
+    assert all(chunk.nbytes <= 1000 for chunk in chunks) and pa.concat_tables(chunks).equals(uneven)
+    assert len(chunks[0]) >= 25
+    # A table never splits into more requests than it has rows.
+    assert [len(chunk) for chunk in _table_chunks(pa.table({"value": ["x" * 5000]}))] == [1]
+
+
 def test_replace_fits_one_request_or_is_refused_before_writing(offline, monkeypatch):
     monkeypatch.setattr("acquirium.Client.client.MAX_REQUEST_ROWS", 3)
     rows = [(1, 1.0), (2, 2.0), (3, 3.0)]

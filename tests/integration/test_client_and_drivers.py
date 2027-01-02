@@ -19,7 +19,7 @@ import requests
 
 import acquirium as aq
 from acquirium.Drivers.Driver import PollingIngestDriver
-from acquirium.internals.models import MAX_REQUEST_ROWS
+from acquirium.internals.models import TABLE_REQUEST_ROWS
 
 pytestmark = pytest.mark.usefixtures("separate_server")
 
@@ -49,7 +49,7 @@ def _frame(rows: int, stream_name: str) -> pl.DataFrame:
 class _BulkDriver(PollingIngestDriver):
     """Returns one frame larger than the server's per-request cap."""
 
-    rows = 2 * MAX_REQUEST_ROWS + 5
+    rows = 3 * TABLE_REQUEST_ROWS + 5
 
     def setup(self) -> None:
         self.source_id = "bulk"

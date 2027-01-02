@@ -72,6 +72,17 @@ class StreamInsert(BaseModel):
 # refuses more, so clients and drivers split larger writes.
 MAX_REQUEST_ROWS = 10_000
 
+# A larger Arrow table is split into equal requests of at least this many
+# rows. DuckDB writes an insert that fills a row group, 122,880 rows, straight
+# to its compressed storage. It first copies a smaller one, uncompressed, to
+# its write-ahead log, which more than doubles what an import writes to disk.
+# The margin is for rows a request drops, such as repeated keys.
+TABLE_REQUEST_ROWS = 130_000
+# The most rows one Arrow insert may carry.
+MAX_TABLE_ROWS = 2 * TABLE_REQUEST_ROWS
+# Tables with long text are split further, into requests of about this size.
+TABLE_REQUEST_BYTES = 64 << 20
+
 Order = Literal["asc", "desc"]
 
 

@@ -51,6 +51,20 @@ The loops meet at three points:
 - **A full inbox pushes back.** The inbox holds `max_pending_requests`
   accepted writes (100,000 by default). If publication falls that far behind,
   inserts get 503, and drivers keep their rows and retry.
+- **File drivers keep pace.** A long inbox makes publication slower, as
+  clearing a published write rewrites the data of those still waiting. A file
+  driver therefore stays about one large file ahead: it reads the next file
+  while the last one publishes, and sends it once no more than 500,000 rows
+  wait. If they still wait after 5 minutes, the tick fails and the file is
+  sent on a later one.
+- **Large imports seal once.** Escapement moves old readings into Parquet
+  files as soon as it has caught up with them, and rewrites those files when
+  more readings arrive for the same weeks. A file driver that sends 500,000
+  rows or more in one tick therefore asks the server to hold that off. The
+  readings are available meanwhile, but stay in `catalog.duckdb`, which grows
+  with the import. They move to Parquet after the first tick that sends less,
+  or 15 minutes after the driver was last heard from. Until then the server
+  seals no other source's readings either.
 - **They share a store.** Admission and publication commit to the same database,
   so heavy publication can also lengthen the acceptance round trip.
 

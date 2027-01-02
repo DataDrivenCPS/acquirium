@@ -34,7 +34,7 @@ from acquirium.actors import Actor, state_directory, validate_actor_name, valida
 from acquirium.Client.streams import Stream
 from acquirium.core import arrow_readings
 from acquirium.internals.atomic_file import sync_directory, write_atomic
-from acquirium.internals.models import compute_stream_uri
+from acquirium.internals.models import MAX_REQUEST_ROWS, compute_stream_uri
 
 log = logging.getLogger(__name__)
 STATE_DIRECTORY = "actor-state"
@@ -275,4 +275,9 @@ def commit_transition(manager, name: str, request_id: str, checkpoint: str, rows
             outputs.select(pl.col("stream_name").replace_strict(refs, return_dtype=pl.String).alias("stream_uri"),
                            "ts", "number", "text"),
         ]).with_columns(pl.col("ts").cast(pl.Datetime("ns", "UTC")))
-        return manager.core.engine.write(source, request_id, arrow_readings(frame))
+        readings = arrow_readings(frame)
+        # The engine takes larger requests, but only for Arrow tables. The
+        # checkpoint is a row of this one.
+        if readings.num_rows > MAX_REQUEST_ROWS:
+            raise ValueError(f"a transition may write at most {MAX_REQUEST_ROWS - 1:,} rows")
+        return manager.core.engine.write(source, request_id, readings)

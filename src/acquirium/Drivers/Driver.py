@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from rdflib import URIRef
+from requests import HTTPError
 
 from acquirium.Client.client import UnregisteredStreamError
 from acquirium.DriverState import DriverState
@@ -41,6 +42,20 @@ logger = logging.getLogger("acquirium.driver")
 # buffer keeps collecting while it waits.
 DRIVER_CAPACITY_RETRY_S = 300
 
+# How many accepted rows a file driver lets wait for publication before it
+# sends another file. The inbox itself would take far more. But Escapement
+# writes the data of every waiting request to disk again as it clears those it
+# publishes, so an import that runs ahead slows publication, which lets it run
+# further ahead. One large file keeps publication busy while the next is read.
+MAX_ROWS_AHEAD = 500_000
+_PACE_INTERVAL_S = 0.05
+
+# A tick that sends this many rows is working through a backlog. Escapement
+# would seal the old readings of each file while the next one is read, and
+# then rewrite them, so the driver has it hold off until a tick sends less.
+# A file that only grows by new rows never gets here, and seals as usual.
+BACKLOG_ROWS = 500_000
+
 
 class UndeclaredStreamError(ValueError):
     """Raised when observations refer to streams the driver did not declare."""
@@ -48,6 +63,18 @@ class UndeclaredStreamError(ValueError):
 
 class DriverBufferFull(RuntimeError):
     """Raised when an ingest driver's in-memory observation buffer is full."""
+
+
+def _refused(error: Exception) -> bool:
+    """Whether the observations themselves are at fault, so that sending them
+    again cannot succeed: they name an undeclared stream, or the server read
+    them and found them invalid. A lost connection, a full inbox, a missing
+    registration or a deletion in progress can pass, and are not refusals."""
+    if isinstance(error, UndeclaredStreamError):
+        return True
+    # The subclasses of HTTPError name conditions of the stream, not of its data.
+    return (type(error) is HTTPError and error.response is not None
+            and error.response.status_code in {400, 413, 422})
 
 
 @dataclass(frozen=True)
@@ -909,7 +936,8 @@ class FileIngestDriver(IngestDriver):
     Configure ``source_id``, ``watch_dir``, and ``glob``, then implement
     :meth:`read`. The framework owns discovery, per-file cursors persisted
     across restarts, stream registration, insertion, and error isolation so one
-    unreadable file cannot stall the rest.
+    unreadable file, or one whose data the server refuses, cannot stall the
+    rest. A refused file is skipped until it changes or the driver restarts.
 
     Example::
 
@@ -978,6 +1006,75 @@ class FileIngestDriver(IngestDriver):
         # observations, request ID). Keep the exact page for retries after
         # a lost reply. A process restart rereads from the saved cursor.
         self._unsent: dict[str, tuple[Any, Any, Any, str]] = {}
+        # The last sequence and the row count of each accepted page that may
+        # still wait for publication.
+        self._ahead: deque[tuple[int, int]] = deque()
+        # A page the server refused, by file: its cursor, what the file
+        # looked like when it was read, and the reason. Sending it again would
+        # fail again, so the file waits for a change. A restart tries it once more.
+        self._skipped: dict[str, tuple[Any, tuple[int, int] | None, str]] = {}
+        # This process's name for its hold on the server's file import. A
+        # restarted driver takes a new one, and the old one lapses.
+        self._import_holder = str(uuid.uuid4())
+        self._importing = False
+
+    def health(self) -> dict[str, Any]:
+        """Add the files being skipped to the report of ``IngestDriver.health``."""
+        skipped = [{"file": file, "reason": reason}
+                   for file, (_, _, reason) in sorted(self._skipped.copy().items())]
+        return {**super().health(), "skipped_files": skipped}
+
+    def _graph_changed(self) -> None:
+        super()._graph_changed()
+        # The change may declare a stream that a refused file names.
+        self._skipped.clear()
+
+    @staticmethod
+    def _version(path: Path) -> tuple[int, int] | None:
+        """The file's modification time and size, or ``None`` once it is gone."""
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        return stat.st_mtime_ns, stat.st_size
+
+    def _hold_import(self) -> None:
+        """Defer, or keep deferring, the sealing of the readings being sent.
+
+        The import is correct without it and only writes more, so a server
+        that refuses, or is too old to know the request, does not stop it."""
+        try:
+            self.aq.hold_file_import(self._import_holder)
+            self._importing = True
+        except Exception as exc:
+            logger.warning("%s: importing without deferring seals, which writes more to disk: %s",
+                           type(self).__name__, exc)
+
+    def _release_import(self) -> None:
+        """Let the imported readings seal, once the last of them is published:
+        one that arrives in a sealed span would rewrite it. If this fails the
+        next tick tries again, and the server drops the hold in the end."""
+        self._keep_pace(0)
+        self.aq.release_file_import(self._import_holder)
+        self._importing = False
+
+    def _keep_pace(self, most: int) -> None:
+        """Wait while more than ``most`` accepted rows are unpublished.
+
+        Raise after ``DRIVER_CAPACITY_RETRY_S``, as an insert into a full inbox
+        does. The files stay where they are, so sending more would only fill
+        the disk with a second copy that nothing publishes."""
+        deadline = time.monotonic() + DRIVER_CAPACITY_RETRY_S
+        while sum(rows for _, rows in self._ahead) > most:
+            status = self.aq.engine_status()
+            while self._ahead and self._ahead[0][0] <= status["applied"]:
+                self._ahead.popleft()
+            if sum(rows for _, rows in self._ahead) <= most:
+                return
+            if time.monotonic() >= deadline:
+                reason = status["fault"] or "publication is not keeping up"
+                raise RuntimeError(f"accepted readings still wait to publish, so no more files are sent: {reason}")
+            time.sleep(_PACE_INTERVAL_S)
 
     def tick(self) -> None:
         """Read one page from each matching file and checkpoint its cursor."""
@@ -985,6 +1082,8 @@ class FileIngestDriver(IngestDriver):
         # shows up, so a model's bindings are complete from the first tick.
         self.register_declared()
 
+        sent = 0
+        waiting: list[str] = []
         for path in sorted({
             match
             for pattern in self.file_patterns
@@ -993,10 +1092,15 @@ class FileIngestDriver(IngestDriver):
         }):
             key = str(path)
             cursor = self._cursors.get(key)
+            version = self._version(path)
+            if key in self._skipped and self._skipped[key][:2] == (cursor, version):
+                waiting.append(path.name)
+                continue
             unsent = self._unsent.get(key)
             if unsent is not None and unsent[0] == cursor:
                 _, next_cursor, observations, request_id = unsent
             else:
+                unsent = None
                 self.collection_attempt()
                 try:
                     batch = self.read(path, cursor)
@@ -1017,17 +1121,44 @@ class FileIngestDriver(IngestDriver):
             # and the page in _unsent for the next tick.
             if observations is not None and not observations.is_empty():
                 self._unsent[key] = (cursor, next_cursor, observations, request_id)
-                result = self.insert_observations(observations, request_id=request_id)
+                self._keep_pace(MAX_ROWS_AHEAD)
+                sent += len(observations)
+                if sent >= BACKLOG_ROWS:
+                    self._hold_import()
+                try:
+                    result = self.insert_observations(observations, request_id=request_id)
+                except Exception as exc:
+                    if not _refused(exc):
+                        raise
+                    del self._unsent[key]
+                    # The file may have changed since a resent page was read.
+                    # Read it again next tick rather than skip it.
+                    if unsent is None:
+                        self._skipped[key] = (cursor, version, str(exc))
+                    logger.error("%s: the readings of %s were refused; skipping the file until it changes: %s",
+                                 type(self).__name__, path.name, exc)
+                    continue
                 if not result.get("ok", False):
                     raise RuntimeError(f"observation insertion failed for {path.name}: {result!r}")
+                if result["receipts"]:
+                    self._ahead.append((max(receipt["sequence"] for receipt in result["receipts"]),
+                                        result["rows_inserted"]))
                 logger.info(
                     "%s: %s — inserted %d observation(s)",
                     type(self).__name__, path.name, result.get("rows_inserted", 0),
                 )
 
             self._unsent.pop(key, None)
+            self._skipped.pop(key, None)
             self._cursors[key] = next_cursor
             self.state.set("cursors", self._cursors)
+        # A backlog can take several ticks, when read() returns pages or files
+        # are still being copied here. It is over once a tick sends little.
+        if self._importing and sent < BACKLOG_ROWS:
+            self._release_import()
+        if waiting:
+            logger.warning("%s: %d refused file(s) still skipped, unchanged since: %s", type(self).__name__,
+                           len(waiting), ", ".join(waiting[:5]) + (", ..." if len(waiting) > 5 else ""))
 
 
 class EventIngestDriver(IngestDriver):

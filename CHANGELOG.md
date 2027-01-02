@@ -10,6 +10,22 @@ change in any release.
 
 ## [Unreleased]
 
+- Arrow tables are inserted in requests of 130,000 to 260,000 rows instead of
+  10,000. An import of old data writes less than half as much to disk. JSON
+  inserts and event drivers keep the 10,000-row limit. Upgrade the server
+  before its clients and drivers: an older server refuses the larger requests.
+  A table resent under its own `request_id` splits differently after the
+  upgrade, so finish such retries first. A proxy in front of the server must
+  allow bodies of 128 MB.
+- File drivers stay about one large file ahead of publication. With larger
+  requests they could send files faster than Escapement publishes them, and
+  a long inbox slows publication and multiplies what it writes to disk.
+- File drivers hold off sealing while they work through a large backlog.
+  Escapement used to seal old readings in the pauses between files, and then
+  rewrote those Parquet files for each file that followed.
+- `duckdb_memory_limit` defaults to a quarter of the machine's memory, or of
+  the container's limit. DuckDB used to take up to 80%, which left too little
+  for the server's other work during a large import. Set the key to change it.
 - Replace `engine_workers` with `live_workers` and `memory_limit` with
   `duckdb_memory_limit`. Remove `engine_schema`. Unset `build_workers` inherits
   the live count. See [resource settings](docs/reference/server/configuration.md#resource-settings).
@@ -42,6 +58,10 @@ change in any release.
   processes without a terminal, so it could only log that it was skipped.
 
 ### Fixed
+- A file whose readings the server refuses no longer blocks the files after it.
+  `FileIngestDriver` skips the file until it changes, the graph changes or the
+  driver restarts, and `acquirium status` warns about it. It used to send the
+  same file first on every tick.
 - Historical reads use the stream catalog saved in Escapement at their epoch.
   Snapshots and open Arrow responses keep their epoch pinned against retention
   while open.

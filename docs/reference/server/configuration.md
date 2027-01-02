@@ -93,12 +93,15 @@ workers run separately.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `duckdb_memory_limit` | engine default | DuckDB buffer manager limit only, for example `"4GB"` |
+| `duckdb_memory_limit` | a quarter of memory | DuckDB buffer manager limit only, for example `"4GB"` |
 | `max_pending_requests` | `100000` | bound on accepted requests awaiting publication |
 | `drain_timeout` | `10` | seconds to wait for pending work at shutdown |
 
-A DuckDB buffer limit leaves other allocations, including Python workers and
-Polars frames, outside the limit. Increasing the pending request limit lets
+The default is a quarter of the machine's memory, or of the container's limit
+when one is set. A DuckDB buffer limit leaves other allocations, including
+Python workers and Polars frames, outside the limit. Work that needs more
+writes temporary files under `data_dir`, so a higher limit can speed up large
+imports and rebuilds on a machine that has memory to spare. Increasing the pending request limit lets
 more work queue up without increasing publication throughput.
 
 ### Exact-only matching

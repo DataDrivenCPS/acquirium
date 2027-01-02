@@ -39,7 +39,7 @@ from urllib3.exceptions import HTTPError as TransportError
 
 from acquirium.Client.client import AcquiriumClient
 from acquirium.Storage.graph_registry import DERIVED_SOURCE_PREFIX, EXPERIMENT_SOURCE_PREFIX
-from acquirium.internals.models import MAX_REQUEST_ROWS, compute_stream_uri
+from acquirium.internals.models import TABLE_REQUEST_ROWS, compute_stream_uri
 
 
 _STREAMS = """
@@ -473,7 +473,7 @@ def _verify_chunk(target, uri, rows, *, allow_gaps=False):
 
 
 def _copy_range(source, target, uri, registration, window, update, *, empty, on_conflict, expected):
-    """Copy one planned range and verify at most ten request batches at a time.
+    """Copy one planned range and verify at most one request of rows at a time.
 
     The source stays stationary. The initial destination read remains pinned
     while separate reads verify each published chunk. Destination-only rows
@@ -486,9 +486,9 @@ def _copy_range(source, target, uri, registration, window, update, *, empty, on_
         """Verify the entire buffered range before releasing its source rows."""
         rows = pl.concat(expected)
         if writes:
-            # insert_timeseries_arrow splits each value column at the
-            # request limit. Waiting on its final receipt covers every
-            # earlier request without serializing admission on publication.
+            # insert_timeseries_arrow can still split long text over several
+            # requests. Waiting on its final receipt covers every earlier
+            # request without serializing admission on publication.
             _write_batch(target, registration, pl.concat(writes))
         _verify_chunk(target, uri, rows)
         expected.clear()
@@ -499,7 +499,7 @@ def _copy_range(source, target, uri, registration, window, update, *, empty, on_
         for part in slices:
             offset = 0
             while offset < len(part.expected):
-                chunk = part.expected.slice(offset, 10 * MAX_REQUEST_ROWS - buffered)
+                chunk = part.expected.slice(offset, TABLE_REQUEST_ROWS - buffered)
                 expected.append(chunk)
                 if len(part.writes) == len(part.expected):
                     writes.append(chunk)
@@ -510,7 +510,7 @@ def _copy_range(source, target, uri, registration, window, update, *, empty, on_
                 buffered += len(chunk)
                 offset += len(chunk)
                 total += len(chunk)
-                if buffered == 10 * MAX_REQUEST_ROWS:
+                if buffered == TABLE_REQUEST_ROWS:
                     flush()
                     buffered = 0
                 update(total)

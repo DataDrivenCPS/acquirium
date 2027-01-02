@@ -147,7 +147,7 @@ Acquirium.insert_timeseries_arrow(source_id, table, *, request_id=None,
                                   wait=30, timeout=60, retry_for=60)
 ```
 
-Inserts a PyArrow table that holds values of one or more streams of one source. The table is sent in batches of up to 10,000 rows using Arrow IPC.
+Inserts a PyArrow table that holds values of one or more streams of one source. The table is sent using Arrow IPC. Tables of 260,000 rows or more are split into requests of at least 130,000 rows.
 
 **Parameters**
 

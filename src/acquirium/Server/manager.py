@@ -33,7 +33,10 @@ from acquirium.ExperimentSamples import EscapementSamples
 from acquirium.internals.atomic_file import canonical_json
 from acquirium.internals.qudt_units import QUDTUnitConverter
 from acquirium.Server.config import OntologySource, check_storage_paths
-from acquirium.internals.models import LogEntry, TimeIntervalModel, compute_stream_uri
+from acquirium.Server.memory import default_duckdb_memory_limit
+from acquirium.internals.models import (
+    MAX_REQUEST_ROWS, MAX_TABLE_ROWS, LogEntry, TimeIntervalModel, compute_stream_uri,
+)
 from acquirium.internals.internals_namespaces import *
 
 from typing import Any
@@ -127,6 +130,9 @@ class Manager:
             raise ValueError("live_workers must be a positive integer")
         # Omit unset options so the engine inherits the live pool size for builds.
         engine_overrides: dict[str, int | str] = {}
+        default_limit = duckdb_memory_limit is None
+        if default_limit:
+            duckdb_memory_limit = default_duckdb_memory_limit()
         if duckdb_memory_limit is not None:
             engine_overrides["memory_limit"] = duckdb_memory_limit
         if build_workers is not None:
@@ -136,7 +142,7 @@ class Manager:
         self.resources = {
             "live_workers": {"value": live_workers, "default": live_workers == 2},
             "build_workers": {"value": build_workers or live_workers, "default": build_workers is None},
-            "duckdb_memory_limit": {"value": duckdb_memory_limit, "default": duckdb_memory_limit is None},
+            "duckdb_memory_limit": {"value": duckdb_memory_limit, "default": default_limit},
             "max_pending_requests": {"value": max_pending_requests, "default": max_pending_requests == 100_000},
         }
         if recreate:
@@ -916,9 +922,9 @@ class Manager:
         if not {"ts", "value"}.issubset(frame.columns):
             raise ValueError("Arrow ingest requires ts and value columns")
         frame = frame.select(pl.col("stream_name").replace_strict(refs).alias("stream_uri"), "ts", "value")
-        return self._ingest(source_id, frame, request_id)
+        return self._ingest(source_id, frame, request_id, max_rows=MAX_TABLE_ROWS)
 
-    def _ingest(self, source_id, frame, request_id, *, replace=()) -> IngestResult:
+    def _ingest(self, source_id, frame, request_id, *, replace=(), max_rows=MAX_REQUEST_ROWS) -> IngestResult:
         """Submit ``stream_uri``/``ts``/``value`` rows, each value stored as its
         stream's declared kind."""
         import polars as pl
@@ -930,7 +936,8 @@ class Manager:
             frame = frame.with_columns(
                 pl.col("stream_uri").replace_strict(kinds, return_dtype=pl.String).alias("value_kind")
             )
-            return self.core.ingest(source_id, request_id or str(uuid.uuid4()), frame, replace=replace)
+            return self.core.ingest(source_id, request_id or str(uuid.uuid4()), frame,
+                                    replace=replace, max_rows=max_rows)
 
     def _validate_refs(self, source, references):
         """Each registered reference's value kind; unregistered or foreign

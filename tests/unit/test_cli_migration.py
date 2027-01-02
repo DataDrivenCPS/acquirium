@@ -269,10 +269,10 @@ def test_migrate_rejects_an_unknown_conflict_policy(tmp_path):
 @pytest.mark.parametrize("corrupt", [False, True])
 def test_verification_chunks_bound_writes_and_check_new_keys_under_keep(monkeypatch, corrupt):
     """One typed pass, two ranges and no permission to keep a bad new value."""
-    monkeypatch.setattr(migration, "MAX_REQUEST_ROWS", 2)
+    monkeypatch.setattr(migration, "TABLE_REQUEST_ROWS", 20)
     import pyarrow as pa
 
-    monkeypatch.setattr("acquirium.Client.client.MAX_REQUEST_ROWS", 2)
+    monkeypatch.setattr("acquirium.Client.client.TABLE_REQUEST_ROWS", 2)
     source, target = Mock(), AcquiriumClient()
     times = pl.Series("ts", range(23), dtype=pl.Datetime("ns", "UTC"))
     rows = pl.DataFrame({"ts": times, "number": [float(i) for i in range(23)],
@@ -306,7 +306,7 @@ def test_verification_chunks_bound_writes_and_check_new_keys_under_keep(monkeypa
         assert sizes == [2] * 10
     else:
         assert copy() == 23
-        assert sizes == [2] * 11 + [1]
+        assert sizes == [2] * 10 + [3]
         assert target.timeseries_batches.call_count == 2
     source.timeseries_batches.assert_called_once()
 

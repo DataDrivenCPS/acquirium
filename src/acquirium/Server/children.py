@@ -303,7 +303,8 @@ class ChildSupervisor:
             if code is None and (activity.get("failing") or activity.get("write_failing")):
                 status = "degraded"
             info.update(activity=activity, streams=health.get("streams"),
-                        unit_warnings=len(health.get("unit_conflicts", ())))
+                        unit_warnings=len(health.get("unit_conflicts", ())),
+                        refused_files=len(health.get("skipped_files", ())))
             if inspect:
                 info.update(health)
         return {**info, "pid": record["proc"].pid, "status": status}

@@ -13,6 +13,8 @@ import polars as pl
 import pyarrow.ipc as ipc
 from acquirium.internals.models import (
     MAX_REQUEST_ROWS,
+    TABLE_REQUEST_BYTES,
+    TABLE_REQUEST_ROWS,
     Order,
     StreamInsert,
     LogEntry,
@@ -60,6 +62,25 @@ def _insert_chunks(streams, replace, size=MAX_REQUEST_ROWS):
                 break
     if chunk:
         yield chunk
+
+
+def _table_chunks(table: "pa.Table") -> list["pa.Table"]:
+    """Split a table into equal requests of at least ``TABLE_REQUEST_ROWS`` rows.
+    A shorter table is one request, and an empty one none. A request over
+    ``TABLE_REQUEST_BYTES``, for long text, is halved until it fits."""
+    rows = len(table)
+    parts = max(1, rows // TABLE_REQUEST_ROWS)
+    bounds = [rows * part // parts for part in range(parts + 1)]
+    waiting = [table.slice(start, end - start) for start, end in zip(bounds, bounds[1:]) if end > start][::-1]
+    chunks = []
+    while waiting:
+        chunk = waiting.pop()
+        half = len(chunk) // 2
+        if half and chunk.nbytes > TABLE_REQUEST_BYTES:
+            waiting += [chunk.slice(half), chunk.slice(0, half)]
+        else:
+            chunks.append(chunk)
+    return chunks
 
 
 def _send_in_order(chunks, request_id, wait, send, server) -> WriteResult:
@@ -1557,6 +1578,19 @@ class AcquiriumClient(GraphReads):
         response = self._http.delete(f"{self.base_url}/engine/migration", timeout=60)
         _raise_for_status(response)
 
+    def hold_file_import(self, holder):
+        """Keep old readings out of Parquet while ``holder`` sends a backlog.
+
+        Repeat this while the backlog lasts: the server drops a hold that is
+        not renewed within 15 minutes."""
+        response = self._http.put(f"{self.base_url}/engine/file-import/{quote(holder, safe='')}", timeout=60)
+        _raise_for_status(response)
+
+    def release_file_import(self, holder):
+        """End the hold of ``holder``. Releasing it twice is harmless."""
+        response = self._http.delete(f"{self.base_url}/engine/file-import/{quote(holder, safe='')}", timeout=60)
+        _raise_for_status(response)
+
     def engine_snapshot(self):
         """Read the latest published epoch, its plan, and which outputs are behind.
 
@@ -1623,12 +1657,12 @@ class AcquiriumClient(GraphReads):
         self, source_id: str, table: "pa.Table", *, request_id: Optional[str] = None,
         wait=30, timeout=60, retry_for=CAPACITY_RETRY_S,
     ) -> WriteResult:
-        """Insert a ``(ts, stream_name, value)`` table, split into requests of at
-        most ``MAX_REQUEST_ROWS`` rows as ``insert_timeseries_batch`` splits."""
+        """Insert a ``(ts, stream_name, value)`` table. A large one is split into
+        several requests (see ``_table_chunks``), sent as
+        ``insert_timeseries_batch`` sends its own."""
         import io
         import pyarrow as pa
-        chunks = [table.slice(offset, MAX_REQUEST_ROWS)
-                  for offset in range(0, len(table), MAX_REQUEST_ROWS)]
+        chunks = _table_chunks(table)
 
         def send(chunk, request_id, wait):
             chunk = chunk.append_column("source_id", pa.repeat(source_id, len(chunk)))
