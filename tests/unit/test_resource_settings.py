@@ -78,9 +78,9 @@ def test_default_resources_and_engine_managed_history(start):
         assert {"pass_rows", "partition_interval", "stream_groups",
                 "seal_after", "change_log_rows", "settlement_rows"}.isdisjoint(settings)
         # Arrow inserts may carry more rows than Escapement's default limits
-        # allow, and fewer requests may then share an epoch.
+        # allow. Its epoch_rows default bounds how many share an epoch.
         assert settings["max_request_rows"] == MAX_TABLE_ROWS
-        assert settings["epoch_requests"] * settings["max_request_rows"] < 2_500_000
+        assert {"epoch_requests", "epoch_rows"}.isdisjoint(settings)
 
 
 def test_escapements_own_memory_variable_still_applies(start):

@@ -18,7 +18,7 @@ On Windows PowerShell, activate with `.venv\Scripts\Activate.ps1`.
 For a checkout of this book's revision, run `uv sync --locked` at the
 repository root instead. Activate its environment before changing into
 an empty directory for the example. The lock selects Escapement
-`0.5.0b2`. The Acquirium version alone cannot identify a source revision.
+`0.5.0b3`. The Acquirium version alone cannot identify a source revision.
 
 Use the documentation that shipped with your installation. Before opening
 existing data, follow [Storage upgrades and backups](reference/server/storage-migrations.md).

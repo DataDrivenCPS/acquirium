@@ -138,11 +138,10 @@ def _read_range(start, end, limit, order, batch_size):
 
 
 # Room for the largest Arrow insert. Escapement counts its own encoding, which
-# repeats the stream URI on every row. It publishes up to ``epoch_requests``
-# waiting requests at once and holds them all in memory, so larger requests
-# need a lower count than its default of 128. A limit on the rows of an epoch
-# would not slow small requests down as this one does.
-_REQUEST_LIMITS = {"max_request_rows": MAX_TABLE_ROWS, "max_request_bytes": 128 << 20, "epoch_requests": 8}
+# repeats the stream URI on every row. Escapement's ``epoch_rows`` bounds the
+# rows it publishes, and holds in memory, at once. So large requests need no
+# lower ``epoch_requests``, which would slow small requests down.
+_REQUEST_LIMITS = {"max_request_rows": MAX_TABLE_ROWS, "max_request_bytes": 128 << 20}
 
 
 class Core:
